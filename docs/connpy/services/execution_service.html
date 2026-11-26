@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.6">
+<meta name="generator" content="pdoc3 0.11.5">
 <title>connpy.services.execution_service API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -72,6 +72,7 @@ el.replaceWith(d);
         )
         self.enforce_context = bool(enforce_context)
         self.last_fallback_used: dict[str, bool] = {}
+        self.last_remote_duration_ms: int | None = None
 
     def _get_context_service(self):
         if (
@@ -225,6 +226,7 @@ el.replaceWith(d);
             )
 
             if self._is_remote_backend():
+                t0 = time.monotonic()
                 batches = self._build_remote_filter_batches(nodes_filter)
                 stub = self._get_remote_stub()
                 batch_results = [
@@ -242,8 +244,12 @@ el.replaceWith(d);
                     )
                     for batch in batches
                 ]
-                return self._aggregate_remote_results(batch_results)
+                agg = self._aggregate_remote_results(batch_results)
+                elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+                self.last_remote_duration_ms = elapsed_ms
+                return agg
 
+            self.last_remote_duration_ms = None
             matched_names = self.config._getallnodes(nodes_filter)
             ctx_svc = self._get_context_service()
             if ctx_svc is not None and not ctx_svc.is_default_all_context():
@@ -278,16 +284,25 @@ el.replaceWith(d);
 
             fb_map = getattr(executor, &#34;fallback_used&#34;, {})
             fb_dict = fb_map if isinstance(fb_map, dict) else {}
+            dur_map = getattr(executor, &#34;durations_ms&#34;, {})
+            dur_dict = dur_map if isinstance(dur_map, dict) else {}
 
-            # Combine output, status, and fallback metadata for the caller
+            # Combine output, status, fallback, and duration metadata for the caller
             full_results = {}
             self.last_fallback_used = {}
             for unique in results:
                 fb_used = bool(fb_dict.get(unique, False))
+                raw_dur = dur_dict.get(unique, 0)
+                dur_ms = (
+                    int(raw_dur)
+                    if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool
+                    else 0
+                )
                 full_results[unique] = {
                     &#34;output&#34;: results[unique],
                     &#34;status&#34;: executor.status.get(unique, 1),
                     &#34;fallback_used&#34;: fb_used,
+                    &#34;duration_ms&#34;: dur_ms,
                 }
                 self.last_fallback_used[unique] = fb_used
 
@@ -312,7 +327,8 @@ el.replaceWith(d);
         name: str | None = None,
         connect_timeout: int | None = None,
         auth_timeout: int | None = None,
-    ) -&gt; dict[str, dict[str, bool]]:
+        include_details: bool = False,
+    ) -&gt; dict[str, Any]:
         &#34;&#34;&#34;Run commands and verify expected output on a set of nodes.&#34;&#34;&#34;
         try:
             self._ensure_backend_supports_stage_timeouts(
@@ -321,6 +337,7 @@ el.replaceWith(d);
             )
 
             if self._is_remote_backend():
+                t0 = time.monotonic()
                 batches = self._build_remote_filter_batches(nodes_filter)
                 stub = self._get_remote_stub()
                 batch_results = [
@@ -339,7 +356,22 @@ el.replaceWith(d);
                     )
                     for batch in batches
                 ]
-                return self._aggregate_remote_results(batch_results)
+                agg = self._aggregate_remote_results(batch_results)
+                if not include_details:
+                    return agg
+                elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+                if isinstance(agg, dict):
+                    return {
+                        unique: {
+                            &#34;assertions&#34;: val if isinstance(val, dict) else {},
+                            &#34;output&#34;: &#34;&#34;,
+                            &#34;status&#34;: 0 if (isinstance(val, dict) and val) else 1,
+                            &#34;fallback_used&#34;: False,
+                            &#34;duration_ms&#34;: elapsed_ms,
+                        }
+                        for unique, val in agg.items()
+                    }
+                return agg
 
             matched_names = self.config._getallnodes(nodes_filter)
             ctx_svc = self._get_context_service()
@@ -379,7 +411,35 @@ el.replaceWith(d);
                 self.last_fallback_used = {u: bool(fb_dict.get(u, False)) for u in res}
             else:
                 self.last_fallback_used = {}
-            return res
+
+            if not include_details:
+                return res
+
+            out_map = getattr(executor, &#34;output&#34;, {})
+            out_dict = out_map if isinstance(out_map, dict) else {}
+            status_map = getattr(executor, &#34;status&#34;, {})
+            status_dict = status_map if isinstance(status_map, dict) else {}
+            dur_map = getattr(executor, &#34;durations_ms&#34;, {})
+            dur_dict = dur_map if isinstance(dur_map, dict) else {}
+
+            detailed: dict[str, dict[str, Any]] = {}
+            if isinstance(res, dict):
+                for unique, val in res.items():
+                    assertions = val if isinstance(val, dict) else {}
+                    raw_dur = dur_dict.get(unique, 0)
+                    dur_ms = (
+                        int(raw_dur)
+                        if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool
+                        else 0
+                    )
+                    detailed[unique] = {
+                        &#34;assertions&#34;: assertions,
+                        &#34;output&#34;: out_dict.get(unique, &#34;&#34;),
+                        &#34;status&#34;: status_dict.get(unique, 0 if assertions else 1),
+                        &#34;fallback_used&#34;: bool(fb_dict.get(unique, False)),
+                        &#34;duration_ms&#34;: dur_ms,
+                    }
+            return detailed
         except ConnpyError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -400,9 +460,8 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Business logic for executing commands on nodes and running automation scripts.</p>
 <p>Initialize the service.</p>
+<h2 id="args">Args</h2>
 <dl>
-<dt>Args</dt>
-<dt>-----=</dt>
 <dt><strong><code>config</code></strong></dt>
 <dd>An instance of configfile (or None to instantiate a new one/use global context).</dd>
 </dl></div>
@@ -466,6 +525,7 @@ el.replaceWith(d);
         )
 
         if self._is_remote_backend():
+            t0 = time.monotonic()
             batches = self._build_remote_filter_batches(nodes_filter)
             stub = self._get_remote_stub()
             batch_results = [
@@ -483,8 +543,12 @@ el.replaceWith(d);
                 )
                 for batch in batches
             ]
-            return self._aggregate_remote_results(batch_results)
+            agg = self._aggregate_remote_results(batch_results)
+            elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+            self.last_remote_duration_ms = elapsed_ms
+            return agg
 
+        self.last_remote_duration_ms = None
         matched_names = self.config._getallnodes(nodes_filter)
         ctx_svc = self._get_context_service()
         if ctx_svc is not None and not ctx_svc.is_default_all_context():
@@ -519,16 +583,25 @@ el.replaceWith(d);
 
         fb_map = getattr(executor, &#34;fallback_used&#34;, {})
         fb_dict = fb_map if isinstance(fb_map, dict) else {}
+        dur_map = getattr(executor, &#34;durations_ms&#34;, {})
+        dur_dict = dur_map if isinstance(dur_map, dict) else {}
 
-        # Combine output, status, and fallback metadata for the caller
+        # Combine output, status, fallback, and duration metadata for the caller
         full_results = {}
         self.last_fallback_used = {}
         for unique in results:
             fb_used = bool(fb_dict.get(unique, False))
+            raw_dur = dur_dict.get(unique, 0)
+            dur_ms = (
+                int(raw_dur)
+                if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool
+                else 0
+            )
             full_results[unique] = {
                 &#34;output&#34;: results[unique],
                 &#34;status&#34;: executor.status.get(unique, 1),
                 &#34;fallback_used&#34;: fb_used,
+                &#34;duration_ms&#34;: dur_ms,
             }
             self.last_fallback_used[unique] = fb_used
 
@@ -541,7 +614,7 @@ el.replaceWith(d);
 <div class="desc"><p>Execute commands on a set of nodes.</p></div>
 </dd>
 <dt id="connpy.services.execution_service.ExecutionService.test_commands"><code class="name flex">
-<span>def <span class="ident">test_commands</span></span>(<span>self,<br>nodes_filter: str,<br>commands: list[str],<br>expected: list[str],<br>variables: dict[str, typing.Any] | None = None,<br>parallel: int = 10,<br>timeout: int | None = None,<br>folder: str | None = None,<br>prompt: str | None = None,<br>on_node_complete: collections.abc.Callable | None = None,<br>logger: collections.abc.Callable | None = None,<br>name: str | None = None,<br>connect_timeout: int | None = None,<br>auth_timeout: int | None = None) ‑> dict[str, dict[str, bool]]</span>
+<span>def <span class="ident">test_commands</span></span>(<span>self,<br>nodes_filter: str,<br>commands: list[str],<br>expected: list[str],<br>variables: dict[str, typing.Any] | None = None,<br>parallel: int = 10,<br>timeout: int | None = None,<br>folder: str | None = None,<br>prompt: str | None = None,<br>on_node_complete: collections.abc.Callable | None = None,<br>logger: collections.abc.Callable | None = None,<br>name: str | None = None,<br>connect_timeout: int | None = None,<br>auth_timeout: int | None = None,<br>include_details: bool = False) ‑> dict[str, typing.Any]</span>
 </code></dt>
 <dd>
 <details class="source">
@@ -563,7 +636,8 @@ el.replaceWith(d);
     name: str | None = None,
     connect_timeout: int | None = None,
     auth_timeout: int | None = None,
-) -&gt; dict[str, dict[str, bool]]:
+    include_details: bool = False,
+) -&gt; dict[str, Any]:
     &#34;&#34;&#34;Run commands and verify expected output on a set of nodes.&#34;&#34;&#34;
     try:
         self._ensure_backend_supports_stage_timeouts(
@@ -572,6 +646,7 @@ el.replaceWith(d);
         )
 
         if self._is_remote_backend():
+            t0 = time.monotonic()
             batches = self._build_remote_filter_batches(nodes_filter)
             stub = self._get_remote_stub()
             batch_results = [
@@ -590,7 +665,22 @@ el.replaceWith(d);
                 )
                 for batch in batches
             ]
-            return self._aggregate_remote_results(batch_results)
+            agg = self._aggregate_remote_results(batch_results)
+            if not include_details:
+                return agg
+            elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+            if isinstance(agg, dict):
+                return {
+                    unique: {
+                        &#34;assertions&#34;: val if isinstance(val, dict) else {},
+                        &#34;output&#34;: &#34;&#34;,
+                        &#34;status&#34;: 0 if (isinstance(val, dict) and val) else 1,
+                        &#34;fallback_used&#34;: False,
+                        &#34;duration_ms&#34;: elapsed_ms,
+                    }
+                    for unique, val in agg.items()
+                }
+            return agg
 
         matched_names = self.config._getallnodes(nodes_filter)
         ctx_svc = self._get_context_service()
@@ -630,7 +720,35 @@ el.replaceWith(d);
             self.last_fallback_used = {u: bool(fb_dict.get(u, False)) for u in res}
         else:
             self.last_fallback_used = {}
-        return res
+
+        if not include_details:
+            return res
+
+        out_map = getattr(executor, &#34;output&#34;, {})
+        out_dict = out_map if isinstance(out_map, dict) else {}
+        status_map = getattr(executor, &#34;status&#34;, {})
+        status_dict = status_map if isinstance(status_map, dict) else {}
+        dur_map = getattr(executor, &#34;durations_ms&#34;, {})
+        dur_dict = dur_map if isinstance(dur_map, dict) else {}
+
+        detailed: dict[str, dict[str, Any]] = {}
+        if isinstance(res, dict):
+            for unique, val in res.items():
+                assertions = val if isinstance(val, dict) else {}
+                raw_dur = dur_dict.get(unique, 0)
+                dur_ms = (
+                    int(raw_dur)
+                    if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool
+                    else 0
+                )
+                detailed[unique] = {
+                    &#34;assertions&#34;: assertions,
+                    &#34;output&#34;: out_dict.get(unique, &#34;&#34;),
+                    &#34;status&#34;: status_dict.get(unique, 0 if assertions else 1),
+                    &#34;fallback_used&#34;: bool(fb_dict.get(unique, False)),
+                    &#34;duration_ms&#34;: dur_ms,
+                }
+        return detailed
     except ConnpyError:
         raise
     except Exception as e:  # noqa: BLE001
@@ -677,7 +795,7 @@ el.replaceWith(d);
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
 </footer>
 </body>
 </html>

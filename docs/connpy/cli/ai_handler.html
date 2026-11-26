@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.6">
+<meta name="generator" content="pdoc3 0.11.5">
 <title>connpy.cli.ai_handler API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -266,49 +266,35 @@ el.replaceWith(d);
                 return
 
             elif action == &#34;serve&#34;:
-                transport = &#34;stdio&#34;
-                host = &#34;127.0.0.1&#34;
-                port = 8000
-                trust = getattr(args, &#34;trust&#34;, False)
+                from ..mcp_core.proposals import ProposalError
 
-                idx = 1
-                while idx &lt; len(mcp_args):
-                    tok = mcp_args[idx]
-                    if tok in [&#34;--sse&#34;, &#34;sse&#34;]:
-                        transport = &#34;sse&#34;
-                    elif tok in [&#34;--stdio&#34;, &#34;stdio&#34;]:
-                        transport = &#34;stdio&#34;
-                    elif tok in [&#34;--trust&#34;, &#34;trust&#34;]:
-                        trust = True
-                    elif tok in [&#34;--port&#34;, &#34;-p&#34;]:
-                        idx += 1
-                        if idx &lt; len(mcp_args):
-                            try:
-                                port = int(mcp_args[idx])
-                            except ValueError:
-                                printer.error(f&#34;Invalid port: {mcp_args[idx]}&#34;)
-                                return
-                    elif tok.startswith(&#34;--port=&#34;):
-                        try:
-                            port = int(tok.split(&#34;=&#34;, 1)[1])
-                        except ValueError:
-                            printer.error(f&#34;Invalid port: {tok}&#34;)
-                            return
-                    elif tok in [&#34;--host&#34;, &#34;-h&#34;]:
-                        idx += 1
-                        if idx &lt; len(mcp_args):
-                            host = mcp_args[idx]
-                    elif tok.startswith(&#34;--host=&#34;):
-                        host = tok.split(&#34;=&#34;, 1)[1]
-                    idx += 1
+                try:
+                    transport, host, port, trust, policy_overrides = _parse_serve_cli_args(
+                        list(mcp_args[1:]),
+                        base_trust=bool(getattr(args, &#34;trust&#34;, False)),
+                    )
+                    from ..mcp_server import ConnpyMCPServer
 
-                from ..mcp_server import ConnpyMCPServer
-                server = ConnpyMCPServer(config=self.app.config, services=self.app.services, trust=trust)
+                    kwargs = {&#34;policy&#34;: policy_overrides} if policy_overrides else {}
+                    server = ConnpyMCPServer(
+                        config=self.app.config,
+                        services=self.app.services,
+                        trust=trust,
+                        **kwargs,
+                    )
+                except (ValueError, InvalidConfigurationError, ProposalError, OSError) as exc:
+                    printer.error(sanitize_log_message(str(exc)))
+                    sys.exit(2)
                 return server.run(transport=transport, host=host, port=port)
-            
+
+            elif action == &#34;proposals&#34;:
+                return self._handle_proposals_cli(list(mcp_args[1:]))
+
             else:
                 printer.error(f&#34;Unknown MCP action: {action}&#34;)
-                printer.info(&#34;Available actions: list, add, remove, enable, disable, serve&#34;)
+                printer.info(
+                    &#34;Available actions: list, add, remove, enable, disable, serve, proposals&#34;
+                )
                 return
 
         # 2. Interactive Wizard Mode (if no arguments provided)
@@ -352,6 +338,349 @@ el.replaceWith(d);
                 
         except Exception as e:  # noqa: BLE001
             printer.error(str(e))
+
+    def _handle_proposals_cli(self, raw_tokens: list[str]):
+        &#34;&#34;&#34;Execute offline `connpy ai --mcp proposals &lt;list|show|approve|reject&gt;` CLI workflow.&#34;&#34;&#34;
+        from ..mcp_core.audit import AuditLogger
+        from ..mcp_core.policy import PolicyEngine
+        from ..mcp_core.proposals import (
+            MAX_PROPOSAL_DIFF_CHARS,
+            ProposalError,
+            ProposalExecutor,
+            ProposalExpiredError,
+            ProposalReplayError,
+            ProposalStatus,
+            ProposalStore,
+            ProposalValidationError,
+            _sanitize_cli_display,
+        )
+        from ..mcp_core.reloader import _read_trusted_file_bytes
+
+        json_hint = &#34;--json&#34; in raw_tokens
+        try:
+            parser = _ProposalsArgumentParser()
+            ns = parser.parse_args(raw_tokens)
+            if ns.help_flag:
+                parser.print_help(file=printer.get_original_stderr())
+                sys.exit(0)
+            if not ns.subcommand:
+                raise ValueError(
+                    &#34;Missing proposals subcommand (expected: list, show, approve, reject)&#34;
+                )
+            if ns.subcommand in (&#34;show&#34;, &#34;approve&#34;, &#34;reject&#34;) and not ns.proposal_id:
+                raise ValueError(f&#34;Missing proposal_id for &#39;proposals {ns.subcommand}&#39;&#34;)
+            if ns.subcommand == &#34;list&#34; and ns.proposal_id:
+                raise ValueError(
+                    f&#34;Unexpected positional argument &#39;{ns.proposal_id}&#39; for &#39;proposals list&#39;&#34;
+                )
+            if ns.status is not None and ns.subcommand != &#34;list&#34;:
+                raise ValueError(&#34;&#39;--status&#39; is only valid with &#39;proposals list&#39;&#34;)
+
+            json_hint = bool(ns.json_output)
+
+            if (
+                ns.subcommand == &#34;approve&#34;
+                and ns.yes
+                and os.environ.get(&#34;CONNPY_MCP_SERVER_ACTIVE&#34;) == &#34;1&#34;
+            ):
+                raise ProposalValidationError(
+                    &#34;Refusing &#39;--yes&#39; auto-approval while CONNPY_MCP_SERVER_ACTIVE=1 is set; &#34;
+                    &#34;run offline CLI approvals outside the MCP server process.&#34;
+                )
+
+            policy_overrides: dict[str, object] = {}
+            for key in (
+                &#34;proposal_dir&#34;,
+                &#34;proposal_key_file&#34;,
+                &#34;backup_dir&#34;,
+                &#34;backup_keep&#34;,
+                &#34;audit_log_path&#34;,
+                &#34;audit_fail_closed&#34;,
+                &#34;allow_os_retag&#34;,
+            ):
+                val = getattr(ns, key, None)
+                if val is not None:
+                    policy_overrides[key] = val
+
+            policy_engine = PolicyEngine.from_sources(
+                config=self.app.config,
+                policy=policy_overrides or None,
+            )
+            pol_cfg = policy_engine.config
+            read_only = ns.subcommand in (&#34;list&#34;, &#34;show&#34;)
+            store = ProposalStore(
+                proposal_dir=str(pol_cfg.proposal_dir),
+                proposal_key_file=pol_cfg.proposal_key_file,
+                ttl_seconds=pol_cfg.proposal_ttl_seconds,
+                max_pending_proposals=pol_cfg.max_pending_proposals,
+                create_key=False,
+                read_only=read_only,
+            )
+            con = printer._get_console()
+
+            def _live_config_hash() -&gt; tuple[str | None, str]:
+                cfg_path = getattr(self.app.config, &#34;file&#34;, None)
+                if isinstance(cfg_path, str) and cfg_path and os.path.lexists(cfg_path):
+                    try:
+                        fp_live, _ = _read_trusted_file_bytes(cfg_path)
+                        return os.path.abspath(cfg_path), f&#34;file:sha256:{fp_live.sha256_hex}&#34;
+                    except OSError as exc:
+                        return os.path.abspath(cfg_path), f&#34;error:{sanitize_log_message(str(exc))}&#34;
+                return (os.path.abspath(cfg_path) if isinstance(cfg_path, str) and cfg_path else None), &#34;unavailable&#34;
+
+            if ns.subcommand == &#34;list&#34;:
+                res = store.list_proposals(status=ns.status)
+                status_counts: dict[str, int] = {}
+                for item in res[&#34;proposals&#34;]:
+                    st = str(item.get(&#34;status&#34;, &#34;unknown&#34;))
+                    status_counts[st] = status_counts.get(st, 0) + 1
+                if ns.json_output:
+                    printer.write_json_stdout(
+                        {
+                            &#34;status&#34;: &#34;success&#34;,
+                            &#34;success&#34;: True,
+                            &#34;proposal_dir&#34;: str(pol_cfg.proposal_dir),
+                            &#34;max_pending_proposals&#34;: pol_cfg.max_pending_proposals,
+                            &#34;status_counts&#34;: status_counts,
+                            **res,
+                        }
+                    )
+                    return
+
+                con.print(
+                    f&#34;Proposals dir: {_sanitize_cli_display(pol_cfg.proposal_dir, single_line=True)} | &#34;
+                    f&#34;pending: {res[&#39;pending_count&#39;]}/{pol_cfg.max_pending_proposals} | &#34;
+                    f&#34;initialized: {res[&#39;store_initialized&#39;]}&#34;,
+                    markup=False,
+                    highlight=False,
+                    soft_wrap=True,
+                )
+                if status_counts:
+                    summary_parts = [f&#34;{k}={v}&#34; for k, v in sorted(status_counts.items())]
+                    con.print(
+                        &#34;Summary: &#34; + &#34;, &#34;.join(summary_parts),
+                        markup=False,
+                        highlight=False,
+                        soft_wrap=True,
+                    )
+                if not res[&#34;proposals&#34;]:
+                    con.print(&#34;No proposals found.&#34;, markup=False, highlight=False, soft_wrap=True)
+                else:
+                    for item in res[&#34;proposals&#34;]:
+                        warn_count = len(item.get(&#34;warnings&#34;) or [])
+                        line = (
+                            f&#34;- {_sanitize_cli_display(item[&#39;proposal_id&#39;], single_line=True)} | &#34;
+                            f&#34;{_sanitize_cli_display(item[&#39;status&#39;], single_line=True)} | &#34;
+                            f&#34;{_sanitize_cli_display(item[&#39;action&#39;], single_line=True)} | &#34;
+                            f&#34;target={_sanitize_cli_display(item[&#39;target&#39;], single_line=True)} | &#34;
+                            f&#34;expires={_sanitize_cli_display(item[&#39;expires_at&#39;], single_line=True)}&#34;
+                        )
+                        if warn_count:
+                            line += f&#34; | warnings={warn_count}&#34;
+                        con.print(line, markup=False, highlight=False, soft_wrap=True)
+                for bad in res.get(&#34;integrity_failures&#34;, []):
+                    detail = res.get(&#34;integrity_failure_details&#34;, {}).get(bad, &#34;&#34;)
+                    con.print(
+                        f&#34;INTEGRITY FAILURE [{_sanitize_cli_display(bad, single_line=True)}]: &#34;
+                        f&#34;{_sanitize_cli_display(detail, single_line=True)}&#34;,
+                        markup=False,
+                        highlight=False,
+                        soft_wrap=True,
+                    )
+                return
+
+            if ns.subcommand == &#34;show&#34;:
+                rec = store.get_proposal(ns.proposal_id)
+                if len(rec.diff) &gt; MAX_PROPOSAL_DIFF_CHARS:
+                    raise ProposalValidationError(
+                        f&#34;Proposal diff ({len(rec.diff)} chars) exceeds maximum allowed size ({MAX_PROPOSAL_DIFF_CHARS} chars)&#34;
+                    )
+                _, live_hash = _live_config_hash()
+                policy_changed = (
+                    bool(rec.semantic_policy_hash)
+                    and policy_engine.config.semantic_proposal_policy_hash()
+                    != rec.semantic_policy_hash
+                )
+                if ns.json_output:
+                    eff_status = rec.effective_status or rec.status
+                    view = rec.to_dict()
+                    view.pop(&#34;nonce&#34;, None)
+                    view[&#34;status&#34;] = eff_status
+                    view[&#34;raw_status&#34;] = rec.status
+                    view[&#34;effective_status&#34;] = eff_status
+                    view[&#34;mutation&#34;] = mask_node_secrets(view.get(&#34;mutation&#34;, {}))
+                    view[&#34;extra_meta&#34;] = mask_node_secrets(view.get(&#34;extra_meta&#34;, {}))
+                    printer.write_json_stdout(
+                        {
+                            &#34;status&#34;: &#34;success&#34;,
+                            &#34;success&#34;: True,
+                            &#34;proposal&#34;: view,
+                            &#34;live_inventory_hash&#34;: live_hash,
+                            &#34;policy_changed_since_proposal&#34;: policy_changed,
+                        }
+                    )
+                    return
+
+                _render_proposal_wysiwyg(
+                    con,
+                    rec,
+                    live_hash=live_hash,
+                    policy_engine=policy_engine,
+                    diff_limit=MAX_PROPOSAL_DIFF_CHARS,
+                    sanitize_fn=_sanitize_cli_display,
+                )
+                return
+
+            if ns.subcommand == &#34;approve&#34;:
+                if getattr(self.app.services, &#34;mode&#34;, &#34;local&#34;) == &#34;remote&#34;:
+                    raise ProposalValidationError(
+                        &#34;Offline proposal approval requires local inventory mode&#34;
+                    )
+                cfg_path, live_hash = _live_config_hash()
+                if not cfg_path:
+                    raise ProposalValidationError(
+                        &#34;Inventory config.yaml path is required for proposal approval&#34;
+                    )
+                rec = store.get_proposal(ns.proposal_id)
+                if len(rec.diff) &gt; MAX_PROPOSAL_DIFF_CHARS:
+                    raise ProposalValidationError(
+                        f&#34;Proposal diff ({len(rec.diff)} chars) exceeds maximum allowed size ({MAX_PROPOSAL_DIFF_CHARS} chars)&#34;
+                    )
+                eff_status = rec.effective_status or rec.status
+                if eff_status == ProposalStatus.EXPIRED.value:
+                    raise ProposalExpiredError(
+                        f&#34;Proposal &#39;{rec.proposal_id}&#39; expired at {rec.expires_at}&#34;
+                    )
+                if eff_status != ProposalStatus.PENDING.value:
+                    raise ProposalReplayError(
+                        f&#34;Proposal &#39;{rec.proposal_id}&#39; is already in status &#39;{eff_status}&#39; and cannot be re-executed&#34;
+                    )
+
+                if not ns.yes:
+                    if not sys.stdin.isatty():
+                        raise ProposalValidationError(
+                            &#34;Non-interactive terminal detected; pass -y/--yes to approve non-interactively.&#34;
+                        )
+                    _render_proposal_wysiwyg(
+                        con,
+                        rec,
+                        live_hash=live_hash,
+                        policy_engine=policy_engine,
+                        diff_limit=MAX_PROPOSAL_DIFF_CHARS,
+                        sanitize_fn=_sanitize_cli_display,
+                    )
+                    safe_pid = _sanitize_cli_display(rec.proposal_id, single_line=True)
+                    safe_act = _sanitize_cli_display(rec.action, single_line=True)
+                    safe_tgt = _sanitize_cli_display(rec.target, single_line=True)
+                    answer = Prompt.ask(
+                        f&#34;Apply proposal {safe_pid} ({safe_act} on &#39;{safe_tgt}&#39;)? [y/N]&#34;,
+                        default=&#34;n&#34;,
+                    )
+                    if str(answer or &#34;&#34;).strip().lower() not in (&#34;y&#34;, &#34;yes&#34;):
+                        if ns.json_output:
+                            printer.write_json_stdout(
+                                {
+                                    &#34;status&#34;: &#34;aborted&#34;,
+                                    &#34;success&#34;: False,
+                                    &#34;committed&#34;: False,
+                                    &#34;proposal_id&#34;: rec.proposal_id,
+                                    &#34;proposal_status&#34;: ProposalStatus.PENDING.value,
+                                }
+                            )
+                        else:
+                            con.print(
+                                &#34;Approval aborted by operator; proposal remains pending.&#34;,
+                                markup=False,
+                                highlight=False,
+                                soft_wrap=True,
+                            )
+                        return
+
+                audit_logger = AuditLogger(
+                    audit_log_path=pol_cfg.audit_log_path,
+                    fail_closed=pol_cfg.audit_fail_closed,
+                )
+                executor = ProposalExecutor(
+                    store,
+                    config_path=cfg_path,
+                    key_path=getattr(self.app.config, &#34;key&#34;, None),
+                    shared_config=getattr(self.app.config, &#34;_shared_config&#34;, None),
+                    anchor_path=getattr(self.app.config, &#34;anchor_path&#34;, None),
+                    backup_dir=pol_cfg.backup_dir,
+                    backup_keep=pol_cfg.backup_keep,
+                    policy_engine=policy_engine,
+                    audit_logger=audit_logger,
+                    remote_mode=False,
+                )
+                result = executor.approve_proposal(rec.proposal_id, reason=ns.reason)
+                if ns.json_output:
+                    printer.write_json_stdout(result)
+                elif result.get(&#34;success&#34;):
+                    printer.success(
+                        f&#34;Proposal {rec.proposal_id} approved and committed &#34;
+                        f&#34;(inventory_hash={result.get(&#39;applied_inventory_hash&#39;)}).&#34;
+                    )
+                else:
+                    printer.error(
+                        sanitize_log_message(
+                            str(result.get(&#34;error&#34;) or &#34;Proposal approval error&#34;)
+                        )
+                    )
+                if not result.get(&#34;success&#34;):
+                    sys.exit(2)
+                return
+
+            # reject
+            audit_logger = AuditLogger(
+                audit_log_path=pol_cfg.audit_log_path,
+                fail_closed=pol_cfg.audit_fail_closed,
+            )
+            cfg_path = (
+                getattr(self.app.config, &#34;file&#34;, None)
+                or os.path.join(os.getcwd(), &#34;config.yaml&#34;)
+            )
+            executor = ProposalExecutor(
+                store,
+                config_path=str(cfg_path),
+                backup_dir=pol_cfg.backup_dir,
+                backup_keep=pol_cfg.backup_keep,
+                policy_engine=policy_engine,
+                audit_logger=audit_logger,
+                remote_mode=False,
+            )
+            result = executor.reject_proposal(ns.proposal_id, reason=ns.reason)
+            if ns.json_output:
+                printer.write_json_stdout(result)
+            elif result.get(&#34;success&#34;):
+                printer.success(f&#34;Proposal {result[&#39;proposal_id&#39;]} rejected.&#34;)
+            else:
+                printer.error(
+                    sanitize_log_message(str(result.get(&#34;error&#34;) or &#34;Proposal rejection error&#34;))
+                )
+            if not result.get(&#34;success&#34;):
+                sys.exit(2)
+            return
+
+        except (
+            ProposalError,
+            ValueError,
+            InvalidConfigurationError,
+            FileNotFoundError,
+            OSError,
+        ) as exc:
+            err_msg = sanitize_log_message(str(exc))
+            if json_hint:
+                printer.write_json_stdout(
+                    {
+                        &#34;status&#34;: &#34;error&#34;,
+                        &#34;success&#34;: False,
+                        &#34;error&#34;: err_msg,
+                        &#34;error_type&#34;: type(exc).__name__,
+                    }
+                )
+            else:
+                printer.error(err_msg)
+            sys.exit(2)
 
     def _parse_auth_value(self, value):
         if not value or value.lower() in [&#34;none&#34;, &#34;clear&#34;]:
@@ -459,49 +788,35 @@ el.replaceWith(d);
             return
 
         elif action == &#34;serve&#34;:
-            transport = &#34;stdio&#34;
-            host = &#34;127.0.0.1&#34;
-            port = 8000
-            trust = getattr(args, &#34;trust&#34;, False)
+            from ..mcp_core.proposals import ProposalError
 
-            idx = 1
-            while idx &lt; len(mcp_args):
-                tok = mcp_args[idx]
-                if tok in [&#34;--sse&#34;, &#34;sse&#34;]:
-                    transport = &#34;sse&#34;
-                elif tok in [&#34;--stdio&#34;, &#34;stdio&#34;]:
-                    transport = &#34;stdio&#34;
-                elif tok in [&#34;--trust&#34;, &#34;trust&#34;]:
-                    trust = True
-                elif tok in [&#34;--port&#34;, &#34;-p&#34;]:
-                    idx += 1
-                    if idx &lt; len(mcp_args):
-                        try:
-                            port = int(mcp_args[idx])
-                        except ValueError:
-                            printer.error(f&#34;Invalid port: {mcp_args[idx]}&#34;)
-                            return
-                elif tok.startswith(&#34;--port=&#34;):
-                    try:
-                        port = int(tok.split(&#34;=&#34;, 1)[1])
-                    except ValueError:
-                        printer.error(f&#34;Invalid port: {tok}&#34;)
-                        return
-                elif tok in [&#34;--host&#34;, &#34;-h&#34;]:
-                    idx += 1
-                    if idx &lt; len(mcp_args):
-                        host = mcp_args[idx]
-                elif tok.startswith(&#34;--host=&#34;):
-                    host = tok.split(&#34;=&#34;, 1)[1]
-                idx += 1
+            try:
+                transport, host, port, trust, policy_overrides = _parse_serve_cli_args(
+                    list(mcp_args[1:]),
+                    base_trust=bool(getattr(args, &#34;trust&#34;, False)),
+                )
+                from ..mcp_server import ConnpyMCPServer
 
-            from ..mcp_server import ConnpyMCPServer
-            server = ConnpyMCPServer(config=self.app.config, services=self.app.services, trust=trust)
+                kwargs = {&#34;policy&#34;: policy_overrides} if policy_overrides else {}
+                server = ConnpyMCPServer(
+                    config=self.app.config,
+                    services=self.app.services,
+                    trust=trust,
+                    **kwargs,
+                )
+            except (ValueError, InvalidConfigurationError, ProposalError, OSError) as exc:
+                printer.error(sanitize_log_message(str(exc)))
+                sys.exit(2)
             return server.run(transport=transport, host=host, port=port)
-        
+
+        elif action == &#34;proposals&#34;:
+            return self._handle_proposals_cli(list(mcp_args[1:]))
+
         else:
             printer.error(f&#34;Unknown MCP action: {action}&#34;)
-            printer.info(&#34;Available actions: list, add, remove, enable, disable, serve&#34;)
+            printer.info(
+                &#34;Available actions: list, add, remove, enable, disable, serve, proposals&#34;
+            )
             return
 
     # 2. Interactive Wizard Mode (if no arguments provided)
@@ -753,7 +1068,7 @@ el.replaceWith(d);
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
 </footer>
 </body>
 </html>

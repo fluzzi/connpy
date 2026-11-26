@@ -12,7 +12,7 @@ import threading
 import time
 from collections.abc import Iterable
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any, ClassVar
 
 import yaml
@@ -2874,7 +2874,7 @@ class ConnpyMCPServer:
                     services=snap.services,
                     inventory_hash=mem_hash,
                     inventory_hash_source=mem_src,
-                    loaded_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    loaded_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     revision=snap.revision + 1,
                     stale=False,
                     last_reload_error=None,

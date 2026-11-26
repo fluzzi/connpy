@@ -9,7 +9,7 @@ import stat
 import tempfile
 import threading
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from connpy import printer
@@ -22,7 +22,7 @@ MAX_AUDIT_RECORD_BYTES = 65_536  # 64 KiB
 
 
 def _utc_iso_ms() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 def _reject_symlink_ancestors(target_dir: str) -> None:

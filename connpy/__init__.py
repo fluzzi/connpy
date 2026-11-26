@@ -5,7 +5,7 @@
 </p>
 
 
-# Connpy (v6.5.0b1)
+# Connpy (v6.5.0b2)
 [![](https://img.shields.io/pypi/v/connpy.svg?style=flat-square)](https://pypi.org/pypi/connpy/)
 [![](https://img.shields.io/pypi/pyversions/connpy.svg?style=flat-square)](https://pypi.org/pypi/connpy/)
 [![](https://img.shields.io/pypi/dm/connpy.svg?style=flat-square&cacheSeconds=86400)](https://pypi.org/pypi/connpy/)
@@ -51,10 +51,21 @@ conn ai --mcp list                   # List configured MCP servers
 conn ai --mcp add <name> <url> [os]  # Add a remote SSE MCP server
 
 # MCP Server: Serve connpy inventory, diagnostic tools, and playbooks
-conn ai --mcp serve                  # Standard I/O mode (default, for local clients)
-conn ai --mcp serve --sse --port 8080 # Remote SSE mode
-conn ai --mcp serve --trust          # Enable inventory mutations (CRUD) & configuration commands
+conn ai --mcp serve                                                      # Default safe mode (stdio, readonly inventory & devices)
+conn ai --mcp serve --sse --host 127.0.0.1 --port 8080                   # Remote SSE mode
+conn ai --mcp serve --device-mode configure --inventory-mode approval    # Explicit 2-axis policy (approval workflow for CRUD)
+conn ai --mcp serve --audit-log stderr --audit-fail-closed               # K8s JSONL audit logging to stderr
 ```
+* **2-Axis Startup-Frozen Policy Engine & Command Classifier**: Separates **device execution** (`--device-mode readonly|configure|full`, `--allow-destructive`, `--max-target-nodes`, `--allow-folder-targets`, `--allow-wildcards`, `--block-jumphosts` / `--allow-jumphost-targets`) from **inventory mutations** (`--inventory-mode readonly|approval|readwrite`, `--allow-inventory-delete`, `--backup-dir`, `--backup-keep`, `--allow-os-retag`), configurable via CLI flags or `CONNPY_MCP_*` environment variables. Includes an OS-aware deterministic command classifier (`6wind`, `cisco`, `junos`, `arista`, `linux`), safe pipe allowlisting, and `explain_policy` dry-run introspection (legacy `--trust` / `CONNPY_MCP_TRUST` is deprecated).
+* **Structured Output Cache, Redaction & Tools**: Bounded head+tail inline truncation backed by an ephemeral POSIX-hardened `OutputCache` (`mcp.output.*` config) and automatic secret redaction across responses. Includes `search_nodes`, `validate_playbook`, `query_output`, `diff_outputs`, `clone_node`, `reload_inventory`, and `explain_policy`.
+* **Kubernetes-Safe Auto-Reload & Audit Logging**: Lock-free fingerprinting and Copy-on-Write inventory reload supporting atomic ConfigMap `..data` symlink swaps, per-host execution locking, and secret-redacted JSONL audit logging (`--audit-log stderr|<path>`).
+* **Offline Proposal Store & CLI Approval Workflow**: In `--inventory-mode approval`, MCP CRUD calls stage HMAC-SHA256-signed proposals (`--proposal-dir`, `--proposal-key-file`, `--proposal-ttl`, `--max-pending-proposals`) instead of modifying `config.yaml`. Agents can only inspect proposals (`list_proposals`, `get_proposal`); operators review and commit them out-of-band with WYSIWYS masked diffs and mandatory backups (`-y`/`--yes` is blocked when `CONNPY_MCP_SERVER_ACTIVE=1`):
+  ```bash
+  conn ai --mcp proposals list [--status pending] [--json]
+  conn ai --mcp proposals show <proposal_id> [--json]
+  conn ai --mcp proposals approve <proposal_id> [--reason "..."] [-y] [--json]
+  conn ai --mcp proposals reject <proposal_id> [--reason "..."] [--json]
+  ```
 
 ### 1d. Local Interactive Shell (conn shell)
 Launch a local interactive shell with AI Copilot support enabled directly on your host machine:
@@ -105,6 +116,16 @@ conn run example_playbook.yaml
 ### 2c. AI-Assisted Automation
 Leverage AI to generate playbook templates (`--generate-ai`), simulate command changes before execution (`--preflight-ai`), or analyze consolidated execution logs post-run (`--analyze`). Use `--test "expected text1" "expected text2"` to specify assert-style output validations.
 * *To generate an empty template:* `conn run --generate`
+
+### 2d. Machine-Readable JSON Output & Secret Redaction
+Run commands, playbooks, or inventory queries with `--json` to emit clean structured JSON envelopes to `stdout` (redirecting console logs to `stderr`) with automatic secret redaction enabled by default (opt-out locally via `--no-redact`):
+```bash
+conn run router1 "show ip int brief" --json
+conn run example_playbook.yaml --json --no-redact
+conn list nodes --json
+conn list folders --json
+conn list profiles --json
+```
 
 
 ---
@@ -310,7 +331,7 @@ Run `connpy` containerized and silent:
 ```bash
 docker compose run --rm connpy-app [command]
 ```
-Add `alias conn='docker compose run --rm connpy-app'` for a transparent container experience.
+Add `alias conn='docker compose run --rm connpy-app'` to your shell for a transparent container experience.
 
 
 ---

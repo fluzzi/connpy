@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.6">
+<meta name="generator" content="pdoc3 0.11.5">
 <title>connpy.services API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -486,9 +486,8 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Business logic for interacting with AI agents and LLM configurations.</p>
 <p>Initialize the service.</p>
+<h2 id="args">Args</h2>
 <dl>
-<dt>Args</dt>
-<dt>-----=</dt>
 <dt><strong><code>config</code></strong></dt>
 <dd>An instance of configfile (or None to instantiate a new one/use global context).</dd>
 </dl></div>
@@ -1079,9 +1078,8 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Business logic for general application settings and state configuration.</p>
 <p>Initialize the service.</p>
+<h2 id="args">Args</h2>
 <dl>
-<dt>Args</dt>
-<dt>-----=</dt>
 <dt><strong><code>config</code></strong></dt>
 <dd>An instance of configfile (or None to instantiate a new one/use global context).</dd>
 </dl></div>
@@ -1256,6 +1254,7 @@ el.replaceWith(d);
 <h3>Subclasses</h3>
 <ul class="hlist">
 <li><a title="connpy.auth_utils.SanitizedAuthError" href="../auth_utils.html#connpy.auth_utils.SanitizedAuthError">SanitizedAuthError</a></li>
+<li><a title="connpy.mcp_core.proposals.ProposalError" href="../mcp_core/proposals.html#connpy.mcp_core.proposals.ProposalError">ProposalError</a></li>
 <li><a title="connpy.services.exceptions.ExecutionError" href="exceptions.html#connpy.services.exceptions.ExecutionError">ExecutionError</a></li>
 <li><a title="connpy.services.exceptions.InvalidConfigurationError" href="exceptions.html#connpy.services.exceptions.InvalidConfigurationError">InvalidConfigurationError</a></li>
 <li><a title="connpy.services.exceptions.NodeAlreadyExistsError" href="exceptions.html#connpy.services.exceptions.NodeAlreadyExistsError">NodeAlreadyExistsError</a></li>
@@ -1312,6 +1311,7 @@ el.replaceWith(d);
         )
         self.enforce_context = bool(enforce_context)
         self.last_fallback_used: dict[str, bool] = {}
+        self.last_remote_duration_ms: int | None = None
 
     def _get_context_service(self):
         if (
@@ -1465,6 +1465,7 @@ el.replaceWith(d);
             )
 
             if self._is_remote_backend():
+                t0 = time.monotonic()
                 batches = self._build_remote_filter_batches(nodes_filter)
                 stub = self._get_remote_stub()
                 batch_results = [
@@ -1482,8 +1483,12 @@ el.replaceWith(d);
                     )
                     for batch in batches
                 ]
-                return self._aggregate_remote_results(batch_results)
+                agg = self._aggregate_remote_results(batch_results)
+                elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+                self.last_remote_duration_ms = elapsed_ms
+                return agg
 
+            self.last_remote_duration_ms = None
             matched_names = self.config._getallnodes(nodes_filter)
             ctx_svc = self._get_context_service()
             if ctx_svc is not None and not ctx_svc.is_default_all_context():
@@ -1518,16 +1523,25 @@ el.replaceWith(d);
 
             fb_map = getattr(executor, &#34;fallback_used&#34;, {})
             fb_dict = fb_map if isinstance(fb_map, dict) else {}
+            dur_map = getattr(executor, &#34;durations_ms&#34;, {})
+            dur_dict = dur_map if isinstance(dur_map, dict) else {}
 
-            # Combine output, status, and fallback metadata for the caller
+            # Combine output, status, fallback, and duration metadata for the caller
             full_results = {}
             self.last_fallback_used = {}
             for unique in results:
                 fb_used = bool(fb_dict.get(unique, False))
+                raw_dur = dur_dict.get(unique, 0)
+                dur_ms = (
+                    int(raw_dur)
+                    if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool
+                    else 0
+                )
                 full_results[unique] = {
                     &#34;output&#34;: results[unique],
                     &#34;status&#34;: executor.status.get(unique, 1),
                     &#34;fallback_used&#34;: fb_used,
+                    &#34;duration_ms&#34;: dur_ms,
                 }
                 self.last_fallback_used[unique] = fb_used
 
@@ -1552,7 +1566,8 @@ el.replaceWith(d);
         name: str | None = None,
         connect_timeout: int | None = None,
         auth_timeout: int | None = None,
-    ) -&gt; dict[str, dict[str, bool]]:
+        include_details: bool = False,
+    ) -&gt; dict[str, Any]:
         &#34;&#34;&#34;Run commands and verify expected output on a set of nodes.&#34;&#34;&#34;
         try:
             self._ensure_backend_supports_stage_timeouts(
@@ -1561,6 +1576,7 @@ el.replaceWith(d);
             )
 
             if self._is_remote_backend():
+                t0 = time.monotonic()
                 batches = self._build_remote_filter_batches(nodes_filter)
                 stub = self._get_remote_stub()
                 batch_results = [
@@ -1579,7 +1595,22 @@ el.replaceWith(d);
                     )
                     for batch in batches
                 ]
-                return self._aggregate_remote_results(batch_results)
+                agg = self._aggregate_remote_results(batch_results)
+                if not include_details:
+                    return agg
+                elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+                if isinstance(agg, dict):
+                    return {
+                        unique: {
+                            &#34;assertions&#34;: val if isinstance(val, dict) else {},
+                            &#34;output&#34;: &#34;&#34;,
+                            &#34;status&#34;: 0 if (isinstance(val, dict) and val) else 1,
+                            &#34;fallback_used&#34;: False,
+                            &#34;duration_ms&#34;: elapsed_ms,
+                        }
+                        for unique, val in agg.items()
+                    }
+                return agg
 
             matched_names = self.config._getallnodes(nodes_filter)
             ctx_svc = self._get_context_service()
@@ -1619,7 +1650,35 @@ el.replaceWith(d);
                 self.last_fallback_used = {u: bool(fb_dict.get(u, False)) for u in res}
             else:
                 self.last_fallback_used = {}
-            return res
+
+            if not include_details:
+                return res
+
+            out_map = getattr(executor, &#34;output&#34;, {})
+            out_dict = out_map if isinstance(out_map, dict) else {}
+            status_map = getattr(executor, &#34;status&#34;, {})
+            status_dict = status_map if isinstance(status_map, dict) else {}
+            dur_map = getattr(executor, &#34;durations_ms&#34;, {})
+            dur_dict = dur_map if isinstance(dur_map, dict) else {}
+
+            detailed: dict[str, dict[str, Any]] = {}
+            if isinstance(res, dict):
+                for unique, val in res.items():
+                    assertions = val if isinstance(val, dict) else {}
+                    raw_dur = dur_dict.get(unique, 0)
+                    dur_ms = (
+                        int(raw_dur)
+                        if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool
+                        else 0
+                    )
+                    detailed[unique] = {
+                        &#34;assertions&#34;: assertions,
+                        &#34;output&#34;: out_dict.get(unique, &#34;&#34;),
+                        &#34;status&#34;: status_dict.get(unique, 0 if assertions else 1),
+                        &#34;fallback_used&#34;: bool(fb_dict.get(unique, False)),
+                        &#34;duration_ms&#34;: dur_ms,
+                    }
+            return detailed
         except ConnpyError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -1640,9 +1699,8 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Business logic for executing commands on nodes and running automation scripts.</p>
 <p>Initialize the service.</p>
+<h2 id="args">Args</h2>
 <dl>
-<dt>Args</dt>
-<dt>-----=</dt>
 <dt><strong><code>config</code></strong></dt>
 <dd>An instance of configfile (or None to instantiate a new one/use global context).</dd>
 </dl></div>
@@ -1706,6 +1764,7 @@ el.replaceWith(d);
         )
 
         if self._is_remote_backend():
+            t0 = time.monotonic()
             batches = self._build_remote_filter_batches(nodes_filter)
             stub = self._get_remote_stub()
             batch_results = [
@@ -1723,8 +1782,12 @@ el.replaceWith(d);
                 )
                 for batch in batches
             ]
-            return self._aggregate_remote_results(batch_results)
+            agg = self._aggregate_remote_results(batch_results)
+            elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+            self.last_remote_duration_ms = elapsed_ms
+            return agg
 
+        self.last_remote_duration_ms = None
         matched_names = self.config._getallnodes(nodes_filter)
         ctx_svc = self._get_context_service()
         if ctx_svc is not None and not ctx_svc.is_default_all_context():
@@ -1759,16 +1822,25 @@ el.replaceWith(d);
 
         fb_map = getattr(executor, &#34;fallback_used&#34;, {})
         fb_dict = fb_map if isinstance(fb_map, dict) else {}
+        dur_map = getattr(executor, &#34;durations_ms&#34;, {})
+        dur_dict = dur_map if isinstance(dur_map, dict) else {}
 
-        # Combine output, status, and fallback metadata for the caller
+        # Combine output, status, fallback, and duration metadata for the caller
         full_results = {}
         self.last_fallback_used = {}
         for unique in results:
             fb_used = bool(fb_dict.get(unique, False))
+            raw_dur = dur_dict.get(unique, 0)
+            dur_ms = (
+                int(raw_dur)
+                if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool
+                else 0
+            )
             full_results[unique] = {
                 &#34;output&#34;: results[unique],
                 &#34;status&#34;: executor.status.get(unique, 1),
                 &#34;fallback_used&#34;: fb_used,
+                &#34;duration_ms&#34;: dur_ms,
             }
             self.last_fallback_used[unique] = fb_used
 
@@ -1781,7 +1853,7 @@ el.replaceWith(d);
 <div class="desc"><p>Execute commands on a set of nodes.</p></div>
 </dd>
 <dt id="connpy.services.ExecutionService.test_commands"><code class="name flex">
-<span>def <span class="ident">test_commands</span></span>(<span>self,<br>nodes_filter: str,<br>commands: list[str],<br>expected: list[str],<br>variables: dict[str, typing.Any] | None = None,<br>parallel: int = 10,<br>timeout: int | None = None,<br>folder: str | None = None,<br>prompt: str | None = None,<br>on_node_complete: collections.abc.Callable | None = None,<br>logger: collections.abc.Callable | None = None,<br>name: str | None = None,<br>connect_timeout: int | None = None,<br>auth_timeout: int | None = None) ‑> dict[str, dict[str, bool]]</span>
+<span>def <span class="ident">test_commands</span></span>(<span>self,<br>nodes_filter: str,<br>commands: list[str],<br>expected: list[str],<br>variables: dict[str, typing.Any] | None = None,<br>parallel: int = 10,<br>timeout: int | None = None,<br>folder: str | None = None,<br>prompt: str | None = None,<br>on_node_complete: collections.abc.Callable | None = None,<br>logger: collections.abc.Callable | None = None,<br>name: str | None = None,<br>connect_timeout: int | None = None,<br>auth_timeout: int | None = None,<br>include_details: bool = False) ‑> dict[str, typing.Any]</span>
 </code></dt>
 <dd>
 <details class="source">
@@ -1803,7 +1875,8 @@ el.replaceWith(d);
     name: str | None = None,
     connect_timeout: int | None = None,
     auth_timeout: int | None = None,
-) -&gt; dict[str, dict[str, bool]]:
+    include_details: bool = False,
+) -&gt; dict[str, Any]:
     &#34;&#34;&#34;Run commands and verify expected output on a set of nodes.&#34;&#34;&#34;
     try:
         self._ensure_backend_supports_stage_timeouts(
@@ -1812,6 +1885,7 @@ el.replaceWith(d);
         )
 
         if self._is_remote_backend():
+            t0 = time.monotonic()
             batches = self._build_remote_filter_batches(nodes_filter)
             stub = self._get_remote_stub()
             batch_results = [
@@ -1830,7 +1904,22 @@ el.replaceWith(d);
                 )
                 for batch in batches
             ]
-            return self._aggregate_remote_results(batch_results)
+            agg = self._aggregate_remote_results(batch_results)
+            if not include_details:
+                return agg
+            elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+            if isinstance(agg, dict):
+                return {
+                    unique: {
+                        &#34;assertions&#34;: val if isinstance(val, dict) else {},
+                        &#34;output&#34;: &#34;&#34;,
+                        &#34;status&#34;: 0 if (isinstance(val, dict) and val) else 1,
+                        &#34;fallback_used&#34;: False,
+                        &#34;duration_ms&#34;: elapsed_ms,
+                    }
+                    for unique, val in agg.items()
+                }
+            return agg
 
         matched_names = self.config._getallnodes(nodes_filter)
         ctx_svc = self._get_context_service()
@@ -1870,7 +1959,35 @@ el.replaceWith(d);
             self.last_fallback_used = {u: bool(fb_dict.get(u, False)) for u in res}
         else:
             self.last_fallback_used = {}
-        return res
+
+        if not include_details:
+            return res
+
+        out_map = getattr(executor, &#34;output&#34;, {})
+        out_dict = out_map if isinstance(out_map, dict) else {}
+        status_map = getattr(executor, &#34;status&#34;, {})
+        status_dict = status_map if isinstance(status_map, dict) else {}
+        dur_map = getattr(executor, &#34;durations_ms&#34;, {})
+        dur_dict = dur_map if isinstance(dur_map, dict) else {}
+
+        detailed: dict[str, dict[str, Any]] = {}
+        if isinstance(res, dict):
+            for unique, val in res.items():
+                assertions = val if isinstance(val, dict) else {}
+                raw_dur = dur_dict.get(unique, 0)
+                dur_ms = (
+                    int(raw_dur)
+                    if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool
+                    else 0
+                )
+                detailed[unique] = {
+                    &#34;assertions&#34;: assertions,
+                    &#34;output&#34;: out_dict.get(unique, &#34;&#34;),
+                    &#34;status&#34;: status_dict.get(unique, 0 if assertions else 1),
+                    &#34;fallback_used&#34;: bool(fb_dict.get(unique, False)),
+                    &#34;duration_ms&#34;: dur_ms,
+                }
+        return detailed
     except ConnpyError:
         raise
     except Exception as e:  # noqa: BLE001
@@ -2123,9 +2240,8 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Business logic for YAML/JSON inventory import and export.</p>
 <p>Initialize the service.</p>
+<h2 id="args">Args</h2>
 <dl>
-<dt>Args</dt>
-<dt>-----=</dt>
 <dt><strong><code>config</code></strong></dt>
 <dd>An instance of configfile (or None to instantiate a new one/use global context).</dd>
 </dl></div>
@@ -2585,11 +2701,41 @@ el.replaceWith(d);
             raise InvalidConfigurationError(str(exc)) from None
 
 
+    def resolve_public_node_metadata(self, unique_id: str) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Resolve public node metadata without reading, resolving, or decrypting secrets.&#34;&#34;&#34;
+        try:
+            details = self.config.getitem(unique_id, extract=False)
+        except (KeyError, TypeError):
+            details = None
+        if not details:
+            raise NodeNotFoundError(f&#34;Node &#39;{unique_id}&#39; not found.&#34;)
+
+        from .profile_service import ProfileService
+
+        profile_service = ProfileService(self.config)
+        resolved = profile_service.resolve_node_metadata(details)
+        raw_tags = resolved.get(&#34;tags&#34;)
+        public_tags = raw_tags if isinstance(raw_tags, dict) else {}
+        os_name = str(public_tags.get(&#34;os&#34;) or &#34;unknown&#34;).lower()
+
+        return {
+            &#34;host&#34;: resolved.get(&#34;host&#34;, &#34;&#34;),
+            &#34;port&#34;: resolved.get(&#34;port&#34;, &#34;&#34;),
+            &#34;protocol&#34;: resolved.get(&#34;protocol&#34;, &#34;ssh&#34;) or &#34;ssh&#34;,
+            &#34;user&#34;: resolved.get(&#34;user&#34;, &#34;&#34;),
+            &#34;jumphost&#34;: resolved.get(&#34;jumphost&#34;, &#34;&#34;),
+            &#34;tags&#34;: public_tags,
+            &#34;os&#34;: os_name,
+        }
+
     def list_nodes(self, filter_str=None, format_str=None):
         &#34;&#34;&#34;Return a listed filtered by regex match and formatted if needed.&#34;&#34;&#34;
+        if format_str:
+            validate_safe_format_str(format_str)
+
         nodes = self.config._getallnodes()
         case_sensitive = self.config.config.get(&#34;case&#34;, False)
-        
+
         if filter_str:
             flags = re.IGNORECASE if not case_sensitive else 0
             nodes = [n for n in nodes if re.search(filter_str, n, flags)]
@@ -2600,44 +2746,39 @@ el.replaceWith(d);
 
         if not format_str:
             return nodes
-            
-        from .profile_service import ProfileService
-        profile_service = ProfileService(self.config)
-        
+
         formatted_nodes = []
         for n_id in nodes:
-            # Use ProfileService to resolve profiles for dynamic formatting
-            details = self.config.getitem(n_id, extract=False)
-            if details:
-                details = profile_service.resolve_node_data(details)
-                
-                name = n_id.split(&#34;@&#34;)[0]
-                location = n_id.partition(&#34;@&#34;)[2] or &#34;root&#34;
-                
-                # Prepare context for .format() with all details
-                context = details.copy()
-                context.update({
-                    &#34;name&#34;: name,
-                    &#34;NAME&#34;: name.upper(),
-                    &#34;location&#34;: location,
-                    &#34;LOCATION&#34;: location.upper(),
-                })
-                
-                # Add exploded uniques (id, folder, subfolder)
-                uniques = self.config._explode_unique(n_id)
-                if uniques:
-                    context.update(uniques)
-                
-                # Add uppercase versions of all keys for convenience
-                for k, v in list(context.items()):
-                    if isinstance(v, str):
-                        context[k.upper()] = v.upper()
-                
-                try:
-                    formatted_nodes.append(format_str.format(**context))
-                except (KeyError, IndexError, ValueError):
-                    # Fallback to original string if format fails
-                    formatted_nodes.append(n_id)
+            try:
+                public_meta = self.resolve_public_node_metadata(n_id)
+            except NodeNotFoundError:
+                continue
+
+            name = n_id.split(&#34;@&#34;)[0]
+            location = n_id.partition(&#34;@&#34;)[2] or &#34;root&#34;
+
+            safe_context: dict[str, str] = {k: &#34;&#34; for k in _ALLOWED_FORMAT_LOWER}
+            for key in (&#34;host&#34;, &#34;port&#34;, &#34;protocol&#34;, &#34;user&#34;, &#34;jumphost&#34;):
+                val = public_meta.get(key, &#34;&#34;)
+                safe_context[key] = &#34;&#34; if val is None else str(val)[:1024]
+
+            safe_context[&#34;name&#34;] = name[:1024]
+            safe_context[&#34;location&#34;] = location[:1024]
+            safe_context[&#34;os&#34;] = str(public_meta.get(&#34;os&#34;) or &#34;unknown&#34;)[:1024]
+
+            uniques = self.config._explode_unique(n_id)
+            if isinstance(uniques, dict):
+                for key in (&#34;id&#34;, &#34;folder&#34;, &#34;subfolder&#34;):
+                    if key in uniques and uniques[key] is not None:
+                        safe_context[key] = str(uniques[key])[:1024]
+
+            for key in _ALLOWED_FORMAT_LOWER:
+                safe_context[key.upper()] = safe_context[key].upper()
+
+            try:
+                formatted_nodes.append(format_str.format_map(safe_context))
+            except (KeyError, IndexError, ValueError):
+                formatted_nodes.append(n_id)
         return formatted_nodes
 
     def list_folders(self, filter_str=None):
@@ -2689,7 +2830,15 @@ el.replaceWith(d);
         ):
             raise NodeNotFoundError(f&#34;Folder &#39;{parent_folder}&#39; not found.&#34;)
 
-    def add_node(self, unique_id, data, is_folder=False):
+    def add_node(
+        self,
+        unique_id,
+        data,
+        is_folder=False,
+        *,
+        expected_fingerprint=None,
+        _run_post_hooks=True,
+    ):
         &#34;&#34;&#34;Logic for adding a new node or folder to configuration.&#34;&#34;&#34;
         if not is_folder:
             self._validate_node_name(unique_id)
@@ -2725,7 +2874,11 @@ el.replaceWith(d);
                             payload[&#34;id&#34;] = uniques[&#34;id&#34;]
                     cfg._connections_add_unlocked(**payload)
 
-            self.config.transactional_update(_mut)
+            self.config.transactional_update(
+                _mut,
+                expected_fingerprint=expected_fingerprint,
+                _run_post_hooks=_run_post_hooks,
+            )
             return
 
         all_nodes = self.config._getallnodes()
@@ -2772,7 +2925,15 @@ el.replaceWith(d);
         self._validate_node_payload(filtered)
         return filtered
 
-    def update_node(self, unique_id, data, save=True):
+    def update_node(
+        self,
+        unique_id,
+        data,
+        save=True,
+        *,
+        expected_fingerprint=None,
+        _run_post_hooks=True,
+    ):
         &#34;&#34;&#34;Explicitly update an existing node.&#34;&#34;&#34;
         self._ensure_in_active_context(unique_id, is_folder=False)
         if _supports_transactional_update(self.config) and save:
@@ -2785,7 +2946,11 @@ el.replaceWith(d);
                 payload = self._build_update_payload(unique_id, data, existing, uniques)
                 cfg._connections_add_unlocked(**payload)
 
-            self.config.transactional_update(_mut)
+            self.config.transactional_update(
+                _mut,
+                expected_fingerprint=expected_fingerprint,
+                _run_post_hooks=_run_post_hooks,
+            )
             return
 
         all_nodes = self.config._getallnodes()
@@ -2799,7 +2964,15 @@ el.replaceWith(d);
         if save:
             self.config._saveconfig(self.config.file)
 
-    def delete_node(self, unique_id, is_folder=False, save=True):
+    def delete_node(
+        self,
+        unique_id,
+        is_folder=False,
+        save=True,
+        *,
+        expected_fingerprint=None,
+        _run_post_hooks=True,
+    ):
         &#34;&#34;&#34;Logic for deleting a node or folder.&#34;&#34;&#34;
         self._ensure_in_active_context(unique_id, is_folder=is_folder)
         if _supports_transactional_update(self.config) and save:
@@ -2809,26 +2982,176 @@ el.replaceWith(d);
                     label = &#34;Folder&#34; if is_folder else &#34;Node&#34;
                     raise NodeNotFoundError(f&#34;{label} &#39;{unique_id}&#39; not found or invalid.&#34;)
                 if is_folder:
-                    cfg._folder_del_unlocked(**uniques)
+                    if unique_id not in cfg._getallfolders_unlocked():
+                        raise NodeNotFoundError(f&#34;Folder &#39;{unique_id}&#39; not found.&#34;)
+                    try:
+                        cfg._folder_del_unlocked(**uniques)
+                    except KeyError:
+                        raise NodeNotFoundError(f&#34;Folder &#39;{unique_id}&#39; not found.&#34;) from None
                 else:
-                    cfg._connections_del_unlocked(**uniques)
+                    if unique_id not in cfg._getallnodes_unlocked():
+                        raise NodeNotFoundError(f&#34;Node &#39;{unique_id}&#39; not found.&#34;)
+                    try:
+                        cfg._connections_del_unlocked(**uniques)
+                    except KeyError:
+                        raise NodeNotFoundError(f&#34;Node &#39;{unique_id}&#39; not found.&#34;) from None
 
-            self.config.transactional_update(_mut)
+            self.config.transactional_update(
+                _mut,
+                expected_fingerprint=expected_fingerprint,
+                _run_post_hooks=_run_post_hooks,
+            )
             return
 
         if is_folder:
             uniques = self.config._explode_unique(unique_id)
-            if not uniques:
+            if not uniques or unique_id not in self.config._getallfolders():
                 raise NodeNotFoundError(f&#34;Folder &#39;{unique_id}&#39; not found or invalid.&#34;)
-            self.config._folder_del(**uniques)
+            try:
+                self.config._folder_del(**uniques)
+            except KeyError:
+                raise NodeNotFoundError(f&#34;Folder &#39;{unique_id}&#39; not found.&#34;) from None
         else:
             uniques = self.config._explode_unique(unique_id)
-            if not uniques:
+            if not uniques or unique_id not in self.config._getallnodes():
                 raise NodeNotFoundError(f&#34;Node &#39;{unique_id}&#39; not found or invalid.&#34;)
-            self.config._connections_del(**uniques)
+            try:
+                self.config._connections_del(**uniques)
+            except KeyError:
+                raise NodeNotFoundError(f&#34;Node &#39;{unique_id}&#39; not found.&#34;) from None
 
         if save:
             self.config._saveconfig(self.config.file)
+
+    def clone_node(
+        self,
+        source_id: str,
+        new_unique_id: str,
+        overrides: dict[str, Any] | None = None,
+        *,
+        copy_secrets: bool = True,
+        expected_fingerprint=None,
+        _run_post_hooks: bool = True,
+    ) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Clone an existing node without decrypting RSA secrets (secret-blind).&#34;&#34;&#34;
+        from ..mcp_core.policy import extract_secret_profile_refs, has_stored_secrets
+
+        self._ensure_in_active_context(
+            source_id, is_folder=False, not_found_msg=f&#34;Source node &#39;{source_id}&#39; not found.&#34;
+        )
+        self._validate_node_name(new_unique_id)
+        self.validate_parent_folder(new_unique_id, is_folder=False)
+        clean_overrides = deepcopy(overrides) if isinstance(overrides, dict) else {}
+        if clean_overrides:
+            self._validate_node_payload(clean_overrides)
+
+        def _apply_clone(cfg, source_raw: dict[str, Any], new_uniques: dict[str, Any]) -&gt; tuple[dict[str, Any], dict[str, bool]]:
+            profiles_map = getattr(cfg, &#34;profiles&#34;, None)
+            profiles = profiles_map if isinstance(profiles_map, dict) else {}
+            had_secrets = has_stored_secrets(source_raw, profiles)
+            cloned = deepcopy(source_raw)
+            if copy_secrets:
+                secrets_copied = had_secrets
+                secrets_stripped = False
+            else:
+                cloned[&#34;password&#34;] = &#34;&#34;
+                cloned[&#34;fallback&#34;] = &#34;&#34;
+                if isinstance(cloned.get(&#34;tags&#34;), dict):
+                    cloned[&#34;tags&#34;].pop(&#34;fallback&#34;, None)
+                    cloned[&#34;tags&#34;].pop(&#34;_fallback&#34;, None)
+                user_val = cloned.get(&#34;user&#34;, &#34;&#34;)
+                if user_val and extract_secret_profile_refs({&#34;user&#34;: user_val}, profiles):
+                    cloned[&#34;user&#34;] = &#34;&#34;
+                secrets_copied = False
+                secrets_stripped = had_secrets
+
+            for field_key in (&#34;host&#34;, &#34;port&#34;, &#34;protocol&#34;, &#34;jumphost&#34;, &#34;options&#34;, &#34;logs&#34;):
+                if field_key in clean_overrides and clean_overrides[field_key] not in (&#34;&#34;, None):
+                    cloned[field_key] = deepcopy(clean_overrides[field_key])
+
+            override_tags = clean_overrides.get(&#34;tags&#34;) if &#34;tags&#34; in clean_overrides else None
+            orig_tags = source_raw.get(&#34;tags&#34;)
+            if &#34;tags&#34; in source_raw or override_tags not in (&#34;&#34;, None):
+                merged_tags = _merge_cloned_tags(
+                    orig_tags,
+                    override_tags,
+                    profiles,
+                    copy_secrets=bool(copy_secrets),
+                )
+                cloned[&#34;tags&#34;] = merged_tags
+                if (
+                    not copy_secrets
+                    and isinstance(orig_tags, str)
+                    and orig_tags.startswith(&#34;@&#34;)
+                    and isinstance(merged_tags, dict)
+                ):
+                    secrets_stripped = True
+
+            cloned[&#34;folder&#34;] = new_uniques.get(&#34;folder&#34;, &#34;&#34;)
+            cloned[&#34;subfolder&#34;] = new_uniques.get(&#34;subfolder&#34;, &#34;&#34;)
+            cloned[&#34;id&#34;] = new_uniques[&#34;id&#34;]
+            cloned[&#34;type&#34;] = &#34;connection&#34;
+            filtered = {k: v for k, v in cloned.items() if k in self._CONNECTION_FIELDS}
+            self._validate_node_payload(filtered)
+            return filtered, {
+                &#34;secrets_copied&#34;: bool(secrets_copied),
+                &#34;secrets_stripped&#34;: bool(secrets_stripped),
+            }
+
+        if _supports_transactional_update(self.config):
+            def _mut(cfg):
+                ctx_svc = self._get_context_service(cfg)
+                if (
+                    ctx_svc is not None
+                    and not ctx_svc.is_default_all_context()
+                    and not ctx_svc.matches_active_context(source_id)
+                ):
+                    raise NodeNotFoundError(f&#34;Source node &#39;{source_id}&#39; not found.&#34;)
+                parent_folder = self._derive_parent_folder(cfg, new_unique_id, is_folder=False)
+                if ctx_svc is not None:
+                    ctx_svc.validate_in_active_context(new_unique_id, is_folder=False)
+                if parent_folder is not None and not self._folder_exists(
+                    parent_folder, cfg._getallfolders_unlocked(), cfg
+                ):
+                    raise NodeNotFoundError(f&#34;Folder &#39;{parent_folder}&#39; not found.&#34;)
+                if source_id not in cfg._getallnodes_unlocked():
+                    raise NodeNotFoundError(f&#34;Source node &#39;{source_id}&#39; not found.&#34;)
+                source_raw = cfg.getitem_unlocked(source_id, extract=False)
+                if not isinstance(source_raw, dict):
+                    raise NodeNotFoundError(f&#34;Source node &#39;{source_id}&#39; not found.&#34;)
+                if new_unique_id in cfg._getallnodes_unlocked():
+                    raise NodeAlreadyExistsError(
+                        f&#34;Destination node &#39;{new_unique_id}&#39; already exists.&#34;
+                    )
+                new_uniques = cfg._explode_unique_unlocked(new_unique_id)
+                if not new_uniques or not new_uniques.get(&#34;id&#34;):
+                    raise InvalidConfigurationError(
+                        f&#34;Invalid destination format &#39;{new_unique_id}&#39;.&#34;
+                    )
+                filtered, meta = _apply_clone(cfg, source_raw, new_uniques)
+                cfg._connections_add_unlocked(**filtered)
+                return meta
+
+            return self.config.transactional_update(
+                _mut,
+                expected_fingerprint=expected_fingerprint,
+                _run_post_hooks=_run_post_hooks,
+            )
+
+        if source_id not in self.config._getallnodes():
+            raise NodeNotFoundError(f&#34;Source node &#39;{source_id}&#39; not found.&#34;)
+        source_raw = self.config.getitem(source_id, extract=False)
+        if not isinstance(source_raw, dict):
+            raise NodeNotFoundError(f&#34;Source node &#39;{source_id}&#39; not found.&#34;)
+        if new_unique_id in self.config._getallnodes():
+            raise NodeAlreadyExistsError(f&#34;Destination node &#39;{new_unique_id}&#39; already exists.&#34;)
+        new_uniques = self.config._explode_unique(new_unique_id)
+        if not new_uniques or not new_uniques.get(&#34;id&#34;):
+            raise InvalidConfigurationError(f&#34;Invalid destination format &#39;{new_unique_id}&#39;.&#34;)
+        filtered, meta = _apply_clone(self.config, source_raw, new_uniques)
+        self.config._connections_add(**filtered)
+        self.config._saveconfig(self.config.file)
+        return meta
 
     def connect_node(self, unique_id, sftp=False, debug=False, logger=None):
         &#34;&#34;&#34;Interact with a node directly.&#34;&#34;&#34;
@@ -3046,9 +3369,8 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Base class for all connpy services, providing common configuration access.</p>
 <p>Initialize the service.</p>
+<h2 id="args">Args</h2>
 <dl>
-<dt>Args</dt>
-<dt>-----=</dt>
 <dt><strong><code>config</code></strong></dt>
 <dd>An instance of configfile (or None to instantiate a new one/use global context).</dd>
 </dl></div>
@@ -3059,14 +3381,22 @@ el.replaceWith(d);
 <h3>Methods</h3>
 <dl>
 <dt id="connpy.services.NodeService.add_node"><code class="name flex">
-<span>def <span class="ident">add_node</span></span>(<span>self, unique_id, data, is_folder=False)</span>
+<span>def <span class="ident">add_node</span></span>(<span>self, unique_id, data, is_folder=False, *, expected_fingerprint=None)</span>
 </code></dt>
 <dd>
 <details class="source">
 <summary>
 <span>Expand source code</span>
 </summary>
-<pre><code class="python">def add_node(self, unique_id, data, is_folder=False):
+<pre><code class="python">def add_node(
+    self,
+    unique_id,
+    data,
+    is_folder=False,
+    *,
+    expected_fingerprint=None,
+    _run_post_hooks=True,
+):
     &#34;&#34;&#34;Logic for adding a new node or folder to configuration.&#34;&#34;&#34;
     if not is_folder:
         self._validate_node_name(unique_id)
@@ -3102,7 +3432,11 @@ el.replaceWith(d);
                         payload[&#34;id&#34;] = uniques[&#34;id&#34;]
                 cfg._connections_add_unlocked(**payload)
 
-        self.config.transactional_update(_mut)
+        self.config.transactional_update(
+            _mut,
+            expected_fingerprint=expected_fingerprint,
+            _run_post_hooks=_run_post_hooks,
+        )
         return
 
     all_nodes = self.config._getallnodes()
@@ -3229,6 +3563,146 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Add multiple nodes with shared common configuration.</p></div>
 </dd>
+<dt id="connpy.services.NodeService.clone_node"><code class="name flex">
+<span>def <span class="ident">clone_node</span></span>(<span>self,<br>source_id: str,<br>new_unique_id: str,<br>overrides: dict[str, typing.Any] | None = None,<br>*,<br>copy_secrets: bool = True,<br>expected_fingerprint=None) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def clone_node(
+    self,
+    source_id: str,
+    new_unique_id: str,
+    overrides: dict[str, Any] | None = None,
+    *,
+    copy_secrets: bool = True,
+    expected_fingerprint=None,
+    _run_post_hooks: bool = True,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Clone an existing node without decrypting RSA secrets (secret-blind).&#34;&#34;&#34;
+    from ..mcp_core.policy import extract_secret_profile_refs, has_stored_secrets
+
+    self._ensure_in_active_context(
+        source_id, is_folder=False, not_found_msg=f&#34;Source node &#39;{source_id}&#39; not found.&#34;
+    )
+    self._validate_node_name(new_unique_id)
+    self.validate_parent_folder(new_unique_id, is_folder=False)
+    clean_overrides = deepcopy(overrides) if isinstance(overrides, dict) else {}
+    if clean_overrides:
+        self._validate_node_payload(clean_overrides)
+
+    def _apply_clone(cfg, source_raw: dict[str, Any], new_uniques: dict[str, Any]) -&gt; tuple[dict[str, Any], dict[str, bool]]:
+        profiles_map = getattr(cfg, &#34;profiles&#34;, None)
+        profiles = profiles_map if isinstance(profiles_map, dict) else {}
+        had_secrets = has_stored_secrets(source_raw, profiles)
+        cloned = deepcopy(source_raw)
+        if copy_secrets:
+            secrets_copied = had_secrets
+            secrets_stripped = False
+        else:
+            cloned[&#34;password&#34;] = &#34;&#34;
+            cloned[&#34;fallback&#34;] = &#34;&#34;
+            if isinstance(cloned.get(&#34;tags&#34;), dict):
+                cloned[&#34;tags&#34;].pop(&#34;fallback&#34;, None)
+                cloned[&#34;tags&#34;].pop(&#34;_fallback&#34;, None)
+            user_val = cloned.get(&#34;user&#34;, &#34;&#34;)
+            if user_val and extract_secret_profile_refs({&#34;user&#34;: user_val}, profiles):
+                cloned[&#34;user&#34;] = &#34;&#34;
+            secrets_copied = False
+            secrets_stripped = had_secrets
+
+        for field_key in (&#34;host&#34;, &#34;port&#34;, &#34;protocol&#34;, &#34;jumphost&#34;, &#34;options&#34;, &#34;logs&#34;):
+            if field_key in clean_overrides and clean_overrides[field_key] not in (&#34;&#34;, None):
+                cloned[field_key] = deepcopy(clean_overrides[field_key])
+
+        override_tags = clean_overrides.get(&#34;tags&#34;) if &#34;tags&#34; in clean_overrides else None
+        orig_tags = source_raw.get(&#34;tags&#34;)
+        if &#34;tags&#34; in source_raw or override_tags not in (&#34;&#34;, None):
+            merged_tags = _merge_cloned_tags(
+                orig_tags,
+                override_tags,
+                profiles,
+                copy_secrets=bool(copy_secrets),
+            )
+            cloned[&#34;tags&#34;] = merged_tags
+            if (
+                not copy_secrets
+                and isinstance(orig_tags, str)
+                and orig_tags.startswith(&#34;@&#34;)
+                and isinstance(merged_tags, dict)
+            ):
+                secrets_stripped = True
+
+        cloned[&#34;folder&#34;] = new_uniques.get(&#34;folder&#34;, &#34;&#34;)
+        cloned[&#34;subfolder&#34;] = new_uniques.get(&#34;subfolder&#34;, &#34;&#34;)
+        cloned[&#34;id&#34;] = new_uniques[&#34;id&#34;]
+        cloned[&#34;type&#34;] = &#34;connection&#34;
+        filtered = {k: v for k, v in cloned.items() if k in self._CONNECTION_FIELDS}
+        self._validate_node_payload(filtered)
+        return filtered, {
+            &#34;secrets_copied&#34;: bool(secrets_copied),
+            &#34;secrets_stripped&#34;: bool(secrets_stripped),
+        }
+
+    if _supports_transactional_update(self.config):
+        def _mut(cfg):
+            ctx_svc = self._get_context_service(cfg)
+            if (
+                ctx_svc is not None
+                and not ctx_svc.is_default_all_context()
+                and not ctx_svc.matches_active_context(source_id)
+            ):
+                raise NodeNotFoundError(f&#34;Source node &#39;{source_id}&#39; not found.&#34;)
+            parent_folder = self._derive_parent_folder(cfg, new_unique_id, is_folder=False)
+            if ctx_svc is not None:
+                ctx_svc.validate_in_active_context(new_unique_id, is_folder=False)
+            if parent_folder is not None and not self._folder_exists(
+                parent_folder, cfg._getallfolders_unlocked(), cfg
+            ):
+                raise NodeNotFoundError(f&#34;Folder &#39;{parent_folder}&#39; not found.&#34;)
+            if source_id not in cfg._getallnodes_unlocked():
+                raise NodeNotFoundError(f&#34;Source node &#39;{source_id}&#39; not found.&#34;)
+            source_raw = cfg.getitem_unlocked(source_id, extract=False)
+            if not isinstance(source_raw, dict):
+                raise NodeNotFoundError(f&#34;Source node &#39;{source_id}&#39; not found.&#34;)
+            if new_unique_id in cfg._getallnodes_unlocked():
+                raise NodeAlreadyExistsError(
+                    f&#34;Destination node &#39;{new_unique_id}&#39; already exists.&#34;
+                )
+            new_uniques = cfg._explode_unique_unlocked(new_unique_id)
+            if not new_uniques or not new_uniques.get(&#34;id&#34;):
+                raise InvalidConfigurationError(
+                    f&#34;Invalid destination format &#39;{new_unique_id}&#39;.&#34;
+                )
+            filtered, meta = _apply_clone(cfg, source_raw, new_uniques)
+            cfg._connections_add_unlocked(**filtered)
+            return meta
+
+        return self.config.transactional_update(
+            _mut,
+            expected_fingerprint=expected_fingerprint,
+            _run_post_hooks=_run_post_hooks,
+        )
+
+    if source_id not in self.config._getallnodes():
+        raise NodeNotFoundError(f&#34;Source node &#39;{source_id}&#39; not found.&#34;)
+    source_raw = self.config.getitem(source_id, extract=False)
+    if not isinstance(source_raw, dict):
+        raise NodeNotFoundError(f&#34;Source node &#39;{source_id}&#39; not found.&#34;)
+    if new_unique_id in self.config._getallnodes():
+        raise NodeAlreadyExistsError(f&#34;Destination node &#39;{new_unique_id}&#39; already exists.&#34;)
+    new_uniques = self.config._explode_unique(new_unique_id)
+    if not new_uniques or not new_uniques.get(&#34;id&#34;):
+        raise InvalidConfigurationError(f&#34;Invalid destination format &#39;{new_unique_id}&#39;.&#34;)
+    filtered, meta = _apply_clone(self.config, source_raw, new_uniques)
+    self.config._connections_add(**filtered)
+    self.config._saveconfig(self.config.file)
+    return meta</code></pre>
+</details>
+<div class="desc"><p>Clone an existing node without decrypting RSA secrets (secret-blind).</p></div>
+</dd>
 <dt id="connpy.services.NodeService.connect_node"><code class="name flex">
 <span>def <span class="ident">connect_node</span></span>(<span>self, unique_id, sftp=False, debug=False, logger=None)</span>
 </code></dt>
@@ -3277,14 +3751,22 @@ el.replaceWith(d);
 <div class="desc"><p>Interact with a node directly.</p></div>
 </dd>
 <dt id="connpy.services.NodeService.delete_node"><code class="name flex">
-<span>def <span class="ident">delete_node</span></span>(<span>self, unique_id, is_folder=False, save=True)</span>
+<span>def <span class="ident">delete_node</span></span>(<span>self, unique_id, is_folder=False, save=True, *, expected_fingerprint=None)</span>
 </code></dt>
 <dd>
 <details class="source">
 <summary>
 <span>Expand source code</span>
 </summary>
-<pre><code class="python">def delete_node(self, unique_id, is_folder=False, save=True):
+<pre><code class="python">def delete_node(
+    self,
+    unique_id,
+    is_folder=False,
+    save=True,
+    *,
+    expected_fingerprint=None,
+    _run_post_hooks=True,
+):
     &#34;&#34;&#34;Logic for deleting a node or folder.&#34;&#34;&#34;
     self._ensure_in_active_context(unique_id, is_folder=is_folder)
     if _supports_transactional_update(self.config) and save:
@@ -3294,23 +3776,43 @@ el.replaceWith(d);
                 label = &#34;Folder&#34; if is_folder else &#34;Node&#34;
                 raise NodeNotFoundError(f&#34;{label} &#39;{unique_id}&#39; not found or invalid.&#34;)
             if is_folder:
-                cfg._folder_del_unlocked(**uniques)
+                if unique_id not in cfg._getallfolders_unlocked():
+                    raise NodeNotFoundError(f&#34;Folder &#39;{unique_id}&#39; not found.&#34;)
+                try:
+                    cfg._folder_del_unlocked(**uniques)
+                except KeyError:
+                    raise NodeNotFoundError(f&#34;Folder &#39;{unique_id}&#39; not found.&#34;) from None
             else:
-                cfg._connections_del_unlocked(**uniques)
+                if unique_id not in cfg._getallnodes_unlocked():
+                    raise NodeNotFoundError(f&#34;Node &#39;{unique_id}&#39; not found.&#34;)
+                try:
+                    cfg._connections_del_unlocked(**uniques)
+                except KeyError:
+                    raise NodeNotFoundError(f&#34;Node &#39;{unique_id}&#39; not found.&#34;) from None
 
-        self.config.transactional_update(_mut)
+        self.config.transactional_update(
+            _mut,
+            expected_fingerprint=expected_fingerprint,
+            _run_post_hooks=_run_post_hooks,
+        )
         return
 
     if is_folder:
         uniques = self.config._explode_unique(unique_id)
-        if not uniques:
+        if not uniques or unique_id not in self.config._getallfolders():
             raise NodeNotFoundError(f&#34;Folder &#39;{unique_id}&#39; not found or invalid.&#34;)
-        self.config._folder_del(**uniques)
+        try:
+            self.config._folder_del(**uniques)
+        except KeyError:
+            raise NodeNotFoundError(f&#34;Folder &#39;{unique_id}&#39; not found.&#34;) from None
     else:
         uniques = self.config._explode_unique(unique_id)
-        if not uniques:
+        if not uniques or unique_id not in self.config._getallnodes():
             raise NodeNotFoundError(f&#34;Node &#39;{unique_id}&#39; not found or invalid.&#34;)
-        self.config._connections_del(**uniques)
+        try:
+            self.config._connections_del(**uniques)
+        except KeyError:
+            raise NodeNotFoundError(f&#34;Node &#39;{unique_id}&#39; not found.&#34;) from None
 
     if save:
         self.config._saveconfig(self.config.file)</code></pre>
@@ -3453,9 +3955,12 @@ el.replaceWith(d);
 </summary>
 <pre><code class="python">def list_nodes(self, filter_str=None, format_str=None):
     &#34;&#34;&#34;Return a listed filtered by regex match and formatted if needed.&#34;&#34;&#34;
+    if format_str:
+        validate_safe_format_str(format_str)
+
     nodes = self.config._getallnodes()
     case_sensitive = self.config.config.get(&#34;case&#34;, False)
-    
+
     if filter_str:
         flags = re.IGNORECASE if not case_sensitive else 0
         nodes = [n for n in nodes if re.search(filter_str, n, flags)]
@@ -3466,44 +3971,39 @@ el.replaceWith(d);
 
     if not format_str:
         return nodes
-        
-    from .profile_service import ProfileService
-    profile_service = ProfileService(self.config)
-    
+
     formatted_nodes = []
     for n_id in nodes:
-        # Use ProfileService to resolve profiles for dynamic formatting
-        details = self.config.getitem(n_id, extract=False)
-        if details:
-            details = profile_service.resolve_node_data(details)
-            
-            name = n_id.split(&#34;@&#34;)[0]
-            location = n_id.partition(&#34;@&#34;)[2] or &#34;root&#34;
-            
-            # Prepare context for .format() with all details
-            context = details.copy()
-            context.update({
-                &#34;name&#34;: name,
-                &#34;NAME&#34;: name.upper(),
-                &#34;location&#34;: location,
-                &#34;LOCATION&#34;: location.upper(),
-            })
-            
-            # Add exploded uniques (id, folder, subfolder)
-            uniques = self.config._explode_unique(n_id)
-            if uniques:
-                context.update(uniques)
-            
-            # Add uppercase versions of all keys for convenience
-            for k, v in list(context.items()):
-                if isinstance(v, str):
-                    context[k.upper()] = v.upper()
-            
-            try:
-                formatted_nodes.append(format_str.format(**context))
-            except (KeyError, IndexError, ValueError):
-                # Fallback to original string if format fails
-                formatted_nodes.append(n_id)
+        try:
+            public_meta = self.resolve_public_node_metadata(n_id)
+        except NodeNotFoundError:
+            continue
+
+        name = n_id.split(&#34;@&#34;)[0]
+        location = n_id.partition(&#34;@&#34;)[2] or &#34;root&#34;
+
+        safe_context: dict[str, str] = {k: &#34;&#34; for k in _ALLOWED_FORMAT_LOWER}
+        for key in (&#34;host&#34;, &#34;port&#34;, &#34;protocol&#34;, &#34;user&#34;, &#34;jumphost&#34;):
+            val = public_meta.get(key, &#34;&#34;)
+            safe_context[key] = &#34;&#34; if val is None else str(val)[:1024]
+
+        safe_context[&#34;name&#34;] = name[:1024]
+        safe_context[&#34;location&#34;] = location[:1024]
+        safe_context[&#34;os&#34;] = str(public_meta.get(&#34;os&#34;) or &#34;unknown&#34;)[:1024]
+
+        uniques = self.config._explode_unique(n_id)
+        if isinstance(uniques, dict):
+            for key in (&#34;id&#34;, &#34;folder&#34;, &#34;subfolder&#34;):
+                if key in uniques and uniques[key] is not None:
+                    safe_context[key] = str(uniques[key])[:1024]
+
+        for key in _ALLOWED_FORMAT_LOWER:
+            safe_context[key.upper()] = safe_context[key].upper()
+
+        try:
+            formatted_nodes.append(format_str.format_map(safe_context))
+        except (KeyError, IndexError, ValueError):
+            formatted_nodes.append(n_id)
     return formatted_nodes</code></pre>
 </details>
 <div class="desc"><p>Return a listed filtered by regex match and formatted if needed.</p></div>
@@ -3585,15 +4085,60 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Move or copy a node.</p></div>
 </dd>
-<dt id="connpy.services.NodeService.update_node"><code class="name flex">
-<span>def <span class="ident">update_node</span></span>(<span>self, unique_id, data, save=True)</span>
+<dt id="connpy.services.NodeService.resolve_public_node_metadata"><code class="name flex">
+<span>def <span class="ident">resolve_public_node_metadata</span></span>(<span>self, unique_id: str) ‑> dict[str, typing.Any]</span>
 </code></dt>
 <dd>
 <details class="source">
 <summary>
 <span>Expand source code</span>
 </summary>
-<pre><code class="python">def update_node(self, unique_id, data, save=True):
+<pre><code class="python">def resolve_public_node_metadata(self, unique_id: str) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Resolve public node metadata without reading, resolving, or decrypting secrets.&#34;&#34;&#34;
+    try:
+        details = self.config.getitem(unique_id, extract=False)
+    except (KeyError, TypeError):
+        details = None
+    if not details:
+        raise NodeNotFoundError(f&#34;Node &#39;{unique_id}&#39; not found.&#34;)
+
+    from .profile_service import ProfileService
+
+    profile_service = ProfileService(self.config)
+    resolved = profile_service.resolve_node_metadata(details)
+    raw_tags = resolved.get(&#34;tags&#34;)
+    public_tags = raw_tags if isinstance(raw_tags, dict) else {}
+    os_name = str(public_tags.get(&#34;os&#34;) or &#34;unknown&#34;).lower()
+
+    return {
+        &#34;host&#34;: resolved.get(&#34;host&#34;, &#34;&#34;),
+        &#34;port&#34;: resolved.get(&#34;port&#34;, &#34;&#34;),
+        &#34;protocol&#34;: resolved.get(&#34;protocol&#34;, &#34;ssh&#34;) or &#34;ssh&#34;,
+        &#34;user&#34;: resolved.get(&#34;user&#34;, &#34;&#34;),
+        &#34;jumphost&#34;: resolved.get(&#34;jumphost&#34;, &#34;&#34;),
+        &#34;tags&#34;: public_tags,
+        &#34;os&#34;: os_name,
+    }</code></pre>
+</details>
+<div class="desc"><p>Resolve public node metadata without reading, resolving, or decrypting secrets.</p></div>
+</dd>
+<dt id="connpy.services.NodeService.update_node"><code class="name flex">
+<span>def <span class="ident">update_node</span></span>(<span>self, unique_id, data, save=True, *, expected_fingerprint=None)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def update_node(
+    self,
+    unique_id,
+    data,
+    save=True,
+    *,
+    expected_fingerprint=None,
+    _run_post_hooks=True,
+):
     &#34;&#34;&#34;Explicitly update an existing node.&#34;&#34;&#34;
     self._ensure_in_active_context(unique_id, is_folder=False)
     if _supports_transactional_update(self.config) and save:
@@ -3606,7 +4151,11 @@ el.replaceWith(d);
             payload = self._build_update_payload(unique_id, data, existing, uniques)
             cfg._connections_add_unlocked(**payload)
 
-        self.config.transactional_update(_mut)
+        self.config.transactional_update(
+            _mut,
+            expected_fingerprint=expected_fingerprint,
+            _run_post_hooks=_run_post_hooks,
+        )
         return
 
     all_nodes = self.config._getallnodes()
@@ -4018,9 +4567,8 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Business logic for enabling, disabling, and listing plugins.</p>
 <p>Initialize the service.</p>
+<h2 id="args">Args</h2>
 <dl>
-<dt>Args</dt>
-<dt>-----=</dt>
 <dt><strong><code>config</code></strong></dt>
 <dd>An instance of configfile (or None to instantiate a new one/use global context).</dd>
 </dl></div>
@@ -4685,6 +5233,85 @@ el.replaceWith(d);
 
         return resolved
 
+    def resolve_node_metadata(
+        self,
+        node_data: dict[str, Any],
+        *,
+        _visited: frozenset[str] = frozenset(),
+        _depth: int = 0,
+        _profiles_snapshot: dict[str, Any] | None = None,
+    ) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Resolve @profile inheritance exclusively for public non-secret metadata fields.&#34;&#34;&#34;
+        if _depth &gt; MAX_PROFILE_DEPTH:
+            raise InvalidConfigurationError(&#34;Profile inheritance exceeds maximum depth.&#34;)
+
+        profiles = (
+            _profiles_snapshot
+            if _profiles_snapshot is not None
+            else self._get_profiles_snapshot()
+        )
+        src = node_data if isinstance(node_data, dict) else {}
+        resolved: dict[str, Any] = {}
+
+        def _get_public_ref(prof_name: str) -&gt; dict[str, Any]:
+            if prof_name in _visited or _depth &gt;= MAX_PROFILE_DEPTH:
+                raise InvalidConfigurationError(
+                    f&#34;Circular or overly deep profile reference involving &#39;{prof_name}&#39;.&#34;
+                )
+            prof_raw = profiles.get(prof_name)
+            if not prof_raw:
+                raise ProfileNotFoundError(f&#34;Profile &#39;{prof_name}&#39; not found.&#34;)
+            return self.resolve_node_metadata(
+                prof_raw,
+                _visited=_visited | {prof_name},
+                _depth=_depth + 1,
+                _profiles_snapshot=profiles,
+            )
+
+        for key in _PUBLIC_META_KEYS:
+            if key not in src:
+                continue
+            value = deepcopy(src[key])
+            if isinstance(value, str) and value.startswith(&#34;@&#34;):
+                prof_name = value[1:]
+                try:
+                    profile = _get_public_ref(prof_name)
+                    resolved[key] = profile.get(key, &#34;&#34; if key != &#34;tags&#34; else {})
+                except ProfileNotFoundError:
+                    resolved[key] = {} if key == &#34;tags&#34; else &#34;&#34;
+            else:
+                resolved[key] = value
+
+        raw_user = src.get(&#34;user&#34;)
+        if isinstance(raw_user, str) and raw_user.startswith(&#34;@&#34;):
+            with suppress(ProfileNotFoundError):
+                base_prof = _get_public_ref(raw_user[1:])
+                if (
+                    &#34;user&#34; not in resolved or resolved[&#34;user&#34;] in (&#34;&#34;, None)
+                ) and base_prof.get(&#34;user&#34;) not in (&#34;&#34;, None):
+                    resolved[&#34;user&#34;] = deepcopy(base_prof[&#34;user&#34;])
+
+        if resolved.get(&#34;protocol&#34;) in (&#34;&#34;, None):
+            if &#34;default&#34; in _visited:
+                resolved[&#34;protocol&#34;] = &#34;ssh&#34;
+            else:
+                try:
+                    default_profile = _get_public_ref(&#34;default&#34;)
+                    resolved[&#34;protocol&#34;] = default_profile.get(&#34;protocol&#34;, &#34;ssh&#34;) or &#34;ssh&#34;
+                except ProfileNotFoundError:
+                    resolved[&#34;protocol&#34;] = &#34;ssh&#34;
+
+        if &#34;tags&#34; in resolved:
+            raw_tags = resolved[&#34;tags&#34;]
+            if raw_tags in (&#34;&#34;, None):
+                resolved[&#34;tags&#34;] = {}
+            else:
+                resolved[&#34;tags&#34;] = _sanitize_public_tags(raw_tags, depth=0)
+        else:
+            resolved[&#34;tags&#34;] = {}
+
+        return resolved
+
     def delete_profile(self, name):
         &#34;&#34;&#34;Delete an existing profile, with safety checks.&#34;&#34;&#34;
         if _supports_transactional_update(self.config):
@@ -4744,9 +5371,8 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Business logic for node profiles management.</p>
 <p>Initialize the service.</p>
+<h2 id="args">Args</h2>
 <dl>
-<dt>Args</dt>
-<dt>-----=</dt>
 <dt><strong><code>config</code></strong></dt>
 <dd>An instance of configfile (or None to instantiate a new one/use global context).</dd>
 </dl></div>
@@ -5009,6 +5635,95 @@ el.replaceWith(d);
     return resolved</code></pre>
 </details>
 <div class="desc"><p>Resolve profile references (@profile) in node data while preserving compose and scalar secrets.</p></div>
+</dd>
+<dt id="connpy.services.ProfileService.resolve_node_metadata"><code class="name flex">
+<span>def <span class="ident">resolve_node_metadata</span></span>(<span>self, node_data: dict[str, typing.Any]) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def resolve_node_metadata(
+    self,
+    node_data: dict[str, Any],
+    *,
+    _visited: frozenset[str] = frozenset(),
+    _depth: int = 0,
+    _profiles_snapshot: dict[str, Any] | None = None,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Resolve @profile inheritance exclusively for public non-secret metadata fields.&#34;&#34;&#34;
+    if _depth &gt; MAX_PROFILE_DEPTH:
+        raise InvalidConfigurationError(&#34;Profile inheritance exceeds maximum depth.&#34;)
+
+    profiles = (
+        _profiles_snapshot
+        if _profiles_snapshot is not None
+        else self._get_profiles_snapshot()
+    )
+    src = node_data if isinstance(node_data, dict) else {}
+    resolved: dict[str, Any] = {}
+
+    def _get_public_ref(prof_name: str) -&gt; dict[str, Any]:
+        if prof_name in _visited or _depth &gt;= MAX_PROFILE_DEPTH:
+            raise InvalidConfigurationError(
+                f&#34;Circular or overly deep profile reference involving &#39;{prof_name}&#39;.&#34;
+            )
+        prof_raw = profiles.get(prof_name)
+        if not prof_raw:
+            raise ProfileNotFoundError(f&#34;Profile &#39;{prof_name}&#39; not found.&#34;)
+        return self.resolve_node_metadata(
+            prof_raw,
+            _visited=_visited | {prof_name},
+            _depth=_depth + 1,
+            _profiles_snapshot=profiles,
+        )
+
+    for key in _PUBLIC_META_KEYS:
+        if key not in src:
+            continue
+        value = deepcopy(src[key])
+        if isinstance(value, str) and value.startswith(&#34;@&#34;):
+            prof_name = value[1:]
+            try:
+                profile = _get_public_ref(prof_name)
+                resolved[key] = profile.get(key, &#34;&#34; if key != &#34;tags&#34; else {})
+            except ProfileNotFoundError:
+                resolved[key] = {} if key == &#34;tags&#34; else &#34;&#34;
+        else:
+            resolved[key] = value
+
+    raw_user = src.get(&#34;user&#34;)
+    if isinstance(raw_user, str) and raw_user.startswith(&#34;@&#34;):
+        with suppress(ProfileNotFoundError):
+            base_prof = _get_public_ref(raw_user[1:])
+            if (
+                &#34;user&#34; not in resolved or resolved[&#34;user&#34;] in (&#34;&#34;, None)
+            ) and base_prof.get(&#34;user&#34;) not in (&#34;&#34;, None):
+                resolved[&#34;user&#34;] = deepcopy(base_prof[&#34;user&#34;])
+
+    if resolved.get(&#34;protocol&#34;) in (&#34;&#34;, None):
+        if &#34;default&#34; in _visited:
+            resolved[&#34;protocol&#34;] = &#34;ssh&#34;
+        else:
+            try:
+                default_profile = _get_public_ref(&#34;default&#34;)
+                resolved[&#34;protocol&#34;] = default_profile.get(&#34;protocol&#34;, &#34;ssh&#34;) or &#34;ssh&#34;
+            except ProfileNotFoundError:
+                resolved[&#34;protocol&#34;] = &#34;ssh&#34;
+
+    if &#34;tags&#34; in resolved:
+        raw_tags = resolved[&#34;tags&#34;]
+        if raw_tags in (&#34;&#34;, None):
+            resolved[&#34;tags&#34;] = {}
+        else:
+            resolved[&#34;tags&#34;] = _sanitize_public_tags(raw_tags, depth=0)
+    else:
+        resolved[&#34;tags&#34;] = {}
+
+    return resolved</code></pre>
+</details>
+<div class="desc"><p>Resolve @profile inheritance exclusively for public non-secret metadata fields.</p></div>
 </dd>
 <dt id="connpy.services.ProfileService.update_profile"><code class="name flex">
 <span>def <span class="ident">update_profile</span></span>(<span>self, name, data)</span>
@@ -5446,9 +6161,8 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Business logic for Google Drive synchronization.</p>
 <p>Initialize the service.</p>
+<h2 id="args">Args</h2>
 <dl>
-<dt>Args</dt>
-<dt>-----=</dt>
 <dt><strong><code>config</code></strong></dt>
 <dd>An instance of configfile (or None to instantiate a new one/use global context).</dd>
 </dl></div>
@@ -6047,9 +6761,8 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Business logic for application lifecycle (API, processes).</p>
 <p>Initialize the service.</p>
+<h2 id="args">Args</h2>
 <dl>
-<dt>Args</dt>
-<dt>-----=</dt>
 <dt><strong><code>config</code></strong></dt>
 <dd>An instance of configfile (or None to instantiate a new one/use global context).</dd>
 </dl></div>
@@ -7110,6 +7823,7 @@ Mode B: config_path set -&gt; Reuses existing directory after validating its str
 <ul class="">
 <li><code><a title="connpy.services.NodeService.add_node" href="#connpy.services.NodeService.add_node">add_node</a></code></li>
 <li><code><a title="connpy.services.NodeService.bulk_add" href="#connpy.services.NodeService.bulk_add">bulk_add</a></code></li>
+<li><code><a title="connpy.services.NodeService.clone_node" href="#connpy.services.NodeService.clone_node">clone_node</a></code></li>
 <li><code><a title="connpy.services.NodeService.connect_node" href="#connpy.services.NodeService.connect_node">connect_node</a></code></li>
 <li><code><a title="connpy.services.NodeService.delete_node" href="#connpy.services.NodeService.delete_node">delete_node</a></code></li>
 <li><code><a title="connpy.services.NodeService.explode_unique" href="#connpy.services.NodeService.explode_unique">explode_unique</a></code></li>
@@ -7120,6 +7834,7 @@ Mode B: config_path set -&gt; Reuses existing directory after validating its str
 <li><code><a title="connpy.services.NodeService.list_folders" href="#connpy.services.NodeService.list_folders">list_folders</a></code></li>
 <li><code><a title="connpy.services.NodeService.list_nodes" href="#connpy.services.NodeService.list_nodes">list_nodes</a></code></li>
 <li><code><a title="connpy.services.NodeService.move_node" href="#connpy.services.NodeService.move_node">move_node</a></code></li>
+<li><code><a title="connpy.services.NodeService.resolve_public_node_metadata" href="#connpy.services.NodeService.resolve_public_node_metadata">resolve_public_node_metadata</a></code></li>
 <li><code><a title="connpy.services.NodeService.update_node" href="#connpy.services.NodeService.update_node">update_node</a></code></li>
 <li><code><a title="connpy.services.NodeService.validate_parent_folder" href="#connpy.services.NodeService.validate_parent_folder">validate_parent_folder</a></code></li>
 </ul>
@@ -7145,12 +7860,13 @@ Mode B: config_path set -&gt; Reuses existing directory after validating its str
 </li>
 <li>
 <h4><code><a title="connpy.services.ProfileService" href="#connpy.services.ProfileService">ProfileService</a></code></h4>
-<ul class="two-column">
+<ul class="">
 <li><code><a title="connpy.services.ProfileService.add_profile" href="#connpy.services.ProfileService.add_profile">add_profile</a></code></li>
 <li><code><a title="connpy.services.ProfileService.delete_profile" href="#connpy.services.ProfileService.delete_profile">delete_profile</a></code></li>
 <li><code><a title="connpy.services.ProfileService.get_profile" href="#connpy.services.ProfileService.get_profile">get_profile</a></code></li>
 <li><code><a title="connpy.services.ProfileService.list_profiles" href="#connpy.services.ProfileService.list_profiles">list_profiles</a></code></li>
 <li><code><a title="connpy.services.ProfileService.resolve_node_data" href="#connpy.services.ProfileService.resolve_node_data">resolve_node_data</a></code></li>
+<li><code><a title="connpy.services.ProfileService.resolve_node_metadata" href="#connpy.services.ProfileService.resolve_node_metadata">resolve_node_metadata</a></code></li>
 <li><code><a title="connpy.services.ProfileService.update_profile" href="#connpy.services.ProfileService.update_profile">update_profile</a></code></li>
 </ul>
 </li>
@@ -7206,7 +7922,7 @@ Mode B: config_path set -&gt; Reuses existing directory after validating its str
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
 </footer>
 </body>
 </html>

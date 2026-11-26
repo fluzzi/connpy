@@ -1,0 +1,1123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
+<meta name="generator" content="pdoc3 0.11.5">
+<title>connpy.mcp_core.output_cache API documentation</title>
+<meta name="description" content="POSIX-safe ephemeral OutputCache with head+tail truncation, query_output, and diff_outputs.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/typography.min.css" integrity="sha512-Y1DYSb995BAfxobCkKepB1BqJJTPrOp3zPL74AWFugHHmmdcvO+C48WLrUOlhGMc0QG7AE3f7gmvvcrmX2fDoA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/default.min.css" crossorigin>
+<style>:root{--highlight-color:#fe9}.flex{display:flex !important}body{line-height:1.5em}#content{padding:20px}#sidebar{padding:1.5em;overflow:hidden}#sidebar > *:last-child{margin-bottom:2cm}.http-server-breadcrumbs{font-size:130%;margin:0 0 15px 0}#footer{font-size:.75em;padding:5px 30px;border-top:1px solid #ddd;text-align:right}#footer p{margin:0 0 0 1em;display:inline-block}#footer p:last-child{margin-right:30px}h1,h2,h3,h4,h5{font-weight:300}h1{font-size:2.5em;line-height:1.1em}h2{font-size:1.75em;margin:2em 0 .50em 0}h3{font-size:1.4em;margin:1.6em 0 .7em 0}h4{margin:0;font-size:105%}h1:target,h2:target,h3:target,h4:target,h5:target,h6:target{background:var(--highlight-color);padding:.2em 0}a{color:#058;text-decoration:none;transition:color .2s ease-in-out}a:visited{color:#503}a:hover{color:#b62}.title code{font-weight:bold}h2[id^="header-"]{margin-top:2em}.ident{color:#900;font-weight:bold}pre code{font-size:.8em;line-height:1.4em;padding:1em;display:block}code{background:#f3f3f3;font-family:"DejaVu Sans Mono",monospace;padding:1px 4px;overflow-wrap:break-word}h1 code{background:transparent}pre{border-top:1px solid #ccc;border-bottom:1px solid #ccc;margin:1em 0}#http-server-module-list{display:flex;flex-flow:column}#http-server-module-list div{display:flex}#http-server-module-list dt{min-width:10%}#http-server-module-list p{margin-top:0}.toc ul,#index{list-style-type:none;margin:0;padding:0}#index code{background:transparent}#index h3{border-bottom:1px solid #ddd}#index ul{padding:0}#index h4{margin-top:.6em;font-weight:bold}@media (min-width:200ex){#index .two-column{column-count:2}}@media (min-width:300ex){#index .two-column{column-count:3}}dl{margin-bottom:2em}dl dl:last-child{margin-bottom:4em}dd{margin:0 0 1em 3em}#header-classes + dl > dd{margin-bottom:3em}dd dd{margin-left:2em}dd p{margin:10px 0}.name{background:#eee;font-size:.85em;padding:5px 10px;display:inline-block;min-width:40%}.name:hover{background:#e0e0e0}dt:target .name{background:var(--highlight-color)}.name > span:first-child{white-space:nowrap}.name.class > span:nth-child(2){margin-left:.4em}.inherited{color:#999;border-left:5px solid #eee;padding-left:1em}.inheritance em{font-style:normal;font-weight:bold}.desc h2{font-weight:400;font-size:1.25em}.desc h3{font-size:1em}.desc dt code{background:inherit}.source > summary,.git-link-div{color:#666;text-align:right;font-weight:400;font-size:.8em;text-transform:uppercase}.source summary > *{white-space:nowrap;cursor:pointer}.git-link{color:inherit;margin-left:1em}.source pre{max-height:500px;overflow:auto;margin:0}.source pre code{font-size:12px;overflow:visible;min-width:max-content}.hlist{list-style:none}.hlist li{display:inline}.hlist li:after{content:',\2002'}.hlist li:last-child:after{content:none}.hlist .hlist{display:inline;padding-left:1em}img{max-width:100%}td{padding:0 .5em}.admonition{padding:.1em 1em;margin:1em 0}.admonition-title{font-weight:bold}.admonition.note,.admonition.info,.admonition.important{background:#aef}.admonition.todo,.admonition.versionadded,.admonition.tip,.admonition.hint{background:#dfd}.admonition.warning,.admonition.versionchanged,.admonition.deprecated{background:#fd4}.admonition.error,.admonition.danger,.admonition.caution{background:lightpink}</style>
+<style media="screen and (min-width: 700px)">@media screen and (min-width:700px){#sidebar{width:30%;height:100vh;overflow:auto;position:sticky;top:0}#content{width:70%;max-width:100ch;padding:3em 4em;border-left:1px solid #ddd}pre code{font-size:1em}.name{font-size:1em}main{display:flex;flex-direction:row-reverse;justify-content:flex-end}.toc ul ul,#index ul ul{padding-left:1em}.toc > ul > li{margin-top:.5em}}</style>
+<style media="print">@media print{#sidebar h1{page-break-before:always}.source{display:none}}@media print{*{background:transparent !important;color:#000 !important;box-shadow:none !important;text-shadow:none !important}a[href]:after{content:" (" attr(href) ")";font-size:90%}a[href][title]:after{content:none}abbr[title]:after{content:" (" attr(title) ")"}.ir a:after,a[href^="javascript:"]:after,a[href^="#"]:after{content:""}pre,blockquote{border:1px solid #999;page-break-inside:avoid}thead{display:table-header-group}tr,img{page-break-inside:avoid}img{max-width:100% !important}@page{margin:0.5cm}p,h2,h3{orphans:3;widows:3}h1,h2,h3,h4,h5,h6{page-break-after:avoid}}</style>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha512-D9gUyxqja7hBtkWpPWGt9wfbfaMGVt9gnyCvYa+jojwwPHLCzUm5i8rpk7vD7wNee9bA35eYIjobYPaQuKS1MQ==" crossorigin></script>
+<script>window.addEventListener('DOMContentLoaded', () => {
+hljs.configure({languages: ['bash', 'css', 'diff', 'graphql', 'ini', 'javascript', 'json', 'plaintext', 'python', 'python-repl', 'rust', 'shell', 'sql', 'typescript', 'xml', 'yaml']});
+hljs.highlightAll();
+/* Collapse source docstrings */
+setTimeout(() => {
+[...document.querySelectorAll('.hljs.language-python > .hljs-string')]
+.filter(el => el.innerHTML.length > 200 && ['"""', "'''"].includes(el.innerHTML.substring(0, 3)))
+.forEach(el => {
+let d = document.createElement('details');
+d.classList.add('hljs-string');
+d.innerHTML = '<summary>"""</summary>' + el.innerHTML.substring(3);
+el.replaceWith(d);
+});
+}, 100);
+})</script>
+</head>
+<body>
+<main>
+<article id="content">
+<header>
+<h1 class="title">Module <code>connpy.mcp_core.output_cache</code></h1>
+</header>
+<section id="section-intro">
+<p>POSIX-safe ephemeral OutputCache with head+tail truncation, query_output, and diff_outputs.</p>
+</section>
+<section>
+</section>
+<section>
+</section>
+<section>
+</section>
+<section>
+<h2 class="section-title" id="header-classes">Classes</h2>
+<dl>
+<dt id="connpy.mcp_core.output_cache.OutputCache"><code class="flex name class">
+<span>class <span class="ident">OutputCache</span></span>
+<span>(</span><span>config: OutputConfig,<br>default_base_dir: str | None = None,<br>*,<br>clock: Callable[[], float] = &lt;built-in function time&gt;)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class OutputCache:
+    &#34;&#34;&#34;Thread-safe ephemeral output cache with POSIX dir_fd pinning and head+tail truncation.&#34;&#34;&#34;
+
+    def __init__(
+        self,
+        config: OutputConfig,
+        default_base_dir: str | None = None,
+        *,
+        clock: Callable[[], float] = time.time,
+    ) -&gt; None:
+        self.config = config
+        self._default_base_dir = default_base_dir
+        self._clock = clock
+        self._lock = threading.Lock()
+
+        if config.cache_dir is not None:
+            raw_dir = config.cache_dir
+        else:
+            raw_dir = os.path.join(
+                os.path.realpath(tempfile.gettempdir()),
+                f&#34;connpy_mcp_cache_{os.getuid()}&#34;,
+            )
+
+        target_dir = _normalize_target_dir(raw_dir)
+        if os.path.islink(target_dir):
+            raise OSError(f&#34;Refusing symlink cache directory: {target_dir}&#34;)
+
+        os.makedirs(target_dir, mode=0o700, exist_ok=True)
+        open_flags = os.O_RDONLY | getattr(os, &#34;O_DIRECTORY&#34;, 0) | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+        fd = os.open(target_dir, open_flags)
+        try:
+            _verify_and_secure_dir_fd(fd, target_dir)
+        finally:
+            os.close(fd)
+
+        self._target_cache_dir = target_dir
+        self._real_cache_dir = os.path.realpath(target_dir)
+
+        with self._lock, self._open_cache_dir_fd() as dir_fd:
+            self._purge_unlocked(dir_fd)
+
+    def close(self) -&gt; None:
+        &#34;&#34;&#34;No-op lifecycle hook (OutputCache retains no persistent file descriptors).&#34;&#34;&#34;
+
+    @contextlib.contextmanager
+    def _open_cache_dir_fd(self) -&gt; Iterator[int]:
+        &#34;&#34;&#34;Open and verify ownership/permissions on the cache directory fd per operation.&#34;&#34;&#34;
+        open_flags = os.O_RDONLY | getattr(os, &#34;O_DIRECTORY&#34;, 0) | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+        if os.path.islink(self._real_cache_dir):
+            raise OSError(f&#34;Refusing symlink cache directory: {self._real_cache_dir}&#34;)
+        try:
+            dir_fd = os.open(self._real_cache_dir, open_flags)
+        except FileNotFoundError:
+            if os.path.islink(self._target_cache_dir):
+                raise OSError(f&#34;Refusing symlink cache directory: {self._target_cache_dir}&#34;) from None
+            os.makedirs(self._target_cache_dir, mode=0o700, exist_ok=True)
+            real_dir = os.path.realpath(self._target_cache_dir)
+            if os.path.islink(real_dir):
+                raise OSError(f&#34;Refusing symlink cache directory: {real_dir}&#34;) from None
+            self._real_cache_dir = real_dir
+            dir_fd = os.open(self._real_cache_dir, open_flags)
+
+        try:
+            _verify_and_secure_dir_fd(dir_fd, self._real_cache_dir)
+            yield dir_fd
+        finally:
+            os.close(dir_fd)
+
+    @staticmethod
+    def _write_atomic_dir_fd(dir_fd: int, final_name: str, data_bytes: bytes) -&gt; None:
+        tmp_name = f&#34;{final_name}.part.{secrets.token_hex(6)}&#34;
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+        fd = os.open(tmp_name, open_flags, 0o600, dir_fd=dir_fd)
+        try:
+            with os.fdopen(fd, &#34;wb&#34;) as fp:
+                fp.write(data_bytes)
+                fp.flush()
+                with suppress(AttributeError, OSError):
+                    os.fchmod(fp.fileno(), 0o600)
+                os.fsync(fp.fileno())
+            os.replace(tmp_name, final_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            raise
+
+    @staticmethod
+    def _read_meta_dir_fd(dir_fd: int, output_id: str) -&gt; dict[str, Any] | None:
+        meta_name = f&#34;{output_id}.meta.json&#34;
+        open_flags = os.O_RDONLY | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+        try:
+            fd = os.open(meta_name, open_flags, dir_fd=dir_fd)
+        except OSError:
+            return None
+        try:
+            with os.fdopen(fd, &#34;r&#34;, encoding=&#34;utf-8&#34;, errors=&#34;replace&#34;) as fp:
+                data = json.load(fp)
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def _purge_unlocked(self, dir_fd: int, *, preserve_id: str | None = None) -&gt; None:
+        &#34;&#34;&#34;Remove orphan .part files, expired TTL entries, and oldest entries over quota.&#34;&#34;&#34;
+        now = float(self._clock())
+        txt_entries: list[tuple[str, float, int]] = []
+        meta_ids: set[str] = set()
+        live_ids: set[str] = set()
+        total_bytes = 0
+
+        with os.scandir(dir_fd) as it:
+            for entry in it:
+                name = entry.name
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+
+                if name.startswith(&#34;out_&#34;) and (
+                    &#34;.txt.part.&#34; in name or &#34;.meta.json.part.&#34; in name
+                ):
+                    if (now - st.st_mtime) &gt; 60:
+                        with suppress(FileNotFoundError, OSError):
+                            os.unlink(name, dir_fd=dir_fd)
+                    continue
+
+                if name.endswith(&#34;.txt&#34;):
+                    oid = name[:-4]
+                    if not _OUTPUT_ID_RE.fullmatch(oid):
+                        continue
+                    meta = self._read_meta_dir_fd(dir_fd, oid)
+                    created_at = st.st_mtime
+                    if meta is not None and isinstance(meta.get(&#34;created_at&#34;), (int, float)):
+                        created_at = float(meta[&#34;created_at&#34;])
+
+                    if oid != preserve_id and (now - created_at) &gt; self.config.cache_ttl_seconds:
+                        with suppress(FileNotFoundError, OSError):
+                            os.unlink(name, dir_fd=dir_fd)
+                        with suppress(FileNotFoundError, OSError):
+                            os.unlink(f&#34;{oid}.meta.json&#34;, dir_fd=dir_fd)
+                        continue
+
+                    live_ids.add(oid)
+                    meta_size = 0
+                    with suppress(FileNotFoundError, OSError):
+                        meta_st = os.stat(
+                            f&#34;{oid}.meta.json&#34;,
+                            dir_fd=dir_fd,
+                            follow_symlinks=False,
+                        )
+                        meta_size = int(meta_st.st_size)
+                    entry_bytes = int(st.st_size) + meta_size
+                    total_bytes += entry_bytes
+                    if oid != preserve_id:
+                        txt_entries.append((oid, created_at, entry_bytes))
+                elif name.endswith(&#34;.meta.json&#34;):
+                    oid = name[:-10]
+                    if _OUTPUT_ID_RE.fullmatch(oid):
+                        meta_ids.add(oid)
+
+        for orphan_oid in meta_ids - live_ids:
+            if orphan_oid != preserve_id:
+                with suppress(FileNotFoundError, OSError):
+                    os.unlink(f&#34;{orphan_oid}.meta.json&#34;, dir_fd=dir_fd)
+
+        if total_bytes &gt; self.config.max_total_cache_bytes:
+            txt_entries.sort(key=lambda item: item[1])
+            for oid, _, entry_bytes in txt_entries:
+                if total_bytes &lt;= self.config.max_total_cache_bytes:
+                    break
+                with suppress(FileNotFoundError, OSError):
+                    os.unlink(f&#34;{oid}.txt&#34;, dir_fd=dir_fd)
+                with suppress(FileNotFoundError, OSError):
+                    os.unlink(f&#34;{oid}.meta.json&#34;, dir_fd=dir_fd)
+                total_bytes -= entry_bytes
+
+    def store_and_format(
+        self,
+        text: str,
+        *,
+        max_inline_chars: int,
+        node_name: str = &#34;&#34;,
+        principal_id: str | None = None,
+        context_name: str | None = None,
+        orig_total_chars: int | None = None,
+        orig_total_lines: int | None = None,
+        pre_capped: bool = False,
+    ) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Persist redacted output atomically and produce bounded head+tail inline text.&#34;&#34;&#34;
+        total_chars = orig_total_chars if orig_total_chars is not None else len(text)
+        total_lines = orig_total_lines if orig_total_lines is not None else len(text.splitlines())
+
+        disk_text = text
+        byte_capped = False
+        if not pre_capped:
+            encoded = disk_text.encode(&#34;utf-8&#34;, errors=&#34;replace&#34;)
+            if len(encoded) &gt; self.config.max_file_bytes:
+                byte_capped = True
+                marker_bytes = len(_CACHE_CAP_MARKER.encode(&#34;utf-8&#34;))
+                budget = max(0, self.config.max_file_bytes - marker_bytes)
+                chunk = encoded[:budget]
+                nl_idx = chunk.rfind(b&#34;\n&#34;)
+                if nl_idx != -1:
+                    disk_text = chunk[:nl_idx].decode(&#34;utf-8&#34;, errors=&#34;replace&#34;) + _CACHE_CAP_MARKER
+                else:
+                    disk_text = chunk.decode(&#34;utf-8&#34;, errors=&#34;ignore&#34;) + _CACHE_CAP_MARKER
+
+        output_id: str | None = None
+        cached_truncated = False
+        cached_total_lines: int | None = None
+
+        try:
+            oid = f&#34;out_{secrets.token_urlsafe(16)}&#34;
+            cached_trunc = bool(pre_capped or byte_capped)
+            cached_lines = len(disk_text.splitlines())
+            meta = {
+                &#34;output_id&#34;: oid,
+                &#34;principal_id&#34;: principal_id,
+                &#34;context_name&#34;: context_name,
+                &#34;nodes&#34;: [node_name] if node_name else [],
+                &#34;created_at&#34;: float(self._clock()),
+                &#34;cached_truncated&#34;: cached_trunc,
+                &#34;cached_total_lines&#34;: cached_lines,
+            }
+            txt_bytes = disk_text.encode(&#34;utf-8&#34;, errors=&#34;replace&#34;)
+            meta_bytes = json.dumps(meta, ensure_ascii=False, indent=2).encode(&#34;utf-8&#34;)
+
+            with self._lock, self._open_cache_dir_fd() as dir_fd:
+                self._write_atomic_dir_fd(dir_fd, f&#34;{oid}.txt&#34;, txt_bytes)
+                self._write_atomic_dir_fd(dir_fd, f&#34;{oid}.meta.json&#34;, meta_bytes)
+                self._purge_unlocked(dir_fd, preserve_id=oid)
+
+            output_id = oid
+            cached_truncated = cached_trunc
+            cached_total_lines = cached_lines
+        except OSError:
+            output_id = None
+            cached_truncated = False
+            cached_total_lines = None
+
+        if output_id is not None:
+            marker_tpl = (
+                &#34;\n... [TRUNCATED: {omitted} chars omitted | total_lines={lines} | &#34;
+                &#34;output_id={oid} | use query_output()] ...\n&#34;
+            )
+        else:
+            marker_tpl = (
+                &#34;\n... [TRUNCATED: {omitted} chars omitted | total_lines={lines} | &#34;
+                &#34;cache_unavailable] ...\n&#34;
+            )
+
+        # Branch A: Fits inline and was not pre-capped
+        if len(text) &lt;= max_inline_chars and not pre_capped:
+            return {
+                &#34;output_id&#34;: output_id,
+                &#34;inline_text&#34;: text,
+                &#34;total_chars&#34;: total_chars,
+                &#34;total_lines&#34;: total_lines,
+                &#34;truncated&#34;: False,
+                &#34;cached_truncated&#34;: cached_truncated,
+                &#34;cached_total_lines&#34;: cached_total_lines,
+            }
+
+        # Branch B: Pre-capped text fits inline with cap marker without trimming or duplicating
+        if pre_capped and len(text) &lt;= max_inline_chars:
+            omitted_b = max(0, total_chars - len(text))
+            cap_marker = marker_tpl.format(omitted=omitted_b, lines=total_lines, oid=output_id)
+            if len(text) + len(cap_marker) &lt;= max_inline_chars:
+                return {
+                    &#34;output_id&#34;: output_id,
+                    &#34;inline_text&#34;: text + cap_marker,
+                    &#34;total_chars&#34;: total_chars,
+                    &#34;total_lines&#34;: total_lines,
+                    &#34;truncated&#34;: True,
+                    &#34;cached_truncated&#34;: cached_truncated,
+                    &#34;cached_total_lines&#34;: cached_total_lines,
+                }
+
+        # Branch C: Head + tail truncation (75% head / 25% tail)
+        marker_0 = marker_tpl.format(omitted=total_chars, lines=total_lines, oid=output_id)
+        avail_0 = min(len(text), max(0, max_inline_chars - len(marker_0)))
+        omitted_1 = max(0, total_chars - avail_0)
+        marker = marker_tpl.format(omitted=omitted_1, lines=total_lines, oid=output_id)
+
+        if max_inline_chars &lt; len(marker):
+            inline_text = marker[:max_inline_chars]
+        else:
+            avail = min(len(text), max(0, max_inline_chars - len(marker)))
+            if avail &gt;= len(text):
+                inline_text = text + marker
+            else:
+                head_len = int(avail * 0.75)
+                tail_len = avail - head_len
+                omitted_2 = max(0, total_chars - (head_len + tail_len))
+                marker_2 = marker_tpl.format(omitted=omitted_2, lines=total_lines, oid=output_id)
+                if len(marker_2) != len(marker):
+                    marker = marker_2
+                    if max_inline_chars &lt; len(marker):
+                        inline_text = marker[:max_inline_chars]
+                    else:
+                        avail = min(len(text), max(0, max_inline_chars - len(marker)))
+                        head_len = min(head_len, avail)
+                        tail_len = max(0, min(len(text) - head_len, avail - head_len))
+                        tail_part = text[-tail_len:] if tail_len &gt; 0 else &#34;&#34;
+                        inline_text = text[:head_len] + marker + tail_part
+                else:
+                    tail_part = text[-tail_len:] if tail_len &gt; 0 else &#34;&#34;
+                    inline_text = text[:head_len] + marker + tail_part
+
+        return {
+            &#34;output_id&#34;: output_id,
+            &#34;inline_text&#34;: inline_text,
+            &#34;total_chars&#34;: total_chars,
+            &#34;total_lines&#34;: total_lines,
+            &#34;truncated&#34;: True,
+            &#34;cached_truncated&#34;: cached_truncated,
+            &#34;cached_total_lines&#34;: cached_total_lines,
+        }
+
+    def _read_cached_text_unlocked(
+        self,
+        dir_fd: int,
+        output_id: str,
+        *,
+        max_bytes: int | None = None,
+    ) -&gt; tuple[str | None, bool, str | None]:
+        &#34;&#34;&#34;Read cached text and cached_truncated flag verifying existence, TTL, and size.&#34;&#34;&#34;
+        txt_name = f&#34;{output_id}.txt&#34;
+        open_flags = os.O_RDONLY | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+        try:
+            fd = os.open(txt_name, open_flags, dir_fd=dir_fd)
+        except OSError:
+            return None, False, &#34;Output not found or expired&#34;
+
+        try:
+            st = os.fstat(fd)
+            if max_bytes is not None and st.st_size &gt; max_bytes:
+                return (
+                    None,
+                    False,
+                    &#34;Output exceeds diff limits (max 2000 lines / 2 MiB); use query_output instead&#34;,
+                )
+            meta = self._read_meta_dir_fd(dir_fd, output_id)
+            created_at = st.st_mtime
+            cached_truncated = False
+            if meta is not None:
+                if isinstance(meta.get(&#34;created_at&#34;), (int, float)):
+                    created_at = float(meta[&#34;created_at&#34;])
+                cached_truncated = bool(meta.get(&#34;cached_truncated&#34;, False))
+
+            now = float(self._clock())
+            if (now - created_at) &gt; self.config.cache_ttl_seconds:
+                with suppress(FileNotFoundError, OSError):
+                    os.unlink(txt_name, dir_fd=dir_fd)
+                with suppress(FileNotFoundError, OSError):
+                    os.unlink(f&#34;{output_id}.meta.json&#34;, dir_fd=dir_fd)
+                return None, False, &#34;Output not found or expired&#34;
+
+            with os.fdopen(fd, &#34;r&#34;, encoding=&#34;utf-8&#34;, errors=&#34;replace&#34;) as fp:
+                fd = -1
+                return fp.read(), cached_truncated, None
+        finally:
+            if fd != -1:
+                with suppress(OSError):
+                    os.close(fd)
+
+    def query_output(
+        self,
+        output_id: str,
+        grep: str | None = None,
+        ignore_case: bool = True,
+        invert_match: bool = False,
+        fixed_strings: bool = False,
+        start_line: int = 1,
+        max_lines: int = 200,
+        max_chars: int | None = None,
+    ) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Search and paginate a cached execution output within strict time and char budgets.&#34;&#34;&#34;
+        if not isinstance(output_id, str) or not _OUTPUT_ID_RE.fullmatch(output_id):
+            return {&#34;success&#34;: False, &#34;error&#34;: &#34;Invalid output_id&#34;}
+        if not _is_strict_int(start_line) or start_line &lt; 1:
+            return {&#34;success&#34;: False, &#34;error&#34;: &#34;start_line must be an integer &gt;= 1&#34;}
+        if not _is_strict_int(max_lines) or max_lines &lt; 1:
+            return {&#34;success&#34;: False, &#34;error&#34;: &#34;max_lines must be an integer &gt;= 1&#34;}
+        eff_max_lines = min(max_lines, 1000)
+
+        for flag_name, flag_val in (
+            (&#34;ignore_case&#34;, ignore_case),
+            (&#34;invert_match&#34;, invert_match),
+            (&#34;fixed_strings&#34;, fixed_strings),
+        ):
+            if not isinstance(flag_val, bool):
+                return {&#34;success&#34;: False, &#34;error&#34;: f&#34;{flag_name} must be a boolean&#34;}
+
+        if max_chars is None:
+            eff_max_chars = min(262_144, self.config.max_inline_chars)
+        elif not _is_strict_int(max_chars) or max_chars &lt; 1:
+            return {&#34;success&#34;: False, &#34;error&#34;: &#34;max_chars must be an integer &gt;= 1&#34;}
+        else:
+            eff_max_chars = max(512, min(max_chars, 262_144))
+
+        compiled_re: re.Pattern[str] | None = None
+        needle = &#34;&#34;
+        has_grep = grep is not None and grep != &#34;&#34;
+        if has_grep:
+            if not isinstance(grep, str):
+                return {&#34;success&#34;: False, &#34;error&#34;: &#34;grep must be a string&#34;}
+            if fixed_strings:
+                needle = grep.lower() if ignore_case else grep
+            else:
+                try:
+                    rx_flags = re.IGNORECASE if ignore_case else 0
+                    compiled_re = validate_safe_regex(grep, flags=rx_flags)
+                except ValueError as exc:
+                    return {&#34;success&#34;: False, &#34;error&#34;: str(exc)}
+
+        try:
+            with self._lock, self._open_cache_dir_fd() as dir_fd:
+                raw_text, cached_truncated, err = self._read_cached_text_unlocked(dir_fd, output_id)
+        except OSError:
+            return {&#34;success&#34;: False, &#34;error&#34;: &#34;Output not found or expired&#34;}
+
+        if err is not None or raw_text is None:
+            return {&#34;success&#34;: False, &#34;error&#34;: err or &#34;Output not found or expired&#34;}
+
+        all_lines = raw_text.splitlines()
+        total_lines = len(all_lines)
+        t0 = time.monotonic()
+
+        all_matches: list[dict[str, Any]] = []
+        matching_from_start: list[dict[str, Any]] = []
+
+        for line_no, raw_line in enumerate(all_lines, start=1):
+            if (time.monotonic() - t0) &gt; _QUERY_DEADLINE_SECONDS:
+                return {&#34;success&#34;: False, &#34;error&#34;: &#34;query_output timed out&#34;}
+            line_truncated = len(raw_line) &gt; 4096
+            line_window = raw_line[:4096]
+            if has_grep:
+                if fixed_strings:
+                    haystack = line_window.lower() if ignore_case else line_window
+                    matched = needle in haystack
+                else:
+                    assert compiled_re is not None
+                    matched = compiled_re.search(line_window) is not None
+                if invert_match:
+                    matched = not matched
+            else:
+                matched = True
+
+            if matched:
+                entry = {
+                    &#34;line&#34;: line_no,
+                    &#34;text&#34;: line_window,
+                    &#34;line_truncated&#34;: line_truncated,
+                }
+                all_matches.append(entry)
+                if line_no &gt;= start_line:
+                    matching_from_start.append(entry)
+
+        matched_lines = len(all_matches)
+        returned: list[dict[str, Any]] = []
+        used_chars = 0
+
+        for item in matching_from_start[:eff_max_lines]:
+            formatted = f&#34;{item[&#39;line&#39;]}: {item[&#39;text&#39;]}&#34;
+            if not returned and len(formatted) &gt; eff_max_chars:
+                prefix = f&#34;{item[&#39;line&#39;]}: &#34;
+                avail_txt = max(0, eff_max_chars - len(prefix))
+                trimmed = {
+                    &#34;line&#34;: item[&#34;line&#34;],
+                    &#34;text&#34;: item[&#34;text&#34;][:avail_txt],
+                    &#34;line_truncated&#34;: True,
+                }
+                returned.append(trimmed)
+                break
+            add_len = len(formatted) if not returned else len(formatted) + 1
+            if (used_chars + add_len) &gt; eff_max_chars:
+                break
+            returned.append(item)
+            used_chars += add_len
+
+        returned_count = len(returned)
+        has_more = returned_count &lt; len(matching_from_start)
+        next_start_line = (returned[-1][&#34;line&#34;] + 1) if (has_more and returned) else None
+        content = &#34;\n&#34;.join(f&#34;{it[&#39;line&#39;]}: {it[&#39;text&#39;]}&#34; for it in returned)
+
+        return {
+            &#34;success&#34;: True,
+            &#34;output_id&#34;: output_id,
+            &#34;total_lines&#34;: total_lines,
+            &#34;matched_lines&#34;: matched_lines,
+            &#34;returned_count&#34;: returned_count,
+            &#34;start_line&#34;: start_line,
+            &#34;has_more&#34;: has_more,
+            &#34;next_start_line&#34;: next_start_line,
+            &#34;cached_truncated&#34;: cached_truncated,
+            &#34;lines&#34;: returned,
+            &#34;content&#34;: content,
+        }
+
+    def diff_outputs(
+        self,
+        output_id_a: str,
+        output_id_b: str,
+        context_lines: int = 3,
+        max_lines: int = 200,
+    ) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Compute a bounded unified diff between two cached execution outputs.&#34;&#34;&#34;
+        if (
+            not isinstance(output_id_a, str)
+            or not _OUTPUT_ID_RE.fullmatch(output_id_a)
+            or not isinstance(output_id_b, str)
+            or not _OUTPUT_ID_RE.fullmatch(output_id_b)
+        ):
+            return {&#34;success&#34;: False, &#34;error&#34;: &#34;Invalid output_id&#34;}
+        if not _is_strict_int(context_lines) or context_lines &lt; 0 or context_lines &gt; 20:
+            return {&#34;success&#34;: False, &#34;error&#34;: &#34;context_lines must be an integer in [0, 20]&#34;}
+        if not _is_strict_int(max_lines) or max_lines &lt; 1:
+            return {&#34;success&#34;: False, &#34;error&#34;: &#34;max_lines must be an integer &gt;= 1&#34;}
+        eff_max_lines = min(max_lines, 1000)
+
+        try:
+            with self._lock, self._open_cache_dir_fd() as dir_fd:
+                raw_a, _, err_a = self._read_cached_text_unlocked(
+                    dir_fd, output_id_a, max_bytes=_DIFF_MAX_BYTES
+                )
+                if err_a is not None or raw_a is None:
+                    return {&#34;success&#34;: False, &#34;error&#34;: err_a or &#34;Output not found or expired&#34;}
+                raw_b, _, err_b = self._read_cached_text_unlocked(
+                    dir_fd, output_id_b, max_bytes=_DIFF_MAX_BYTES
+                )
+                if err_b is not None or raw_b is None:
+                    return {&#34;success&#34;: False, &#34;error&#34;: err_b or &#34;Output not found or expired&#34;}
+        except OSError:
+            return {&#34;success&#34;: False, &#34;error&#34;: &#34;Output not found or expired&#34;}
+
+        raw_lines_a = raw_a.splitlines()
+        raw_lines_b = raw_b.splitlines()
+        if len(raw_lines_a) &gt; _DIFF_MAX_LINES or len(raw_lines_b) &gt; _DIFF_MAX_LINES:
+            return {
+                &#34;success&#34;: False,
+                &#34;error&#34;: &#34;Output exceeds diff limits (max 2000 lines / 2 MiB); use query_output instead&#34;,
+            }
+
+        if raw_a == raw_b or raw_lines_a == raw_lines_b:
+            return {
+                &#34;success&#34;: True,
+                &#34;output_id_a&#34;: output_id_a,
+                &#34;output_id_b&#34;: output_id_b,
+                &#34;identical&#34;: True,
+                &#34;total_diff_lines&#34;: 0,
+                &#34;truncated&#34;: False,
+                &#34;lines_truncated&#34;: False,
+                &#34;diff&#34;: &#34;&#34;,
+            }
+
+        lines_truncated = any(len(ln) &gt; 4096 for ln in raw_lines_a) or any(
+            len(ln) &gt; 4096 for ln in raw_lines_b
+        )
+        disp_a = [ln[:4096] for ln in raw_lines_a]
+        disp_b = [ln[:4096] for ln in raw_lines_b]
+
+        def _line_key(line: str) -&gt; str:
+            if len(line) &lt;= 4096:
+                return line
+            digest = hashlib.sha256(line.encode(&#34;utf-8&#34;, errors=&#34;replace&#34;)).hexdigest()
+            return f&#34;{line[:4096]}\x00{digest}&#34;
+
+        keys_a = [_line_key(ln) for ln in raw_lines_a]
+        keys_b = [_line_key(ln) for ln in raw_lines_b]
+
+        deadline = time.monotonic() + _DIFF_DEADLINE_SECONDS
+        try:
+            matcher = _DeadlineSequenceMatcher(
+                None,
+                keys_a,
+                keys_b,
+                autojunk=True,
+                deadline=deadline,
+            )
+            diff_lines = _format_unified_diff(
+                matcher.get_grouped_opcodes(context_lines),
+                disp_a,
+                disp_b,
+                output_id_a,
+                output_id_b,
+                deadline,
+            )
+        except _DiffDeadline:
+            return {&#34;success&#34;: False, &#34;error&#34;: &#34;Diff computation timed out&#34;}
+
+        return {
+            &#34;success&#34;: True,
+            &#34;output_id_a&#34;: output_id_a,
+            &#34;output_id_b&#34;: output_id_b,
+            &#34;identical&#34;: False,
+            &#34;total_diff_lines&#34;: len(diff_lines),
+            &#34;truncated&#34;: len(diff_lines) &gt; eff_max_lines,
+            &#34;lines_truncated&#34;: lines_truncated,
+            &#34;diff&#34;: &#34;\n&#34;.join(diff_lines[:eff_max_lines]),
+        }</code></pre>
+</details>
+<div class="desc"><p>Thread-safe ephemeral output cache with POSIX dir_fd pinning and head+tail truncation.</p></div>
+<h3>Methods</h3>
+<dl>
+<dt id="connpy.mcp_core.output_cache.OutputCache.close"><code class="name flex">
+<span>def <span class="ident">close</span></span>(<span>self) ‑> None</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def close(self) -&gt; None:
+    &#34;&#34;&#34;No-op lifecycle hook (OutputCache retains no persistent file descriptors).&#34;&#34;&#34;</code></pre>
+</details>
+<div class="desc"><p>No-op lifecycle hook (OutputCache retains no persistent file descriptors).</p></div>
+</dd>
+<dt id="connpy.mcp_core.output_cache.OutputCache.diff_outputs"><code class="name flex">
+<span>def <span class="ident">diff_outputs</span></span>(<span>self,<br>output_id_a: str,<br>output_id_b: str,<br>context_lines: int = 3,<br>max_lines: int = 200) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def diff_outputs(
+    self,
+    output_id_a: str,
+    output_id_b: str,
+    context_lines: int = 3,
+    max_lines: int = 200,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Compute a bounded unified diff between two cached execution outputs.&#34;&#34;&#34;
+    if (
+        not isinstance(output_id_a, str)
+        or not _OUTPUT_ID_RE.fullmatch(output_id_a)
+        or not isinstance(output_id_b, str)
+        or not _OUTPUT_ID_RE.fullmatch(output_id_b)
+    ):
+        return {&#34;success&#34;: False, &#34;error&#34;: &#34;Invalid output_id&#34;}
+    if not _is_strict_int(context_lines) or context_lines &lt; 0 or context_lines &gt; 20:
+        return {&#34;success&#34;: False, &#34;error&#34;: &#34;context_lines must be an integer in [0, 20]&#34;}
+    if not _is_strict_int(max_lines) or max_lines &lt; 1:
+        return {&#34;success&#34;: False, &#34;error&#34;: &#34;max_lines must be an integer &gt;= 1&#34;}
+    eff_max_lines = min(max_lines, 1000)
+
+    try:
+        with self._lock, self._open_cache_dir_fd() as dir_fd:
+            raw_a, _, err_a = self._read_cached_text_unlocked(
+                dir_fd, output_id_a, max_bytes=_DIFF_MAX_BYTES
+            )
+            if err_a is not None or raw_a is None:
+                return {&#34;success&#34;: False, &#34;error&#34;: err_a or &#34;Output not found or expired&#34;}
+            raw_b, _, err_b = self._read_cached_text_unlocked(
+                dir_fd, output_id_b, max_bytes=_DIFF_MAX_BYTES
+            )
+            if err_b is not None or raw_b is None:
+                return {&#34;success&#34;: False, &#34;error&#34;: err_b or &#34;Output not found or expired&#34;}
+    except OSError:
+        return {&#34;success&#34;: False, &#34;error&#34;: &#34;Output not found or expired&#34;}
+
+    raw_lines_a = raw_a.splitlines()
+    raw_lines_b = raw_b.splitlines()
+    if len(raw_lines_a) &gt; _DIFF_MAX_LINES or len(raw_lines_b) &gt; _DIFF_MAX_LINES:
+        return {
+            &#34;success&#34;: False,
+            &#34;error&#34;: &#34;Output exceeds diff limits (max 2000 lines / 2 MiB); use query_output instead&#34;,
+        }
+
+    if raw_a == raw_b or raw_lines_a == raw_lines_b:
+        return {
+            &#34;success&#34;: True,
+            &#34;output_id_a&#34;: output_id_a,
+            &#34;output_id_b&#34;: output_id_b,
+            &#34;identical&#34;: True,
+            &#34;total_diff_lines&#34;: 0,
+            &#34;truncated&#34;: False,
+            &#34;lines_truncated&#34;: False,
+            &#34;diff&#34;: &#34;&#34;,
+        }
+
+    lines_truncated = any(len(ln) &gt; 4096 for ln in raw_lines_a) or any(
+        len(ln) &gt; 4096 for ln in raw_lines_b
+    )
+    disp_a = [ln[:4096] for ln in raw_lines_a]
+    disp_b = [ln[:4096] for ln in raw_lines_b]
+
+    def _line_key(line: str) -&gt; str:
+        if len(line) &lt;= 4096:
+            return line
+        digest = hashlib.sha256(line.encode(&#34;utf-8&#34;, errors=&#34;replace&#34;)).hexdigest()
+        return f&#34;{line[:4096]}\x00{digest}&#34;
+
+    keys_a = [_line_key(ln) for ln in raw_lines_a]
+    keys_b = [_line_key(ln) for ln in raw_lines_b]
+
+    deadline = time.monotonic() + _DIFF_DEADLINE_SECONDS
+    try:
+        matcher = _DeadlineSequenceMatcher(
+            None,
+            keys_a,
+            keys_b,
+            autojunk=True,
+            deadline=deadline,
+        )
+        diff_lines = _format_unified_diff(
+            matcher.get_grouped_opcodes(context_lines),
+            disp_a,
+            disp_b,
+            output_id_a,
+            output_id_b,
+            deadline,
+        )
+    except _DiffDeadline:
+        return {&#34;success&#34;: False, &#34;error&#34;: &#34;Diff computation timed out&#34;}
+
+    return {
+        &#34;success&#34;: True,
+        &#34;output_id_a&#34;: output_id_a,
+        &#34;output_id_b&#34;: output_id_b,
+        &#34;identical&#34;: False,
+        &#34;total_diff_lines&#34;: len(diff_lines),
+        &#34;truncated&#34;: len(diff_lines) &gt; eff_max_lines,
+        &#34;lines_truncated&#34;: lines_truncated,
+        &#34;diff&#34;: &#34;\n&#34;.join(diff_lines[:eff_max_lines]),
+    }</code></pre>
+</details>
+<div class="desc"><p>Compute a bounded unified diff between two cached execution outputs.</p></div>
+</dd>
+<dt id="connpy.mcp_core.output_cache.OutputCache.query_output"><code class="name flex">
+<span>def <span class="ident">query_output</span></span>(<span>self,<br>output_id: str,<br>grep: str | None = None,<br>ignore_case: bool = True,<br>invert_match: bool = False,<br>fixed_strings: bool = False,<br>start_line: int = 1,<br>max_lines: int = 200,<br>max_chars: int | None = None) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def query_output(
+    self,
+    output_id: str,
+    grep: str | None = None,
+    ignore_case: bool = True,
+    invert_match: bool = False,
+    fixed_strings: bool = False,
+    start_line: int = 1,
+    max_lines: int = 200,
+    max_chars: int | None = None,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Search and paginate a cached execution output within strict time and char budgets.&#34;&#34;&#34;
+    if not isinstance(output_id, str) or not _OUTPUT_ID_RE.fullmatch(output_id):
+        return {&#34;success&#34;: False, &#34;error&#34;: &#34;Invalid output_id&#34;}
+    if not _is_strict_int(start_line) or start_line &lt; 1:
+        return {&#34;success&#34;: False, &#34;error&#34;: &#34;start_line must be an integer &gt;= 1&#34;}
+    if not _is_strict_int(max_lines) or max_lines &lt; 1:
+        return {&#34;success&#34;: False, &#34;error&#34;: &#34;max_lines must be an integer &gt;= 1&#34;}
+    eff_max_lines = min(max_lines, 1000)
+
+    for flag_name, flag_val in (
+        (&#34;ignore_case&#34;, ignore_case),
+        (&#34;invert_match&#34;, invert_match),
+        (&#34;fixed_strings&#34;, fixed_strings),
+    ):
+        if not isinstance(flag_val, bool):
+            return {&#34;success&#34;: False, &#34;error&#34;: f&#34;{flag_name} must be a boolean&#34;}
+
+    if max_chars is None:
+        eff_max_chars = min(262_144, self.config.max_inline_chars)
+    elif not _is_strict_int(max_chars) or max_chars &lt; 1:
+        return {&#34;success&#34;: False, &#34;error&#34;: &#34;max_chars must be an integer &gt;= 1&#34;}
+    else:
+        eff_max_chars = max(512, min(max_chars, 262_144))
+
+    compiled_re: re.Pattern[str] | None = None
+    needle = &#34;&#34;
+    has_grep = grep is not None and grep != &#34;&#34;
+    if has_grep:
+        if not isinstance(grep, str):
+            return {&#34;success&#34;: False, &#34;error&#34;: &#34;grep must be a string&#34;}
+        if fixed_strings:
+            needle = grep.lower() if ignore_case else grep
+        else:
+            try:
+                rx_flags = re.IGNORECASE if ignore_case else 0
+                compiled_re = validate_safe_regex(grep, flags=rx_flags)
+            except ValueError as exc:
+                return {&#34;success&#34;: False, &#34;error&#34;: str(exc)}
+
+    try:
+        with self._lock, self._open_cache_dir_fd() as dir_fd:
+            raw_text, cached_truncated, err = self._read_cached_text_unlocked(dir_fd, output_id)
+    except OSError:
+        return {&#34;success&#34;: False, &#34;error&#34;: &#34;Output not found or expired&#34;}
+
+    if err is not None or raw_text is None:
+        return {&#34;success&#34;: False, &#34;error&#34;: err or &#34;Output not found or expired&#34;}
+
+    all_lines = raw_text.splitlines()
+    total_lines = len(all_lines)
+    t0 = time.monotonic()
+
+    all_matches: list[dict[str, Any]] = []
+    matching_from_start: list[dict[str, Any]] = []
+
+    for line_no, raw_line in enumerate(all_lines, start=1):
+        if (time.monotonic() - t0) &gt; _QUERY_DEADLINE_SECONDS:
+            return {&#34;success&#34;: False, &#34;error&#34;: &#34;query_output timed out&#34;}
+        line_truncated = len(raw_line) &gt; 4096
+        line_window = raw_line[:4096]
+        if has_grep:
+            if fixed_strings:
+                haystack = line_window.lower() if ignore_case else line_window
+                matched = needle in haystack
+            else:
+                assert compiled_re is not None
+                matched = compiled_re.search(line_window) is not None
+            if invert_match:
+                matched = not matched
+        else:
+            matched = True
+
+        if matched:
+            entry = {
+                &#34;line&#34;: line_no,
+                &#34;text&#34;: line_window,
+                &#34;line_truncated&#34;: line_truncated,
+            }
+            all_matches.append(entry)
+            if line_no &gt;= start_line:
+                matching_from_start.append(entry)
+
+    matched_lines = len(all_matches)
+    returned: list[dict[str, Any]] = []
+    used_chars = 0
+
+    for item in matching_from_start[:eff_max_lines]:
+        formatted = f&#34;{item[&#39;line&#39;]}: {item[&#39;text&#39;]}&#34;
+        if not returned and len(formatted) &gt; eff_max_chars:
+            prefix = f&#34;{item[&#39;line&#39;]}: &#34;
+            avail_txt = max(0, eff_max_chars - len(prefix))
+            trimmed = {
+                &#34;line&#34;: item[&#34;line&#34;],
+                &#34;text&#34;: item[&#34;text&#34;][:avail_txt],
+                &#34;line_truncated&#34;: True,
+            }
+            returned.append(trimmed)
+            break
+        add_len = len(formatted) if not returned else len(formatted) + 1
+        if (used_chars + add_len) &gt; eff_max_chars:
+            break
+        returned.append(item)
+        used_chars += add_len
+
+    returned_count = len(returned)
+    has_more = returned_count &lt; len(matching_from_start)
+    next_start_line = (returned[-1][&#34;line&#34;] + 1) if (has_more and returned) else None
+    content = &#34;\n&#34;.join(f&#34;{it[&#39;line&#39;]}: {it[&#39;text&#39;]}&#34; for it in returned)
+
+    return {
+        &#34;success&#34;: True,
+        &#34;output_id&#34;: output_id,
+        &#34;total_lines&#34;: total_lines,
+        &#34;matched_lines&#34;: matched_lines,
+        &#34;returned_count&#34;: returned_count,
+        &#34;start_line&#34;: start_line,
+        &#34;has_more&#34;: has_more,
+        &#34;next_start_line&#34;: next_start_line,
+        &#34;cached_truncated&#34;: cached_truncated,
+        &#34;lines&#34;: returned,
+        &#34;content&#34;: content,
+    }</code></pre>
+</details>
+<div class="desc"><p>Search and paginate a cached execution output within strict time and char budgets.</p></div>
+</dd>
+<dt id="connpy.mcp_core.output_cache.OutputCache.store_and_format"><code class="name flex">
+<span>def <span class="ident">store_and_format</span></span>(<span>self,<br>text: str,<br>*,<br>max_inline_chars: int,<br>node_name: str = '',<br>principal_id: str | None = None,<br>context_name: str | None = None,<br>orig_total_chars: int | None = None,<br>orig_total_lines: int | None = None,<br>pre_capped: bool = False) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def store_and_format(
+    self,
+    text: str,
+    *,
+    max_inline_chars: int,
+    node_name: str = &#34;&#34;,
+    principal_id: str | None = None,
+    context_name: str | None = None,
+    orig_total_chars: int | None = None,
+    orig_total_lines: int | None = None,
+    pre_capped: bool = False,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Persist redacted output atomically and produce bounded head+tail inline text.&#34;&#34;&#34;
+    total_chars = orig_total_chars if orig_total_chars is not None else len(text)
+    total_lines = orig_total_lines if orig_total_lines is not None else len(text.splitlines())
+
+    disk_text = text
+    byte_capped = False
+    if not pre_capped:
+        encoded = disk_text.encode(&#34;utf-8&#34;, errors=&#34;replace&#34;)
+        if len(encoded) &gt; self.config.max_file_bytes:
+            byte_capped = True
+            marker_bytes = len(_CACHE_CAP_MARKER.encode(&#34;utf-8&#34;))
+            budget = max(0, self.config.max_file_bytes - marker_bytes)
+            chunk = encoded[:budget]
+            nl_idx = chunk.rfind(b&#34;\n&#34;)
+            if nl_idx != -1:
+                disk_text = chunk[:nl_idx].decode(&#34;utf-8&#34;, errors=&#34;replace&#34;) + _CACHE_CAP_MARKER
+            else:
+                disk_text = chunk.decode(&#34;utf-8&#34;, errors=&#34;ignore&#34;) + _CACHE_CAP_MARKER
+
+    output_id: str | None = None
+    cached_truncated = False
+    cached_total_lines: int | None = None
+
+    try:
+        oid = f&#34;out_{secrets.token_urlsafe(16)}&#34;
+        cached_trunc = bool(pre_capped or byte_capped)
+        cached_lines = len(disk_text.splitlines())
+        meta = {
+            &#34;output_id&#34;: oid,
+            &#34;principal_id&#34;: principal_id,
+            &#34;context_name&#34;: context_name,
+            &#34;nodes&#34;: [node_name] if node_name else [],
+            &#34;created_at&#34;: float(self._clock()),
+            &#34;cached_truncated&#34;: cached_trunc,
+            &#34;cached_total_lines&#34;: cached_lines,
+        }
+        txt_bytes = disk_text.encode(&#34;utf-8&#34;, errors=&#34;replace&#34;)
+        meta_bytes = json.dumps(meta, ensure_ascii=False, indent=2).encode(&#34;utf-8&#34;)
+
+        with self._lock, self._open_cache_dir_fd() as dir_fd:
+            self._write_atomic_dir_fd(dir_fd, f&#34;{oid}.txt&#34;, txt_bytes)
+            self._write_atomic_dir_fd(dir_fd, f&#34;{oid}.meta.json&#34;, meta_bytes)
+            self._purge_unlocked(dir_fd, preserve_id=oid)
+
+        output_id = oid
+        cached_truncated = cached_trunc
+        cached_total_lines = cached_lines
+    except OSError:
+        output_id = None
+        cached_truncated = False
+        cached_total_lines = None
+
+    if output_id is not None:
+        marker_tpl = (
+            &#34;\n... [TRUNCATED: {omitted} chars omitted | total_lines={lines} | &#34;
+            &#34;output_id={oid} | use query_output()] ...\n&#34;
+        )
+    else:
+        marker_tpl = (
+            &#34;\n... [TRUNCATED: {omitted} chars omitted | total_lines={lines} | &#34;
+            &#34;cache_unavailable] ...\n&#34;
+        )
+
+    # Branch A: Fits inline and was not pre-capped
+    if len(text) &lt;= max_inline_chars and not pre_capped:
+        return {
+            &#34;output_id&#34;: output_id,
+            &#34;inline_text&#34;: text,
+            &#34;total_chars&#34;: total_chars,
+            &#34;total_lines&#34;: total_lines,
+            &#34;truncated&#34;: False,
+            &#34;cached_truncated&#34;: cached_truncated,
+            &#34;cached_total_lines&#34;: cached_total_lines,
+        }
+
+    # Branch B: Pre-capped text fits inline with cap marker without trimming or duplicating
+    if pre_capped and len(text) &lt;= max_inline_chars:
+        omitted_b = max(0, total_chars - len(text))
+        cap_marker = marker_tpl.format(omitted=omitted_b, lines=total_lines, oid=output_id)
+        if len(text) + len(cap_marker) &lt;= max_inline_chars:
+            return {
+                &#34;output_id&#34;: output_id,
+                &#34;inline_text&#34;: text + cap_marker,
+                &#34;total_chars&#34;: total_chars,
+                &#34;total_lines&#34;: total_lines,
+                &#34;truncated&#34;: True,
+                &#34;cached_truncated&#34;: cached_truncated,
+                &#34;cached_total_lines&#34;: cached_total_lines,
+            }
+
+    # Branch C: Head + tail truncation (75% head / 25% tail)
+    marker_0 = marker_tpl.format(omitted=total_chars, lines=total_lines, oid=output_id)
+    avail_0 = min(len(text), max(0, max_inline_chars - len(marker_0)))
+    omitted_1 = max(0, total_chars - avail_0)
+    marker = marker_tpl.format(omitted=omitted_1, lines=total_lines, oid=output_id)
+
+    if max_inline_chars &lt; len(marker):
+        inline_text = marker[:max_inline_chars]
+    else:
+        avail = min(len(text), max(0, max_inline_chars - len(marker)))
+        if avail &gt;= len(text):
+            inline_text = text + marker
+        else:
+            head_len = int(avail * 0.75)
+            tail_len = avail - head_len
+            omitted_2 = max(0, total_chars - (head_len + tail_len))
+            marker_2 = marker_tpl.format(omitted=omitted_2, lines=total_lines, oid=output_id)
+            if len(marker_2) != len(marker):
+                marker = marker_2
+                if max_inline_chars &lt; len(marker):
+                    inline_text = marker[:max_inline_chars]
+                else:
+                    avail = min(len(text), max(0, max_inline_chars - len(marker)))
+                    head_len = min(head_len, avail)
+                    tail_len = max(0, min(len(text) - head_len, avail - head_len))
+                    tail_part = text[-tail_len:] if tail_len &gt; 0 else &#34;&#34;
+                    inline_text = text[:head_len] + marker + tail_part
+            else:
+                tail_part = text[-tail_len:] if tail_len &gt; 0 else &#34;&#34;
+                inline_text = text[:head_len] + marker + tail_part
+
+    return {
+        &#34;output_id&#34;: output_id,
+        &#34;inline_text&#34;: inline_text,
+        &#34;total_chars&#34;: total_chars,
+        &#34;total_lines&#34;: total_lines,
+        &#34;truncated&#34;: True,
+        &#34;cached_truncated&#34;: cached_truncated,
+        &#34;cached_total_lines&#34;: cached_total_lines,
+    }</code></pre>
+</details>
+<div class="desc"><p>Persist redacted output atomically and produce bounded head+tail inline text.</p></div>
+</dd>
+</dl>
+</dd>
+</dl>
+</section>
+</article>
+<nav id="sidebar">
+<div class="toc">
+<ul></ul>
+</div>
+<ul id="index">
+<li><h3>Super-module</h3>
+<ul>
+<li><code><a title="connpy.mcp_core" href="index.html">connpy.mcp_core</a></code></li>
+</ul>
+</li>
+<li><h3><a href="#header-classes">Classes</a></h3>
+<ul>
+<li>
+<h4><code><a title="connpy.mcp_core.output_cache.OutputCache" href="#connpy.mcp_core.output_cache.OutputCache">OutputCache</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.mcp_core.output_cache.OutputCache.close" href="#connpy.mcp_core.output_cache.OutputCache.close">close</a></code></li>
+<li><code><a title="connpy.mcp_core.output_cache.OutputCache.diff_outputs" href="#connpy.mcp_core.output_cache.OutputCache.diff_outputs">diff_outputs</a></code></li>
+<li><code><a title="connpy.mcp_core.output_cache.OutputCache.query_output" href="#connpy.mcp_core.output_cache.OutputCache.query_output">query_output</a></code></li>
+<li><code><a title="connpy.mcp_core.output_cache.OutputCache.store_and_format" href="#connpy.mcp_core.output_cache.OutputCache.store_and_format">store_and_format</a></code></li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</nav>
+</main>
+<footer id="footer">
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+</footer>
+</body>
+</html>
