@@ -1476,7 +1476,7 @@ class TestPhase2HardeningsPhase3:
     def test_hardening_1_max_playbook_yaml_bytes_128kib(self, tmp_path):
         assert MAX_PLAYBOOK_YAML_BYTES == 131_072
         inv_dir = tmp_path / "inv"
-        conf_path = _write_inventory(inv_dir, connections={"r1": _base_node("r1")})
+        conf_path = _write_inventory(inv_dir, connections={"r1": _base_node("r1", os_name="cisco")})
         srv = ConnpyMCPServer(
             config=configfile(conf_path),
             policy={"inventory_mode": "readonly", "audit_log_path": "stderr"},

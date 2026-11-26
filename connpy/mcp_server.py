@@ -10,7 +10,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any, ClassVar
@@ -41,15 +41,19 @@ from .mcp_core.models import (
 from .mcp_core.output_cache import OutputCache
 from .mcp_core.policy import (
     ENDPOINT_IDENTITY_FIELDS,
+    OS_FAMILIES,
     CommandTier,
     PolicyConfig,
     PolicyEngine,
     _is_literal_secret_replacement,
     _norm_field_str,
+    _normalize_os_raw_with_validity,
     _resolve_profile_field,
     check_profile_endpoint_binding,
     extract_secret_profile_refs,
     has_stored_secrets,
+    normalize_os_alias,
+    normalize_os_raw,
     resolve_effective_os_from_raw,
     resolve_os_family,
     validate_and_normalize_node_payload,
@@ -87,6 +91,14 @@ except ImportError:
 logger = logging.getLogger("connpy.mcp_server")
 
 _WILDCARD_META_CHARS = frozenset("*?[]()|+{}^$\\")
+MAX_VALIDATE_EVALUATIONS_PER_TASK = 50
+MAX_VALIDATE_EVALUATIONS_GLOBAL = 5000
+_VALIDATE_AUDIT_MAX_TARGETS = 50
+_VALIDATE_AUDIT_MAX_COMMANDS = 50
+_VALIDATE_AUDIT_MAX_ITEM_CHARS = 256
+_VALIDATE_AUDIT_MAX_COMMANDS_TOTAL_CHARS = 8192
+_VALIDATE_AUDIT_MAX_REASON_CHARS = 512
+_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9:/])/(?:[^\s'\"`<>()\[\]{},;:]+)")
 
 
 class _NoAliasSafeLoader(yaml.SafeLoader):
@@ -457,7 +469,23 @@ class ConnpyMCPServer:
         }
 
     def reload_inventory(self, force: bool = False) -> dict[str, Any]:
-        """Explicitly trigger inventory reload from disk (no-op in remote mode)."""
+        """Trigger inventory reload from disk and return reload status metadata.
+
+        Args:
+            force: When ``False`` (default), performs an O(1) stat + trust check
+                (``st_ino``, ``st_mtime_ns``, ``st_size``, regular-file & ownership/mode checks)
+                within cooldown/large-file fast-paths, returning ``reloaded=False`` without
+                advancing ``revision`` or ``reload_count`` if tracked files are unchanged. When
+                ``True``, bypasses all fast-paths and single-flight coalescing to unconditionally
+                re-read and rebuild the snapshot from disk.
+
+        Notes:
+            - Remote and non-file-backed modes are safe no-ops (``success=True, reloaded=False``).
+            - Accepted O(1) stat + trust trade-off: an in-place same-size overwrite with a
+              preserved ``st_mtime_ns`` requires ``force=True`` to detect.
+            - ``revision`` and ``reload_count`` advance monotonically on snapshot rebuilds;
+              ``reloaded`` is ``True`` iff ``revision`` increased on this call.
+        """
         try:
             res = self.reloader.reload_inventory(force=bool(force))
         except HostBusyError as exc:
@@ -1083,27 +1111,26 @@ class ConnpyMCPServer:
                     )
 
         # Step 4: Per-target command classification & write-folder enforcement
+        secrets_cache: dict[str, set[str]] = {}
         for nid in resolved:
             meta = node_meta_map[nid]
-            raw_os = meta.get("os")
-            if not raw_os and isinstance(meta.get("tags"), dict):
-                raw_os = meta["tags"].get("os")
-            os_name = str(raw_os or "unknown")
+            os_name = self._resolve_meta_os_name(meta, snap)
             for cmd in commands:
                 decision = self.policy_engine.evaluate_command(cmd, os_name=os_name)
                 if not decision.allowed:
+                    sec_map = self._collect_node_secrets_map(snap, [nid], secrets_cache)
+                    nsec = sec_map.get(nid, set())
                     redact_on = bool(self.output_config.redact_secrets)
-                    nsec: set[str] = set()
-                    if redact_on and mode != "remote" and snap.config is not None:
-                        with _mutation_lock_for(snap.config):
-                            nsec = collect_node_known_secrets(nid, snap.config)
                     red_cmd, _ = redact_output(cmd, known_secrets=nsec, enabled=redact_on)
+                    red_reason, _ = redact_output(
+                        decision.reason, known_secrets=nsec, enabled=redact_on
+                    )
                     return (
                         "denied",
                         resolved,
                         "",
                         node_meta_map,
-                        f"Permission denied on target '{nid}' ({decision.os_family}): command {red_cmd!r} blocked ({decision.reason})",
+                        f"Permission denied on target '{nid}' ({decision.os_family}): command {red_cmd!r} blocked ({red_reason})",
                     )
                 if decision.tier in (
                     CommandTier.L1_CONFIGURE,
@@ -1130,6 +1157,121 @@ class ConnpyMCPServer:
             pinned = rf"\A(?:{'|'.join(re.escape(n) for n in resolved)})\Z"
 
         return "allowed", resolved, pinned, node_meta_map, None
+
+    def _resolve_meta_os_name(self, meta: dict[str, Any], snap: InventorySnapshot) -> str:
+        """Resolve effective OS string from public node metadata with @profile fallback."""
+        raw_os = meta.get("os")
+        tags = meta.get("tags")
+        if raw_os and str(raw_os).strip().lower() != "unknown":
+            return str(raw_os)
+        if isinstance(tags, dict) and tags.get("os"):
+            return str(tags["os"])
+        if (
+            isinstance(tags, str)
+            and tags.startswith("@")
+            and snap.config is not None
+            and not hasattr(snap.config, "assert_called")
+        ):
+            with _mutation_lock_for(snap.config):
+                profiles_raw = getattr(snap.config, "profiles", None)
+                if isinstance(profiles_raw, dict):
+                    return resolve_effective_os_from_raw(meta, profiles_raw)
+        return str(raw_os or "unknown")
+
+    def _collect_node_secrets_map(
+        self,
+        snap: InventorySnapshot,
+        nids: Iterable[str],
+        cache: dict[str, set[str]],
+    ) -> dict[str, set[str]]:
+        """Lazily collect and cache per-node known secrets when redaction is enabled locally."""
+        if (
+            not self.output_config.redact_secrets
+            or snap.config is None
+            or (snap.services is not None and getattr(snap.services, "mode", "local") == "remote")
+        ):
+            return cache
+        missing = [nid for nid in nids if nid not in cache]
+        if not missing:
+            return cache
+        with _mutation_lock_for(snap.config):
+            for nid in missing:
+                if nid not in cache:
+                    cache[nid] = collect_node_known_secrets(nid, snap.config)
+        return cache
+
+    def _evaluate_command_for_node(
+        self,
+        *,
+        nid: str,
+        cmd: str,
+        actual_os: str,
+        os_override: str = "",
+        known_secrets: Iterable[str] = (),
+        case_sensitive: bool = False,
+        target_decision_status: str = "allowed",
+        target_err_msg: str | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate a single command on a resolved node and return redacted structured metadata."""
+        actual_normalized_os = normalize_os_alias(actual_os)
+        actual_os_family = resolve_os_family(actual_os)
+        eff_os = os_override or actual_os
+        dec = self.policy_engine.evaluate_command(cmd, os_name=eff_os)
+        cmd_allowed = dec.allowed
+        reason = dec.reason
+        write_folder_ok = True
+        if cmd_allowed and dec.tier in (
+            CommandTier.L1_CONFIGURE,
+            CommandTier.L2_DESTRUCTIVE,
+            CommandTier.UNKNOWN_CMD,
+            CommandTier.BLOCKED_INJECTION,
+        ):
+            ok_wf, wf_err = self.policy_engine.check_write_folder_allowed(
+                nid, is_folder=False, case_sensitive=case_sensitive
+            )
+            if not ok_wf:
+                write_folder_ok = False
+                cmd_allowed = False
+                reason = wf_err
+        if target_decision_status != "allowed" and cmd_allowed:
+            cmd_allowed = False
+            reason = target_err_msg or reason
+        redact_on = bool(self.output_config.redact_secrets)
+        red_cmd, _ = redact_output(cmd, known_secrets=known_secrets, enabled=redact_on)
+        red_reason, _ = redact_output(reason, known_secrets=known_secrets, enabled=redact_on)
+        return {
+            "node": nid,
+            "normalized_os": dec.normalized_os,
+            "actual_normalized_os": actual_normalized_os,
+            "os_family": dec.os_family,
+            "actual_os_family": actual_os_family,
+            "os_override_used": bool(os_override),
+            "command": red_cmd,
+            "tier": dec.tier.value if dec.tier else None,
+            "allowed": cmd_allowed,
+            "decision": "allowed" if cmd_allowed else "denied",
+            "reason": red_reason,
+            "warnings": list(dec.warnings) if cmd_allowed else [],
+            "write_folder_ok": write_folder_ok,
+        }
+
+    @staticmethod
+    def _detect_os_retag(
+        before_raw: dict[str, Any],
+        after_raw: dict[str, Any],
+        profiles: dict[str, Any],
+    ) -> tuple[bool, str, str]:
+        """Detect cross-family OS changes or transitions involving unknown OS."""
+        before_os = resolve_effective_os_from_raw(before_raw, profiles)
+        after_os = resolve_effective_os_from_raw(after_raw, profiles)
+        before_fam = resolve_os_family(before_os)
+        after_fam = resolve_os_family(after_os)
+        before_norm = normalize_os_alias(before_os)
+        after_norm = normalize_os_alias(after_os)
+        changed = (after_fam != before_fam) or (
+            (before_fam == "unknown" or after_fam == "unknown") and after_norm != before_norm
+        )
+        return changed, before_fam, after_fam
 
     def _host_lock_keys_for_targets(
         self,
@@ -1537,7 +1679,23 @@ class ConnpyMCPServer:
                     "nodes": [],
                 }
 
-        os_q = str(os or "").strip().lower()
+        has_os_query = (isinstance(os, str) and os.strip(" ") != "") or (
+            os is not None and not isinstance(os, str) and os != ""
+        )
+        raw_os_q = "unknown"
+        norm_os_q = "unknown"
+        if has_os_query:
+            raw_os_q, os_query_valid = _normalize_os_raw_with_validity(os)
+            if not os_query_valid:
+                return {
+                    "status": "success",
+                    "success": True,
+                    "count": 0,
+                    "total_matched": 0,
+                    "truncated": False,
+                    "nodes": [],
+                }
+            norm_os_q = normalize_os_alias(raw_os_q)
         folder_q = str(folder or "").strip().lower().lstrip("@")
         proto_q = str(protocol or "").strip().lower()
         jump_q = str(jumphost or "").strip().lower()
@@ -1564,7 +1722,7 @@ class ConnpyMCPServer:
                 node_proto = str(public_meta.get("protocol") or "ssh")
                 node_user = str(public_meta.get("user") or "")
                 node_jump = str(public_meta.get("jumphost") or "")
-                node_os = str(public_meta.get("os") or "unknown").lower()
+                raw_node_os = normalize_os_raw(public_meta.get("os") or "unknown")
 
                 raw_port = public_meta.get("port")
                 port_val: int | None = None
@@ -1575,8 +1733,20 @@ class ConnpyMCPServer:
                 raw_tags = public_meta.get("tags")
                 clean_tags = _redact_tags_leaves(raw_tags) if isinstance(raw_tags, dict) else {}
 
-                if os_q and node_os != os_q:
-                    continue
+                if has_os_query:
+                    node_os_match = (
+                        raw_node_os == raw_os_q
+                        or (
+                            norm_os_q != "unknown"
+                            and normalize_os_alias(raw_node_os) == norm_os_q
+                        )
+                        or (
+                            raw_os_q in OS_FAMILIES
+                            and resolve_os_family(raw_node_os) == raw_os_q
+                        )
+                    )
+                    if not node_os_match:
+                        continue
                 if folder_q:
                     loc_str = n_id.partition("@")[2].lower()
                     sub_combo = f"{node_subfolder}@{node_folder}".lower() if node_subfolder else ""
@@ -1617,7 +1787,7 @@ class ConnpyMCPServer:
                     protocol=node_proto,
                     user=node_user,
                     jumphost=node_jump,
-                    os=node_os,
+                    os=raw_node_os,
                     tags=clean_tags,
                 )
                 matched.append(item.to_dict())
@@ -1666,64 +1836,41 @@ class ConnpyMCPServer:
         cfg_dict = getattr(snap.config, "config", None)
         case_sens = bool(cfg_dict.get("case", False)) if isinstance(cfg_dict, dict) else False
         redact_on = bool(self.output_config.redact_secrets)
-        all_known_secrets: set[str] = set()
         node_secrets_map: dict[str, set[str]] = {}
-        if (
-            redact_on
-            and resolved
-            and getattr(snap.services, "mode", "local") != "remote"
-            and snap.config is not None
-        ):
-            with _mutation_lock_for(snap.config):
-                for nid in resolved:
-                    nsec = collect_node_known_secrets(nid, snap.config)
-                    node_secrets_map[nid] = nsec
-                    all_known_secrets.update(nsec)
+        self._collect_node_secrets_map(snap, resolved, node_secrets_map)
+        all_known_secrets: set[str] = set()
+        for nsec in node_secrets_map.values():
+            all_known_secrets.update(nsec)
 
         for nid in resolved:
             meta = node_meta_map.get(nid, {})
-            nsec = node_secrets_map.get(nid, ())
-            actual_os = str(
-                meta.get("os")
-                or (meta.get("tags").get("os") if isinstance(meta.get("tags"), dict) else "")
-                or "unknown"
-            )
-            eff_os = os_name or actual_os
-            actual_os_family = resolve_os_family(actual_os)
+            nsec = node_secrets_map.get(nid, set())
+            actual_os = self._resolve_meta_os_name(meta, snap)
             for cmd in parsed_commands:
-                dec = self.policy_engine.evaluate_command(cmd, os_name=eff_os)
-                cmd_allowed = dec.allowed
-                reason = dec.reason
-                if cmd_allowed and dec.tier in (
-                    CommandTier.L1_CONFIGURE,
-                    CommandTier.L2_DESTRUCTIVE,
-                    CommandTier.UNKNOWN_CMD,
-                    CommandTier.BLOCKED_INJECTION,
-                ):
-                    ok_wf, wf_err = self.policy_engine.check_write_folder_allowed(
-                        nid, is_folder=False, case_sensitive=case_sens
-                    )
-                    if not ok_wf:
-                        cmd_allowed = False
-                        reason = wf_err
-                if decision_status != "allowed" and cmd_allowed:
-                    # Target-level guard failed (e.g., max_target_nodes, block_jumphosts, protocol)
-                    cmd_allowed = False
-                    reason = err_msg or reason
-                red_cmd, _ = redact_output(cmd, known_secrets=nsec, enabled=redact_on)
-                red_reason, _ = redact_output(reason, known_secrets=nsec, enabled=redact_on)
+                ev = self._evaluate_command_for_node(
+                    nid=nid,
+                    cmd=cmd,
+                    actual_os=actual_os,
+                    os_override=os_name,
+                    known_secrets=nsec,
+                    case_sensitive=case_sens,
+                    target_decision_status=decision_status,
+                    target_err_msg=err_msg,
+                )
                 evaluations.append(
                     {
-                        "node": nid,
-                        "os_family": dec.os_family,
-                        "actual_os_family": actual_os_family,
-                        "os_override_used": bool(os_name),
-                        "command": red_cmd,
-                        "tier": dec.tier.value if dec.tier else None,
-                        "allowed": cmd_allowed,
-                        "decision": "allowed" if cmd_allowed else "denied",
-                        "reason": red_reason,
-                        "warnings": list(dec.warnings) if cmd_allowed else [],
+                        "node": ev["node"],
+                        "normalized_os": ev["normalized_os"],
+                        "actual_normalized_os": ev["actual_normalized_os"],
+                        "os_family": ev["os_family"],
+                        "actual_os_family": ev["actual_os_family"],
+                        "os_override_used": ev["os_override_used"],
+                        "command": ev["command"],
+                        "tier": ev["tier"],
+                        "allowed": ev["allowed"],
+                        "decision": ev["decision"],
+                        "reason": ev["reason"],
+                        "warnings": ev["warnings"],
                     }
                 )
 
@@ -2143,74 +2290,457 @@ class ConnpyMCPServer:
             )
         return yaml.load(playbook_yaml, Loader=_NoAliasSafeLoader)
 
-    def validate_playbook(self, playbook_yaml: str) -> dict:
-        """Validate the syntax, schema, and tasks of a Connpy YAML playbook."""
+    def _validate_playbook_schema(
+        self, playbook_yaml: str
+    ) -> tuple[bool, list[dict[str, Any]], str | None]:
+        """Validate playbook YAML syntax, schema, unique task names, commands, and regexes."""
         try:
             data = self._load_playbook_yaml(playbook_yaml)
-        except (TypeError, ValueError) as e:
-            return {"valid": False, "error": sanitize_log_message(str(e))}
-        except Exception as e:  # noqa: BLE001
-            return {"valid": False, "error": f"YAML Syntax Error: {sanitize_log_message(str(e))}"}
+        except (TypeError, ValueError) as exc:
+            return False, [], sanitize_log_message(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            return False, [], f"YAML Syntax Error: {sanitize_log_message(str(exc))}"
 
         if not isinstance(data, dict):
-            return {"valid": False, "error": "Playbook must be a YAML dictionary."}
+            return False, [], "Playbook must be a YAML dictionary."
 
         if "tasks" not in data:
-            return {"valid": False, "error": "Playbook missing mandatory root 'tasks' key."}
+            return False, [], "Playbook missing mandatory root 'tasks' key."
 
         tasks = data["tasks"]
         if not isinstance(tasks, list):
-            return {"valid": False, "error": "'tasks' must be a list of tasks."}
+            return False, [], "'tasks' must be a list of tasks."
+
+        normalized_tasks: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
 
         for idx, task in enumerate(tasks):
             if not isinstance(task, dict):
-                return {"valid": False, "error": f"Task index {idx} must be a dictionary."}
+                return False, [], f"Task index {idx} must be a dictionary."
 
-            name = task.get("name", f"Task {idx}")
+            raw_name = task.get("name", f"Task {idx}")
             mandatory = ["name", "action", "nodes", "commands", "output"]
             missing = [f for f in mandatory if f not in task]
             if missing:
-                return {
-                    "valid": False,
-                    "error": f"Task '{name}' (index {idx}) is missing mandatory fields: {missing}",
-                }
+                return (
+                    False,
+                    [],
+                    f"Task '{raw_name}' (index {idx}) is missing mandatory fields: {missing}",
+                )
+
+            name = str(task.get("name", f"task_{idx}"))
+            if name in seen_names:
+                return False, [], f"Duplicate playbook task name: '{name}'"
+            seen_names.add(name)
 
             nodes = task["nodes"]
             if not isinstance(nodes, (str, list)):
-                return {
-                    "valid": False,
-                    "error": f"Task '{name}' (index {idx}) 'nodes' must be a string or list of strings.",
-                }
-
+                return (
+                    False,
+                    [],
+                    f"Task '{name}' (index {idx}) 'nodes' must be a string or list of strings.",
+                )
             if isinstance(nodes, list):
                 for n_idx, node_item in enumerate(nodes):
                     if not isinstance(node_item, str):
-                        return {
-                            "valid": False,
-                            "error": f"Task '{name}' (index {idx}) 'nodes' contains non-string at index {n_idx}: {node_item}",
-                        }
+                        return (
+                            False,
+                            [],
+                            f"Task '{name}' (index {idx}) 'nodes' contains non-string at index {n_idx}: {node_item}",
+                        )
+                norm_nodes: str | list[str] = list(nodes)
+            else:
+                norm_nodes = nodes
 
             action = task["action"]
             if action not in ["run", "test"]:
-                return {
-                    "valid": False,
-                    "error": f"Task '{name}' (index {idx}) invalid action '{action}'. Choices: 'run', 'test'.",
-                }
+                return (
+                    False,
+                    [],
+                    f"Task '{name}' (index {idx}) invalid action '{action}'. Choices: 'run', 'test'.",
+                )
 
             if action == "test" and "expected" not in task:
-                return {
-                    "valid": False,
-                    "error": f"Task '{name}' (index {idx}) action 'test' requires 'expected' key.",
-                }
+                return (
+                    False,
+                    [],
+                    f"Task '{name}' (index {idx}) action 'test' requires 'expected' key.",
+                )
 
             output = task["output"]
             if output not in [None, "stdout", "null"] and not str(output).startswith("/"):
-                return {
-                    "valid": False,
-                    "error": f"Task '{name}' (index {idx}) output '{output}' must be 'stdout', 'null' or an absolute path.",
-                }
+                return (
+                    False,
+                    [],
+                    f"Task '{name}' (index {idx}) output '{output}' must be 'stdout', 'null' or an absolute path.",
+                )
 
-        return {"valid": True, "message": "Playbook schema and syntax is valid."}
+            try:
+                commands = self._parse_json_list_or_lines(
+                    task.get("commands", []), allow_empty_str=False
+                )
+            except ValueError as exc:
+                return (
+                    False,
+                    [],
+                    f"Invalid commands in task '{name}': {sanitize_log_message(str(exc))}",
+                )
+            if not commands:
+                return False, [], f"Task '{name}' must specify at least one command"
+
+            expected_list: list[str] = []
+            if action == "test":
+                try:
+                    raw_exp = self._parse_json_list_or_lines(
+                        task.get("expected", []), allow_empty_str=True
+                    )
+                except ValueError as exc:
+                    return (
+                        False,
+                        [],
+                        f"Invalid expected in task '{name}': {sanitize_log_message(str(exc))}",
+                    )
+                expected_list = [e for e in raw_exp if isinstance(e, str) and e != ""]
+                if not expected_list:
+                    return (
+                        False,
+                        [],
+                        f"Task '{name}' action 'test' requires at least one non-empty expected pattern",
+                    )
+                for pat in expected_list:
+                    try:
+                        validate_safe_regex(pat)
+                    except ValueError as exc:
+                        return (
+                            False,
+                            [],
+                            f"Invalid expected pattern in task '{name}': {sanitize_log_message(str(exc))}",
+                        )
+
+            normalized_tasks.append(
+                {
+                    "name": name,
+                    "action": str(action),
+                    "nodes": norm_nodes,
+                    "commands": commands,
+                    "expected": expected_list,
+                    "output": output,
+                }
+            )
+
+        return True, normalized_tasks, None
+
+    def _sanitize_validate_error(
+        self,
+        exc: BaseException,
+        *,
+        known_secrets: Iterable[str] = (),
+    ) -> str:
+        """Sanitize control chars, redact secrets, and replace absolute paths with <redacted-path>."""
+        redact_enabled = bool(self.output_config.redact_secrets)
+        msg = sanitize_log_message(str(exc))
+        msg, _ = redact_output(msg, known_secrets=known_secrets, enabled=redact_enabled)
+        msg = _ABS_PATH_RE.sub("<redacted-path>", msg)
+        msg, _ = redact_output(msg, known_secrets=known_secrets, enabled=redact_enabled)
+        return msg
+
+    def _bound_validate_audit_payload(
+        self,
+        *,
+        targets: Sequence[str],
+        commands: Sequence[str],
+        reason: str,
+        known_secrets: Iterable[str] = (),
+    ) -> tuple[list[str], list[str], str]:
+        """Redact secrets BEFORE truncating targets, commands, and reason for bounded audit logs."""
+        redact_enabled = bool(self.output_config.redact_secrets)
+        secrets_list = list(known_secrets)
+
+        def _redact_then_trim(raw_val: Any, max_chars: int) -> str:
+            cleaned = sanitize_log_message(str(raw_val))
+            redacted, _ = redact_output(
+                cleaned, known_secrets=secrets_list, enabled=redact_enabled
+            )
+            if len(redacted) <= max_chars:
+                return redacted
+            if max_chars <= 3:
+                return redacted[:max_chars]
+            return redacted[: max_chars - 3] + "..."
+
+        bounded_targets = [
+            _redact_then_trim(t, _VALIDATE_AUDIT_MAX_ITEM_CHARS)
+            for t in targets[:_VALIDATE_AUDIT_MAX_TARGETS]
+        ]
+        bounded_commands: list[str] = []
+        cmd_total_chars = 0
+        for raw_cmd in commands[:_VALIDATE_AUDIT_MAX_COMMANDS]:
+            item = _redact_then_trim(raw_cmd, _VALIDATE_AUDIT_MAX_ITEM_CHARS)
+            if cmd_total_chars + len(item) > _VALIDATE_AUDIT_MAX_COMMANDS_TOTAL_CHARS:
+                rem = _VALIDATE_AUDIT_MAX_COMMANDS_TOTAL_CHARS - cmd_total_chars
+                if rem > 3:
+                    bounded_commands.append(item[: rem - 3] + "...")
+                break
+            bounded_commands.append(item)
+            cmd_total_chars += len(item)
+
+        bounded_reason = _redact_then_trim(reason, _VALIDATE_AUDIT_MAX_REASON_CHARS)
+        return bounded_targets, bounded_commands, bounded_reason
+
+    def validate_playbook(self, playbook_yaml: str) -> dict:
+        """Validate playbook syntax, schema, targets, and Axis B device policy (dry-run)."""
+        ok_schema, normalized_tasks, schema_err = self._validate_playbook_schema(playbook_yaml)
+        if not ok_schema:
+            return {"valid": False, "decision": "error", "error": schema_err}
+
+        if self.policy_engine is None:
+            return {"valid": False, "decision": "error", "error": "PolicyEngine is unavailable"}
+
+        try:
+            snap = self._ensure_fresh_inventory(allow_busy_fallback=False)
+            svcs = snap.services
+            mode = getattr(svcs, "mode", "local") if svcs is not None else "local"
+            cfg_dict = getattr(snap.config, "config", None)
+            case_sens = bool(cfg_dict.get("case", False)) if isinstance(cfg_dict, dict) else False
+            redact_on = bool(self.output_config.redact_secrets)
+
+            # Step 4A: Target resolution & precomputed command budget gate
+            node_secrets_cache: dict[str, set[str]] = {}
+            all_secrets: set[str] = set()
+            all_targets: list[str] = []
+            all_commands: list[str] = []
+            prepared_step4a: list[
+                tuple[dict[str, Any], str, list[str], dict[str, dict[str, Any]], str | None]
+            ] = []
+
+            for task in normalized_tasks:
+                decision_status, resolved, _, node_meta_map, err_msg = (
+                    self._resolve_and_authorize_targets(snap, task["nodes"], [])
+                )
+                prepared_step4a.append((task, decision_status, resolved, node_meta_map, err_msg))
+                all_commands.extend(task["commands"])
+                if resolved:
+                    all_targets.extend(n for n in resolved if n not in all_targets)
+                    self._collect_node_secrets_map(snap, resolved, node_secrets_cache)
+                    for nid in resolved:
+                        all_secrets.update(node_secrets_cache.get(nid, ()))
+                else:
+                    raw_nodes = (
+                        [task["nodes"]]
+                        if isinstance(task["nodes"], str)
+                        else list(task["nodes"])
+                    )
+                    all_targets.extend(str(n) for n in raw_nodes if str(n) not in all_targets)
+
+            total_planned = sum(
+                len(resolved) * len(task["commands"])
+                for task, dec_st, resolved, _, _ in prepared_step4a
+                if dec_st == "allowed"
+            )
+            if total_planned > MAX_VALIDATE_EVALUATIONS_GLOBAL:
+                budget_err = (
+                    "Playbook validation exceeds maximum command evaluation budget "
+                    f"({MAX_VALIDATE_EVALUATIONS_GLOBAL})"
+                )
+                b_targets, b_cmds, b_reason = self._bound_validate_audit_payload(
+                    targets=all_targets,
+                    commands=all_commands,
+                    reason=budget_err,
+                    known_secrets=all_secrets,
+                )
+                self._safe_audit_nonfatal(
+                    event_type="validate",
+                    tool="validate_playbook",
+                    decision="error",
+                    reason=b_reason,
+                    snap=snap,
+                    targets=b_targets,
+                    commands=b_cmds,
+                    status="error",
+                    known_secrets=all_secrets,
+                )
+                budget_res: dict[str, Any] = {
+                    "valid": False,
+                    "decision": "error",
+                    "budget_exceeded": True,
+                    "planned_command_evaluations": total_planned,
+                    "max_command_evaluations": MAX_VALIDATE_EVALUATIONS_GLOBAL,
+                    "error": budget_err,
+                    "advisory": True,
+                    "inventory_revision": snap.revision,
+                    "inventory_stale": bool(snap.stale),
+                    "inventory_mode_remote": bool(mode == "remote"),
+                    "policy_mode": "native_2axis",
+                    "policy_hash": self.policy_engine.policy_hash,
+                    "device_mode": self.policy_engine.config.device_mode,
+                    "task_evaluations": [],
+                }
+                if snap.stale and snap.last_reload_error:
+                    budget_res["inventory_stale_error"] = self._sanitize_validate_error(
+                        RuntimeError(snap.last_reload_error),
+                        known_secrets=all_secrets,
+                    )
+                return budget_res
+
+            # Step 4B: Per-command Axis B policy dry-run evaluation
+            task_evaluations: list[dict[str, Any]] = []
+            any_denied = False
+            any_error = False
+            first_denied_reason: str | None = None
+            first_error_reason: str | None = None
+
+            for task, decision_status, resolved, node_meta_map, err_msg in prepared_step4a:
+                t_name = task["name"]
+                t_action = task["action"]
+                if decision_status != "allowed":
+                    red_err, _ = redact_output(
+                        sanitize_log_message(
+                            err_msg or f"Task '{t_name}' failed target authorization"
+                        ),
+                        known_secrets=all_secrets,
+                        enabled=redact_on,
+                    )
+                    task_err = f"Task '{t_name}': {red_err}"
+                    if decision_status == "denied":
+                        any_denied = True
+                        if first_denied_reason is None:
+                            first_denied_reason = task_err
+                    else:
+                        any_error = True
+                        if first_error_reason is None:
+                            first_error_reason = task_err
+                    task_evaluations.append(
+                        {
+                            "name": t_name,
+                            "action": t_action,
+                            "decision": decision_status,
+                            "allowed": False,
+                            "resolved_nodes": list(resolved),
+                            "total_command_evaluations": 0,
+                            "evaluations_truncated": False,
+                            "evaluations": [],
+                            "error": task_err,
+                        }
+                    )
+                    continue
+
+                evals_shown: list[dict[str, Any]] = []
+                total_cmd_evals = 0
+                task_denied_reason: str | None = None
+
+                for nid in resolved:
+                    meta = node_meta_map.get(nid, {})
+                    nsec = node_secrets_cache.get(nid, set())
+                    actual_os = self._resolve_meta_os_name(meta, snap)
+                    for cmd in task["commands"]:
+                        ev = self._evaluate_command_for_node(
+                            nid=nid,
+                            cmd=cmd,
+                            actual_os=actual_os,
+                            os_override="",
+                            known_secrets=nsec,
+                            case_sensitive=case_sens,
+                            target_decision_status="allowed",
+                            target_err_msg=None,
+                        )
+                        total_cmd_evals += 1
+                        if len(evals_shown) < MAX_VALIDATE_EVALUATIONS_PER_TASK:
+                            evals_shown.append(ev)
+                        if not ev["allowed"] and task_denied_reason is None:
+                            if not ev["write_folder_ok"]:
+                                cmd_err = f"Permission denied: {ev['reason']}"
+                            else:
+                                cmd_err = (
+                                    f"Permission denied on target '{nid}' ({ev['os_family']}): "
+                                    f"command {ev['command']!r} blocked ({ev['reason']})"
+                                )
+                            task_denied_reason = f"Task '{t_name}': {cmd_err}"
+
+                task_allowed = task_denied_reason is None
+                task_decision = "allowed" if task_allowed else "denied"
+                if not task_allowed:
+                    any_denied = True
+                    if first_denied_reason is None:
+                        first_denied_reason = task_denied_reason
+                task_evaluations.append(
+                    {
+                        "name": t_name,
+                        "action": t_action,
+                        "decision": task_decision,
+                        "allowed": task_allowed,
+                        "resolved_nodes": list(resolved),
+                        "total_command_evaluations": total_cmd_evals,
+                        "evaluations_truncated": total_cmd_evals > MAX_VALIDATE_EVALUATIONS_PER_TASK,
+                        "evaluations": evals_shown,
+                        "error": task_denied_reason,
+                    }
+                )
+        except (HostBusyError, OSError, InvalidConfigurationError) as exc:
+            return {
+                "valid": False,
+                "decision": "error",
+                "advisory": True,
+                "error": self._sanitize_validate_error(exc),
+            }
+
+        # Step 5: Overall decision precedence (denied > error > allowed)
+        if any_denied:
+            overall_decision = "denied"
+            overall_error = first_denied_reason
+        elif any_error:
+            overall_decision = "error"
+            overall_error = first_error_reason
+        else:
+            overall_decision = "allowed"
+            overall_error = None
+
+        # Step 6: Single bounded non-fatal audit event
+        audit_reason = (
+            overall_error
+            or "Playbook schema, targets, and commands are valid under current policy."
+        )
+        b_targets, b_cmds, b_reason = self._bound_validate_audit_payload(
+            targets=all_targets,
+            commands=all_commands,
+            reason=audit_reason,
+            known_secrets=all_secrets,
+        )
+        self._safe_audit_nonfatal(
+            event_type="validate",
+            tool="validate_playbook",
+            decision=overall_decision,
+            reason=b_reason,
+            snap=snap,
+            targets=b_targets,
+            commands=b_cmds,
+            status="success" if overall_decision == "allowed" else overall_decision,
+            known_secrets=all_secrets,
+        )
+
+        # Step 7: Advisory dry-run response
+        result: dict[str, Any] = {
+            "valid": overall_decision == "allowed",
+            "decision": overall_decision,
+            "advisory": True,
+            "inventory_revision": snap.revision,
+            "inventory_stale": bool(snap.stale),
+            "inventory_mode_remote": bool(mode == "remote"),
+            "policy_mode": "native_2axis",
+            "policy_hash": self.policy_engine.policy_hash,
+            "device_mode": self.policy_engine.config.device_mode,
+            "task_evaluations": task_evaluations,
+        }
+        if snap.stale and snap.last_reload_error:
+            result["inventory_stale_error"] = self._sanitize_validate_error(
+                RuntimeError(snap.last_reload_error),
+                known_secrets=all_secrets,
+            )
+        if overall_decision == "allowed":
+            result["message"] = (
+                "Playbook schema, targets, and commands are valid under current policy."
+            )
+        else:
+            result["error"] = overall_error
+        return result
 
     def run_playbook(self, playbook_yaml: str, *, timeout: int = 30) -> dict:
         """Validate, atomically pre-authorize, lock, and execute a YAML playbook without disk writes."""
@@ -2224,37 +2754,14 @@ class ConnpyMCPServer:
                 extra={"error": "Execution service unavailable."},
             )
 
-        val = self.validate_playbook(playbook_yaml)
-        if not val.get("valid"):
+        ok_schema, normalized_tasks, schema_err = self._validate_playbook_schema(playbook_yaml)
+        if not ok_schema:
             return self._execution_envelope(
                 status="error",
                 results={},
                 snap=snap,
-                extra={"error": f"Invalid playbook: {val.get('error')}"},
+                extra={"error": f"Invalid playbook: {schema_err}"},
             )
-
-        try:
-            data = self._load_playbook_yaml(playbook_yaml)
-        except Exception as exc:  # noqa: BLE001
-            return self._execution_envelope(
-                status="error",
-                results={},
-                snap=snap,
-                extra={"error": f"Invalid playbook: {sanitize_log_message(str(exc))}"},
-            )
-        tasks = data.get("tasks", [])
-
-        seen_names: set[str] = set()
-        for idx, task in enumerate(tasks):
-            name = str(task.get("name", f"task_{idx}"))
-            if name in seen_names:
-                return self._execution_envelope(
-                    status="error",
-                    results={},
-                    snap=snap,
-                    extra={"error": f"Duplicate playbook task name: '{name}'"},
-                )
-            seen_names.add(name)
 
         # Atomic pre-flight across ALL tasks before locking or running task 0
         prepared_tasks: list[tuple[str, str, str, list[str], list[str]]] = []
@@ -2262,63 +2769,12 @@ class ConnpyMCPServer:
         all_commands: list[str] = []
         all_host_keys: set[tuple[str, str]] = set()
 
-        for idx, task in enumerate(tasks):
-            name = str(task.get("name", f"task_{idx}"))
-            action = str(task.get("action"))
-            nodes = task.get("nodes")
-
-            try:
-                commands = self._parse_json_list_or_lines(
-                    task.get("commands", []), allow_empty_str=False
-                )
-            except ValueError as exc:
-                return self._execution_envelope(
-                    status="error",
-                    results={},
-                    snap=snap,
-                    extra={"error": f"Invalid commands in task '{name}': {exc}"},
-                )
-            if not commands:
-                return self._execution_envelope(
-                    status="error",
-                    results={},
-                    snap=snap,
-                    extra={"error": f"Task '{name}' must specify at least one command"},
-                )
-
-            expected_list: list[str] = []
-            if action == "test":
-                try:
-                    raw_exp = self._parse_json_list_or_lines(
-                        task.get("expected", []), allow_empty_str=True
-                    )
-                except ValueError as exc:
-                    return self._execution_envelope(
-                        status="error",
-                        results={},
-                        snap=snap,
-                        extra={"error": f"Invalid expected in task '{name}': {exc}"},
-                    )
-                expected_list = [e for e in raw_exp if isinstance(e, str) and e != ""]
-                if not expected_list:
-                    return self._execution_envelope(
-                        status="error",
-                        results={},
-                        snap=snap,
-                        extra={
-                            "error": f"Task '{name}' action 'test' requires at least one non-empty expected pattern"
-                        },
-                    )
-                for pat in expected_list:
-                    try:
-                        validate_safe_regex(pat)
-                    except ValueError as exc:
-                        return self._execution_envelope(
-                            status="error",
-                            results={},
-                            snap=snap,
-                            extra={"error": f"Invalid expected pattern in task '{name}': {exc}"},
-                        )
+        for task in normalized_tasks:
+            name = task["name"]
+            action = task["action"]
+            nodes = task["nodes"]
+            commands = task["commands"]
+            expected_list = task["expected"]
 
             decision_status, resolved, pinned_filter, node_meta_map, err_msg = (
                 self._resolve_and_authorize_targets(snap, nodes, commands)
@@ -3296,14 +3752,12 @@ class ConnpyMCPServer:
         os_retag_changed = False
         os_retag_detail = ""
         if isinstance(existing_raw, dict) and "tags" in node_updates:
-            before_os = resolve_effective_os_from_raw(existing_raw, profiles)
-            before_fam = resolve_os_family(before_os)
             resulting_os_node = deepcopy(existing_raw)
             resulting_os_node["tags"] = deepcopy(node_updates["tags"])
-            after_os = resolve_effective_os_from_raw(resulting_os_node, profiles)
-            after_fam = resolve_os_family(after_os)
-            if after_fam != before_fam:
-                os_retag_changed = True
+            os_retag_changed, before_fam, after_fam = self._detect_os_retag(
+                existing_raw, resulting_os_node, profiles
+            )
+            if os_retag_changed:
                 if pol.inventory_mode == "readwrite" and not pol.allow_os_retag:
                     os_err = (
                         f"Cross-plane OS retag blocked ({before_fam} -> {after_fam}): "
@@ -3508,9 +3962,6 @@ class ConnpyMCPServer:
         # Hardening #3 & #4: @profile-safe merged tags + cross-plane OS retag guard
         override_tags = overrides.get("tags") if "tags" in overrides else None
         orig_tags = source_raw.get("tags") if isinstance(source_raw, dict) else None
-        before_os = resolve_effective_os_from_raw(source_raw, profiles)
-        before_fam = resolve_os_family(before_os)
-        after_fam = before_fam
         os_retag_changed = False
         os_retag_detail = ""
         merged_tags: Any = None
@@ -3530,10 +3981,10 @@ class ConnpyMCPServer:
                 )
             candidate_raw = deepcopy(source_raw)
             candidate_raw["tags"] = merged_tags
-            after_os = resolve_effective_os_from_raw(candidate_raw, profiles)
-            after_fam = resolve_os_family(after_os)
-            if after_fam != before_fam:
-                os_retag_changed = True
+            os_retag_changed, before_fam, after_fam = self._detect_os_retag(
+                source_raw, candidate_raw, profiles
+            )
+            if os_retag_changed:
                 if pol.inventory_mode == "readwrite" and not pol.allow_os_retag:
                     os_err = (
                         f"Cross-plane OS retag blocked on clone ({before_fam} -> {after_fam}): "
