@@ -17,10 +17,17 @@ from enum import Enum
 from typing import Any
 
 from connpy.auth_utils import (
+    MAX_FALLBACK_ENTRIES,
+    MAX_JSON_INPUT_BYTES,
+    MAX_JSON_INPUT_DEPTH,
     MAX_PROFILE_DEPTH,
     extract_profile_refs_from_value,
     is_compose_expression,
     is_rsa_blob,
+    validate_auth_budget_tags,
+    validate_compose_syntax,
+    validate_fallback_entries,
+    validate_json_depth_and_size,
 )
 from connpy.services.exceptions import InvalidConfigurationError
 
@@ -1379,6 +1386,133 @@ def _validate_tags_dict_recursive(obj: Any, depth: int = 0) -> None:
             _validate_tags_dict_recursive(item, depth + 1)
 
 
+_DISALLOWED_CTRL_BIDI_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
+_CTRL_BIDI_CHECK_FIELDS: frozenset[str] = frozenset({
+    "id",
+    "folder",
+    "subfolder",
+    "host",
+    "port",
+    "protocol",
+    "user",
+    "jumphost",
+    "options",
+    "logs",
+    "type",
+})
+
+
+def _check_no_ctrl_or_bidi(val: Any, label: str, *, depth: int = 0) -> None:
+    if depth > 8:
+        raise ValueError(f"Invalid {label}: nesting exceeds maximum depth")
+    if isinstance(val, str):
+        if _DISALLOWED_CTRL_BIDI_RE.search(val):
+            raise ValueError(
+                f"Invalid {label}: control or BiDi characters are disallowed"
+            )
+        return
+    if isinstance(val, dict):
+        for k, v in val.items():
+            _check_no_ctrl_or_bidi(str(k), f"{label} key", depth=depth + 1)
+            _check_no_ctrl_or_bidi(v, f"{label}.{k}", depth=depth + 1)
+        return
+    if isinstance(val, (list, tuple)):
+        for item in val:
+            _check_no_ctrl_or_bidi(item, label, depth=depth + 1)
+
+
+def validate_and_normalize_node_payload(
+    node_data: dict[str, Any],
+    *,
+    max_bytes: int = MAX_JSON_INPUT_BYTES,
+) -> dict[str, Any]:
+    """Validate depth/size, normalize tags/fallback, and reject C0/C1/DEL/BiDi controls."""
+    if not isinstance(node_data, dict):
+        raise TypeError("Node payload must be a dict")
+    validate_json_depth_and_size(
+        node_data,
+        max_bytes=max_bytes,
+        max_depth=MAX_JSON_INPUT_DEPTH,
+    )
+    if len(json.dumps(node_data, default=str).encode("utf-8", errors="replace")) > max_bytes:
+        raise ValueError(f"Node payload exceeds maximum size of {max_bytes} bytes")
+
+    normalized = deepcopy(node_data)
+    if "tags" in normalized and normalized["tags"] not in ("", None):
+        tags_val = normalized["tags"]
+        if isinstance(tags_val, str) and tags_val.strip().startswith("{"):
+            tags_val = validate_json_depth_and_size(
+                tags_val,
+                max_bytes=max_bytes,
+                max_depth=MAX_JSON_INPUT_DEPTH,
+            )
+            normalized["tags"] = tags_val
+        validate_auth_budget_tags(tags_val)
+        _check_no_ctrl_or_bidi(tags_val, "tags")
+
+    for field_key in _CTRL_BIDI_CHECK_FIELDS:
+        if field_key in normalized and normalized[field_key] not in ("", None):
+            _check_no_ctrl_or_bidi(normalized[field_key], field_key)
+
+    if "fallback" in normalized and normalized["fallback"] not in (None, "", []):
+        fb_val = normalized["fallback"]
+        if isinstance(fb_val, str) and fb_val.strip().startswith(("[", "{")):
+            fb_val = validate_json_depth_and_size(
+                fb_val,
+                max_bytes=max_bytes,
+                max_depth=MAX_JSON_INPUT_DEPTH,
+            )
+        norm_fb = validate_fallback_entries(
+            fb_val,
+            max_entries=MAX_FALLBACK_ENTRIES,
+        )
+        for entry in norm_fb:
+            if isinstance(entry, dict) and entry.get("user") not in ("", None):
+                _check_no_ctrl_or_bidi(entry["user"], "fallback.user")
+        normalized["fallback"] = norm_fb
+
+    pw = normalized.get("password")
+    if is_compose_expression(pw):
+        validate_compose_syntax(pw)
+    elif isinstance(pw, (list, tuple)):
+        for item in pw:
+            if is_compose_expression(item):
+                validate_compose_syntax(item)
+    return normalized
+
+
+def resolve_effective_os_from_raw(
+    node_raw: dict[str, Any] | Any,
+    profiles: dict[str, Any] | Any,
+) -> str:
+    """Resolve effective lowercase OS tag from a raw node dict and @profile tags chain."""
+    if not isinstance(node_raw, dict):
+        return "unknown"
+    prof_map = profiles if isinstance(profiles, dict) else {}
+    raw_tags = node_raw.get("tags")
+    visited: set[str] = set()
+    depth = 0
+    while isinstance(raw_tags, str) and raw_tags.startswith("@") and depth < MAX_PROFILE_DEPTH:
+        pname = raw_tags[1:]
+        if not pname or pname in visited:
+            raw_tags = None
+            break
+        visited.add(pname)
+        prof = prof_map.get(pname)
+        if not isinstance(prof, dict):
+            raw_tags = None
+            break
+        raw_tags = prof.get("tags")
+        depth += 1
+    if isinstance(raw_tags, dict):
+        os_val = raw_tags.get("os")
+        if isinstance(os_val, str) and os_val.strip():
+            return os_val.strip().lower()
+    return "unknown"
+
+
 def validate_mcp_node_fields(payload: dict[str, Any], *, partial: bool = False) -> None:
     """Strictly validate MCP node fields unconditionally across add/update/clone."""
     del partial  # Reserved for caller clarity; validation inspects all present keys.
@@ -1895,6 +2029,32 @@ class PolicyConfig:
     trust_requested: bool = False
     legacy_trust_effective: bool = False
     trusted_commands: tuple[str, ...] = ()
+    approval_mode: str = "cli-signed"
+    proposal_dir: str | None = None
+    proposal_key_file: str | None = None
+    proposal_ttl_seconds: int = 900
+    max_pending_proposals: int = 256
+    allow_os_retag: bool = False
+
+    def semantic_policy_dict(self) -> dict[str, Any]:
+        """Return persistent inventory/write-guard policy rules for server/CLI parity."""
+        return {
+            "allow_inventory_delete": bool(self.allow_inventory_delete),
+            "allow_clone_endpoint_override": bool(self.allow_clone_endpoint_override),
+            "allow_os_retag": bool(self.allow_os_retag),
+            "allowed_write_folders": list(self.allowed_write_folders),
+            "deny_write_folders": list(self.deny_write_folders),
+            "approval_mode": str(self.approval_mode),
+        }
+
+    def semantic_proposal_policy_hash(self) -> str:
+        """Return canonical SHA-256 digest of semantic_policy_dict()."""
+        canonical = json.dumps(
+            self.semantic_policy_dict(),
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return f"sha256:{hashlib.sha256(canonical).hexdigest()}"
 
     @classmethod
     def from_sources(
@@ -1945,12 +2105,16 @@ class PolicyConfig:
                 tier1["audit_log_path"] = tier1.pop("audit_log")
             if "trust" in tier1 and "trust_requested" not in tier1:
                 tier1["trust_requested"] = tier1.pop("trust")
+            if "proposal_ttl" in tier1 and "proposal_ttl_seconds" not in tier1:
+                tier1["proposal_ttl_seconds"] = tier1.pop("proposal_ttl")
         elif policy is not None:
             raise InvalidConfigurationError("Invalid policy argument: expected PolicyConfig or dict")
 
         yaml_norm = dict(yaml_pol)
         if "audit_log" in yaml_norm and "audit_log_path" not in yaml_norm:
             yaml_norm["audit_log_path"] = yaml_norm.pop("audit_log")
+        if "proposal_ttl" in yaml_norm and "proposal_ttl_seconds" not in yaml_norm:
+            yaml_norm["proposal_ttl_seconds"] = yaml_norm.pop("proposal_ttl")
 
         # Determine trust_requested (Tier 1 > Env > arg)
         if "trust_requested" in tier1 and tier1["trust_requested"] is not None:
@@ -1988,6 +2152,12 @@ class PolicyConfig:
                 "reload_min_interval_ms": 0,
                 "audit_log_path": None,
                 "audit_fail_closed": False,
+                "approval_mode": "cli-signed",
+                "proposal_dir": None,
+                "proposal_key_file": None,
+                "proposal_ttl_seconds": 900,
+                "max_pending_proposals": 256,
+                "allow_os_retag": False,
             }
         else:
             defaults = {
@@ -2010,6 +2180,12 @@ class PolicyConfig:
                 "reload_min_interval_ms": 0,
                 "audit_log_path": None,
                 "audit_fail_closed": False,
+                "approval_mode": "cli-signed",
+                "proposal_dir": None,
+                "proposal_key_file": None,
+                "proposal_ttl_seconds": 900,
+                "max_pending_proposals": 256,
+                "allow_os_retag": False,
             }
 
         env_map: dict[str, str] = {
@@ -2032,6 +2208,12 @@ class PolicyConfig:
             "reload_min_interval_ms": "CONNPY_MCP_RELOAD_MIN_INTERVAL_MS",
             "audit_log_path": "CONNPY_MCP_AUDIT_LOG",
             "audit_fail_closed": "CONNPY_MCP_AUDIT_FAIL_CLOSED",
+            "approval_mode": "CONNPY_MCP_APPROVAL_MODE",
+            "proposal_dir": "CONNPY_MCP_PROPOSAL_DIR",
+            "proposal_key_file": "CONNPY_MCP_PROPOSAL_KEY_FILE",
+            "proposal_ttl_seconds": "CONNPY_MCP_PROPOSAL_TTL",
+            "max_pending_proposals": "CONNPY_MCP_MAX_PENDING_PROPOSALS",
+            "allow_os_retag": "CONNPY_MCP_ALLOW_OS_RETAG",
         }
 
         def _pick(field: str) -> Any:
@@ -2053,6 +2235,48 @@ class PolicyConfig:
         allow_clone_endpoint_override = _parse_bool_strict(
             _pick("allow_clone_endpoint_override"), "allow_clone_endpoint_override"
         )
+        allow_os_retag = _parse_bool_strict(_pick("allow_os_retag"), "allow_os_retag")
+        raw_approval_mode = _pick("approval_mode")
+        if not isinstance(raw_approval_mode, str):
+            raise InvalidConfigurationError(
+                f"Invalid approval_mode: expected 'cli-signed', got {raw_approval_mode!r}"
+            )
+        approval_mode = raw_approval_mode.strip().lower()
+        if approval_mode != "cli-signed":
+            raise InvalidConfigurationError(
+                f"Invalid approval_mode {raw_approval_mode!r}: only 'cli-signed' is permitted in Phase 3"
+            )
+
+        raw_proposal_dir = _pick("proposal_dir")
+        if raw_proposal_dir is not None and not isinstance(raw_proposal_dir, str):
+            raise InvalidConfigurationError(
+                f"Invalid proposal_dir: expected string or None, got {raw_proposal_dir!r}"
+            )
+        if not raw_proposal_dir or not str(raw_proposal_dir).strip():
+            proposal_dir = os.path.join(
+                os.path.realpath(tempfile.gettempdir()),
+                f"connpy_mcp_proposals_{os.getuid()}",
+            )
+        else:
+            proposal_dir = os.path.abspath(str(raw_proposal_dir).strip())
+
+        raw_proposal_key_file = _pick("proposal_key_file")
+        if raw_proposal_key_file is not None and not isinstance(raw_proposal_key_file, str):
+            raise InvalidConfigurationError(
+                f"Invalid proposal_key_file: expected string or None, got {raw_proposal_key_file!r}"
+            )
+        if not raw_proposal_key_file or not str(raw_proposal_key_file).strip():
+            proposal_key_file = os.path.join(proposal_dir, ".proposal_hmac.key")
+        else:
+            proposal_key_file = os.path.abspath(str(raw_proposal_key_file).strip())
+
+        proposal_ttl_seconds = _parse_int_range_strict(
+            _pick("proposal_ttl_seconds"), "proposal_ttl_seconds", 60, 86400
+        )
+        max_pending_proposals = _parse_int_range_strict(
+            _pick("max_pending_proposals"), "max_pending_proposals", 1, 10000
+        )
+
         raw_backup_dir = _pick("backup_dir")
         if raw_backup_dir is not None and not isinstance(raw_backup_dir, str):
             raise InvalidConfigurationError(
@@ -2172,6 +2396,12 @@ class PolicyConfig:
             trust_requested=trust_requested,
             legacy_trust_effective=legacy_trust_effective,
             trusted_commands=trusted_commands,
+            approval_mode=approval_mode,
+            proposal_dir=proposal_dir,
+            proposal_key_file=proposal_key_file,
+            proposal_ttl_seconds=proposal_ttl_seconds,
+            max_pending_proposals=max_pending_proposals,
+            allow_os_retag=allow_os_retag,
         )
 
 
@@ -2191,6 +2421,10 @@ class PolicyEngine:
     """Startup-frozen 2-axis authoritative MCP policy evaluator."""
 
     def __init__(self, config: PolicyConfig) -> None:
+        if config.approval_mode != "cli-signed":
+            raise InvalidConfigurationError(
+                f"Invalid approval_mode {config.approval_mode!r}: only 'cli-signed' is permitted in Phase 3"
+            )
         self.config = config
         self._compiled_deny_targets: tuple[re.Pattern[str], ...] = tuple(
             validate_safe_regex(pat, max_len=256) for pat in config.deny_target_patterns

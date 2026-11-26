@@ -260,9 +260,88 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
         },
         "--audit-fail-closed": serve_dict,
         "--no-audit-fail-closed": serve_dict,
+        "--proposal-dir": {
+            "__extra__": lambda w: get_cwd(w, "--proposal-dir", True),
+            "*": serve_dict,
+        },
+        "--proposal-key-file": {
+            "__extra__": lambda w: get_cwd(w, "--proposal-key-file"),
+            "*": serve_dict,
+        },
+        "--proposal-ttl": {"*": serve_dict},
+        "--max-pending-proposals": {"*": serve_dict},
+        "--allow-os-retag": serve_dict,
+        "--no-allow-os-retag": serve_dict,
         "--help": None,
         "-h": None,
     })
+
+    proposals_list_dict = {"__exclude_used__": True}
+    proposals_list_dict.update({
+        "--status": {
+            "pending": proposals_list_dict,
+            "applying": proposals_list_dict,
+            "approved": proposals_list_dict,
+            "rejected": proposals_list_dict,
+            "expired": proposals_list_dict,
+            "failed": proposals_list_dict,
+        },
+        "--json": proposals_list_dict,
+        "--proposal-dir": {
+            "__extra__": lambda w: get_cwd(w, "--proposal-dir", True),
+            "*": proposals_list_dict,
+        },
+        "--proposal-key-file": {
+            "__extra__": lambda w: get_cwd(w, "--proposal-key-file"),
+            "*": proposals_list_dict,
+        },
+        "--allow-os-retag": proposals_list_dict,
+        "--no-allow-os-retag": proposals_list_dict,
+        "--help": None,
+        "-h": None,
+    })
+
+    proposals_target_dict = {"__exclude_used__": True}
+    proposals_target_dict.update({
+        "--json": proposals_target_dict,
+        "--yes": proposals_target_dict,
+        "-y": proposals_target_dict,
+        "--reason": {"*": proposals_target_dict},
+        "--proposal-dir": {
+            "__extra__": lambda w: get_cwd(w, "--proposal-dir", True),
+            "*": proposals_target_dict,
+        },
+        "--proposal-key-file": {
+            "__extra__": lambda w: get_cwd(w, "--proposal-key-file"),
+            "*": proposals_target_dict,
+        },
+        "--backup-dir": {
+            "__extra__": lambda w: get_cwd(w, "--backup-dir", True),
+            "*": proposals_target_dict,
+        },
+        "--backup-keep": {"*": proposals_target_dict},
+        "--audit-log": {
+            "stderr": proposals_target_dict,
+            "__extra__": lambda w: get_cwd(w, "--audit-log"),
+            "*": proposals_target_dict,
+        },
+        "--audit-fail-closed": proposals_target_dict,
+        "--no-audit-fail-closed": proposals_target_dict,
+        "--allow-os-retag": proposals_target_dict,
+        "--no-allow-os-retag": proposals_target_dict,
+        "--help": None,
+        "-h": None,
+        "*": proposals_target_dict,
+    })
+
+    proposals_dict = {
+        "list": proposals_list_dict,
+        "show": {"*": proposals_target_dict, "--help": None, "-h": None},
+        "approve": {"*": proposals_target_dict, "--help": None, "-h": None},
+        "reject": {"*": proposals_target_dict, "--help": None, "-h": None},
+        "--help": None,
+        "-h": None,
+    }
 
     mcp_dict = {
         "list": None,
@@ -271,6 +350,7 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
         "enable": {"*": None},
         "disable": {"*": None},
         "serve": serve_dict,
+        "proposals": proposals_dict,
         "--help": None, "-h": None
     }
 

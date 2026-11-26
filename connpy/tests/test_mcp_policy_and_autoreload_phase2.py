@@ -918,6 +918,7 @@ class TestPhase2AxisAInventoryGuards:
             policy={
                 "inventory_mode": "approval",
                 "allow_inventory_delete": True,
+                "proposal_dir": str(tmp_path / "proposals"),
                 "audit_log_path": "stderr",
             },
         )
@@ -931,17 +932,37 @@ class TestPhase2AxisAInventoryGuards:
         assert "raw_not_encrypted" not in prop["diff"]
         with open(conf_path, "rb") as fp:
             assert fp.read() == before_bytes
+        stored_rec = srv_app.proposal_store.get_proposal(prop["proposal_id"])
         canon = json.dumps(
             {
+                "version": 1,
+                "proposal_id": stored_rec.proposal_id,
+                "nonce": stored_rec.nonce,
+                "created_epoch": stored_rec.created_epoch,
+                "ttl_seconds": stored_rec.ttl_seconds,
+                "expires_epoch": stored_rec.expires_epoch,
                 "action": "update_node",
                 "target": "r1",
                 "before_inventory_hash": prop["inventory_hash"],
+                "before_osk_hash": stored_rec.before_osk_hash,
+                "policy_hash": stored_rec.policy_hash,
+                "semantic_policy_hash": stored_rec.semantic_policy_hash,
+                "enforce_context": stored_rec.enforce_context,
+                "mutation_fingerprint": stored_rec.mutation_fingerprint,
+                "diff_sha256": stored_rec.diff_sha256,
+                "warnings": stored_rec.warnings,
+                "extra_meta": stored_rec.extra_meta,
                 "mutation": {"unique_id": "r1", "updates": {"host": "10.0.0.2"}},
             },
             sort_keys=True,
             separators=(",", ":"),
+            default=str,
         ).encode("utf-8")
-        expected_sig = hmac.new(srv_app._proposal_hmac_key, canon, hashlib.sha256).hexdigest()
+        expected_sig = hmac.new(
+            srv_app._proposal_hmac_key,
+            b"connpy-proposal-v1\n" + canon,
+            hashlib.sha256,
+        ).hexdigest()
         assert prop["proposal_digest"] == f"hmac-sha256:{expected_sig}"
 
         # Write folder guards & delete gating & backup rotation
@@ -1679,6 +1700,7 @@ class TestPhase2PostFlightFixes:
             policy={
                 "inventory_mode": "approval",
                 "allow_inventory_delete": True,
+                "proposal_dir": str(tmp_path / "proposals_del_missing"),
                 "audit_log_path": "stderr",
             },
         )
@@ -1710,7 +1732,7 @@ class TestPhase2PostFlightFixes:
         assert "\x1b" not in crud_err["error"]
         assert "LeakSecretValue1" not in crud_err["error"]
 
-        # Playbook rejects YAML alias bomb & > 65536 byte YAML
+        # Playbook rejects YAML alias bomb & > 131072 byte YAML
         alias_pb = "a: &a ['x', 'x']\ntasks:\n  - name: t1\n    action: run\n    nodes: r1\n    commands: *a\n    output: stdout\n"
         val_alias = srv_rw.validate_playbook(alias_pb)
         assert val_alias["valid"] is False
@@ -1718,10 +1740,10 @@ class TestPhase2PostFlightFixes:
         run_alias = srv_rw.run_playbook(alias_pb)
         assert run_alias["status"] == "error"
 
-        big_pb = "tasks: []\n# " + ("A" * 66_000)
+        big_pb = "tasks: []\n# " + ("A" * 132_000)
         val_big = srv_rw.validate_playbook(big_pb)
         assert val_big["valid"] is False
-        assert "8192" in val_big["error"]
+        assert "131072" in val_big["error"]
         run_big = srv_rw.run_playbook(big_pb)
         assert run_big["status"] == "error"
 

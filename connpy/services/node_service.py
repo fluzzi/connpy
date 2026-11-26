@@ -86,6 +86,115 @@ def _supports_transactional_update(cfg):
     )
 
 
+def _resolve_tags_profile_chain(
+    raw_tags: str,
+    profiles: dict[str, Any],
+) -> Any:
+    """Resolve @profile references on tags up to MAX_PROFILE_DEPTH, failing closed on missing refs."""
+    from ..auth_utils import MAX_PROFILE_DEPTH
+
+    cur: Any = raw_tags
+    visited: set[str] = set()
+    depth = 0
+    while isinstance(cur, str) and cur.startswith("@"):
+        if depth >= MAX_PROFILE_DEPTH:
+            raise InvalidConfigurationError(
+                f"Circular or overly deep profile reference involving '{cur[1:]}'."
+            )
+        pname = cur[1:]
+        if not pname or pname in visited:
+            raise InvalidConfigurationError(
+                f"Circular or invalid tags profile reference '{cur}'."
+            )
+        visited.add(pname)
+        if pname not in profiles or not isinstance(profiles[pname], dict):
+            raise InvalidConfigurationError(
+                f"Referenced tags profile '{cur}' not found."
+            )
+        cur = profiles[pname].get("tags", "")
+        depth += 1
+    return cur
+
+
+def _merge_cloned_tags(
+    source_tags: Any,
+    override_tags: Any,
+    profiles: dict[str, Any] | None,
+    *,
+    copy_secrets: bool,
+) -> Any:
+    """Merge cloned node tags while preserving @profile refs and legacy scalars unless flattening is required."""
+    prof_map = profiles if isinstance(profiles, dict) else {}
+    has_override = override_tags not in ("", None)
+
+    if has_override:
+        if isinstance(override_tags, dict):
+            if source_tags in ("", None):
+                base_dict: dict[str, Any] = {}
+            elif isinstance(source_tags, dict):
+                base_dict = deepcopy(source_tags)
+            elif isinstance(source_tags, str) and source_tags.startswith("@"):
+                resolved_src = _resolve_tags_profile_chain(source_tags, prof_map)
+                if resolved_src in ("", None):
+                    base_dict = {}
+                elif isinstance(resolved_src, dict):
+                    base_dict = deepcopy(resolved_src)
+                else:
+                    raise InvalidConfigurationError(
+                        "Cannot merge dict tags override onto non-dict profile tags."
+                    )
+            else:
+                raise InvalidConfigurationError(
+                    "Cannot merge dict tags override onto non-dict scalar source tags."
+                )
+
+            if not copy_secrets:
+                base_dict.pop("fallback", None)
+                base_dict.pop("_fallback", None)
+            base_dict.update(deepcopy(override_tags))
+            return base_dict
+
+        if isinstance(override_tags, str) and override_tags.startswith("@"):
+            resolved_ovr = _resolve_tags_profile_chain(override_tags, prof_map)
+            if (
+                not copy_secrets
+                and isinstance(resolved_ovr, dict)
+                and ("fallback" in resolved_ovr or "_fallback" in resolved_ovr)
+            ):
+                stripped_ovr = deepcopy(resolved_ovr)
+                stripped_ovr.pop("fallback", None)
+                stripped_ovr.pop("_fallback", None)
+                return stripped_ovr
+            return override_tags
+
+        return deepcopy(override_tags)
+
+    if source_tags in ("", None):
+        return deepcopy(source_tags)
+
+    if isinstance(source_tags, dict):
+        out = deepcopy(source_tags)
+        if not copy_secrets:
+            out.pop("fallback", None)
+            out.pop("_fallback", None)
+        return out
+
+    if isinstance(source_tags, str) and source_tags.startswith("@"):
+        resolved_src = _resolve_tags_profile_chain(source_tags, prof_map)
+        if (
+            not copy_secrets
+            and isinstance(resolved_src, dict)
+            and ("fallback" in resolved_src or "_fallback" in resolved_src)
+        ):
+            stripped = deepcopy(resolved_src)
+            stripped.pop("fallback", None)
+            stripped.pop("_fallback", None)
+            return stripped
+        return source_tags
+
+    return deepcopy(source_tags)
+
+
 class NodeService(BaseService):
     _CONNECTION_FIELDS: ClassVar[frozenset[str]] = frozenset({
         "id",
@@ -599,17 +708,23 @@ class NodeService(BaseService):
                 if field_key in clean_overrides and clean_overrides[field_key] not in ("", None):
                     cloned[field_key] = deepcopy(clean_overrides[field_key])
 
-            if "tags" in clean_overrides and clean_overrides["tags"] not in ("", None):
-                if isinstance(clean_overrides["tags"], dict):
-                    merged_tags = (
-                        deepcopy(cloned.get("tags"))
-                        if isinstance(cloned.get("tags"), dict)
-                        else {}
-                    )
-                    merged_tags.update(deepcopy(clean_overrides["tags"]))
-                    cloned["tags"] = merged_tags
-                else:
-                    cloned["tags"] = deepcopy(clean_overrides["tags"])
+            override_tags = clean_overrides.get("tags") if "tags" in clean_overrides else None
+            orig_tags = source_raw.get("tags")
+            if "tags" in source_raw or override_tags not in ("", None):
+                merged_tags = _merge_cloned_tags(
+                    orig_tags,
+                    override_tags,
+                    profiles,
+                    copy_secrets=bool(copy_secrets),
+                )
+                cloned["tags"] = merged_tags
+                if (
+                    not copy_secrets
+                    and isinstance(orig_tags, str)
+                    and orig_tags.startswith("@")
+                    and isinstance(merged_tags, dict)
+                ):
+                    secrets_stripped = True
 
             cloned["folder"] = new_uniques.get("folder", "")
             cloned["subfolder"] = new_uniques.get("subfolder", "")

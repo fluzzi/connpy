@@ -1,4 +1,5 @@
 import argparse
+import os
 import sys
 
 from rich.panel import Panel
@@ -6,7 +7,7 @@ from rich.prompt import Prompt
 from rich.rule import Rule
 
 from .. import printer
-from ..auth_utils import sanitize_log_message
+from ..auth_utils import mask_node_secrets, sanitize_log_message
 from ..services.exceptions import InvalidConfigurationError
 
 console = printer.console
@@ -88,6 +89,23 @@ class _ServeArgumentParser(argparse.ArgumentParser):
             default=None,
             dest="audit_fail_closed",
         )
+        self.add_argument("--proposal-dir", default=None, dest="proposal_dir")
+        self.add_argument("--proposal-key-file", default=None, dest="proposal_key_file")
+        self.add_argument(
+            "--proposal-ttl", type=int, default=None, dest="proposal_ttl_seconds"
+        )
+        self.add_argument(
+            "--max-pending-proposals",
+            type=int,
+            default=None,
+            dest="max_pending_proposals",
+        )
+        self.add_argument(
+            "--allow-os-retag",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            dest="allow_os_retag",
+        )
 
     def error(self, message: str) -> None:
         raise ValueError(message)
@@ -109,6 +127,10 @@ _SERVE_VALUE_FLAGS = frozenset({
     "--device-mode",
     "--max-target-nodes",
     "--audit-log",
+    "--proposal-dir",
+    "--proposal-key-file",
+    "--proposal-ttl",
+    "--max-pending-proposals",
 })
 
 
@@ -194,6 +216,11 @@ def _parse_serve_cli_args(raw_tokens: list[str], *, base_trust: bool = False):
         "allow_wildcards",
         "audit_log_path",
         "audit_fail_closed",
+        "proposal_dir",
+        "proposal_key_file",
+        "proposal_ttl_seconds",
+        "max_pending_proposals",
+        "allow_os_retag",
     ):
         val = getattr(ns, key)
         if val is not None:
@@ -202,6 +229,162 @@ def _parse_serve_cli_args(raw_tokens: list[str], *, base_trust: bool = False):
         policy_overrides["block_jumphosts"] = eff_block_jumphosts
 
     return transport, ns.host, ns.port, eff_trust, policy_overrides
+
+
+class _ProposalsArgumentParser(argparse.ArgumentParser):
+    """Strict non-abbreviating parser for `connpy ai --mcp proposals`."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            prog="connpy ai --mcp proposals",
+            add_help=False,
+            allow_abbrev=False,
+        )
+        self.add_argument("-h", "--help", action="store_true", dest="help_flag")
+        self.add_argument(
+            "subcommand",
+            nargs="?",
+            choices=["list", "show", "approve", "reject"],
+            default=None,
+        )
+        self.add_argument("proposal_id", nargs="?", default=None)
+        self.add_argument(
+            "--status",
+            choices=["pending", "applying", "approved", "rejected", "expired", "failed"],
+            default=None,
+            dest="status",
+        )
+        self.add_argument("--json", action="store_true", dest="json_output")
+        self.add_argument(
+            "-y",
+            "--yes",
+            action="store_true",
+            dest="yes",
+            help=(
+                "Approve without interactive prompt (blocked when CONNPY_MCP_SERVER_ACTIVE=1; "
+                "env check protects child processes inheriting env only, not 'env -u', "
+                "unrelated same-UID shells, or pty responders)"
+            ),
+        )
+        self.add_argument("--reason", default="", dest="reason")
+        self.add_argument("--proposal-dir", default=None, dest="proposal_dir")
+        self.add_argument("--proposal-key-file", default=None, dest="proposal_key_file")
+        self.add_argument("--backup-dir", default=None, dest="backup_dir")
+        self.add_argument("--backup-keep", type=int, default=None, dest="backup_keep")
+        self.add_argument("--audit-log", default=None, dest="audit_log_path")
+        self.add_argument(
+            "--audit-fail-closed",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            dest="audit_fail_closed",
+        )
+        self.add_argument(
+            "--allow-os-retag",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            dest="allow_os_retag",
+        )
+
+    def error(self, message: str) -> None:
+        raise ValueError(message)
+
+    def exit(self, status: int = 0, message: str | None = None) -> None:
+        if message:
+            raise ValueError(message)
+        raise SystemExit(status)
+
+
+def _render_proposal_wysiwyg(
+    con,
+    rec,
+    *,
+    live_hash: str,
+    policy_engine,
+    diff_limit: int,
+    sanitize_fn,
+) -> None:
+    """Render full WYSIWYS proposal header, warnings, hashes, and unified diff."""
+    eff_status = rec.effective_status or rec.status
+    extra_meta = rec.extra_meta if isinstance(rec.extra_meta, dict) else {}
+    policy_changed = (
+        bool(rec.semantic_policy_hash)
+        and policy_engine.config.semantic_proposal_policy_hash() != rec.semantic_policy_hash
+    )
+    hash_match_label = (
+        "MATCH"
+        if live_hash == rec.before_inventory_hash
+        else ("UNAVAILABLE" if live_hash == "unavailable" else "MISMATCH (STALE)")
+    )
+
+    def _p(text: str) -> None:
+        con.print(text, markup=False, highlight=False, soft_wrap=True)
+
+    _p(f"Proposal ID:           {sanitize_fn(rec.proposal_id, single_line=True)}")
+    _p(f"Status:                {sanitize_fn(eff_status, single_line=True)}")
+    _p(f"Action:                {sanitize_fn(rec.action, single_line=True)}")
+    _p(f"Target:                {sanitize_fn(rec.target, single_line=True)}")
+    _p(f"Created At:            {sanitize_fn(rec.created_at, single_line=True)}")
+    _p(f"Expires At:            {sanitize_fn(rec.expires_at, single_line=True)}")
+    _p(
+        f"Before Inventory Hash: {sanitize_fn(rec.before_inventory_hash, single_line=True)}"
+    )
+    _p(
+        f"Live Inventory Hash:   {sanitize_fn(live_hash, single_line=True)} [{hash_match_label}]"
+    )
+    if rec.before_osk_hash:
+        _p(f"Before .osk Hash:      {sanitize_fn(rec.before_osk_hash, single_line=True)}")
+    if rec.applied_inventory_hash:
+        _p(
+            f"Applied Inv Hash:      {sanitize_fn(rec.applied_inventory_hash, single_line=True)}"
+        )
+    if rec.backup_path:
+        _p(f"Backup Path:           {sanitize_fn(rec.backup_path, single_line=True)}")
+    if rec.decided_at or rec.decided_by:
+        _p(
+            f"Decided:               {sanitize_fn(rec.decided_at or '', single_line=True)} "
+            f"by {sanitize_fn(rec.decided_by or '', single_line=True)}"
+        )
+    if rec.decision_reason:
+        _p(f"Decision Reason:       {sanitize_fn(rec.decision_reason, single_line=True)}")
+    _p(f"Diff SHA-256:          {sanitize_fn(rec.diff_sha256, single_line=True)}")
+    _p(f"Proposal Digest:       {sanitize_fn(rec.proposal_digest, single_line=True)}")
+    _p(f"Semantic Policy Hash:  {sanitize_fn(rec.semantic_policy_hash, single_line=True)}")
+
+    if eff_status == "applying":
+        _p(
+            "WARNING [APPLYING RECOVERY]: Proposal is in 'applying' state; verify live vs "
+            "applied inventory hashes and .backups before re-proposing."
+        )
+    if policy_changed:
+        _p(
+            "WARNING [POLICY CHANGED]: Server/CLI semantic policy changed since proposal "
+            f"creation ({sanitize_fn(rec.semantic_policy_hash, single_line=True)} != "
+            f"{sanitize_fn(policy_engine.config.semantic_proposal_policy_hash(), single_line=True)})."
+        )
+    if extra_meta.get("credential_redirection_warning"):
+        _p(
+            "WARNING [CREDENTIAL REDIRECTION]: Endpoint or identity modified on node with "
+            "stored credentials or @profile secret binding."
+        )
+    if extra_meta.get("os_family_change_warning"):
+        _p(
+            "WARNING [OS FAMILY CHANGE]: Cross-plane tags.os family change detected."
+        )
+    sec_changed = extra_meta.get("secret_fields_changed")
+    if isinstance(sec_changed, list) and sec_changed:
+        _p(
+            "WARNING [CREDENTIALS MODIFIED]: Secret fields modified/cleared: "
+            + sanitize_fn(", ".join(str(x) for x in sec_changed), single_line=True)
+        )
+    for warn in rec.warnings:
+        _p(f"WARNING: {sanitize_fn(warn, single_line=True)}")
+
+    if len(rec.diff) > diff_limit:
+        raise ValueError(
+            f"Proposal diff ({len(rec.diff)} chars) exceeds maximum display limit ({diff_limit} chars)"
+        )
+    _p("--- UNIFIED DIFF (WYSIWYS) ---")
+    _p(sanitize_fn(rec.diff, single_line=False))
 
 class AIHandler:
     def __init__(self, app):
@@ -414,6 +597,8 @@ class AIHandler:
                 return
 
             elif action == "serve":
+                from ..mcp_core.proposals import ProposalError
+
                 try:
                     transport, host, port, trust, policy_overrides = _parse_serve_cli_args(
                         list(mcp_args[1:]),
@@ -428,14 +613,19 @@ class AIHandler:
                         trust=trust,
                         **kwargs,
                     )
-                except (ValueError, InvalidConfigurationError, OSError) as exc:
+                except (ValueError, InvalidConfigurationError, ProposalError, OSError) as exc:
                     printer.error(sanitize_log_message(str(exc)))
                     sys.exit(2)
                 return server.run(transport=transport, host=host, port=port)
-            
+
+            elif action == "proposals":
+                return self._handle_proposals_cli(list(mcp_args[1:]))
+
             else:
                 printer.error(f"Unknown MCP action: {action}")
-                printer.info("Available actions: list, add, remove, enable, disable, serve")
+                printer.info(
+                    "Available actions: list, add, remove, enable, disable, serve, proposals"
+                )
                 return
 
         # 2. Interactive Wizard Mode (if no arguments provided)
@@ -479,6 +669,349 @@ class AIHandler:
                 
         except Exception as e:  # noqa: BLE001
             printer.error(str(e))
+
+    def _handle_proposals_cli(self, raw_tokens: list[str]):
+        """Execute offline `connpy ai --mcp proposals <list|show|approve|reject>` CLI workflow."""
+        from ..mcp_core.audit import AuditLogger
+        from ..mcp_core.policy import PolicyEngine
+        from ..mcp_core.proposals import (
+            MAX_PROPOSAL_DIFF_CHARS,
+            ProposalError,
+            ProposalExecutor,
+            ProposalExpiredError,
+            ProposalReplayError,
+            ProposalStatus,
+            ProposalStore,
+            ProposalValidationError,
+            _sanitize_cli_display,
+        )
+        from ..mcp_core.reloader import _read_trusted_file_bytes
+
+        json_hint = "--json" in raw_tokens
+        try:
+            parser = _ProposalsArgumentParser()
+            ns = parser.parse_args(raw_tokens)
+            if ns.help_flag:
+                parser.print_help(file=printer.get_original_stderr())
+                sys.exit(0)
+            if not ns.subcommand:
+                raise ValueError(
+                    "Missing proposals subcommand (expected: list, show, approve, reject)"
+                )
+            if ns.subcommand in ("show", "approve", "reject") and not ns.proposal_id:
+                raise ValueError(f"Missing proposal_id for 'proposals {ns.subcommand}'")
+            if ns.subcommand == "list" and ns.proposal_id:
+                raise ValueError(
+                    f"Unexpected positional argument '{ns.proposal_id}' for 'proposals list'"
+                )
+            if ns.status is not None and ns.subcommand != "list":
+                raise ValueError("'--status' is only valid with 'proposals list'")
+
+            json_hint = bool(ns.json_output)
+
+            if (
+                ns.subcommand == "approve"
+                and ns.yes
+                and os.environ.get("CONNPY_MCP_SERVER_ACTIVE") == "1"
+            ):
+                raise ProposalValidationError(
+                    "Refusing '--yes' auto-approval while CONNPY_MCP_SERVER_ACTIVE=1 is set; "
+                    "run offline CLI approvals outside the MCP server process."
+                )
+
+            policy_overrides: dict[str, object] = {}
+            for key in (
+                "proposal_dir",
+                "proposal_key_file",
+                "backup_dir",
+                "backup_keep",
+                "audit_log_path",
+                "audit_fail_closed",
+                "allow_os_retag",
+            ):
+                val = getattr(ns, key, None)
+                if val is not None:
+                    policy_overrides[key] = val
+
+            policy_engine = PolicyEngine.from_sources(
+                config=self.app.config,
+                policy=policy_overrides or None,
+            )
+            pol_cfg = policy_engine.config
+            read_only = ns.subcommand in ("list", "show")
+            store = ProposalStore(
+                proposal_dir=str(pol_cfg.proposal_dir),
+                proposal_key_file=pol_cfg.proposal_key_file,
+                ttl_seconds=pol_cfg.proposal_ttl_seconds,
+                max_pending_proposals=pol_cfg.max_pending_proposals,
+                create_key=False,
+                read_only=read_only,
+            )
+            con = printer._get_console()
+
+            def _live_config_hash() -> tuple[str | None, str]:
+                cfg_path = getattr(self.app.config, "file", None)
+                if isinstance(cfg_path, str) and cfg_path and os.path.lexists(cfg_path):
+                    try:
+                        fp_live, _ = _read_trusted_file_bytes(cfg_path)
+                        return os.path.abspath(cfg_path), f"file:sha256:{fp_live.sha256_hex}"
+                    except OSError as exc:
+                        return os.path.abspath(cfg_path), f"error:{sanitize_log_message(str(exc))}"
+                return (os.path.abspath(cfg_path) if isinstance(cfg_path, str) and cfg_path else None), "unavailable"
+
+            if ns.subcommand == "list":
+                res = store.list_proposals(status=ns.status)
+                status_counts: dict[str, int] = {}
+                for item in res["proposals"]:
+                    st = str(item.get("status", "unknown"))
+                    status_counts[st] = status_counts.get(st, 0) + 1
+                if ns.json_output:
+                    printer.write_json_stdout(
+                        {
+                            "status": "success",
+                            "success": True,
+                            "proposal_dir": str(pol_cfg.proposal_dir),
+                            "max_pending_proposals": pol_cfg.max_pending_proposals,
+                            "status_counts": status_counts,
+                            **res,
+                        }
+                    )
+                    return
+
+                con.print(
+                    f"Proposals dir: {_sanitize_cli_display(pol_cfg.proposal_dir, single_line=True)} | "
+                    f"pending: {res['pending_count']}/{pol_cfg.max_pending_proposals} | "
+                    f"initialized: {res['store_initialized']}",
+                    markup=False,
+                    highlight=False,
+                    soft_wrap=True,
+                )
+                if status_counts:
+                    summary_parts = [f"{k}={v}" for k, v in sorted(status_counts.items())]
+                    con.print(
+                        "Summary: " + ", ".join(summary_parts),
+                        markup=False,
+                        highlight=False,
+                        soft_wrap=True,
+                    )
+                if not res["proposals"]:
+                    con.print("No proposals found.", markup=False, highlight=False, soft_wrap=True)
+                else:
+                    for item in res["proposals"]:
+                        warn_count = len(item.get("warnings") or [])
+                        line = (
+                            f"- {_sanitize_cli_display(item['proposal_id'], single_line=True)} | "
+                            f"{_sanitize_cli_display(item['status'], single_line=True)} | "
+                            f"{_sanitize_cli_display(item['action'], single_line=True)} | "
+                            f"target={_sanitize_cli_display(item['target'], single_line=True)} | "
+                            f"expires={_sanitize_cli_display(item['expires_at'], single_line=True)}"
+                        )
+                        if warn_count:
+                            line += f" | warnings={warn_count}"
+                        con.print(line, markup=False, highlight=False, soft_wrap=True)
+                for bad in res.get("integrity_failures", []):
+                    detail = res.get("integrity_failure_details", {}).get(bad, "")
+                    con.print(
+                        f"INTEGRITY FAILURE [{_sanitize_cli_display(bad, single_line=True)}]: "
+                        f"{_sanitize_cli_display(detail, single_line=True)}",
+                        markup=False,
+                        highlight=False,
+                        soft_wrap=True,
+                    )
+                return
+
+            if ns.subcommand == "show":
+                rec = store.get_proposal(ns.proposal_id)
+                if len(rec.diff) > MAX_PROPOSAL_DIFF_CHARS:
+                    raise ProposalValidationError(
+                        f"Proposal diff ({len(rec.diff)} chars) exceeds maximum allowed size ({MAX_PROPOSAL_DIFF_CHARS} chars)"
+                    )
+                _, live_hash = _live_config_hash()
+                policy_changed = (
+                    bool(rec.semantic_policy_hash)
+                    and policy_engine.config.semantic_proposal_policy_hash()
+                    != rec.semantic_policy_hash
+                )
+                if ns.json_output:
+                    eff_status = rec.effective_status or rec.status
+                    view = rec.to_dict()
+                    view.pop("nonce", None)
+                    view["status"] = eff_status
+                    view["raw_status"] = rec.status
+                    view["effective_status"] = eff_status
+                    view["mutation"] = mask_node_secrets(view.get("mutation", {}))
+                    view["extra_meta"] = mask_node_secrets(view.get("extra_meta", {}))
+                    printer.write_json_stdout(
+                        {
+                            "status": "success",
+                            "success": True,
+                            "proposal": view,
+                            "live_inventory_hash": live_hash,
+                            "policy_changed_since_proposal": policy_changed,
+                        }
+                    )
+                    return
+
+                _render_proposal_wysiwyg(
+                    con,
+                    rec,
+                    live_hash=live_hash,
+                    policy_engine=policy_engine,
+                    diff_limit=MAX_PROPOSAL_DIFF_CHARS,
+                    sanitize_fn=_sanitize_cli_display,
+                )
+                return
+
+            if ns.subcommand == "approve":
+                if getattr(self.app.services, "mode", "local") == "remote":
+                    raise ProposalValidationError(
+                        "Offline proposal approval requires local inventory mode"
+                    )
+                cfg_path, live_hash = _live_config_hash()
+                if not cfg_path:
+                    raise ProposalValidationError(
+                        "Inventory config.yaml path is required for proposal approval"
+                    )
+                rec = store.get_proposal(ns.proposal_id)
+                if len(rec.diff) > MAX_PROPOSAL_DIFF_CHARS:
+                    raise ProposalValidationError(
+                        f"Proposal diff ({len(rec.diff)} chars) exceeds maximum allowed size ({MAX_PROPOSAL_DIFF_CHARS} chars)"
+                    )
+                eff_status = rec.effective_status or rec.status
+                if eff_status == ProposalStatus.EXPIRED.value:
+                    raise ProposalExpiredError(
+                        f"Proposal '{rec.proposal_id}' expired at {rec.expires_at}"
+                    )
+                if eff_status != ProposalStatus.PENDING.value:
+                    raise ProposalReplayError(
+                        f"Proposal '{rec.proposal_id}' is already in status '{eff_status}' and cannot be re-executed"
+                    )
+
+                if not ns.yes:
+                    if not sys.stdin.isatty():
+                        raise ProposalValidationError(
+                            "Non-interactive terminal detected; pass -y/--yes to approve non-interactively."
+                        )
+                    _render_proposal_wysiwyg(
+                        con,
+                        rec,
+                        live_hash=live_hash,
+                        policy_engine=policy_engine,
+                        diff_limit=MAX_PROPOSAL_DIFF_CHARS,
+                        sanitize_fn=_sanitize_cli_display,
+                    )
+                    safe_pid = _sanitize_cli_display(rec.proposal_id, single_line=True)
+                    safe_act = _sanitize_cli_display(rec.action, single_line=True)
+                    safe_tgt = _sanitize_cli_display(rec.target, single_line=True)
+                    answer = Prompt.ask(
+                        f"Apply proposal {safe_pid} ({safe_act} on '{safe_tgt}')? [y/N]",
+                        default="n",
+                    )
+                    if str(answer or "").strip().lower() not in ("y", "yes"):
+                        if ns.json_output:
+                            printer.write_json_stdout(
+                                {
+                                    "status": "aborted",
+                                    "success": False,
+                                    "committed": False,
+                                    "proposal_id": rec.proposal_id,
+                                    "proposal_status": ProposalStatus.PENDING.value,
+                                }
+                            )
+                        else:
+                            con.print(
+                                "Approval aborted by operator; proposal remains pending.",
+                                markup=False,
+                                highlight=False,
+                                soft_wrap=True,
+                            )
+                        return
+
+                audit_logger = AuditLogger(
+                    audit_log_path=pol_cfg.audit_log_path,
+                    fail_closed=pol_cfg.audit_fail_closed,
+                )
+                executor = ProposalExecutor(
+                    store,
+                    config_path=cfg_path,
+                    key_path=getattr(self.app.config, "key", None),
+                    shared_config=getattr(self.app.config, "_shared_config", None),
+                    anchor_path=getattr(self.app.config, "anchor_path", None),
+                    backup_dir=pol_cfg.backup_dir,
+                    backup_keep=pol_cfg.backup_keep,
+                    policy_engine=policy_engine,
+                    audit_logger=audit_logger,
+                    remote_mode=False,
+                )
+                result = executor.approve_proposal(rec.proposal_id, reason=ns.reason)
+                if ns.json_output:
+                    printer.write_json_stdout(result)
+                elif result.get("success"):
+                    printer.success(
+                        f"Proposal {rec.proposal_id} approved and committed "
+                        f"(inventory_hash={result.get('applied_inventory_hash')})."
+                    )
+                else:
+                    printer.error(
+                        sanitize_log_message(
+                            str(result.get("error") or "Proposal approval error")
+                        )
+                    )
+                if not result.get("success"):
+                    sys.exit(2)
+                return
+
+            # reject
+            audit_logger = AuditLogger(
+                audit_log_path=pol_cfg.audit_log_path,
+                fail_closed=pol_cfg.audit_fail_closed,
+            )
+            cfg_path = (
+                getattr(self.app.config, "file", None)
+                or os.path.join(os.getcwd(), "config.yaml")
+            )
+            executor = ProposalExecutor(
+                store,
+                config_path=str(cfg_path),
+                backup_dir=pol_cfg.backup_dir,
+                backup_keep=pol_cfg.backup_keep,
+                policy_engine=policy_engine,
+                audit_logger=audit_logger,
+                remote_mode=False,
+            )
+            result = executor.reject_proposal(ns.proposal_id, reason=ns.reason)
+            if ns.json_output:
+                printer.write_json_stdout(result)
+            elif result.get("success"):
+                printer.success(f"Proposal {result['proposal_id']} rejected.")
+            else:
+                printer.error(
+                    sanitize_log_message(str(result.get("error") or "Proposal rejection error"))
+                )
+            if not result.get("success"):
+                sys.exit(2)
+            return
+
+        except (
+            ProposalError,
+            ValueError,
+            InvalidConfigurationError,
+            FileNotFoundError,
+            OSError,
+        ) as exc:
+            err_msg = sanitize_log_message(str(exc))
+            if json_hint:
+                printer.write_json_stdout(
+                    {
+                        "status": "error",
+                        "success": False,
+                        "error": err_msg,
+                        "error_type": type(exc).__name__,
+                    }
+                )
+            else:
+                printer.error(err_msg)
+            sys.exit(2)
 
     def _parse_auth_value(self, value):
         if not value or value.lower() in ["none", "clear"]:

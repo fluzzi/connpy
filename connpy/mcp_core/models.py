@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from .output_cache import OutputCache
 
 _MAXREPEAT: int = int(getattr(_re_constants, "MAXREPEAT", getattr(_re_parser, "MAXREPEAT", 65535)))
+MAX_PLAYBOOK_YAML_BYTES: int = 131_072
 
 _ALLOWED_REGEX_OPCODES: frozenset[str] = frozenset({
     "LITERAL",

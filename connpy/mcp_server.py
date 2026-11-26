@@ -1,16 +1,12 @@
 from __future__ import annotations
 
 import contextlib
-import difflib
 import hashlib
-import hmac
 import ipaddress
 import json
 import logging
 import os
 import re
-import secrets
-import stat
 import sys
 import threading
 import time
@@ -21,25 +17,21 @@ from typing import Any, ClassVar
 
 import yaml
 
+from . import auth_utils as _auth_utils
 from . import printer
 from .auth_utils import (
-    MAX_FALLBACK_ENTRIES,
     MAX_JSON_INPUT_BYTES,
     MAX_JSON_INPUT_DEPTH,
     SanitizedAuthError,
-    is_compose_expression,
-    is_rsa_blob,
     mask_node_secrets,
     sanitize_exception,
     sanitize_log_message,
-    validate_auth_budget_tags,
-    validate_compose_syntax,
-    validate_fallback_entries,
     validate_json_depth_and_size,
 )
-from .configfile import ConcurrentModificationError, NoAliasDumper, configfile
+from .configfile import ConcurrentModificationError, configfile
 from .mcp_core.audit import AuditLogger
 from .mcp_core.models import (
+    MAX_PLAYBOOK_YAML_BYTES,
     OutputConfig,
     SearchNodeItem,
     build_node_execution_result,
@@ -58,8 +50,20 @@ from .mcp_core.policy import (
     check_profile_endpoint_binding,
     extract_secret_profile_refs,
     has_stored_secrets,
+    resolve_effective_os_from_raw,
     resolve_os_family,
+    validate_and_normalize_node_payload,
     validate_mcp_node_fields,
+)
+from .mcp_core.proposals import (
+    ProposalError,
+    ProposalStore,
+    build_simulated_proposal_diff,
+    compute_mutation_fingerprint,
+    create_mandatory_backup,
+    encrypt_payload_plaintext_secrets,
+    encrypt_payload_plaintext_secrets_with_key_bytes,
+    payload_has_plaintext_secrets,
 )
 from .mcp_core.redactor import collect_node_known_secrets, redact_output
 from .mcp_core.reloader import (
@@ -70,7 +74,7 @@ from .mcp_core.reloader import (
     _read_trusted_file_bytes,
 )
 from .services.exceptions import InvalidConfigurationError, NodeNotFoundError
-from .services.node_service import NodeService
+from .services.node_service import NodeService, _merge_cloned_tags
 
 try:
     from mcp.server.mcpserver import MCPServer
@@ -114,105 +118,7 @@ def _mutation_lock_for(cfg: Any):
     return lock if lock is not None else contextlib.nullcontext()
 
 
-def _clone_config_in_memory(cfg: Any) -> Any:
-    """Create a lock-free isolated in-memory configfile clone for dry-run approval diffs."""
-    raw_cls = getattr(configfile, "cls", configfile)
-    clone = raw_cls.__new__(raw_cls)
-    clone._readonly_snapshot = True
-    clone._mutation_lock = threading.RLock()
-    clone._cache_dirty = False
-    clone._enforce_context = getattr(cfg, "_enforce_context", True)
-    clone._shared_config = getattr(cfg, "_shared_config", None)
-    clone.file = None
-    clone.defaultdir = getattr(cfg, "defaultdir", "")
-    clone.anchor_path = getattr(cfg, "anchor_path", "")
-    clone.key = getattr(cfg, "key", "")
-    clone.cachefile = ""
-    clone.fzf_cachefile = ""
-    clone.folders_cachefile = ""
-    clone.profiles_cachefile = ""
-    clone._privatekey_obj = None
-    clone._publickey_obj = None
-    with _mutation_lock_for(cfg):
-        clone.config = deepcopy(getattr(cfg, "config", {}))
-        clone.connections = deepcopy(getattr(cfg, "connections", {}))
-        clone.profiles = deepcopy(getattr(cfg, "profiles", {}))
-    return clone
-
-
-def _create_mandatory_backup(
-    conf_path: str,
-    raw_bytes: bytes,
-    backup_dir: str,
-    backup_keep: int,
-) -> str:
-    """Create a POSIX-safe 0o600 config backup in 0o700 dir_fd before mutating."""
-    if os.path.islink(backup_dir):
-        raise OSError(f"Refusing symlink backup directory: {backup_dir}")
-    abs_dir = os.path.abspath(backup_dir)
-    parts = [p for p in abs_dir.split(os.sep) if p]
-    cur = os.sep
-    for part in parts:
-        cur = os.path.join(cur, part)
-        if os.path.lexists(cur) and stat.S_ISLNK(os.lstat(cur).st_mode):
-            raise OSError(f"Refusing symlink ancestor in backup directory path: {cur}")
-
-    os.makedirs(abs_dir, mode=0o700, exist_ok=True)
-    open_dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    dir_fd = os.open(abs_dir, open_dir_flags)
-    try:
-        st = os.fstat(dir_fd)
-        if not stat.S_ISDIR(st.st_mode):
-            raise OSError(f"Backup path is not a directory: {abs_dir}")
-        if st.st_uid != os.getuid():
-            raise OSError(
-                f"Refusing backup directory with unexpected uid {st.st_uid}: {abs_dir}"
-            )
-        if (st.st_mode & 0o077) != 0:
-            try:
-                os.fchmod(dir_fd, 0o700)
-            except (AttributeError, OSError):
-                os.chmod(abs_dir, 0o700)
-
-        ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-        bak_name = f"config.yaml.bak.{ts}.{secrets.token_hex(3)}"
-        part_name = f"{bak_name}.part.{secrets.token_hex(4)}"
-        open_part_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        part_fd = os.open(part_name, open_part_flags, 0o600, dir_fd=dir_fd)
-        try:
-            with os.fdopen(part_fd, "wb") as fp:
-                fp.write(raw_bytes)
-                fp.flush()
-                with contextlib.suppress(AttributeError, OSError):
-                    os.fchmod(fp.fileno(), 0o600)
-                os.fsync(fp.fileno())
-            os.replace(part_name, bak_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(part_name, dir_fd=dir_fd)
-            raise
-
-        # Prune oldest backups beyond backup_keep
-        existing: list[tuple[int, str]] = []
-        with os.scandir(dir_fd) as it:
-            for entry in it:
-                name = entry.name
-                if not name.startswith("config.yaml.bak.") or ".part." in name:
-                    continue
-                try:
-                    est = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if stat.S_ISREG(est.st_mode):
-                    existing.append((int(est.st_mtime_ns), name))
-        existing.sort(key=lambda item: (item[0], item[1]))
-        while len(existing) > backup_keep:
-            _, old_name = existing.pop(0)
-            with contextlib.suppress(OSError):
-                os.unlink(old_name, dir_fd=dir_fd)
-        return os.path.join(abs_dir, bak_name)
-    finally:
-        os.close(dir_fd)
+_create_mandatory_backup = create_mandatory_backup
 
 
 class ConnpyMCPServer:
@@ -256,7 +162,8 @@ class ConnpyMCPServer:
 
         self._inv_hash_lock = threading.Lock()
         self._inv_hash_cache: tuple[tuple[int, int, int], str] | None = None
-        self._proposal_hmac_key = os.urandom(32)
+        self._fallback_proposal_hmac_key = os.urandom(32)
+        self.proposal_store: ProposalStore | None = None
         self.host_locker = HostExecutionLocker()
         self.output_config = OutputConfig.from_config(self.config)
         try:
@@ -297,6 +204,19 @@ class ConnpyMCPServer:
                     f"Audit log unavailable ({sanitize_log_message(str(exc))}); use --audit-log stderr"
                 )
 
+        # Step 2b: Instantiate and verify durable ProposalStore strictly in approval mode
+        if self.policy_engine.config.inventory_mode == "approval":
+            pol_cfg = self.policy_engine.config
+            self.proposal_store = ProposalStore(
+                proposal_dir=str(pol_cfg.proposal_dir),
+                proposal_key_file=pol_cfg.proposal_key_file,
+                ttl_seconds=pol_cfg.proposal_ttl_seconds,
+                max_pending_proposals=pol_cfg.max_pending_proposals,
+                create_key=True,
+                read_only=False,
+            )
+            self.proposal_store.verify_writable()
+
         # Step 3: Initialize K8s-safe CoW InventoryReloader
         self.reloader = InventoryReloader(
             config=self.config,
@@ -336,6 +256,12 @@ class ConnpyMCPServer:
         else:
             self.server = None
 
+    @property
+    def _proposal_hmac_key(self) -> bytes:
+        if self.proposal_store is not None:
+            return self.proposal_store.hmac_key
+        return self._fallback_proposal_hmac_key
+
     def _register_tools(self):
         """Register MCP tools according to the startup-frozen 2-axis policy."""
         if not self.server:
@@ -359,13 +285,16 @@ class ConnpyMCPServer:
         self.server.tool()(self.query_output)
         self.server.tool()(self.diff_outputs)
 
-        # Level 3 Tools (CRUD - Conditionally registered per inventory_mode)
+        # Level 3 Tools (CRUD - Conditionally registered per inventory_mode; NEVER register approve/reject)
         if self.policy_engine.config.inventory_mode in ("readwrite", "approval"):
             self.server.tool()(self.add_node)
             self.server.tool()(self.update_node)
             self.server.tool()(self.clone_node)
             if self.policy_engine.config.allow_inventory_delete:
                 self.server.tool()(self.delete_node)
+        if self.policy_engine.config.inventory_mode == "approval":
+            self.server.tool()(self.list_proposals)
+            self.server.tool()(self.get_proposal)
 
     # -------------------------------------------------------------------------
     # Snapshot Lifecycle, Lock-Free Fingerprinting & Health
@@ -498,6 +427,13 @@ class ConnpyMCPServer:
         """Return server health, snapshot revision/staleness, audit, cache, and policy status."""
         snap = self.reloader.current_snapshot
         inv_loaded = snap.config is not None
+        store_available = self.proposal_store is not None
+        pending_proposals = 0
+        if self.proposal_store is not None:
+            try:
+                pending_proposals = self.proposal_store.count_pending_proposals()
+            except (ProposalError, OSError):
+                store_available = False
         return {
             "healthy": (not snap.stale) and inv_loaded,
             "inventory_loaded": inv_loaded,
@@ -515,6 +451,9 @@ class ConnpyMCPServer:
             "policy_hash": self.policy_engine.policy_hash,
             "device_mode": self.policy_engine.config.device_mode,
             "inventory_mode": self.policy_engine.config.inventory_mode,
+            "approval_mode": self.policy_engine.config.approval_mode,
+            "proposal_store_available": store_available,
+            "pending_proposals": pending_proposals,
         }
 
     def reload_inventory(self, force: bool = False) -> dict[str, Any]:
@@ -652,19 +591,42 @@ class ConnpyMCPServer:
             payload.update(extra)
         return payload
 
-    _CRUD_KV_SECRET_RE: ClassVar[re.Pattern[str]] = re.compile(
-        r"(?i)\b(password|passphrase|secret|token|api_key|apikey)(\s*=\s*)(\S+)"
+    _CRUD_SENSITIVE_SUFFIX_ALT: ClassVar[str] = "|".join(
+        re.escape(s) for s in sorted(_auth_utils._MASKED_SECRET_SUFFIXES, key=len, reverse=True)
     )
+    _CRUD_SENSITIVE_EXACT_ALT: ClassVar[str] = "|".join(
+        re.escape(k)
+        for k in sorted(
+            _auth_utils._MASKED_SECRET_EXACT_KEYS | {"fallback", "_fallback"},
+            key=len,
+            reverse=True,
+        )
+    )
+    _CRUD_KV_SECRET_RE: ClassVar[re.Pattern[str]] = re.compile(
+        rf"(?i)\b((?:[A-Za-z0-9_]{{0,48}}(?:{_CRUD_SENSITIVE_SUFFIX_ALT})|{_CRUD_SENSITIVE_EXACT_ALT}))"
+        rf"([ \t]*[:=][ \t]*)"
+        rf"""(b"[^"\r\n]{{0,4096}}"|b'[^'\r\n]{{0,4096}}'|"[^"\r\n]{{0,4096}}"|'[^'\r\n]{{0,4096}}'|[^\s,;]{{1,4096}})"""
+    )
+    _CRUD_RSA_BLOB_RE: ClassVar[re.Pattern[str]] = re.compile(
+        r"""\bb(?:"[^"\r\n]{120,4096}"|'[^'\r\n]{120,4096}')"""
+    )
+
+    @staticmethod
+    def _scrub_crud_kv_match(match: re.Match[str]) -> str:
+        key_str = match.group(1)
+        if not is_sensitive_key(key_str):
+            return match.group(0)
+        return f"{key_str}{match.group(2)}[REDACTED]"
 
     def _format_crud_error(
         self, exc: BaseException | str, known_secrets: Iterable[str] = ()
     ) -> str:
-        """Sanitize control sequences and redact secrets in CRUD error envelopes."""
+        """Sanitize control sequences and unconditionally redact secrets in CRUD error envelopes."""
         raw_msg = str(exc)
-        if self.output_config.redact_secrets:
-            raw_msg, _ = redact_output(raw_msg, known_secrets=known_secrets, enabled=True)
-            raw_msg = self._CRUD_KV_SECRET_RE.sub(r"\1\2[REDACTED]", raw_msg)
-        return sanitize_log_message(raw_msg)
+        raw_msg = self._CRUD_KV_SECRET_RE.sub(self._scrub_crud_kv_match, raw_msg)
+        raw_msg = self._CRUD_RSA_BLOB_RE.sub("[REDACTED_RSA_BLOB]", raw_msg)
+        raw_msg, _ = redact_output(raw_msg, known_secrets=known_secrets, enabled=True)
+        return sanitize_log_message(raw_msg, secrets=known_secrets)
 
     def _crud_envelope(
         self,
@@ -1490,6 +1452,8 @@ class ConnpyMCPServer:
             "policy_hash": self.policy_engine.policy_hash,
             "device_mode": self.policy_engine.config.device_mode,
             "inventory_mode": self.policy_engine.config.inventory_mode,
+            "approval_mode": self.policy_engine.config.approval_mode,
+            "proposal_store_available": self.proposal_store is not None,
             "allow_inventory_delete": self.policy_engine.config.allow_inventory_delete,
             "allow_destructive": self.policy_engine.config.allow_destructive,
         }
@@ -2173,9 +2137,9 @@ class ConnpyMCPServer:
     def _load_playbook_yaml(playbook_yaml: str) -> Any:
         if not isinstance(playbook_yaml, str):
             raise TypeError("Playbook YAML must be a string.")
-        if len(playbook_yaml.encode("utf-8", errors="replace")) > MAX_JSON_INPUT_BYTES:
+        if len(playbook_yaml.encode("utf-8", errors="replace")) > MAX_PLAYBOOK_YAML_BYTES:
             raise ValueError(
-                f"Playbook YAML exceeds maximum allowed size of {MAX_JSON_INPUT_BYTES} bytes."
+                f"Playbook YAML exceeds maximum allowed size of {MAX_PLAYBOOK_YAML_BYTES} bytes."
             )
         return yaml.load(playbook_yaml, Loader=_NoAliasSafeLoader)
 
@@ -2587,128 +2551,112 @@ class ConnpyMCPServer:
     # Level 3: Inventory Mutation Tools (Axis A: readonly | approval | readwrite)
     # -------------------------------------------------------------------------
 
+    def list_proposals(self, status: str = "") -> dict[str, Any]:
+        """List durable offline approval proposals (read-only; approval mode only)."""
+        snap = self._ensure_fresh_inventory()
+        if self.policy_engine.config.inventory_mode != "approval" or self.proposal_store is None:
+            return self._crud_envelope(
+                status="denied",
+                snap=snap,
+                extra={
+                    "error": "Proposal listing is available only when inventory_mode == 'approval'."
+                },
+            )
+        if not isinstance(status, str):
+            return self._crud_envelope(
+                status="error",
+                snap=snap,
+                extra={"error": "status filter must be a string."},
+            )
+        eff_status = status.strip().lower() or None
+        try:
+            res = self.proposal_store.list_proposals(status=eff_status)
+        except (ProposalError, ValueError, OSError) as exc:
+            return self._crud_envelope(
+                status="error",
+                snap=snap,
+                extra={
+                    "error": self._format_crud_error(exc),
+                    "error_type": type(exc).__name__,
+                },
+            )
+        sanitized_items: list[dict[str, Any]] = []
+        for item in res.get("proposals", []):
+            item_copy = deepcopy(item)
+            item_copy.pop("nonce", None)
+            if "extra_meta" in item_copy:
+                item_copy["extra_meta"] = mask_node_secrets(item_copy["extra_meta"])
+            sanitized_items.append(item_copy)
+        return self._crud_envelope(
+            status="success",
+            snap=snap,
+            extra={
+                "proposals": sanitized_items,
+                "integrity_failures": list(res.get("integrity_failures", [])),
+                "integrity_failure_details": dict(res.get("integrity_failure_details", {})),
+                "store_initialized": bool(res.get("store_initialized", False)),
+                "pending_count": int(res.get("pending_count", 0)),
+            },
+        )
+
+    def get_proposal(self, proposal_id: str) -> dict[str, Any]:
+        """Get full details and YAML diff for a single proposal without leaking its nonce."""
+        snap = self._ensure_fresh_inventory()
+        if self.policy_engine.config.inventory_mode != "approval" or self.proposal_store is None:
+            return self._crud_envelope(
+                status="denied",
+                snap=snap,
+                extra={
+                    "error": "Proposal inspection is available only when inventory_mode == 'approval'."
+                },
+            )
+        try:
+            rec = self.proposal_store.get_proposal(proposal_id)
+        except (ProposalError, ValueError, OSError) as exc:
+            return self._crud_envelope(
+                status="error",
+                snap=snap,
+                extra={
+                    "error": self._format_crud_error(exc),
+                    "error_type": type(exc).__name__,
+                },
+            )
+        eff_status = rec.effective_status or rec.status
+        view = rec.to_dict()
+        view.pop("nonce", None)
+        view["status"] = eff_status
+        view["raw_status"] = rec.status
+        view["effective_status"] = eff_status
+        view["mutation"] = mask_node_secrets(view.get("mutation", {}))
+        view["extra_meta"] = mask_node_secrets(view.get("extra_meta", {}))
+        return self._crud_envelope(
+            status="success",
+            snap=snap,
+            extra={
+                "proposal": view,
+                "proposal_id": rec.proposal_id,
+                "action": rec.action,
+                "target": rec.target,
+                "proposal_status": eff_status,
+                "diff": rec.diff,
+                "diff_sha256": rec.diff_sha256,
+                "warnings": list(rec.warnings),
+            },
+        )
+
     @staticmethod
     def _validate_and_normalize_node_payload(node_data: dict[str, Any]) -> dict[str, Any]:
-        validate_json_depth_and_size(
-            node_data,
-            max_bytes=MAX_JSON_INPUT_BYTES,
-            max_depth=MAX_JSON_INPUT_DEPTH,
-        )
-        normalized = node_data.copy()
-        if "tags" in normalized and normalized["tags"] not in ("", None):
-            tags_val = normalized["tags"]
-            if isinstance(tags_val, str) and tags_val.strip().startswith("{"):
-                tags_val = validate_json_depth_and_size(
-                    tags_val,
-                    max_bytes=MAX_JSON_INPUT_BYTES,
-                    max_depth=MAX_JSON_INPUT_DEPTH,
-                )
-                normalized["tags"] = tags_val
-            validate_auth_budget_tags(tags_val)
-
-        if "fallback" in normalized and normalized["fallback"] not in (None, "", []):
-            fb_val = normalized["fallback"]
-            if isinstance(fb_val, str) and fb_val.strip().startswith(("[", "{")):
-                fb_val = validate_json_depth_and_size(
-                    fb_val,
-                    max_bytes=MAX_JSON_INPUT_BYTES,
-                    max_depth=MAX_JSON_INPUT_DEPTH,
-                )
-            normalized["fallback"] = validate_fallback_entries(
-                fb_val,
-                max_entries=MAX_FALLBACK_ENTRIES,
-            )
-
-        pw = normalized.get("password")
-        if is_compose_expression(pw):
-            validate_compose_syntax(pw)
-        elif isinstance(pw, (list, tuple)):
-            for item in pw:
-                if is_compose_expression(item):
-                    validate_compose_syntax(item)
-        return normalized
-
-    @staticmethod
-    def _is_plaintext_password_item(val: Any) -> bool:
-        return (
-            isinstance(val, str)
-            and val != ""
-            and not val.startswith("@")
-            and not is_compose_expression(val)
-            and not is_rsa_blob(val)
-        )
+        return validate_and_normalize_node_payload(node_data)
 
     @classmethod
     def _payload_has_plaintext_secrets(cls, payload: dict[str, Any]) -> bool:
-        pw = payload.get("password")
-        if cls._is_plaintext_password_item(pw):
-            return True
-        if isinstance(pw, (list, tuple)) and any(cls._is_plaintext_password_item(x) for x in pw):
-            return True
-        fb = payload.get("fallback")
-        if isinstance(fb, list):
-            for entry in fb:
-                if isinstance(entry, dict) and cls._is_plaintext_password_item(
-                    entry.get("password")
-                ):
-                    return True
-                if (
-                    isinstance(entry, dict)
-                    and isinstance(entry.get("password"), (list, tuple))
-                    and any(cls._is_plaintext_password_item(x) for x in entry["password"])
-                ):
-                    return True
-        return False
+        return payload_has_plaintext_secrets(payload)
 
     @classmethod
     def _encrypt_payload_plaintext_secrets(
         cls, payload: dict[str, Any], cfg: Any
     ) -> dict[str, Any]:
-        if not cls._payload_has_plaintext_secrets(payload):
-            return payload
-
-        if getattr(cfg, "_readonly_snapshot", False) and getattr(cfg, "_privatekey_obj", None) is None:
-            raise FileNotFoundError("Cannot encrypt password: RSA key file (.osk) not found")
-
-        from Crypto.Cipher import PKCS1_OAEP
-
-        try:
-            pub = cfg.publickey
-        except FileNotFoundError:
-            raise FileNotFoundError("Cannot encrypt password: RSA key file (.osk) not found") from None
-
-        cipher = PKCS1_OAEP.new(pub)
-
-        def _enc(plain: str) -> str:
-            return str(cipher.encrypt(plain.encode("utf-8")))
-
-        out = deepcopy(payload)
-        pw = out.get("password")
-        if cls._is_plaintext_password_item(pw):
-            out["password"] = _enc(pw)
-        elif isinstance(pw, list):
-            out["password"] = [
-                _enc(item) if cls._is_plaintext_password_item(item) else item for item in pw
-            ]
-
-        fb = out.get("fallback")
-        if isinstance(fb, list):
-            new_fb: list[Any] = []
-            for entry in fb:
-                if isinstance(entry, dict):
-                    ecopy = deepcopy(entry)
-                    epw = ecopy.get("password")
-                    if cls._is_plaintext_password_item(epw):
-                        ecopy["password"] = _enc(epw)
-                    elif isinstance(epw, list):
-                        ecopy["password"] = [
-                            _enc(x) if cls._is_plaintext_password_item(x) else x for x in epw
-                        ]
-                    new_fb.append(ecopy)
-                else:
-                    new_fb.append(entry)
-            out["fallback"] = new_fb
-        return out
+        return encrypt_payload_plaintext_secrets(payload, cfg)
 
     def _build_approval_proposal(
         self,
@@ -2716,59 +2664,30 @@ class ConnpyMCPServer:
         snap: InventorySnapshot,
         action: str,
         target: str,
-        before_obj: dict[str, Any],
-        after_obj: dict[str, Any],
         raw_canonical_mutation: dict[str, Any],
         credential_redirection_warning: bool = False,
+        os_family_change_warning: bool = False,
+        os_family_change_detail: str = "",
         extra_fields: dict[str, Any] | None = None,
+        known_secrets: Iterable[str] = (),
     ) -> dict[str, Any]:
-        masked_before = self._mask_secrets(deepcopy(before_obj))
-        masked_after = self._mask_secrets(deepcopy(after_obj))
-        before_yaml = yaml.dump(
-            masked_before, Dumper=NoAliasDumper, default_flow_style=False, sort_keys=False
-        )
-        after_yaml = yaml.dump(
-            masked_after, Dumper=NoAliasDumper, default_flow_style=False, sort_keys=False
-        )
-        diff_raw = "".join(
-            difflib.unified_diff(
-                before_yaml.splitlines(keepends=True),
-                after_yaml.splitlines(keepends=True),
-                fromfile=f"before/{target}",
-                tofile=f"after/{target}",
+        if self.proposal_store is None:
+            return self._crud_envelope(
+                status="error",
+                snap=snap,
+                extra={"error": "Proposal store is unavailable."},
             )
-        )
-        diff_redacted, _ = redact_output(diff_raw, enabled=True)
-
-        hmac_payload = json.dumps(
-            {
-                "action": action,
-                "target": target,
-                "before_inventory_hash": snap.inventory_hash,
-                "mutation": raw_canonical_mutation,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-            default=str,
-        ).encode("utf-8", errors="replace")
-        sig = hmac.new(self._proposal_hmac_key, hmac_payload, hashlib.sha256).hexdigest()
-        proposal_digest = f"hmac-sha256:{sig}"
-        ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-        proposal_id = f"prop_{ts}_{secrets.token_hex(4)}"
-
-        extra: dict[str, Any] = {
-            "proposal_id": proposal_id,
-            "proposal_digest": proposal_digest,
-            "action": action,
-            "target": target,
-            "diff": diff_redacted,
-            "requires_phase3_cli_approval": True,
-        }
-        if credential_redirection_warning:
-            extra["credential_redirection_warning"] = True
-        if extra_fields:
-            extra.update(extra_fields)
-
+        if not str(snap.inventory_hash or "").startswith("file:sha256:"):
+            return self._crud_envelope(
+                status="error",
+                snap=snap,
+                extra={
+                    "error": (
+                        "Durable proposals require a file-backed inventory config "
+                        "(mem: inventory cannot be bound to CAS approval)."
+                    )
+                },
+            )
         if self.policy_engine.config.audit_fail_closed:
             try:
                 self.audit_logger.verify_writable()
@@ -2782,15 +2701,130 @@ class ConnpyMCPServer:
                 )
 
         try:
+            osk_bytes: bytes | None = None
+            before_osk_hash: str | None = None
+            osk_path = getattr(snap.config, "key", None) if snap.config is not None else None
+            if isinstance(osk_path, str) and osk_path and os.path.lexists(osk_path):
+                fp_osk, osk_bytes = _read_trusted_file_bytes(osk_path)
+                before_osk_hash = f"sha256:{fp_osk.sha256_hex}"
+
+            mutation_fingerprint = compute_mutation_fingerprint(
+                self._proposal_hmac_key,
+                {"action": action, "target": target, "mutation": raw_canonical_mutation},
+            )
+
+            encrypted_mutation = deepcopy(raw_canonical_mutation)
+            if action == "add_node" and isinstance(encrypted_mutation.get("data"), dict):
+                encrypted_mutation["data"] = encrypt_payload_plaintext_secrets_with_key_bytes(
+                    encrypted_mutation["data"], osk_bytes
+                )
+            elif action == "update_node" and isinstance(encrypted_mutation.get("updates"), dict):
+                encrypted_mutation["updates"] = encrypt_payload_plaintext_secrets_with_key_bytes(
+                    encrypted_mutation["updates"], osk_bytes
+                )
+
+            enforce_ctx = getattr(snap.services, "enforce_context", True)
+            sim = build_simulated_proposal_diff(
+                snap.config,
+                action,
+                target,
+                encrypted_mutation,
+                enforce_context=enforce_ctx,
+            )
+
+            secret_fields_changed = list(sim.get("secret_fields_changed", ()))
+            warnings: list[str] = []
+            if credential_redirection_warning:
+                warnings.append(
+                    "Credential redirection detected: endpoint or identity modified on node "
+                    "with stored credentials or @profile secret binding."
+                )
+            if os_family_change_warning:
+                warnings.append(
+                    os_family_change_detail
+                    or f"Cross-plane OS family change detected on '{target}'."
+                )
+            if secret_fields_changed:
+                warnings.append(
+                    f"Credentials modified/cleared on fields: {', '.join(secret_fields_changed)}"
+                )
+
+            extra_meta: dict[str, Any] = {
+                "secret_fields_changed": secret_fields_changed,
+                "credential_redirection_warning": bool(credential_redirection_warning),
+                "os_family_change_warning": bool(os_family_change_warning),
+                "server_policy_snapshot": self.policy_engine.config.semantic_policy_dict(),
+            }
+            if extra_fields:
+                extra_meta.update(extra_fields)
+
+            rec = self.proposal_store.create_proposal(
+                action=action,
+                target=target,
+                before_inventory_hash=snap.inventory_hash,
+                before_osk_hash=before_osk_hash,
+                policy_hash=self.policy_engine.policy_hash,
+                semantic_policy_hash=self.policy_engine.config.semantic_proposal_policy_hash(),
+                enforce_context=enforce_ctx,
+                mutation_fingerprint=mutation_fingerprint,
+                mutation=encrypted_mutation,
+                diff=str(sim["diff"]),
+                warnings=warnings,
+                extra_meta=extra_meta,
+            )
+        except (
+            ProposalError,
+            FileNotFoundError,
+            OSError,
+            ValueError,
+            TypeError,
+            SanitizedAuthError,
+            InvalidConfigurationError,
+            NodeNotFoundError,
+        ) as exc:
+            err_extra: dict[str, Any] = {
+                "error": self._format_crud_error(exc, known_secrets=known_secrets),
+            }
+            if isinstance(exc, ProposalError):
+                err_extra["error_type"] = type(exc).__name__
+            return self._crud_envelope(status="error", snap=snap, extra=err_extra)
+
+        eff_status = rec.effective_status or rec.status
+        extra: dict[str, Any] = {
+            "proposal_id": rec.proposal_id,
+            "proposal_digest": rec.proposal_digest,
+            "proposal_status": eff_status,
+            "expires_at": rec.expires_at,
+            "ttl_seconds": rec.ttl_seconds,
+            "deduplicated": bool(rec.deduplicated),
+            "action": action,
+            "target": target,
+            "diff": rec.diff,
+            "diff_sha256": rec.diff_sha256,
+            "warnings": list(rec.warnings),
+            "secret_fields_changed": secret_fields_changed,
+            "requires_phase3_cli_approval": True,
+            "requires_offline_cli_approval": True,
+            "approval_command": f"connpy ai --mcp proposals approve {rec.proposal_id}",
+        }
+        if credential_redirection_warning:
+            extra["credential_redirection_warning"] = True
+        if os_family_change_warning:
+            extra["os_family_change_warning"] = True
+        if extra_fields:
+            extra.update(extra_fields)
+
+        try:
             self._emit_audit(
                 event_type="inventory",
                 tool=action,
                 decision="approval_required",
-                reason=f"Approval proposal {proposal_id} generated for {action} '{target}'",
+                reason=f"Approval proposal {rec.proposal_id} generated for {action} '{target}'",
                 snap=snap,
                 targets=[target],
                 status="approval_required",
-                proposal_id=proposal_id,
+                proposal_id=rec.proposal_id,
+                known_secrets=known_secrets,
             )
         except OSError as exc:
             if self.policy_engine.config.audit_fail_closed:
@@ -3072,60 +3106,10 @@ class ConnpyMCPServer:
                     return self._crud_envelope(status="denied", snap=snap, extra={"error": msg})
 
         if pol.inventory_mode == "approval":
-            try:
-                tmp_cfg = _clone_config_in_memory(snap.config)
-                before_obj = {unique_id: {}}
-                sim_svc = NodeService(
-                    tmp_cfg, enforce_context=getattr(snap.services, "enforce_context", True)
-                )
-                # Validate folder/existence without writing to disk
-                sim_svc.validate_parent_folder(unique_id, is_folder=is_folder)
-                if is_folder:
-                    if unique_id in tmp_cfg._getallfolders_unlocked():
-                        return self._crud_envelope(
-                            status="error",
-                            snap=snap,
-                            extra={"error": f"Folder '{unique_id}' already exists."},
-                        )
-                    uniques = tmp_cfg._explode_unique_unlocked(unique_id)
-                    if not uniques:
-                        return self._crud_envelope(
-                            status="error",
-                            snap=snap,
-                            extra={"error": f"Invalid folder name '{unique_id}'."},
-                        )
-                    tmp_cfg._folder_add_unlocked(**uniques)
-                    after_obj = {unique_id: {"type": "folder"}}
-                else:
-                    if unique_id in tmp_cfg._getallnodes_unlocked():
-                        return self._crud_envelope(
-                            status="error",
-                            snap=snap,
-                            extra={"error": f"Node '{unique_id}' already exists."},
-                        )
-                    uniques = tmp_cfg._explode_unique_unlocked(unique_id)
-                    if not uniques or not uniques.get("id"):
-                        return self._crud_envelope(
-                            status="error",
-                            snap=snap,
-                            extra={"error": f"Invalid node name '{unique_id}'."},
-                        )
-                    payload = deepcopy(node_data)
-                    if "id" not in payload:
-                        payload["id"] = uniques["id"]
-                    tmp_cfg._connections_add_unlocked(**payload)
-                    after_obj = {unique_id: tmp_cfg.getitem_unlocked(unique_id, extract=False)}
-            except Exception as exc:  # noqa: BLE001
-                return self._crud_envelope(
-                    status="error", snap=snap, extra={"error": self._format_crud_error(exc)}
-                )
-
             return self._build_approval_proposal(
                 snap=snap,
                 action="add_node",
                 target=unique_id,
-                before_obj=before_obj,
-                after_obj=after_obj,
                 raw_canonical_mutation={
                     "unique_id": unique_id,
                     "is_folder": is_folder,
@@ -3308,40 +3292,49 @@ class ConnpyMCPServer:
                     status="denied", snap=snap, extra={"error": cred_reason}
                 )
 
-        if pol.inventory_mode == "approval":
-            try:
-                tmp_cfg = _clone_config_in_memory(snap.config)
-                sim_svc = NodeService(
-                    tmp_cfg, enforce_context=getattr(snap.services, "enforce_context", True)
-                )
-                sim_svc._ensure_in_active_context(unique_id, is_folder=False)
-                uniques = tmp_cfg._explode_unique_unlocked(unique_id)
-                payload = sim_svc._build_update_payload(
-                    unique_id, node_updates, existing_raw, uniques
-                )
-                before_obj = {unique_id: existing_raw}
-                tmp_cfg._connections_add_unlocked(**payload)
-                after_obj = {unique_id: tmp_cfg.getitem_unlocked(unique_id, extract=False)}
-            except Exception as exc:  # noqa: BLE001
-                return self._crud_envelope(
-                    status="error",
-                    snap=snap,
-                    extra={
-                        "error": self._format_crud_error(
-                            exc,
-                            known_secrets=self._collect_targets_known_secrets(snap, [unique_id]),
-                        )
-                    },
+        # Hardening #4: Cross-plane OS retag guard (even under trust=True in readwrite)
+        os_retag_changed = False
+        os_retag_detail = ""
+        if isinstance(existing_raw, dict) and "tags" in node_updates:
+            before_os = resolve_effective_os_from_raw(existing_raw, profiles)
+            before_fam = resolve_os_family(before_os)
+            resulting_os_node = deepcopy(existing_raw)
+            resulting_os_node["tags"] = deepcopy(node_updates["tags"])
+            after_os = resolve_effective_os_from_raw(resulting_os_node, profiles)
+            after_fam = resolve_os_family(after_os)
+            if after_fam != before_fam:
+                os_retag_changed = True
+                if pol.inventory_mode == "readwrite" and not pol.allow_os_retag:
+                    os_err = (
+                        f"Cross-plane OS retag blocked ({before_fam} -> {after_fam}): "
+                        "modifying tags.os across OS families requires allow_os_retag=True or approval mode"
+                    )
+                    self._safe_audit_nonfatal(
+                        event_type="inventory",
+                        tool="update_node",
+                        decision="denied",
+                        reason=os_err,
+                        snap=snap,
+                        targets=[unique_id],
+                        status="denied",
+                    )
+                    return self._crud_envelope(
+                        status="denied", snap=snap, extra={"error": os_err}
+                    )
+                os_retag_detail = (
+                    f"Cross-plane OS family change detected ({before_fam} -> {after_fam})"
                 )
 
+        if pol.inventory_mode == "approval":
             return self._build_approval_proposal(
                 snap=snap,
                 action="update_node",
                 target=unique_id,
-                before_obj=before_obj,
-                after_obj=after_obj,
                 raw_canonical_mutation={"unique_id": unique_id, "updates": node_updates},
                 credential_redirection_warning=cred_warn,
+                os_family_change_warning=os_retag_changed,
+                os_family_change_detail=os_retag_detail,
+                known_secrets=self._collect_targets_known_secrets(snap, [unique_id]),
             )
 
         enforce_ctx = getattr(snap.services, "enforce_context", True)
@@ -3512,69 +3505,72 @@ class ConnpyMCPServer:
                 )
                 return self._crud_envelope(status="denied", snap=snap, extra={"error": msg})
 
-        if pol.inventory_mode == "approval":
+        # Hardening #3 & #4: @profile-safe merged tags + cross-plane OS retag guard
+        override_tags = overrides.get("tags") if "tags" in overrides else None
+        orig_tags = source_raw.get("tags") if isinstance(source_raw, dict) else None
+        before_os = resolve_effective_os_from_raw(source_raw, profiles)
+        before_fam = resolve_os_family(before_os)
+        after_fam = before_fam
+        os_retag_changed = False
+        os_retag_detail = ""
+        merged_tags: Any = None
+        if isinstance(source_raw, dict) and ("tags" in source_raw or override_tags not in ("", None)):
             try:
-                tmp_cfg = _clone_config_in_memory(snap.config)
-                sim_svc = NodeService(
-                    tmp_cfg, enforce_context=getattr(snap.services, "enforce_context", True)
+                merged_tags = _merge_cloned_tags(
+                    orig_tags,
+                    override_tags,
+                    profiles,
+                    copy_secrets=bool(copy_secrets),
                 )
-                sim_svc.validate_parent_folder(new_unique_id, is_folder=False)
-                before_obj = {new_unique_id: {}}
-                # Perform direct unlocked simulation on in-memory clone without touching disk
-                tmp_cfg.file = None
-                new_uniques = tmp_cfg._explode_unique_unlocked(new_unique_id)
-                cloned = deepcopy(source_raw)
-                if not copy_secrets:
-                    cloned["password"] = ""
-                    cloned["fallback"] = ""
-                    if isinstance(cloned.get("tags"), dict):
-                        cloned["tags"].pop("fallback", None)
-                        cloned["tags"].pop("_fallback", None)
-                    uval = cloned.get("user", "")
-                    if uval and extract_secret_profile_refs({"user": uval}, profiles):
-                        cloned["user"] = ""
-                    clone_meta = {"secrets_copied": False, "secrets_stripped": had_secrets}
-                else:
-                    clone_meta = {"secrets_copied": had_secrets, "secrets_stripped": False}
-                for fk in ("host", "port", "protocol", "jumphost", "options", "logs"):
-                    if fk in overrides and overrides[fk] not in ("", None):
-                        cloned[fk] = deepcopy(overrides[fk])
-                if "tags" in overrides and overrides["tags"] not in ("", None):
-                    if isinstance(overrides["tags"], dict):
-                        merged_tags = (
-                            deepcopy(cloned.get("tags"))
-                            if isinstance(cloned.get("tags"), dict)
-                            else {}
-                        )
-                        merged_tags.update(deepcopy(overrides["tags"]))
-                        cloned["tags"] = merged_tags
-                    else:
-                        cloned["tags"] = deepcopy(overrides["tags"])
-                cloned["folder"] = new_uniques.get("folder", "")
-                cloned["subfolder"] = new_uniques.get("subfolder", "")
-                cloned["id"] = new_uniques["id"]
-                cloned["type"] = "connection"
-                filtered = {k: v for k, v in cloned.items() if k in sim_svc._CONNECTION_FIELDS}
-                tmp_cfg._connections_add_unlocked(**filtered)
-                after_obj = {new_unique_id: tmp_cfg.getitem_unlocked(new_unique_id, extract=False)}
-            except Exception as exc:  # noqa: BLE001
+            except (ValueError, TypeError, InvalidConfigurationError) as exc:
                 return self._crud_envelope(
                     status="error",
                     snap=snap,
-                    extra={
-                        "error": self._format_crud_error(
-                            exc,
-                            known_secrets=self._collect_targets_known_secrets(snap, [source_node]),
-                        )
-                    },
+                    extra={"error": self._format_crud_error(exc)},
                 )
+            candidate_raw = deepcopy(source_raw)
+            candidate_raw["tags"] = merged_tags
+            after_os = resolve_effective_os_from_raw(candidate_raw, profiles)
+            after_fam = resolve_os_family(after_os)
+            if after_fam != before_fam:
+                os_retag_changed = True
+                if pol.inventory_mode == "readwrite" and not pol.allow_os_retag:
+                    os_err = (
+                        f"Cross-plane OS retag blocked on clone ({before_fam} -> {after_fam}): "
+                        "modifying tags.os across OS families requires allow_os_retag=True or approval mode"
+                    )
+                    self._safe_audit_nonfatal(
+                        event_type="inventory",
+                        tool="clone_node",
+                        decision="denied",
+                        reason=os_err,
+                        snap=snap,
+                        targets=[source_node, new_unique_id],
+                        status="denied",
+                    )
+                    return self._crud_envelope(
+                        status="denied", snap=snap, extra={"error": os_err}
+                    )
+                os_retag_detail = (
+                    f"Cross-plane OS family change detected ({before_fam} -> {after_fam})"
+                )
+
+        if pol.inventory_mode == "approval":
+            if not copy_secrets:
+                clone_meta = {"secrets_copied": False, "secrets_stripped": had_secrets}
+                if (
+                    isinstance(orig_tags, str)
+                    and orig_tags.startswith("@")
+                    and isinstance(merged_tags, dict)
+                ):
+                    clone_meta["secrets_stripped"] = True
+            else:
+                clone_meta = {"secrets_copied": had_secrets, "secrets_stripped": False}
 
             return self._build_approval_proposal(
                 snap=snap,
                 action="clone_node",
                 target=new_unique_id,
-                before_obj=before_obj,
-                after_obj=after_obj,
                 raw_canonical_mutation={
                     "source_node": source_node,
                     "new_unique_id": new_unique_id,
@@ -3582,7 +3578,10 @@ class ConnpyMCPServer:
                     "copy_secrets": bool(copy_secrets),
                 },
                 credential_redirection_warning=cred_warn,
+                os_family_change_warning=os_retag_changed,
+                os_family_change_detail=os_retag_detail,
                 extra_fields=clone_meta,
+                known_secrets=self._collect_targets_known_secrets(snap, [source_node]),
             )
 
         enforce_ctx = getattr(snap.services, "enforce_context", True)
@@ -3693,45 +3692,12 @@ class ConnpyMCPServer:
             return self._crud_envelope(status="denied", snap=snap, extra={"error": wf_err})
 
         if pol.inventory_mode == "approval":
-            try:
-                tmp_cfg = _clone_config_in_memory(snap.config)
-                sim_svc = NodeService(
-                    tmp_cfg, enforce_context=getattr(snap.services, "enforce_context", True)
-                )
-                sim_svc._ensure_in_active_context(unique_id, is_folder=is_folder)
-                uniques = tmp_cfg._explode_unique_unlocked(unique_id)
-                if not uniques:
-                    raise ValueError(f"Invalid target '{unique_id}'")
-                if is_folder:
-                    if unique_id not in tmp_cfg._getallfolders_unlocked():
-                        raise NodeNotFoundError(f"Folder '{unique_id}' not found.")
-                    before_obj = {unique_id: {"type": "folder"}}
-                    tmp_cfg._folder_del_unlocked(**uniques)
-                else:
-                    if unique_id not in tmp_cfg._getallnodes_unlocked():
-                        raise NodeNotFoundError(f"Node '{unique_id}' not found.")
-                    before_obj = {unique_id: tmp_cfg.getitem_unlocked(unique_id, extract=False)}
-                    tmp_cfg._connections_del_unlocked(**uniques)
-                after_obj = {unique_id: {}}
-            except Exception as exc:  # noqa: BLE001
-                return self._crud_envelope(
-                    status="error",
-                    snap=snap,
-                    extra={
-                        "error": self._format_crud_error(
-                            exc,
-                            known_secrets=self._collect_targets_known_secrets(snap, [unique_id]),
-                        )
-                    },
-                )
-
             return self._build_approval_proposal(
                 snap=snap,
                 action="delete_node",
                 target=unique_id,
-                before_obj=before_obj,
-                after_obj=after_obj,
                 raw_canonical_mutation={"unique_id": unique_id, "is_folder": is_folder},
+                known_secrets=self._collect_targets_known_secrets(snap, [unique_id]),
             )
 
         enforce_ctx = getattr(snap.services, "enforce_context", True)
@@ -3791,30 +3757,38 @@ class ConnpyMCPServer:
         if not self.server:
             raise RuntimeError("MCP server cannot start: 'mcp' package is not installed.")
 
-        if transport == "stdio":
-            orig_stdout = printer.get_original_stdout()
-            for handler in logging.root.handlers:
-                if hasattr(handler, "stream") and handler.stream in (sys.stdout, orig_stdout):
-                    handler.stream = sys.stderr
-            logging.basicConfig(stream=sys.stderr, level=logging.INFO)
+        prev_active = os.environ.get("CONNPY_MCP_SERVER_ACTIVE")
+        os.environ["CONNPY_MCP_SERVER_ACTIVE"] = "1"
+        try:
+            if transport == "stdio":
+                orig_stdout = printer.get_original_stdout()
+                for handler in logging.root.handlers:
+                    if hasattr(handler, "stream") and handler.stream in (sys.stdout, orig_stdout):
+                        handler.stream = sys.stderr
+                logging.basicConfig(stream=sys.stderr, level=logging.INFO)
 
-            printer.set_thread_stream(sys.stderr)
-            try:
-                with printer.redirect_stdout_to_stderr():
-                    return self.server.run(transport="stdio", **kwargs)
-            finally:
-                printer.set_thread_stream(None)
+                printer.set_thread_stream(sys.stderr)
+                try:
+                    with printer.redirect_stdout_to_stderr():
+                        return self.server.run(transport="stdio", **kwargs)
+                finally:
+                    printer.set_thread_stream(None)
 
-        if transport == "sse":
-            if hasattr(self.server, "settings"):
-                if hasattr(self.server.settings, "host"):
-                    self.server.settings.host = host
-                if hasattr(self.server.settings, "port"):
-                    self.server.settings.port = port
-            try:
-                return self.server.run(transport="sse", host=host, port=port, **kwargs)
-            except TypeError:
-                return self.server.run(transport="sse", **kwargs)
+            if transport == "sse":
+                if hasattr(self.server, "settings"):
+                    if hasattr(self.server.settings, "host"):
+                        self.server.settings.host = host
+                    if hasattr(self.server.settings, "port"):
+                        self.server.settings.port = port
+                try:
+                    return self.server.run(transport="sse", host=host, port=port, **kwargs)
+                except TypeError:
+                    return self.server.run(transport="sse", **kwargs)
 
-        msg = f"Unknown transport: {transport}. Supported transports: 'stdio', 'sse'"
-        raise ValueError(msg)
+            msg = f"Unknown transport: {transport}. Supported transports: 'stdio', 'sse'"
+            raise ValueError(msg)
+        finally:
+            if prev_active is None:
+                os.environ.pop("CONNPY_MCP_SERVER_ACTIVE", None)
+            else:
+                os.environ["CONNPY_MCP_SERVER_ACTIVE"] = prev_active
