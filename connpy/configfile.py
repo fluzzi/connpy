@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import hashlib
 import json
 import os
 import re
@@ -28,6 +29,11 @@ from .auth_utils import (
     validate_fallback_entries,
 )
 from .hooks import ClassHook, MethodHook
+from .services.exceptions import InvalidConfigurationError
+
+
+class ConcurrentModificationError(OSError):
+    """Raised when on-disk config.yaml fails compare-and-swap verification."""
 
 
 class NoAliasDumper(yaml.SafeDumper):
@@ -168,11 +174,74 @@ class configfile:
         if not os.path.exists(self.fzf_cachefile) or not os.path.exists(self.folders_cachefile) or not os.path.exists(self.profiles_cachefile):
             self._generate_nodes_cache()
 
+    @classmethod
+    def load_validated_snapshot(
+        cls,
+        conf_path,
+        *,
+        raw_bytes=None,
+        key_path=None,
+        key_bytes=None,
+        shared_config=None,
+        anchor_path=None,
+    ):
+        """Build an isolated read-only snapshot without invoking __init__ or write side effects."""
+        abs_conf = os.path.abspath(conf_path)
+        if raw_bytes is None:
+            with open(abs_conf, "rb") as fp:
+                raw_bytes = fp.read()
+        try:
+            text = raw_bytes.decode("utf-8") if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes)
+        except UnicodeDecodeError as exc:
+            raise InvalidConfigurationError(f"Invalid UTF-8 in configuration file: {exc}") from None
+        try:
+            data = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            raise InvalidConfigurationError(f"Failed to parse YAML configuration: {exc}") from None
+
+        inst = cls.__new__(cls)
+        inst._validate_config_strict(data)
+
+        configdir = os.path.dirname(abs_conf)
+        inst._readonly_snapshot = True
+        inst._mutation_lock = threading.RLock()
+        inst._cache_dirty = False
+        inst._enforce_context = True
+        inst._shared_config = shared_config
+        inst.file = abs_conf
+        inst.defaultdir = configdir
+        inst.anchor_path = os.path.abspath(anchor_path) if anchor_path else configdir
+        inst.key = os.path.abspath(key_path) if key_path else os.path.join(configdir, ".osk")
+        inst.cachefile = os.path.join(configdir, ".config.cache.json")
+        inst.fzf_cachefile = os.path.join(configdir, ".fzf_nodes_cache.txt")
+        inst.folders_cachefile = os.path.join(configdir, ".folders_cache.txt")
+        inst.profiles_cachefile = os.path.join(configdir, ".profiles_cache.txt")
+        inst._publickey_obj = None
+
+        if key_bytes is not None:
+            if not key_bytes:
+                raise InvalidConfigurationError("Failed to load RSA key file")
+            try:
+                from Crypto.PublicKey import RSA
+
+                inst._privatekey_obj = RSA.import_key(key_bytes)
+            except (ValueError, TypeError, IndexError):
+                raise InvalidConfigurationError("Failed to load RSA key file") from None
+        else:
+            inst._privatekey_obj = None
+
+        inst.config = deepcopy(data["config"])
+        inst.connections = deepcopy(data["connections"])
+        inst.profiles = deepcopy(data["profiles"])
+        return inst
+
     @property
     def privatekey(self):
         if getattr(self, '_privatekey_obj', None) is None:
             from Crypto.PublicKey import RSA
             if not os.path.exists(self.key):
+                if getattr(self, '_readonly_snapshot', False):
+                    raise FileNotFoundError(f"RSA key file not found: {self.key}")
                 self._createkey(self.key)
             with open(self.key) as f:
                 self._privatekey_obj = RSA.import_key(f.read())
@@ -286,8 +355,8 @@ class configfile:
             return False
         return True
 
-    def _atomic_write_text_unlocked(self, target_path, writer):
-        """Atomically write text file with symlink refusal, 0o600 mode, fsync, and os.replace."""
+    def _atomic_write_text_unlocked(self, target_path, writer, *, expected_fingerprint=None):
+        """Atomically write text file with symlink refusal, 0o600 mode, fsync, optional CAS, and os.replace."""
         if os.path.islink(target_path):
             raise OSError(f"Refusing to write through symlink: {target_path}")
         target_dir = os.path.dirname(os.path.abspath(target_path)) or "."
@@ -303,6 +372,34 @@ class configfile:
                 f.flush()
                 os.fsync(f.fileno())
             os.chmod(tmp_path, 0o600)
+            if expected_fingerprint is not None:
+                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                try:
+                    cur_fd = os.open(target_path, open_flags)
+                except OSError as exc:
+                    raise ConcurrentModificationError(
+                        f"Concurrent modification check failed on {target_path}: {exc}"
+                    ) from None
+                cur_fd_owned = True
+                try:
+                    cur_st = os.fstat(cur_fd)
+                    cur_fd_owned = False
+                    with os.fdopen(cur_fd, "rb") as cur_fp:
+                        cur_bytes = cur_fp.read()
+                finally:
+                    if cur_fd_owned:
+                        with suppress(OSError):
+                            os.close(cur_fd)
+                cur_fp_tuple = (
+                    int(cur_st.st_ino),
+                    int(cur_st.st_mtime_ns),
+                    int(cur_st.st_size),
+                    hashlib.sha256(cur_bytes).hexdigest(),
+                )
+                if cur_fp_tuple != expected_fingerprint:
+                    raise ConcurrentModificationError(
+                        f"Concurrent modification detected on {target_path}"
+                    )
             os.replace(tmp_path, target_path)
         except BaseException:
             with suppress(OSError):
@@ -383,7 +480,7 @@ class configfile:
             self._atomic_write_text_unlocked(self.cachefile, lambda f: json.dump(defaultconfig, f))
         return defaultconfig
 
-    def _saveconfig_unlocked(self, conf, *, _raise_on_error=False):
+    def _saveconfig_unlocked(self, conf, *, _raise_on_error=False, expected_fingerprint=None):
         # Save config file atomically inside _mutation_lock without invoking hooks or printer
         newconfig = {
             "config": self.config,
@@ -400,6 +497,7 @@ class configfile:
                     default_flow_style=False,
                     sort_keys=False,
                 ),
+                expected_fingerprint=expected_fingerprint,
             )
         except (OSError, TypeError, yaml.YAMLError) as e:
             if _raise_on_error:
@@ -444,7 +542,7 @@ class configfile:
             printer.error(err_msg)
         return rc
 
-    def transactional_update(self, mutator):
+    def transactional_update(self, mutator, *, expected_fingerprint=None, _run_post_hooks=True):
         """Run mutator atomically inside _mutation_lock with in-place RAM rollback on error."""
         save_desc = type(self).__dict__.get("_saveconfig")
         mocked_save = "_saveconfig" in self.__dict__ or not isinstance(save_desc, MethodHook)
@@ -466,7 +564,11 @@ class configfile:
                     if rc != 0:
                         raise OSError("Failed to save config")
                 else:
-                    self._saveconfig_unlocked(self.file, _raise_on_error=True)
+                    self._saveconfig_unlocked(
+                        self.file,
+                        _raise_on_error=True,
+                        expected_fingerprint=expected_fingerprint,
+                    )
             except BaseException:
                 self.config.clear()
                 self.config.update(snap_config)
@@ -475,7 +577,7 @@ class configfile:
                 self.profiles.clear()
                 self.profiles.update(snap_profiles)
                 raise
-        if not mocked_save:
+        if not mocked_save and _run_post_hooks:
             self._run_saveconfig_post_hooks(self.file, 0)
         return result
 
@@ -1127,14 +1229,17 @@ class configfile:
             str: Encrypted password.
 
         '''
-        if keyfile is None:
-            keyfile = self.key
-        with open(keyfile) as f:
-            from Crypto.PublicKey import RSA
-            from Crypto.Cipher import PKCS1_OAEP
-            key = RSA.import_key(f.read())
-            f.close()
-        publickey = key.publickey()
+        from Crypto.Cipher import PKCS1_OAEP
+        if keyfile is None and getattr(self, "_readonly_snapshot", False):
+            publickey = self.publickey
+        else:
+            if keyfile is None:
+                keyfile = self.key
+            with open(keyfile) as f:
+                from Crypto.PublicKey import RSA
+                key = RSA.import_key(f.read())
+                f.close()
+            publickey = key.publickey()
         encryptor = PKCS1_OAEP.new(publickey)
         password = encryptor.encrypt(password.encode("utf-8"))
         return str(password)

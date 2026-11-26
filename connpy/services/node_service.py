@@ -360,7 +360,15 @@ class NodeService(BaseService):
         ):
             raise NodeNotFoundError(f"Folder '{parent_folder}' not found.")
 
-    def add_node(self, unique_id, data, is_folder=False):
+    def add_node(
+        self,
+        unique_id,
+        data,
+        is_folder=False,
+        *,
+        expected_fingerprint=None,
+        _run_post_hooks=True,
+    ):
         """Logic for adding a new node or folder to configuration."""
         if not is_folder:
             self._validate_node_name(unique_id)
@@ -396,7 +404,11 @@ class NodeService(BaseService):
                             payload["id"] = uniques["id"]
                     cfg._connections_add_unlocked(**payload)
 
-            self.config.transactional_update(_mut)
+            self.config.transactional_update(
+                _mut,
+                expected_fingerprint=expected_fingerprint,
+                _run_post_hooks=_run_post_hooks,
+            )
             return
 
         all_nodes = self.config._getallnodes()
@@ -443,7 +455,15 @@ class NodeService(BaseService):
         self._validate_node_payload(filtered)
         return filtered
 
-    def update_node(self, unique_id, data, save=True):
+    def update_node(
+        self,
+        unique_id,
+        data,
+        save=True,
+        *,
+        expected_fingerprint=None,
+        _run_post_hooks=True,
+    ):
         """Explicitly update an existing node."""
         self._ensure_in_active_context(unique_id, is_folder=False)
         if _supports_transactional_update(self.config) and save:
@@ -456,7 +476,11 @@ class NodeService(BaseService):
                 payload = self._build_update_payload(unique_id, data, existing, uniques)
                 cfg._connections_add_unlocked(**payload)
 
-            self.config.transactional_update(_mut)
+            self.config.transactional_update(
+                _mut,
+                expected_fingerprint=expected_fingerprint,
+                _run_post_hooks=_run_post_hooks,
+            )
             return
 
         all_nodes = self.config._getallnodes()
@@ -470,7 +494,15 @@ class NodeService(BaseService):
         if save:
             self.config._saveconfig(self.config.file)
 
-    def delete_node(self, unique_id, is_folder=False, save=True):
+    def delete_node(
+        self,
+        unique_id,
+        is_folder=False,
+        save=True,
+        *,
+        expected_fingerprint=None,
+        _run_post_hooks=True,
+    ):
         """Logic for deleting a node or folder."""
         self._ensure_in_active_context(unique_id, is_folder=is_folder)
         if _supports_transactional_update(self.config) and save:
@@ -480,26 +512,158 @@ class NodeService(BaseService):
                     label = "Folder" if is_folder else "Node"
                     raise NodeNotFoundError(f"{label} '{unique_id}' not found or invalid.")
                 if is_folder:
-                    cfg._folder_del_unlocked(**uniques)
+                    if unique_id not in cfg._getallfolders_unlocked():
+                        raise NodeNotFoundError(f"Folder '{unique_id}' not found.")
+                    try:
+                        cfg._folder_del_unlocked(**uniques)
+                    except KeyError:
+                        raise NodeNotFoundError(f"Folder '{unique_id}' not found.") from None
                 else:
-                    cfg._connections_del_unlocked(**uniques)
+                    if unique_id not in cfg._getallnodes_unlocked():
+                        raise NodeNotFoundError(f"Node '{unique_id}' not found.")
+                    try:
+                        cfg._connections_del_unlocked(**uniques)
+                    except KeyError:
+                        raise NodeNotFoundError(f"Node '{unique_id}' not found.") from None
 
-            self.config.transactional_update(_mut)
+            self.config.transactional_update(
+                _mut,
+                expected_fingerprint=expected_fingerprint,
+                _run_post_hooks=_run_post_hooks,
+            )
             return
 
         if is_folder:
             uniques = self.config._explode_unique(unique_id)
-            if not uniques:
+            if not uniques or unique_id not in self.config._getallfolders():
                 raise NodeNotFoundError(f"Folder '{unique_id}' not found or invalid.")
-            self.config._folder_del(**uniques)
+            try:
+                self.config._folder_del(**uniques)
+            except KeyError:
+                raise NodeNotFoundError(f"Folder '{unique_id}' not found.") from None
         else:
             uniques = self.config._explode_unique(unique_id)
-            if not uniques:
+            if not uniques or unique_id not in self.config._getallnodes():
                 raise NodeNotFoundError(f"Node '{unique_id}' not found or invalid.")
-            self.config._connections_del(**uniques)
+            try:
+                self.config._connections_del(**uniques)
+            except KeyError:
+                raise NodeNotFoundError(f"Node '{unique_id}' not found.") from None
 
         if save:
             self.config._saveconfig(self.config.file)
+
+    def clone_node(
+        self,
+        source_id: str,
+        new_unique_id: str,
+        overrides: dict[str, Any] | None = None,
+        *,
+        copy_secrets: bool = True,
+        expected_fingerprint=None,
+        _run_post_hooks: bool = True,
+    ) -> dict[str, Any]:
+        """Clone an existing node without decrypting RSA secrets (secret-blind)."""
+        from ..mcp_core.policy import extract_secret_profile_refs, has_stored_secrets
+
+        self._ensure_in_active_context(
+            source_id, is_folder=False, not_found_msg=f"Source node '{source_id}' not found."
+        )
+        self._validate_node_name(new_unique_id)
+        self.validate_parent_folder(new_unique_id, is_folder=False)
+        clean_overrides = deepcopy(overrides) if isinstance(overrides, dict) else {}
+        if clean_overrides:
+            self._validate_node_payload(clean_overrides)
+
+        def _apply_clone(cfg, source_raw: dict[str, Any], new_uniques: dict[str, Any]) -> tuple[dict[str, Any], dict[str, bool]]:
+            profiles_map = getattr(cfg, "profiles", None)
+            profiles = profiles_map if isinstance(profiles_map, dict) else {}
+            had_secrets = has_stored_secrets(source_raw, profiles)
+            cloned = deepcopy(source_raw)
+            if copy_secrets:
+                secrets_copied = had_secrets
+                secrets_stripped = False
+            else:
+                cloned["password"] = ""
+                cloned["fallback"] = ""
+                if isinstance(cloned.get("tags"), dict):
+                    cloned["tags"].pop("fallback", None)
+                    cloned["tags"].pop("_fallback", None)
+                user_val = cloned.get("user", "")
+                if user_val and extract_secret_profile_refs({"user": user_val}, profiles):
+                    cloned["user"] = ""
+                secrets_copied = False
+                secrets_stripped = had_secrets
+
+            for field_key in ("host", "port", "protocol", "jumphost", "options", "logs", "tags"):
+                if field_key in clean_overrides and clean_overrides[field_key] not in ("", None):
+                    cloned[field_key] = deepcopy(clean_overrides[field_key])
+
+            cloned["folder"] = new_uniques.get("folder", "")
+            cloned["subfolder"] = new_uniques.get("subfolder", "")
+            cloned["id"] = new_uniques["id"]
+            cloned["type"] = "connection"
+            filtered = {k: v for k, v in cloned.items() if k in self._CONNECTION_FIELDS}
+            self._validate_node_payload(filtered)
+            return filtered, {
+                "secrets_copied": bool(secrets_copied),
+                "secrets_stripped": bool(secrets_stripped),
+            }
+
+        if _supports_transactional_update(self.config):
+            def _mut(cfg):
+                ctx_svc = self._get_context_service(cfg)
+                if (
+                    ctx_svc is not None
+                    and not ctx_svc.is_default_all_context()
+                    and not ctx_svc.matches_active_context(source_id)
+                ):
+                    raise NodeNotFoundError(f"Source node '{source_id}' not found.")
+                parent_folder = self._derive_parent_folder(cfg, new_unique_id, is_folder=False)
+                if ctx_svc is not None:
+                    ctx_svc.validate_in_active_context(new_unique_id, is_folder=False)
+                if parent_folder is not None and not self._folder_exists(
+                    parent_folder, cfg._getallfolders_unlocked(), cfg
+                ):
+                    raise NodeNotFoundError(f"Folder '{parent_folder}' not found.")
+                if source_id not in cfg._getallnodes_unlocked():
+                    raise NodeNotFoundError(f"Source node '{source_id}' not found.")
+                source_raw = cfg.getitem_unlocked(source_id, extract=False)
+                if not isinstance(source_raw, dict):
+                    raise NodeNotFoundError(f"Source node '{source_id}' not found.")
+                if new_unique_id in cfg._getallnodes_unlocked():
+                    raise NodeAlreadyExistsError(
+                        f"Destination node '{new_unique_id}' already exists."
+                    )
+                new_uniques = cfg._explode_unique_unlocked(new_unique_id)
+                if not new_uniques or not new_uniques.get("id"):
+                    raise InvalidConfigurationError(
+                        f"Invalid destination format '{new_unique_id}'."
+                    )
+                filtered, meta = _apply_clone(cfg, source_raw, new_uniques)
+                cfg._connections_add_unlocked(**filtered)
+                return meta
+
+            return self.config.transactional_update(
+                _mut,
+                expected_fingerprint=expected_fingerprint,
+                _run_post_hooks=_run_post_hooks,
+            )
+
+        if source_id not in self.config._getallnodes():
+            raise NodeNotFoundError(f"Source node '{source_id}' not found.")
+        source_raw = self.config.getitem(source_id, extract=False)
+        if not isinstance(source_raw, dict):
+            raise NodeNotFoundError(f"Source node '{source_id}' not found.")
+        if new_unique_id in self.config._getallnodes():
+            raise NodeAlreadyExistsError(f"Destination node '{new_unique_id}' already exists.")
+        new_uniques = self.config._explode_unique(new_unique_id)
+        if not new_uniques or not new_uniques.get("id"):
+            raise InvalidConfigurationError(f"Invalid destination format '{new_unique_id}'.")
+        filtered, meta = _apply_clone(self.config, source_raw, new_uniques)
+        self.config._connections_add(**filtered)
+        self.config._saveconfig(self.config.file)
+        return meta
 
     def connect_node(self, unique_id, sftp=False, debug=False, logger=None):
         """Interact with a node directly."""

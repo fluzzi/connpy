@@ -1,3 +1,4 @@
+import argparse
 import sys
 
 from rich.panel import Panel
@@ -5,9 +6,202 @@ from rich.prompt import Prompt
 from rich.rule import Rule
 
 from .. import printer
+from ..auth_utils import sanitize_log_message
+from ..services.exceptions import InvalidConfigurationError
 
 console = printer.console
 mdprint = console.print
+
+
+class _ServeArgumentParser(argparse.ArgumentParser):
+    """Strict non-abbreviating argument parser for `connpy ai --mcp serve`."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            prog="connpy ai --mcp serve",
+            add_help=False,
+            allow_abbrev=False,
+        )
+        self.add_argument("--help", action="store_true", dest="help_flag")
+        self.add_argument("--sse", action="store_true", dest="sse")
+        self.add_argument("--stdio", action="store_true", dest="stdio")
+        self.add_argument("-p", "--port", type=int, default=8000, dest="port")
+        self.add_argument("-h", "--host", default="127.0.0.1", dest="host")
+        self.add_argument("--trust", action=argparse.BooleanOptionalAction, default=None)
+        self.add_argument(
+            "--inventory-mode",
+            choices=["readonly", "approval", "readwrite"],
+            default=None,
+            dest="inventory_mode",
+        )
+        self.add_argument(
+            "--allow-inventory-delete",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            dest="allow_inventory_delete",
+        )
+        self.add_argument("--backup-dir", default=None, dest="backup_dir")
+        self.add_argument("--backup-keep", type=int, default=None, dest="backup_keep")
+        self.add_argument(
+            "--device-mode",
+            choices=["readonly", "configure", "full"],
+            default=None,
+            dest="device_mode",
+        )
+        self.add_argument(
+            "--allow-destructive",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            dest="allow_destructive",
+        )
+        self.add_argument(
+            "--max-target-nodes", type=int, default=None, dest="max_target_nodes"
+        )
+        self.add_argument(
+            "--allow-folder-targets",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            dest="allow_folder_targets",
+        )
+        self.add_argument(
+            "--allow-wildcards",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            dest="allow_wildcards",
+        )
+        self.add_argument(
+            "--block-jumphosts",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            dest="block_jumphosts",
+        )
+        self.add_argument(
+            "--allow-jumphost-targets",
+            action="store_true",
+            default=None,
+            dest="allow_jumphost_targets",
+        )
+        self.add_argument("--audit-log", default=None, dest="audit_log_path")
+        self.add_argument(
+            "--audit-fail-closed",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            dest="audit_fail_closed",
+        )
+
+    def error(self, message: str) -> None:
+        raise ValueError(message)
+
+    def exit(self, status: int = 0, message: str | None = None) -> None:
+        if message:
+            raise ValueError(message)
+        raise SystemExit(status)
+
+
+_SERVE_VALUE_FLAGS = frozenset({
+    "-p",
+    "--port",
+    "-h",
+    "--host",
+    "--inventory-mode",
+    "--backup-dir",
+    "--backup-keep",
+    "--device-mode",
+    "--max-target-nodes",
+    "--audit-log",
+})
+
+
+def _parse_serve_cli_args(raw_tokens: list[str], *, base_trust: bool = False):
+    bare_transport: str | None = None
+    bare_trust = False
+    filtered: list[str] = []
+    idx = 0
+    while idx < len(raw_tokens):
+        tok = raw_tokens[idx]
+        if tok in _SERVE_VALUE_FLAGS:
+            filtered.append(tok)
+            if idx + 1 < len(raw_tokens):
+                filtered.append(raw_tokens[idx + 1])
+                idx += 2
+            else:
+                idx += 1
+            continue
+        if tok == "sse":
+            if bare_transport == "stdio":
+                raise ValueError("Conflicting transport flags: sse and stdio")
+            bare_transport = "sse"
+        elif tok == "stdio":
+            if bare_transport == "sse":
+                raise ValueError("Conflicting transport flags: sse and stdio")
+            bare_transport = "stdio"
+        elif tok == "trust":
+            bare_trust = True
+        else:
+            filtered.append(tok)
+        idx += 1
+
+    parser = _ServeArgumentParser()
+    ns = parser.parse_args(filtered)
+    if ns.help_flag:
+        parser.print_help(file=printer.get_original_stderr())
+        sys.exit(0)
+
+    if ns.sse and ns.stdio:
+        raise ValueError("Conflicting flags: --sse and --stdio cannot be combined")
+    if bare_transport == "sse" and ns.stdio:
+        raise ValueError("Conflicting flags: sse and --stdio cannot be combined")
+    if bare_transport == "stdio" and ns.sse:
+        raise ValueError("Conflicting flags: stdio and --sse cannot be combined")
+
+    transport = "sse" if (ns.sse or bare_transport == "sse") else "stdio"
+    if not (1 <= ns.port <= 65535):
+        raise ValueError(f"Invalid port {ns.port}: must be in 1..65535")
+
+    if ns.allow_jumphost_targets and ns.block_jumphosts is not None:
+        raise ValueError(
+            "Conflicting flags: --allow-jumphost-targets cannot be combined with --block-jumphosts/--no-block-jumphosts"
+        )
+
+    eff_block_jumphosts = (
+        False if ns.allow_jumphost_targets else ns.block_jumphosts
+    )
+    if bare_trust and ns.trust is False:
+        raise ValueError("Conflicting flags: trust and --no-trust cannot be combined")
+
+    if ns.trust is not None:
+        eff_trust = ns.trust
+    elif bare_trust:
+        eff_trust = True
+    else:
+        eff_trust = bool(base_trust)
+
+    policy_overrides: dict[str, object] = {}
+    if ns.trust is False:
+        policy_overrides["trust_requested"] = False
+    elif eff_trust:
+        policy_overrides["trust_requested"] = True
+
+    for key in (
+        "inventory_mode",
+        "allow_inventory_delete",
+        "backup_dir",
+        "backup_keep",
+        "device_mode",
+        "allow_destructive",
+        "max_target_nodes",
+        "allow_folder_targets",
+        "allow_wildcards",
+        "audit_log_path",
+        "audit_fail_closed",
+    ):
+        val = getattr(ns, key)
+        if val is not None:
+            policy_overrides[key] = val
+    if eff_block_jumphosts is not None:
+        policy_overrides["block_jumphosts"] = eff_block_jumphosts
+
+    return transport, ns.host, ns.port, eff_trust, policy_overrides
 
 class AIHandler:
     def __init__(self, app):
@@ -220,44 +414,23 @@ class AIHandler:
                 return
 
             elif action == "serve":
-                transport = "stdio"
-                host = "127.0.0.1"
-                port = 8000
-                trust = getattr(args, "trust", False)
+                try:
+                    transport, host, port, trust, policy_overrides = _parse_serve_cli_args(
+                        list(mcp_args[1:]),
+                        base_trust=bool(getattr(args, "trust", False)),
+                    )
+                    from ..mcp_server import ConnpyMCPServer
 
-                idx = 1
-                while idx < len(mcp_args):
-                    tok = mcp_args[idx]
-                    if tok in ["--sse", "sse"]:
-                        transport = "sse"
-                    elif tok in ["--stdio", "stdio"]:
-                        transport = "stdio"
-                    elif tok in ["--trust", "trust"]:
-                        trust = True
-                    elif tok in ["--port", "-p"]:
-                        idx += 1
-                        if idx < len(mcp_args):
-                            try:
-                                port = int(mcp_args[idx])
-                            except ValueError:
-                                printer.error(f"Invalid port: {mcp_args[idx]}")
-                                return
-                    elif tok.startswith("--port="):
-                        try:
-                            port = int(tok.split("=", 1)[1])
-                        except ValueError:
-                            printer.error(f"Invalid port: {tok}")
-                            return
-                    elif tok in ["--host", "-h"]:
-                        idx += 1
-                        if idx < len(mcp_args):
-                            host = mcp_args[idx]
-                    elif tok.startswith("--host="):
-                        host = tok.split("=", 1)[1]
-                    idx += 1
-
-                from ..mcp_server import ConnpyMCPServer
-                server = ConnpyMCPServer(config=self.app.config, services=self.app.services, trust=trust)
+                    kwargs = {"policy": policy_overrides} if policy_overrides else {}
+                    server = ConnpyMCPServer(
+                        config=self.app.config,
+                        services=self.app.services,
+                        trust=trust,
+                        **kwargs,
+                    )
+                except (ValueError, InvalidConfigurationError, OSError) as exc:
+                    printer.error(sanitize_log_message(str(exc)))
+                    sys.exit(2)
                 return server.run(transport=transport, host=host, port=port)
             
             else:

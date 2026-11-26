@@ -224,10 +224,44 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
     serve_dict = {"__exclude_used__": True}
     serve_dict.update({
         "--sse": serve_dict,
+        "--stdio": serve_dict,
         "--port": {"*": serve_dict},
+        "--host": {"*": serve_dict},
         "--trust": serve_dict,
+        "--no-trust": serve_dict,
+        "--inventory-mode": {
+            "readonly": serve_dict,
+            "approval": serve_dict,
+            "readwrite": serve_dict,
+        },
+        "--allow-inventory-delete": serve_dict,
+        "--no-allow-inventory-delete": serve_dict,
+        "--backup-dir": {"__extra__": lambda w: get_cwd(w, "--backup-dir", True), "*": serve_dict},
+        "--backup-keep": {"*": serve_dict},
+        "--device-mode": {
+            "readonly": serve_dict,
+            "configure": serve_dict,
+            "full": serve_dict,
+        },
+        "--allow-destructive": serve_dict,
+        "--no-allow-destructive": serve_dict,
+        "--max-target-nodes": {"*": serve_dict},
+        "--allow-folder-targets": serve_dict,
+        "--no-allow-folder-targets": serve_dict,
+        "--allow-wildcards": serve_dict,
+        "--no-allow-wildcards": serve_dict,
+        "--block-jumphosts": serve_dict,
+        "--no-block-jumphosts": serve_dict,
+        "--allow-jumphost-targets": serve_dict,
+        "--audit-log": {
+            "stderr": serve_dict,
+            "__extra__": lambda w: get_cwd(w, "--audit-log"),
+            "*": serve_dict,
+        },
+        "--audit-fail-closed": serve_dict,
+        "--no-audit-fail-closed": serve_dict,
         "--help": None,
-        "-h": None
+        "-h": None,
     })
 
     mcp_dict = {

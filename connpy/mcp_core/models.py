@@ -122,6 +122,7 @@ class ExecutionStatus(str, Enum):
     PARTIAL_ERROR = "partial_error"
     ERROR = "error"
     DENIED = "denied"
+    APPROVAL_REQUIRED = "approval_required"
 
 
 def is_sensitive_key(key: str) -> bool:

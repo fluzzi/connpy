@@ -1,0 +1,1409 @@
+"""Comprehensive TDD test suite for SPEC-07 Phase 2: K8s auto-reload, 2-axis policy engine & audit log."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import hmac
+import io
+import json
+import os
+import stat
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+import yaml
+
+from connpy.cli.ai_handler import AIHandler, _parse_serve_cli_args, _ServeArgumentParser
+from connpy.completion import _build_tree
+from connpy.configfile import ConcurrentModificationError, configfile
+from connpy.mcp_core import (
+    AuditLogger,
+    CommandTier,
+    DeviceMode,
+    ExecutionStatus,
+    HostBusyError,
+    HostExecutionLocker,
+    InventoryMode,
+    InventoryReloader,
+    InventorySnapshot,
+    PolicyConfig,
+    PolicyEngine,
+    classify_command,
+    extract_secret_profile_refs,
+    has_stored_secrets,
+    resolve_os_family,
+    validate_mcp_node_fields,
+)
+from connpy.mcp_core.audit import MAX_AUDIT_FILE_BYTES, MAX_AUDIT_RECORD_BYTES
+from connpy.mcp_core.policy import _is_literal_secret_replacement
+from connpy.mcp_core.reloader import _is_readonly_mount, _read_trusted_file_bytes
+from connpy.mcp_server import ConnpyMCPServer
+from connpy.services.exceptions import InvalidConfigurationError, NodeNotFoundError
+from connpy.services.node_service import NodeService
+from connpy.services.provider import ServiceProvider
+
+
+@pytest.fixture(scope="module")
+def shared_osk_pem() -> bytes:
+    """Generate one RSA-2048 keypair per module to keep test runtime fast."""
+    from Crypto.PublicKey import RSA
+
+    return RSA.generate(2048).export_key()
+
+
+def _encrypt_with_pem(pem_bytes: bytes, plaintext: str) -> str:
+    from Crypto.Cipher import PKCS1_OAEP
+    from Crypto.PublicKey import RSA
+
+    key = RSA.import_key(pem_bytes)
+    cipher = PKCS1_OAEP.new(key.publickey())
+    return str(cipher.encrypt(plaintext.encode("utf-8")))
+
+
+def _write_inventory(
+    root_dir: str,
+    *,
+    connections: dict | None = None,
+    profiles: dict | None = None,
+    config_sec: dict | None = None,
+    osk_pem: bytes | None = None,
+    filename: str = "config.yaml",
+) -> str:
+    os.makedirs(root_dir, mode=0o700, exist_ok=True)
+    os.chmod(root_dir, 0o700)
+    conf_path = os.path.join(root_dir, filename)
+    payload = {
+        "config": (
+            config_sec if config_sec is not None else {"default_context": "all", "contexts": {}}
+        ),
+        "connections": connections if connections is not None else {},
+        "profiles": profiles if profiles is not None else {},
+    }
+    with open(conf_path, "w", encoding="utf-8") as fp:
+        yaml.safe_dump(payload, fp, sort_keys=False)
+    os.chmod(conf_path, 0o600)
+    if osk_pem is not None:
+        osk_path = os.path.join(root_dir, ".osk")
+        with open(osk_path, "wb") as fp:
+            fp.write(osk_pem)
+        os.chmod(osk_path, 0o600)
+    return conf_path
+
+
+def _base_node(
+    node_id: str,
+    *,
+    host: str = "10.0.0.1",
+    port: int | str = 22,
+    protocol: str = "ssh",
+    user: str = "admin",
+    password: str = "",
+    jumphost: str = "",
+    os_name: str = "linux",
+    fallback: object = "",
+    tags: dict | None = None,
+) -> dict:
+    node_tags = {"os": os_name} if os_name else {}
+    if tags:
+        node_tags.update(tags)
+    out: dict = {
+        "id": node_id,
+        "type": "connection",
+        "host": host,
+        "port": port,
+        "protocol": protocol,
+        "user": user,
+    }
+    if password != "":
+        out["password"] = password
+    if jumphost:
+        out["jumphost"] = jumphost
+    if fallback != "":
+        out["fallback"] = fallback
+    if node_tags:
+        out["tags"] = node_tags
+    return out
+
+
+# =============================================================================
+# Block 2A: K8s Auto-Reload, CoW Snapshots, Single-Read Atomicity & Health
+# =============================================================================
+
+
+class TestPhase2ReloaderAndCoW:
+    def test_load_validated_snapshot_classhook_and_readonly_guard(
+        self, tmp_path, shared_osk_pem
+    ):
+        from Crypto.Cipher import PKCS1_OAEP
+
+        inv_dir = str(tmp_path / "inv")
+        enc_pw = _encrypt_with_pem(shared_osk_pem, "topsecret")
+        conf_path = _write_inventory(
+            inv_dir,
+            connections={"r1": _base_node("r1", password=enc_pw)},
+            osk_pem=shared_osk_pem,
+        )
+        with open(conf_path, "rb") as fp:
+            raw_bytes = fp.read()
+
+        snap_cfg = configfile.load_validated_snapshot(
+            conf_path,
+            raw_bytes=raw_bytes,
+            key_path=os.path.join(inv_dir, ".osk"),
+            key_bytes=shared_osk_pem,
+            anchor_path=inv_dir,
+        )
+        assert isinstance(snap_cfg, configfile.cls)
+        assert getattr(snap_cfg, "_readonly_snapshot", False) is True
+        assert snap_cfg.getitem("r1")["password"] == enc_pw
+        decrypted = (
+            PKCS1_OAEP.new(snap_cfg.privatekey).decrypt(ast.literal_eval(enc_pw)).decode("utf-8")
+        )
+        assert decrypted == "topsecret"
+        assert snap_cfg.encrypt("abc").startswith("b")
+
+        # Readonly snapshot with missing .osk raises FileNotFoundError without creating .osk
+        os.unlink(snap_cfg.key)
+        snap_cfg._privatekey_obj = None
+        snap_cfg._publickey_obj = None
+        with pytest.raises(FileNotFoundError):
+            _ = snap_cfg.privatekey
+        assert not os.path.exists(snap_cfg.key)
+
+        # Corrupt .osk bytes fail explicitly with sanitized InvalidConfigurationError
+        with pytest.raises(InvalidConfigurationError):
+            configfile.load_validated_snapshot(
+                conf_path,
+                raw_bytes=raw_bytes,
+                key_path=os.path.join(inv_dir, ".osk"),
+                key_bytes=b"NOT_A_VALID_PEM_KEY",
+                anchor_path=inv_dir,
+            )
+
+    def test_single_read_atomicity_large_stat_fast_path_and_osk_tracking(
+        self, tmp_path, shared_osk_pem
+    ):
+        from Crypto.PublicKey import RSA
+
+        inv_dir = str(tmp_path / "inv")
+        shared_dir = str(tmp_path / "shared")
+        shared_conf = _write_inventory(
+            shared_dir,
+            connections={"shared1": _base_node("shared1", host="10.9.9.1")},
+            profiles={"corp": {"user": "netops", "password": "pw"}},
+            filename="shared.yaml",
+        )
+        conf_path = _write_inventory(
+            inv_dir,
+            connections={"r1": _base_node("r1", host="10.0.0.1")},
+            osk_pem=shared_osk_pem,
+        )
+        shared_cfg = configfile(shared_conf)
+        cfg = configfile(conf_path)
+        cfg._shared_config = shared_cfg
+
+        audit_file = str(tmp_path / "audit.jsonl")
+        server = ConnpyMCPServer(
+            config=cfg,
+            policy={"device_mode": "readonly", "audit_log_path": audit_file},
+        )
+        assert isinstance(server.reloader, InventoryReloader)
+        assert isinstance(server.reloader.current_snapshot, InventorySnapshot)
+        # Warm _privatekey_obj on initial config then check reuse across config-only reload
+        _ = server.reloader.current_snapshot.config.privatekey
+
+        read_calls: list[str] = []
+        orig_read = _read_trusted_file_bytes
+
+        def _counting_read(path: str):
+            read_calls.append(os.path.abspath(path))
+            return orig_read(path)
+
+        with patch("connpy.mcp_core.reloader._read_trusted_file_bytes", side_effect=_counting_read):
+            # Rewrite config.yaml only -> .osk stat unchanged, must NOT re-read .osk
+            _write_inventory(
+                inv_dir,
+                connections={
+                    "r1": _base_node("r1", host="10.0.0.1"),
+                    "r2": _base_node("r2", host="10.0.0.2"),
+                },
+                osk_pem=None,
+            )
+            nodes = server.list_nodes()
+            assert "r2" in nodes
+            assert os.path.abspath(conf_path) in read_calls
+            assert os.path.abspath(os.path.join(inv_dir, ".osk")) not in read_calls
+            assert server.reloader.current_snapshot.revision == 1
+            assert server.reloader.current_snapshot.config._privatekey_obj is not None
+
+        # Modify .osk -> reload must detect .osk change and load new key
+        alt_pem = RSA.generate(2048).export_key()
+        time.sleep(0.01)
+        osk_path = os.path.join(inv_dir, ".osk")
+        with open(osk_path, "wb") as fp:
+            fp.write(alt_pem)
+        os.chmod(osk_path, 0o600)
+        assert server.reload_inventory()["reloaded"] is True
+        assert server.reloader.current_snapshot.revision == 2
+
+        # > 1 MiB config uses stat-only fast-path when unchanged
+        big_pad = "# " + ("x" * 1_100_000) + "\n"
+        with open(conf_path, "r", encoding="utf-8") as fp:
+            base_yaml = fp.read()
+        with open(conf_path, "w", encoding="utf-8") as fp:
+            fp.write(base_yaml + big_pad)
+        server.reload_inventory()
+        rev_big = server.reloader.current_snapshot.revision
+
+        read_calls.clear()
+        with patch("connpy.mcp_core.reloader._read_trusted_file_bytes", side_effect=_counting_read):
+            _ = server.list_nodes()
+            assert read_calls == []
+            assert server.reloader.current_snapshot.revision == rev_big
+
+    def test_startup_divergence_and_untrusted_target_stale(self, tmp_path):
+        inv_dir = str(tmp_path / "inv")
+        conf_path = _write_inventory(inv_dir, connections={"r1": _base_node("r1")})
+        cfg = configfile(conf_path)
+        # Mutate disk between configfile() and ConnpyMCPServer()
+        _write_inventory(
+            inv_dir,
+            connections={"r1": _base_node("r1"), "r2": _base_node("r2", host="10.0.0.2")},
+        )
+        server = ConnpyMCPServer(
+            config=cfg,
+            policy={"audit_log_path": "stderr"},
+        )
+        assert "r2" in server.list_nodes()
+        assert server.reloader.current_snapshot.revision == 1
+        assert server.get_health_status()["healthy"] is True
+
+        # Untrusted startup (world-writable 0o777 dir & 0o666 file) -> stale=True
+        bad_dir = str(tmp_path / "bad_inv")
+        bad_conf = _write_inventory(bad_dir, connections={"r1": _base_node("r1")})
+        bad_cfg = configfile(bad_conf)
+        os.chmod(bad_dir, 0o777)
+        os.chmod(bad_conf, 0o666)
+        try:
+            with patch("connpy.mcp_core.reloader._is_readonly_mount", return_value=False):
+                bad_srv = ConnpyMCPServer(config=bad_cfg, policy={"audit_log_path": "stderr"})
+                health = bad_srv.get_health_status()
+                assert health["stale"] is True
+                assert health["healthy"] is False
+                assert health["reload_error_count"] >= 1
+                rel = bad_srv.reload_inventory()
+                assert rel["success"] is False
+                assert rel["stale"] is True
+        finally:
+            os.chmod(bad_dir, 0o700)
+
+    def test_get_inventory_hash_lock_order_no_deadlock(self, tmp_path):
+        inv_dir = str(tmp_path / "inv")
+        conf_path = _write_inventory(inv_dir, connections={"r1": _base_node("r1")})
+        cfg = configfile(conf_path)
+        server = ConnpyMCPServer(config=cfg, policy={"audit_log_path": "stderr"})
+
+        errors: list[BaseException] = []
+        stop = threading.Event()
+
+        def _mut_worker():
+            try:
+                while not stop.is_set():
+                    with cfg._mutation_lock:
+                        with server._inv_hash_lock:
+                            _ = server._inv_hash_cache
+                        time.sleep(0.001)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def _hash_worker():
+            try:
+                for _ in range(40):
+                    h, src = server._get_inventory_hash()
+                    assert h.startswith("file:sha256:")
+                    assert src == "file"
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_mut_worker) for _ in range(4)]
+        hashers = [threading.Thread(target=_hash_worker) for _ in range(4)]
+        for t in threads + hashers:
+            t.start()
+        for h_t in hashers:
+            h_t.join(timeout=5.0)
+            assert not h_t.is_alive(), "Potential lock-order deadlock in _get_inventory_hash"
+        stop.set()
+        for m_t in threads:
+            m_t.join(timeout=5.0)
+        assert not errors
+
+    def test_cow_crud_lock_free_reads_out_of_lock_hooks_and_cas(
+        self, tmp_path, shared_osk_pem
+    ):
+        inv_dir = str(tmp_path / "inv")
+        backup_dir = str(tmp_path / "backups")
+        conf_path = _write_inventory(
+            inv_dir,
+            connections={"r1": _base_node("r1")},
+            osk_pem=shared_osk_pem,
+        )
+        cfg = configfile(conf_path)
+        server = ConnpyMCPServer(
+            config=cfg,
+            policy={
+                "inventory_mode": "readwrite",
+                "backup_dir": backup_dir,
+                "audit_log_path": "stderr",
+            },
+        )
+
+        # Verify _run_saveconfig_post_hooks executes strictly AFTER reloader._lock is released
+        hook_observations: list[bool] = []
+        raw_cls = configfile.cls
+        orig_post = raw_cls._run_saveconfig_post_hooks
+
+        def _wrapped_post_hooks(self_cfg, filename, ret_val):
+            acq_ok: list[bool] = []
+
+            def _probe():
+                got = server.reloader._lock.acquire(timeout=0.05)
+                if got:
+                    server.reloader._lock.release()
+                acq_ok.append(got)
+
+            pt = threading.Thread(target=_probe)
+            pt.start()
+            pt.join(timeout=1.0)
+            hook_observations.append(bool(acq_ok and acq_ok[0]))
+            time.sleep(0.15)
+            return orig_post(self_cfg, filename, ret_val)
+
+        with patch.object(raw_cls, "_run_saveconfig_post_hooks", _wrapped_post_hooks):
+            read_latencies: list[float] = []
+
+            def _fast_reader():
+                for _ in range(6):
+                    t0 = time.monotonic()
+                    _ = server.list_nodes()
+                    read_latencies.append(time.monotonic() - t0)
+                    time.sleep(0.01)
+
+            rt = threading.Thread(target=_fast_reader)
+            rt.start()
+            res = server.add_node("r2", host="10.0.0.2", user="admin", password="pw2")
+            rt.join(timeout=3.0)
+            assert res["success"] is True
+            assert hook_observations == [True]
+            assert max(read_latencies) < 0.1
+
+        # Verify CAS ConcurrentModificationError when disk changed behind expected_fingerprint
+        fresh_cfg = configfile(conf_path)
+        _write_inventory(
+            inv_dir,
+            connections={
+                "r1": _base_node("r1"),
+                "r2": _base_node("r2", host="10.0.0.2"),
+                "ext": _base_node("ext", host="10.0.0.99"),
+            },
+            osk_pem=shared_osk_pem,
+        )
+        with pytest.raises(ConcurrentModificationError):
+            fresh_cfg.transactional_update(
+                lambda c: c._connections_add_unlocked(id="r3", host="10.0.0.3", user="u"),
+                expected_fingerprint=(1, 1, 1, "stale_sha"),
+                _run_post_hooks=False,
+            )
+
+    def test_post_reload_add_node_password_with_and_without_osk(
+        self, tmp_path, shared_osk_pem
+    ):
+        inv_dir = str(tmp_path / "inv")
+        backup_dir = str(tmp_path / "backups")
+        conf_path = _write_inventory(
+            inv_dir,
+            connections={"r1": _base_node("r1")},
+            osk_pem=shared_osk_pem,
+        )
+        cfg = configfile(conf_path)
+        server = ConnpyMCPServer(
+            config=cfg,
+            policy={
+                "inventory_mode": "readwrite",
+                "backup_dir": backup_dir,
+                "audit_log_path": "stderr",
+            },
+        )
+        # External disk edit -> lazy reload -> add_node with plaintext password
+        time.sleep(0.01)
+        _write_inventory(
+            inv_dir,
+            connections={"r1": _base_node("r1"), "r_ext": _base_node("r_ext", host="10.0.0.8")},
+            osk_pem=None,
+        )
+        res = server.add_node(
+            "r_new", host="10.0.0.9", user="admin", password="MyPlainPassword!"
+        )
+        assert res["success"] is True
+        with open(conf_path, encoding="utf-8") as fp:
+            disk_cfg = yaml.safe_load(fp)
+        saved_pw = disk_cfg["connections"]["r_new"]["password"]
+        assert isinstance(saved_pw, str)
+        assert saved_pw.startswith(("b'", 'b"'))
+        assert "MyPlainPassword!" not in saved_pw
+
+        # Remove .osk -> add_node with plaintext password must fail BEFORE creating backup
+        os.unlink(os.path.join(inv_dir, ".osk"))
+        baks_before = set(os.listdir(backup_dir))
+        res_no_osk = server.add_node(
+            "r_fail", host="10.0.0.10", user="admin", password="Secret"
+        )
+        assert res_no_osk["success"] is False
+        assert ".osk" in res_no_osk["error"]
+        assert set(os.listdir(backup_dir)) == baks_before
+
+    def test_k8s_configmap_swap_readonly_mount_oversized_and_corrupt_yaml(self, tmp_path):
+        k8s_dir = tmp_path / "k8s_cm"
+        d1 = k8s_dir / "..2026_01_01"
+        d2 = k8s_dir / "..2026_01_02"
+        os.makedirs(d1, mode=0o755)
+        os.makedirs(d2, mode=0o755)
+        _write_inventory(str(d1), connections={"cm1": _base_node("cm1", host="10.1.0.1")})
+        _write_inventory(
+            str(d2),
+            connections={
+                "cm1": _base_node("cm1", host="10.1.0.1"),
+                "cm2": _base_node("cm2", host="10.1.0.2"),
+            },
+        )
+        data_link = str(k8s_dir / "..data")
+        tmp_link = str(k8s_dir / "..data_tmp")
+        conf_link = str(k8s_dir / "config.yaml")
+        os.symlink("..2026_01_01", data_link)
+        os.symlink("..data/config.yaml", conf_link)
+        os.chmod(str(d1), 0o755)
+        os.chmod(str(d2), 0o755)
+
+        cfg = configfile(conf_link)
+        server = ConnpyMCPServer(config=cfg, policy={"audit_log_path": "stderr"})
+        assert server.list_nodes() == ["cm1"]
+
+        # Atomic ConfigMap swap
+        os.symlink("..2026_01_02", tmp_link)
+        os.replace(tmp_link, data_link)
+        nodes2 = server.list_nodes()
+        assert sorted(nodes2) == ["cm1", "cm2"]
+        assert server.reloader.current_snapshot.revision == 1
+
+        # Exercise _is_readonly_mount helper directly + ST_RDONLY behavior on 0o777 dir
+        with patch("os.statvfs", return_value=SimpleNamespace(f_flag=getattr(os, "ST_RDONLY", 1))):
+            assert _is_readonly_mount(str(d2)) is True
+        with patch("os.statvfs", return_value=SimpleNamespace(f_flag=0)):
+            assert _is_readonly_mount(str(d2)) is False
+
+        _write_inventory(
+            str(d2),
+            connections={
+                "cm1": _base_node("cm1", host="10.1.0.1"),
+                "cm2": _base_node("cm2", host="10.1.0.2"),
+            },
+        )
+        os.chmod(str(d2), 0o777)
+        try:
+            with patch("connpy.mcp_core.reloader._is_readonly_mount", return_value=False):
+                assert server.reload_inventory()["stale"] is True
+            with patch("connpy.mcp_core.reloader._is_readonly_mount", return_value=True):
+                assert server.reload_inventory()["success"] is True
+        finally:
+            os.chmod(str(d2), 0o700)
+
+        # > 16 MiB config -> stale=True, serves previous valid snapshot
+        with open(str(d2 / "config.yaml"), "wb") as fp:
+            fp.write(b"x" * 16_777_220)
+        res_big = server.reload_inventory()
+        assert res_big["success"] is False
+        assert res_big["stale"] is True
+        assert sorted(server.list_nodes()) == ["cm1", "cm2"]
+
+        # Corrupt YAML -> stale=True, last_reload_error populated, previous snapshot intact
+        with open(str(d2 / "config.yaml"), "w", encoding="utf-8") as fp:
+            fp.write(":::invalid: [yaml\n")
+        res_bad = server.reload_inventory()
+        assert res_bad["success"] is False
+        assert res_bad["stale"] is True
+        assert server.get_health_status()["last_reload_error"] is not None
+        assert sorted(server.list_nodes()) == ["cm1", "cm2"]
+
+    def test_chmod_0500_auth_tracker_preservation_and_remote_reload(self, tmp_path):
+        inv_dir = str(tmp_path / "ro_inv")
+        conf_path = _write_inventory(inv_dir, connections={"r1": _base_node("r1")})
+        cfg = configfile(conf_path)
+        os.chmod(inv_dir, 0o500)
+        try:
+            server = ConnpyMCPServer(config=cfg, policy={"audit_log_path": "stderr"})
+            tracker_before = server.reloader.current_snapshot.services.auth_tracker
+            locker_before = server.host_locker
+            assert server.list_nodes() == ["r1"]
+            os.chmod(inv_dir, 0o700)
+            _write_inventory(
+                inv_dir,
+                connections={"r1": _base_node("r1"), "r2": _base_node("r2", host="10.0.0.2")},
+            )
+            os.chmod(inv_dir, 0o500)
+            rel = server.reload_inventory()
+            assert rel["reloaded"] is True
+            assert server.reloader.current_snapshot.services.auth_tracker is tracker_before
+            assert server.host_locker is locker_before
+        finally:
+            os.chmod(inv_dir, 0o700)
+
+        # Remote mode reload_inventory is safe no-op
+        remote_svc = ServiceProvider(cfg, mode="remote", remote_host="https://ctrl.local:50051")
+        remote_srv = ConnpyMCPServer(
+            config=cfg, services=remote_svc, policy={"audit_log_path": "stderr"}
+        )
+        rel_rem = remote_srv.reload_inventory(force=True)
+        assert rel_rem["success"] is True
+        assert rel_rem["reloaded"] is False
+
+
+# =============================================================================
+# Block 2B (Part 1): Precedence, CLI, Completion & Canary Startup Validation
+# =============================================================================
+
+
+class TestPhase2PolicyPrecedenceAndCLI:
+    def test_precedence_cli_env_yaml_default_and_legacy_preset(self, tmp_path, monkeypatch):
+        inv_dir = str(tmp_path / "inv")
+        conf_path = _write_inventory(
+            inv_dir,
+            config_sec={
+                "mcp": {
+                    "policy": {
+                        "device_mode": "configure",
+                        "max_target_nodes": 5,
+                        "allow_wildcards": True,
+                    }
+                }
+            },
+        )
+        cfg = configfile(conf_path)
+        monkeypatch.setenv("CONNPY_MCP_DEVICE_MODE", "readonly")
+        monkeypatch.setenv("CONNPY_MCP_INVENTORY_MODE", "approval")
+
+        # Tier 1 overrides Tier 2 Env, Tier 2 overrides Tier 3 YAML, Tier 3 overrides defaults
+        pol = PolicyConfig.from_sources(
+            config=cfg,
+            policy={"device_mode": "full", "audit_log_path": "stderr"},
+        )
+        assert pol.device_mode == DeviceMode.FULL.value  # Tier 1
+        assert pol.inventory_mode == InventoryMode.APPROVAL.value  # Tier 2
+        assert pol.max_target_nodes == 5  # Tier 3
+        assert pol.allow_wildcards is True  # Tier 3
+        assert pol.allow_destructive is False  # Default
+
+        # Legacy preset: trust=True enables permissive preset EXCEPT allow_clone_endpoint_override=False
+        monkeypatch.delenv("CONNPY_MCP_DEVICE_MODE", raising=False)
+        monkeypatch.delenv("CONNPY_MCP_INVENTORY_MODE", raising=False)
+        cfg_plain = configfile(_write_inventory(str(tmp_path / "plain")))
+        trust_pol = PolicyConfig.from_sources(
+            config=cfg_plain, trust=True, policy={"audit_log_path": "stderr"}
+        )
+        assert trust_pol.device_mode == DeviceMode.FULL.value
+        assert trust_pol.inventory_mode == InventoryMode.READWRITE.value
+        assert trust_pol.allow_destructive is True
+        assert trust_pol.allow_clone_endpoint_override is False
+        assert trust_pol.legacy_trust_effective is True
+
+        # Partial preset narrowing disables legacy_trust_effective while keeping un-overridden fields
+        narrow = PolicyConfig.from_sources(
+            config=cfg_plain,
+            trust=True,
+            policy={"device_mode": "readonly", "audit_log_path": "stderr"},
+        )
+        assert narrow.device_mode == DeviceMode.READONLY.value
+        assert narrow.legacy_trust_effective is False
+        assert narrow.inventory_mode == InventoryMode.READWRITE.value
+        assert narrow.allow_wildcards is True
+        assert narrow.max_target_nodes == 0
+
+        # --trust combined with full preserves legacy_trust_effective
+        full_plus = PolicyConfig.from_sources(
+            config=cfg_plain,
+            trust=True,
+            policy={"device_mode": "full", "audit_log_path": "stderr"},
+        )
+        assert full_plus.legacy_trust_effective is True
+
+    def test_serve_cli_parser_conflicts_env_override_and_completions(self, monkeypatch, tmp_path):
+        parser = _ServeArgumentParser()
+        # allow_abbrev=False rejects prefix flags like --dev or --tr
+        with pytest.raises(ValueError):
+            parser.parse_args(["--dev", "readonly"])
+
+        # -h host works without triggering --help; --help triggers help_flag
+        _, host, port, _, overrides = _parse_serve_cli_args(
+            ["-h", "0.0.0.0", "-p", "9090", "sse"]
+        )
+        assert host == "0.0.0.0"
+        assert port == 9090
+        assert "trust_requested" not in overrides
+
+        # --no-trust explicitly overrides CONNPY_MCP_TRUST=1
+        monkeypatch.setenv("CONNPY_MCP_TRUST", "1")
+        _, _, _, eff_trust, overrides = _parse_serve_cli_args(
+            ["--no-trust", "--audit-log", "stderr"]
+        )
+        assert eff_trust is False
+        assert overrides["trust_requested"] is False
+        resolved_pol = PolicyConfig.from_sources(trust=eff_trust, policy=overrides)
+        assert resolved_pol.trust_requested is False
+        assert resolved_pol.legacy_trust_effective is False
+
+        # Conflicting flags reject with ValueError (and AIHandler exits code 2)
+        for bad_args in (
+            ["sse", "--stdio"],
+            ["--allow-jumphost-targets", "--no-block-jumphosts"],
+            ["trust", "--no-trust"],
+            ["--port", "70000"],
+        ):
+            with pytest.raises(ValueError):
+                _parse_serve_cli_args(bad_args)
+
+        fake_app = SimpleNamespace(
+            config=SimpleNamespace(config={}),
+            services=SimpleNamespace(config=None, mode="local"),
+        )
+        handler = AIHandler(fake_app)
+        with pytest.raises(SystemExit) as exc_info:
+            handler.configure_mcp(SimpleNamespace(mcp=["serve", "--bogus-flag"]))
+        assert exc_info.value.code == 2
+
+        with pytest.raises(SystemExit) as help_exc:
+            _parse_serve_cli_args(["--help"])
+        assert help_exc.value.code == 0
+
+        # Completion tree includes new flags and enums
+        tree = _build_tree(["r1"], [], [], [], str(tmp_path))
+        serve_map = tree["ai"]["--mcp"]["serve"]
+        assert "--inventory-mode" in serve_map
+        assert "approval" in serve_map["--inventory-mode"]
+        assert "--no-trust" in serve_map
+        assert "--device-mode" in serve_map
+        assert "configure" in serve_map["--device-mode"]
+        assert "--audit-log" in serve_map
+        assert "--audit-fail-closed" in serve_map
+
+    def test_trusted_commands_canary_corpus_rejected_at_startup(self):
+        for bad_pat in (
+            ".*",
+            "show version; reboot",
+            "reboot",
+            "kubectl exec.*",
+            "bash.*",
+            "curl.*",
+            "(a+)+$",
+        ):
+            with pytest.raises(InvalidConfigurationError):
+                PolicyConfig.from_sources(
+                    config={"ai": {"trusted_commands": [bad_pat]}},
+                    policy={"audit_log_path": "stderr"},
+                )
+
+        # Narrow valid pattern passes startup validation and promotes unknown cmd to L0_READONLY
+        eng = PolicyEngine.from_sources(
+            config={"ai": {"trusted_commands": [r"getcfg --section \w+"]}},
+            policy={"audit_log_path": "stderr"},
+        )
+        dec = eng.evaluate_command("getcfg --section bgp", os_name="linux")
+        assert dec.allowed is True
+        assert dec.tier == CommandTier.L0_READONLY
+
+
+# =============================================================================
+# Block 2B (Part 2): Axis A Inventory Guards, Credential Redirection & CoW
+# =============================================================================
+
+
+class TestPhase2AxisAInventoryGuards:
+    def test_validate_mcp_node_fields_unconditional_even_under_trust(self, tmp_path):
+        cfg_path = _write_inventory(str(tmp_path / "inv"))
+        srv = ConnpyMCPServer(
+            config=configfile(cfg_path),
+            trust=True,
+            policy={"audit_log_path": "stderr"},
+        )
+        bad_payloads = [
+            {"host": "10.0.0.1; id", "user": "a"},
+            {"host": "10.0.0.1", "user": "-ProxyCommand"},
+            {"host": "10.0.0.1", "user": "a", "options": "-o ProxyCommand=id"},
+            {
+                "host": "10.0.0.1",
+                "user": "a",
+                "options": "StrictHostKeyChecking=no\nLocalCommand=id",
+            },
+            {"host": "10.0.0.1", "user": "a", "jumphost": "jh1/../jh2"},
+            {"host": "10.0.0.1", "user": "a", "logs": "../../etc/passwd"},
+            {"host": "10.0.0.1", "user": "a", "port": 70000},
+            {"host": "10.0.0.1", "user": "a", "protocol": "ssh;id"},
+        ]
+        for idx, bad in enumerate(bad_payloads):
+            res = srv.add_node(f"bad{idx}", bad)
+            assert res["success"] is False, f"Expected rejection for {bad}"
+
+        # Safe options accepted
+        validate_mcp_node_fields(
+            {
+                "host": "10.0.0.1",
+                "user": "admin",
+                "port": 22,
+                "protocol": "ssh",
+                "options": "-4 -o ServerAliveInterval=30 -o KexAlgorithms=curve25519-sha256",
+                "logs": "router1.log",
+                "tags": {"os": "linux", "site": "dc1"},
+            }
+        )
+
+    def test_credential_redirection_add_update_and_clone(self, tmp_path, shared_osk_pem):
+        inv_dir = str(tmp_path / "inv")
+        backup_dir = str(tmp_path / "backups")
+        enc_pw = _encrypt_with_pem(shared_osk_pem, "prod_secret")
+        conf_path = _write_inventory(
+            inv_dir,
+            connections={
+                "r1": _base_node("r1", host="10.0.0.1", user="ops", password=enc_pw),
+                "r2": _base_node(
+                    "r2",
+                    host="10.0.0.2",
+                    user="ops",
+                    password=enc_pw,
+                    tags={"os": "linux", "fallback": "fb_secret"},
+                ),
+            },
+            profiles={
+                "sec_prof": {
+                    "host": "10.0.0.50",
+                    "port": "22",
+                    "protocol": "ssh",
+                    "user": "priv_user",
+                    "password": "prof_secret_password",
+                }
+            },
+            osk_pem=shared_osk_pem,
+        )
+
+        # (1) add_node with @sec_prof bound to attacker host is BLOCKED even under trust=True
+        srv_trust = ConnpyMCPServer(
+            config=configfile(conf_path),
+            trust=True,
+            policy={"backup_dir": backup_dir, "audit_log_path": "stderr"},
+        )
+        res_redir_add = srv_trust.add_node(
+            "evil", host="192.0.2.99", user="@sec_prof", protocol="ssh"
+        )
+        assert res_redir_add["status"] == "denied"
+        assert "evil" not in srv_trust.list_nodes()
+
+        # Matching profile host succeeds
+        res_ok_add = srv_trust.add_node(
+            "good_prof", host="10.0.0.50", port=22, user="@sec_prof", protocol="ssh"
+        )
+        assert res_ok_add["success"] is True
+
+        # (2) clone_node changing host with copy_secrets=True blocked even under trust=True
+        res_clone_block = srv_trust.clone_node("r1", "r1_evil", host="192.0.2.50")
+        assert res_clone_block["status"] == "denied"
+
+        # Secret-blind clone with same host succeeds and preserves encrypted password
+        res_clone_same = srv_trust.clone_node("r1", "r1_same")
+        assert res_clone_same["success"] is True
+        with open(conf_path, encoding="utf-8") as fp:
+            disk_y = yaml.safe_load(fp)
+        assert disk_y["connections"]["r1_same"]["password"] == enc_pw
+
+        # clone_node with copy_secrets=False strips password, fallback, tags._fallback, and secret @profile user
+        res_clone_strip = srv_trust.clone_node(
+            "good_prof", "good_stripped", host="192.0.2.60", copy_secrets=False
+        )
+        assert res_clone_strip["success"] is True
+        assert res_clone_strip["secrets_stripped"] is True
+        with open(conf_path, encoding="utf-8") as fp:
+            disk_y2 = yaml.safe_load(fp)
+        assert disk_y2["connections"]["good_stripped"].get("password", "") == ""
+        assert disk_y2["connections"]["good_stripped"].get("user", "") == ""
+
+        # (3) Secret-blind raw clone works even with MISSING .osk!
+        os.unlink(os.path.join(inv_dir, ".osk"))
+        srv_no_osk = ConnpyMCPServer(
+            config=configfile(conf_path),
+            policy={
+                "inventory_mode": "readwrite",
+                "backup_dir": backup_dir,
+                "audit_log_path": "stderr",
+            },
+        )
+        res_blind = srv_no_osk.clone_node("r1", "r1_no_osk_clone")
+        assert res_blind["success"] is True
+
+        # (4) update_node changing host with stored secret blocked unless legacy_trust or literal pw
+        srv_narrow = ConnpyMCPServer(
+            config=configfile(conf_path),
+            policy={
+                "inventory_mode": "readwrite",
+                "device_mode": "readonly",
+                "backup_dir": backup_dir,
+                "audit_log_path": "stderr",
+            },
+        )
+        res_upd_deny = srv_narrow.update_node("r1", {"host": "10.0.0.199"})
+        assert res_upd_deny["status"] == "denied"
+
+        # Restore .osk for encrypted literal password replacement
+        with open(os.path.join(inv_dir, ".osk"), "wb") as fp:
+            fp.write(shared_osk_pem)
+        os.chmod(os.path.join(inv_dir, ".osk"), 0o600)
+        srv_narrow2 = ConnpyMCPServer(
+            config=configfile(conf_path),
+            policy={
+                "inventory_mode": "readwrite",
+                "backup_dir": backup_dir,
+                "audit_log_path": "stderr",
+            },
+        )
+        res_upd_ok = srv_narrow2.update_node(
+            "r1", {"host": "10.0.0.199", "password": "NewLiteralPw!"}
+        )
+        assert res_upd_ok["success"] is True
+
+        assert has_stored_secrets({"user": "@sec_prof"}, {"sec_prof": {"password": "pw"}}) is True
+        assert extract_secret_profile_refs(
+            {"tags": {"_fallback": "@sec_prof"}}, {"sec_prof": {"password": "pw"}}
+        ) == {"sec_prof"}
+        assert _is_literal_secret_replacement({"password": ""}, existing={"password": "x"}) is True
+        assert (
+            _is_literal_secret_replacement(
+                {"password": ""},
+                existing={"password": "x", "tags": {"_fallback": "fb"}},
+            )
+            is False
+        )
+
+    def test_approval_mode_backups_folders_delete_and_remote_crud(self, tmp_path):
+        inv_dir = str(tmp_path / "inv")
+        backup_dir = str(tmp_path / "backups")
+        conf_path = _write_inventory(
+            inv_dir,
+            connections={
+                "r1": _base_node("r1", host="10.0.0.1", password="raw_not_encrypted"),
+                "prod_f": {
+                    "type": "folder",
+                    "core": {
+                        "type": "subfolder",
+                        "sw1": _base_node("sw1", host="10.2.0.1"),
+                    },
+                },
+            },
+        )
+        # Approval mode: generates proposal_id + HMAC proposal_digest + masked YAML diff
+        srv_app = ConnpyMCPServer(
+            config=configfile(conf_path),
+            policy={
+                "inventory_mode": "approval",
+                "allow_inventory_delete": True,
+                "audit_log_path": "stderr",
+            },
+        )
+        with open(conf_path, "rb") as fp:
+            before_bytes = fp.read()
+        prop = srv_app.update_node("r1", {"host": "10.0.0.2"})
+        assert prop["status"] == ExecutionStatus.APPROVAL_REQUIRED.value
+        assert prop["success"] is False
+        assert prop["proposal_digest"].startswith("hmac-sha256:")
+        assert prop["credential_redirection_warning"] is True
+        assert "raw_not_encrypted" not in prop["diff"]
+        with open(conf_path, "rb") as fp:
+            assert fp.read() == before_bytes
+        canon = json.dumps(
+            {
+                "action": "update_node",
+                "target": "r1",
+                "before_inventory_hash": prop["inventory_hash"],
+                "mutation": {"unique_id": "r1", "updates": {"host": "10.0.0.2"}},
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        expected_sig = hmac.new(srv_app._proposal_hmac_key, canon, hashlib.sha256).hexdigest()
+        assert prop["proposal_digest"] == f"hmac-sha256:{expected_sig}"
+
+        # Write folder guards & delete gating & backup rotation
+        srv_rw = ConnpyMCPServer(
+            config=configfile(conf_path),
+            policy={
+                "inventory_mode": "readwrite",
+                "allow_inventory_delete": True,
+                "deny_write_folders": ["prod_f"],
+                "backup_dir": backup_dir,
+                "backup_keep": 2,
+                "audit_log_path": "stderr",
+            },
+        )
+        assert srv_rw.add_node("r2@prod_f", host="10.2.0.2", user="u")["status"] == "denied"
+        assert srv_rw.add_node("r2@core@prod_f", host="10.2.0.2", user="u")["status"] == "denied"
+        for i in range(3):
+            assert srv_rw.add_node(f"ok{i}", host=f"10.3.0.{i+1}", user="u")["success"] is True
+        baks = [f for f in os.listdir(backup_dir) if f.startswith("config.yaml.bak.")]
+        assert len(baks) == 2
+        assert stat.S_IMODE(os.stat(backup_dir).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(os.path.join(backup_dir, baks[0])).st_mode) == 0o600
+
+        # delete_node blocked when allow_inventory_delete=False
+        srv_no_del = ConnpyMCPServer(
+            config=configfile(conf_path),
+            policy={
+                "inventory_mode": "readwrite",
+                "allow_inventory_delete": False,
+                "audit_log_path": "stderr",
+            },
+        )
+        assert srv_no_del.delete_node("ok0")["status"] == "denied"
+
+        # Symlink backup_dir aborts write safely
+        sym_bak = str(tmp_path / "sym_bak")
+        os.symlink(backup_dir, sym_bak)
+        srv_sym_bak = ConnpyMCPServer(
+            config=configfile(conf_path),
+            policy={
+                "inventory_mode": "readwrite",
+                "backup_dir": sym_bak,
+                "audit_log_path": "stderr",
+            },
+        )
+        res_sym = srv_sym_bak.add_node("no_bak_sym", host="10.3.0.9", user="u")
+        assert res_sym["success"] is False
+        assert "no_bak_sym" not in srv_sym_bak.list_nodes()
+
+        # NodeService.delete_node raises explicit NodeNotFoundError on missing node
+        svc = NodeService(configfile(conf_path))
+        with pytest.raises(NodeNotFoundError):
+            svc.delete_node("definitely_missing")
+
+        # Remote CRUD returns clean error
+        rem_svc = ServiceProvider(configfile(conf_path), mode="remote", remote_host="ctrl:50051")
+        srv_rem = ConnpyMCPServer(
+            config=configfile(conf_path),
+            services=rem_svc,
+            policy={"inventory_mode": "readwrite", "audit_log_path": "stderr"},
+        )
+        assert srv_rem.add_node("rem1", host="10.0.0.1", user="u")["success"] is False
+
+
+# =============================================================================
+# Block 2B (Part 3): Axis B Device Plane, Command Classifier & Host Locking
+# =============================================================================
+
+
+class TestPhase2AxisBDevicePlaneAndClassifier:
+    def test_os_family_normalization_and_mixed_batch_denial(self, tmp_path):
+        assert resolve_os_family("6WIND") == "nos_6wind"
+        assert resolve_os_family("vrouter") == "nos_6wind"
+        assert resolve_os_family("cisco_xe") == "nos_cisco"
+        assert resolve_os_family("junos") == "nos_junos"
+        assert resolve_os_family("arista_eos") == "nos_arista"
+        assert resolve_os_family("ubuntu") == "linux"
+        assert resolve_os_family("custom os!") == "unknown"
+
+        conf_path = _write_inventory(
+            str(tmp_path / "inv"),
+            connections={
+                "nos1": _base_node("nos1", host="10.0.0.1", os_name="6wind"),
+                "lin1": _base_node("lin1", host="10.0.0.2", os_name="ubuntu"),
+            },
+        )
+        cfg = configfile(conf_path)
+        srv = ConnpyMCPServer(
+            config=cfg,
+            policy={
+                "device_mode": "readonly",
+                "max_target_nodes": 5,
+                "allow_wildcards": True,
+                "audit_log_path": "stderr",
+            },
+        )
+        srv.services.execution.run_commands = MagicMock(return_value={})
+        # "show version" is L0 on nos_6wind but UNKNOWN_CMD on linux -> atomic batch denial
+        res = srv.run_commands(".*", ["show version"])
+        assert res["status"] == "denied"
+        srv.services.execution.run_commands.assert_not_called()
+
+    def test_target_guards_wildcards_pinning_jumphosts_and_remote_metadata(self, tmp_path):
+        conf_path = _write_inventory(
+            str(tmp_path / "inv"),
+            connections={
+                "router.lab": _base_node("router.lab", host="10.0.0.1"),
+                "routerXlab": _base_node("routerXlab", host="10.0.0.2"),
+                "bastion": _base_node("bastion", host="10.0.0.10"),
+                "behind_jh": _base_node("behind_jh", host="10.0.0.20", jumphost="bastion"),
+                "k8s_node": _base_node("k8s_node", host="pod1", protocol="kubectl"),
+                "prod_f": {"type": "folder", "r_sub": _base_node("r_sub", host="10.0.0.30")},
+            },
+            profiles={
+                "jh_prof": {"host": "10.0.0.40", "user": "ops", "jumphost": "bastion"},
+            },
+        )
+        cfg = configfile(conf_path)
+        srv = ConnpyMCPServer(
+            config=cfg,
+            policy={"device_mode": "readonly", "audit_log_path": "stderr"},
+        )
+        srv.services.execution.run_commands = MagicMock(
+            return_value={"router.lab": {"output": "ok", "status": 0}}
+        )
+        # Literal lookup matches "router.lab" only (not "routerXlab") + pins \A...\Z filter
+        res = srv.run_commands("router.lab", ["hostname"])
+        assert res["success"] is True
+        called_filter = srv.services.execution.run_commands.call_args.kwargs["nodes_filter"]
+        assert called_filter == r"\Arouter\.lab\Z"
+
+        # Wildcard blocked, metacharacter blocked, folder blocked, protocol blocked, jumphost blocked
+        assert srv.run_commands("router.*", ["hostname"])["status"] == "denied"
+        assert srv.run_commands("router[1]", ["hostname"])["status"] == "denied"
+        assert srv.run_commands("@prod_f", ["hostname"])["status"] == "denied"
+        assert srv.run_commands("k8s_node", ["hostname"])["status"] == "denied"
+        assert srv.run_commands("behind_jh", ["hostname"])["status"] == "denied"
+        assert srv.run_commands("bastion", ["hostname"])["status"] == "denied"
+
+        # is_safe_command retains `;` strict block even under device_mode=full, allow_destructive=True
+        srv_full = ConnpyMCPServer(
+            config=cfg,
+            policy={"device_mode": "full", "allow_destructive": True, "audit_log_path": "stderr"},
+        )
+        assert srv_full.is_safe_command("show version; reboot", os_name="nos_cisco") is False
+        srv_legacy = ConnpyMCPServer(
+            config=cfg, trust=True, policy={"audit_log_path": "stderr"}
+        )
+        assert srv_legacy.is_safe_command("show version; reboot") is True
+
+        # Remote mode missing required metadata fails closed
+        rem_svc = ServiceProvider(cfg, mode="remote", remote_host="ctrl:50051")
+        rem_svc.nodes.list_nodes = MagicMock(return_value=["r1"])
+        rem_svc.nodes.get_node_details = MagicMock(return_value={"id": "r1"})
+        rem_srv = ConnpyMCPServer(
+            config=cfg, services=rem_svc, policy={"audit_log_path": "stderr"}
+        )
+        assert rem_srv.run_commands("r1", ["hostname"])["status"] == "error"
+
+    @pytest.mark.parametrize(
+        ("cmd", "os_family", "expected_tier"),
+        [
+            # Stage 1 & 2 injections
+            ("show version; reboot", "nos_cisco", CommandTier.BLOCKED_INJECTION),
+            ("hostname && id", "linux", CommandTier.BLOCKED_INJECTION),
+            ("hostname | grep a", "linux", CommandTier.BLOCKED_INJECTION),
+            ("show version | tee /tmp/x", "nos_6wind", CommandTier.BLOCKED_INJECTION),
+            ("echo café", "linux", CommandTier.BLOCKED_INJECTION),
+            ("python3 -c 'import os'", "linux", CommandTier.BLOCKED_INJECTION),
+            # 6WIND / NOS regressions & VRF prefix
+            ("show state system date", "nos_6wind", CommandTier.L0_READONLY),
+            ("show commit", "nos_6wind", CommandTier.L0_READONLY),
+            ("vrf blue show route | count", "nos_6wind", CommandTier.L0_READONLY),
+            ("vrf blue", "nos_6wind", CommandTier.L1_CONFIGURE),
+            ("vrf a vrf b vrf c vrf d vrf e show route", "nos_6wind", CommandTier.BLOCKED_INJECTION),
+            ("rename a b /etc/x", "nos_6wind", CommandTier.L1_CONFIGURE),
+            ("rename a b /etc/x", "unknown", CommandTier.UNKNOWN_CMD),
+            # NOS L1 vs L2
+            ("configure terminal", "nos_cisco", CommandTier.L1_CONFIGURE),
+            ("set system host-name r1", "nos_junos", CommandTier.L1_CONFIGURE),
+            ("reload", "nos_cisco", CommandTier.L2_DESTRUCTIVE),
+            ("write erase", "nos_cisco", CommandTier.L2_DESTRUCTIVE),
+            # Linux & unknown ip/route L1 vs L2
+            ("ip link set eth0 up", "linux", CommandTier.L1_CONFIGURE),
+            ("ip link set eth0 up", "unknown", CommandTier.L1_CONFIGURE),
+            ("ip route flush table main", "linux", CommandTier.L2_DESTRUCTIVE),
+            ("ip route flush table main", "unknown", CommandTier.L2_DESTRUCTIVE),
+            # Linux L0 closed grammar
+            ("ls -la /tmp", "linux", CommandTier.L0_READONLY),
+            ("cat /etc/hosts", "linux", CommandTier.L0_READONLY),
+            ("cat /etc/shadow", "linux", CommandTier.UNKNOWN_CMD),
+            ("cat /proc/1/environ", "linux", CommandTier.UNKNOWN_CMD),
+            ("ps aux", "linux", CommandTier.L0_READONLY),
+            ("ss -tulpn", "linux", CommandTier.L0_READONLY),
+            ("journalctl -u ssh -n 50", "linux", CommandTier.L0_READONLY),
+            ("systemctl status nginx", "linux", CommandTier.L0_READONLY),
+            ("ping -c 3 10.0.0.1", "linux", CommandTier.L0_READONLY),
+            ("ping -f 10.0.0.1", "linux", CommandTier.UNKNOWN_CMD),
+            # Linux L1 vs L2 vs UNKNOWN_CMD
+            ("systemctl restart nginx", "linux", CommandTier.L1_CONFIGURE),
+            ("systemctl start rescue.target", "linux", CommandTier.L2_DESTRUCTIVE),
+            ("sysctl -w net.ipv4.ip_forward=1", "linux", CommandTier.L1_CONFIGURE),
+            ("sysctl -w kernel.panic=1", "linux", CommandTier.L2_DESTRUCTIVE),
+            ("sudo ls", "linux", CommandTier.L2_DESTRUCTIVE),
+            ("bash /tmp/x.sh", "linux", CommandTier.L2_DESTRUCTIVE),
+            ("python3 /tmp/x.py", "linux", CommandTier.L2_DESTRUCTIVE),
+            ("curl http://example.com", "linux", CommandTier.L2_DESTRUCTIVE),
+            ("env reboot", "linux", CommandTier.UNKNOWN_CMD),
+            ("xargs rm", "linux", CommandTier.UNKNOWN_CMD),
+            ("sysctl -p", "linux", CommandTier.UNKNOWN_CMD),
+            # kubectl L0 vs secret/sa/cm/exec
+            ("kubectl get pods -n prod", "unknown", CommandTier.L0_READONLY),
+            ("kubectl get secrets", "unknown", CommandTier.UNKNOWN_CMD),
+            ("kubectl get sa", "unknown", CommandTier.UNKNOWN_CMD),
+            ("kubectl exec mypod -- id", "unknown", CommandTier.L2_DESTRUCTIVE),
+            ("kubectl delete pod mypod", "unknown", CommandTier.L2_DESTRUCTIVE),
+        ],
+    )
+    def test_classify_command_matrix(self, cmd, os_family, expected_tier):
+        tier, _ = classify_command(cmd, os_family=os_family)
+        assert tier == expected_tier
+
+    def test_explain_policy_warnings_redaction_and_atomic_playbook(self, tmp_path):
+        conf_path = _write_inventory(
+            str(tmp_path / "inv"),
+            connections={
+                "r1": _base_node("r1", host="10.0.0.1", password="NodeSecretValue!"),
+            },
+        )
+        cfg = configfile(conf_path)
+        srv = ConnpyMCPServer(
+            config=cfg,
+            policy={"device_mode": "configure", "audit_log_path": "stderr"},
+        )
+        exp_warn = srv.explain_policy("r1", ["ps aux", "systemctl stop nginx"])
+        assert exp_warn["allowed"] is True
+        assert any("residual" in w.lower() for w in exp_warn["evaluations"][0]["warnings"])
+        assert any("lockout" in w.lower() for w in exp_warn["evaluations"][1]["warnings"])
+
+        # Secrets in command or known_secrets are redacted in explain_policy output
+        exp_red = srv.explain_policy("r1", ["curl http://NodeSecretValue!/x"])
+        assert exp_red["allowed"] is False
+        dumped = json.dumps(exp_red)
+        assert "NodeSecretValue!" not in dumped
+
+        # Atomic pre-flight in run_playbook: task 2 denied -> task 1 never executed
+        srv.services.execution.run_commands = MagicMock(
+            return_value={"r1": {"output": "ok", "status": 0}}
+        )
+        pb_yaml = yaml.safe_dump({
+            "tasks": [
+                {
+                    "name": "t1",
+                    "action": "run",
+                    "nodes": "r1",
+                    "commands": ["hostname"],
+                    "output": "stdout",
+                },
+                {
+                    "name": "t2",
+                    "action": "run",
+                    "nodes": "r1",
+                    "commands": ["reboot"],
+                    "output": "stdout",
+                },
+            ]
+        })
+        pb = srv.run_playbook(pb_yaml)
+        assert pb["status"] == "denied"
+        srv.services.execution.run_commands.assert_not_called()
+
+    def test_host_execution_locker_concurrency_cap_and_playbook_single_lock(self, tmp_path):
+        locker = HostExecutionLocker(max_entries=2)
+        with locker.acquire([("10.0.0.1", "22"), ("10.0.0.2", "22")]):
+            assert ("10.0.0.1", "22") in locker._registry
+        # Sorted acquisition + partial release on timeout
+        holder_ready = threading.Event()
+        release_holder = threading.Event()
+
+        def _hold_b():
+            with locker.acquire([("10.0.0.2", "22")]):
+                holder_ready.set()
+                release_holder.wait(timeout=2.0)
+
+        t = threading.Thread(target=_hold_b)
+        t.start()
+        holder_ready.wait(timeout=2.0)
+        try:
+            with (
+                pytest.raises(HostBusyError),
+                locker.acquire([("10.0.0.1", "22"), ("10.0.0.2", "22")], timeout=0.05),
+            ):
+                pass
+            # Key A must not stay locked after partial failure
+            with locker.acquire([("10.0.0.1", "22")], timeout=0.2):
+                pass
+        finally:
+            release_holder.set()
+            t.join(timeout=2.0)
+
+        # Exceeding max_entries prunes idle entries cleanly
+        with locker.acquire([("10.0.0.3", "22")]):
+            pass
+        assert len(locker._registry) <= 2
+        assert HostExecutionLocker.compute_wait_budget(1) == 5.0
+        assert HostExecutionLocker.compute_wait_budget(120) == 60.0
+
+        # Multi-task playbook hitting same host via @profile executes smoothly under single union lock
+        conf_path = _write_inventory(
+            str(tmp_path / "inv"),
+            connections={"r1": _base_node("r1", host="@ep", port="@ep", user="ops")},
+            profiles={"ep": {"host": "10.0.0.1", "port": 2222}},
+        )
+        srv = ConnpyMCPServer(config=configfile(conf_path), policy={"audit_log_path": "stderr"})
+        srv.services.execution.run_commands = MagicMock(
+            return_value={"r1": {"output": "r1", "status": 0}}
+        )
+        srv.services.execution.test_commands = MagicMock(
+            return_value={"r1": {"assertions": {"r1": True}, "output": "r1", "status": 0}}
+        )
+        pb_yaml = yaml.safe_dump({
+            "tasks": [
+                {
+                    "name": "t1",
+                    "action": "run",
+                    "nodes": "r1",
+                    "commands": ["hostname"],
+                    "output": "stdout",
+                },
+                {
+                    "name": "t2",
+                    "action": "test",
+                    "nodes": "r1",
+                    "commands": ["hostname"],
+                    "expected": ["r1"],
+                    "output": "stdout",
+                },
+            ]
+        })
+        pb_ok = srv.run_playbook(pb_yaml)
+        assert pb_ok["success"] is True
+
+
+# =============================================================================
+# Block 2C: POSIX-Safe Redacted JSONL Audit Log & Fail-Closed Contracts
+# =============================================================================
+
+
+class TestPhase2AuditLogger:
+    def test_audit_logger_permissions_symlinks_truncation_rotation_and_stderr(self, tmp_path):
+        assert MAX_AUDIT_FILE_BYTES == 10 * 1024 * 1024
+        audit_dir = tmp_path / "audit_dir"
+        audit_file = str(audit_dir / "audit.jsonl")
+        audit_log = AuditLogger(audit_log_path=audit_file, max_file_bytes=512)
+        assert audit_log.verify_writable() is True
+        assert stat.S_IMODE(os.stat(str(audit_dir)).st_mode) == 0o700
+
+        # Log normal event with secret scrubbing + 64 KiB cap
+        audit_log.log(
+            event_type="exec",
+            tool="run_commands",
+            decision="allowed",
+            reason="Executed with SecretTok999",
+            targets=["r1"],
+            commands=["echo " + ("A" * 80_000)],
+            known_secrets=["SecretTok999"],
+        )
+        assert stat.S_IMODE(os.stat(audit_file).st_mode) == 0o600
+        with open(audit_file, "rb") as fp:
+            line = fp.read()
+        assert len(line) <= MAX_AUDIT_RECORD_BYTES
+        rec = json.loads(line.decode("utf-8"))
+        assert rec["record_truncated"] is True
+        assert "SecretTok999" not in json.dumps(rec)
+
+        # Size rotation at >= max_file_bytes creates .1 and rotates cleanly
+        audit_log.log(event_type="exec", tool="run_commands", decision="allowed", reason="rotate")
+        assert os.path.exists(audit_file + ".1")
+
+        # Leaf and ancestor symlink rejection
+        sym_leaf = tmp_path / "sym_leaf.jsonl"
+        os.symlink(audit_file, str(sym_leaf))
+        with pytest.raises(OSError):
+            AuditLogger(audit_log_path=str(sym_leaf)).verify_writable()
+
+        sym_parent = tmp_path / "sym_parent"
+        os.symlink(str(audit_dir), str(sym_parent))
+        with pytest.raises(OSError):
+            AuditLogger(audit_log_path=str(sym_parent / "audit.jsonl")).verify_writable()
+
+        # Wrong UID directory rejection
+        fake_stat = SimpleNamespace(
+            st_mode=stat.S_IFDIR | 0o700,
+            st_uid=os.getuid() + 1000,
+        )
+        with patch("os.fstat", return_value=fake_stat), pytest.raises(OSError):
+            AuditLogger(audit_log_path=audit_file).verify_writable()
+
+        # stderr sink writes valid concurrent JSONL
+        buf = io.StringIO()
+        stderr_logger = AuditLogger(audit_log_path="stderr")
+
+        def _write_err(idx: int):
+            stderr_logger.log(
+                event_type="exec", tool="run_commands", decision="allowed", reason=f"msg-{idx}"
+            )
+
+        with patch("connpy.printer.get_original_stderr", return_value=buf):
+            threads = [threading.Thread(target=_write_err, args=(i,)) for i in range(10)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=2.0)
+
+        lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+        assert len(lines) == 10
+        for ln in lines:
+            assert json.loads(ln)["event_type"] == "exec"
+
+    def test_audit_fail_closed_startup_pre_and_post_execution_and_crud(self, tmp_path):
+        inv_dir = str(tmp_path / "inv")
+        backup_dir = str(tmp_path / "backups")
+        conf_path = _write_inventory(inv_dir, connections={"r1": _base_node("r1")})
+        bad_audit = str(tmp_path / "missing_parent_sym")
+        os.symlink(str(tmp_path), bad_audit)
+        bad_audit_file = os.path.join(bad_audit, "audit.jsonl")
+
+        # Startup: fail-open warns, fail-closed raises
+        srv_open = ConnpyMCPServer(
+            config=configfile(conf_path),
+            policy={"audit_log_path": bad_audit_file, "audit_fail_closed": False},
+        )
+        assert srv_open.get_health_status()["audit_writable"] is False
+
+        with pytest.raises(OSError):
+            ConnpyMCPServer(
+                config=configfile(conf_path),
+                policy={"audit_log_path": bad_audit_file, "audit_fail_closed": True},
+            )
+
+        # Pre-flight abort & Post-execution audit failure preserving results
+        good_audit = str(tmp_path / "audit_good.jsonl")
+        srv_fc = ConnpyMCPServer(
+            config=configfile(conf_path),
+            policy={
+                "inventory_mode": "readwrite",
+                "backup_dir": backup_dir,
+                "audit_log_path": good_audit,
+                "audit_fail_closed": True,
+            },
+        )
+        srv_fc.services.execution.run_commands = MagicMock(
+            return_value={"r1": {"output": "ok", "status": 0}}
+        )
+        with patch.object(srv_fc.audit_logger, "verify_writable", side_effect=OSError("disk full")):
+            pre_res = srv_fc.run_commands("r1", ["hostname"])
+            assert pre_res["status"] == "error"
+            srv_fc.services.execution.run_commands.assert_not_called()
+
+        with patch.object(srv_fc.audit_logger, "log", side_effect=OSError("enospc")):
+            post_res = srv_fc.run_commands("r1", ["hostname"])
+            assert post_res["status"] == "error"
+            assert "audit_error" in post_res
+            assert len(post_res["results"]) == 1
+
+            crud_res = srv_fc.add_node("r_post", host="10.0.0.99", user="u")
+            assert crud_res["status"] == "error"
+            assert crud_res["committed"] is True
+            assert "audit_error" in crud_res
+            assert "r_post" in srv_fc.list_nodes()

@@ -1,0 +1,753 @@
+"""K8s-safe lazy inventory auto-reloader, CoW snapshots, and race-free per-host execution locking."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import stat
+import threading
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from typing import Any
+
+import yaml
+
+from connpy.auth_utils import sanitize_log_message
+
+logger = logging.getLogger("connpy.mcp_core.reloader")
+
+MAX_CONFIG_BYTES = 16_777_216
+_LARGE_CONFIG_STAT_THRESHOLD = 1_048_576
+_MISSING_SHA = "MISSING"
+
+
+class HostBusyError(TimeoutError):
+    """Raised when per-host execution lock cannot be acquired within deadline."""
+
+
+def _utc_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _is_readonly_mount(real_dir: str) -> bool:
+    """Return True iff real_dir resides on a read-only filesystem mount."""
+    try:
+        st_vfs = os.statvfs(real_dir)
+        return bool(st_vfs.f_flag & getattr(os, "ST_RDONLY", 1))
+    except OSError:
+        return False
+
+
+def _is_trusted_config_target(path: str, fd: int) -> bool:
+    """Validate ownership and permissions on the resolved real target file and directory."""
+    try:
+        proc_fd = f"/proc/self/fd/{fd}"
+        if os.path.lexists(proc_fd):
+            real_path = os.path.realpath(proc_fd)
+        else:
+            real_path = os.path.realpath(path)
+        real_dir = os.path.dirname(real_path) or os.sep
+        dir_st = os.stat(real_dir)
+        file_st = os.fstat(fd)
+    except OSError:
+        return False
+
+    if not stat.S_ISREG(file_st.st_mode):
+        return False
+    if not stat.S_ISDIR(dir_st.st_mode):
+        return False
+
+    uid = os.getuid()
+    if file_st.st_uid not in (uid, 0):
+        return False
+    if dir_st.st_uid not in (uid, 0):
+        return False
+
+    is_ro_mount = _is_readonly_mount(real_dir)
+    if not is_ro_mount:
+        if (file_st.st_mode & 0o002) != 0:
+            return False
+        if (dir_st.st_mode & 0o002) != 0:
+            return False
+    return True
+
+
+@dataclass(frozen=True)
+class FileFingerprint:
+    """Immutable metadata and SHA-256 digest of a tracked configuration file."""
+
+    path: str
+    st_ino: int
+    st_mtime_ns: int
+    st_size: int
+    sha256_hex: str
+
+    def as_cas_tuple(self) -> tuple[int, int, int, str]:
+        """Return 4-tuple for Compare-And-Swap verification in transactional_update."""
+        return (self.st_ino, self.st_mtime_ns, self.st_size, self.sha256_hex)
+
+    @property
+    def exists(self) -> bool:
+        """Return True if this fingerprint represents an existing file."""
+        return self.st_ino != -1
+
+
+def _missing_fingerprint(path: str) -> FileFingerprint:
+    return FileFingerprint(
+        path=os.path.abspath(path),
+        st_ino=-1,
+        st_mtime_ns=-1,
+        st_size=-1,
+        sha256_hex=_MISSING_SHA,
+    )
+
+
+def _read_trusted_file_bytes(path: str) -> tuple[FileFingerprint, bytes]:
+    """Open path once without O_NOFOLLOW, verify real target trust, and read bounded bytes."""
+    fd = os.open(path, os.O_RDONLY)
+    fd_owned = True
+    try:
+        if not _is_trusted_config_target(path, fd):
+            raise PermissionError(f"Untrusted config file or directory target: {path}")
+        st = os.fstat(fd)
+        if st.st_size > MAX_CONFIG_BYTES:
+            raise ValueError(
+                f"Config file exceeds maximum allowed size of {MAX_CONFIG_BYTES} bytes"
+            )
+        fd_owned = False
+        with os.fdopen(fd, "rb") as fp:
+            raw_bytes = fp.read(MAX_CONFIG_BYTES + 1)
+        if len(raw_bytes) > MAX_CONFIG_BYTES:
+            raise ValueError(
+                f"Config file exceeds maximum allowed size of {MAX_CONFIG_BYTES} bytes"
+            )
+        sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+        fp_obj = FileFingerprint(
+            path=os.path.abspath(path),
+            st_ino=int(st.st_ino),
+            st_mtime_ns=int(st.st_mtime_ns),
+            st_size=int(st.st_size),
+            sha256_hex=sha256_hex,
+        )
+        return fp_obj, raw_bytes
+    finally:
+        if fd_owned:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _canonical_sections_digest(data: dict[str, Any]) -> str:
+    payload = {
+        "config": data.get("config", {}),
+        "connections": data.get("connections", {}),
+        "profiles": data.get("profiles", {}),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode(
+        "utf-8", errors="replace"
+    )
+    return hashlib.sha256(raw).hexdigest()
+
+
+@dataclass(frozen=True)
+class InventorySnapshot:
+    """Immutable per-call inventory snapshot combining config, services, and metadata."""
+
+    config: Any
+    services: Any
+    inventory_hash: str
+    inventory_hash_source: str
+    loaded_at: str
+    revision: int
+    stale: bool = False
+    last_reload_error: str | None = None
+
+
+@dataclass
+class _HostLockEntry:
+    """Reference-counted per-host mutex entry."""
+
+    lock: threading.Lock
+    refcount: int = 0
+
+
+class HostExecutionLocker:
+    """Deadlock-free, race-free reference-counted per-host execution lock registry."""
+
+    def __init__(self, max_entries: int = 4096) -> None:
+        self._registry_lock = threading.Lock()
+        self._registry: dict[tuple[str, str], _HostLockEntry] = {}
+        self._max_entries = max(1, int(max_entries))
+
+    @staticmethod
+    def compute_wait_budget(timeout: float) -> float:
+        """Compute bounded wait budget in [5.0, 60.0] seconds."""
+        return min(60.0, max(5.0, float(timeout)))
+
+    @contextlib.contextmanager
+    def acquire(
+        self,
+        keys: list[tuple[str, str]] | tuple[tuple[str, str], ...] | set[tuple[str, str]],
+        *,
+        timeout: float = 30.0,
+    ) -> Iterator[None]:
+        """Acquire sorted deduplicated host locks under a single global monotonic deadline."""
+        sorted_keys = sorted(
+            {(str(h).strip().lower(), str(p).strip()) for h, p in keys}
+        )
+        if not sorted_keys:
+            yield
+            return
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        entries: list[tuple[tuple[str, str], _HostLockEntry]] = []
+        with self._registry_lock:
+            for k in sorted_keys:
+                entry = self._registry.get(k)
+                if entry is None:
+                    entry = _HostLockEntry(lock=threading.Lock(), refcount=0)
+                    self._registry[k] = entry
+                entry.refcount += 1
+                entries.append((k, entry))
+
+        acquired: list[threading.Lock] = []
+        try:
+            for _, entry in entries:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not entry.lock.acquire(timeout=remaining):
+                    raise HostBusyError("Host busy: concurrent execution in progress")
+                acquired.append(entry.lock)
+            yield
+        finally:
+            for lock in reversed(acquired):
+                lock.release()
+            with self._registry_lock:
+                for _, entry in entries:
+                    entry.refcount -= 1
+                if len(self._registry) > self._max_entries:
+                    idle_keys = [
+                        rk for rk, r_entry in self._registry.items() if r_entry.refcount == 0
+                    ]
+                    for rk in idle_keys:
+                        if len(self._registry) <= self._max_entries:
+                            break
+                        del self._registry[rk]
+
+
+class InventoryReloader:
+    """Lock-free Copy-On-Write inventory snapshot manager with K8s symlink support."""
+
+    def __init__(
+        self,
+        *,
+        config: Any,
+        services: Any,
+        min_interval_ms: int = 0,
+        inv_hash_fn: Callable[[Any], tuple[str, str]] | None = None,
+        on_publish: Callable[[InventorySnapshot], None] | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._min_interval_s = max(0.0, min(60.0, float(min_interval_ms) / 1000.0))
+        self._inv_hash_fn = inv_hash_fn
+        self._on_publish = on_publish
+        self._anchor_dir = (
+            getattr(config, "anchor_path", None)
+            or getattr(config, "defaultdir", None)
+            if config is not None
+            else None
+        )
+        self.reload_count = 0
+        self.reload_error_count = 0
+        self._initial_disk_mismatch = False
+        self._startup_trusted = True
+
+        loaded_at = _utc_iso()
+        mode = getattr(services, "mode", "local") if services is not None else "local"
+        cfg_file = getattr(config, "file", None)
+        is_file_backed = (
+            mode == "local"
+            and isinstance(cfg_file, str)
+            and bool(cfg_file)
+            and not hasattr(config, "assert_called")
+        )
+
+        if mode == "remote" or not is_file_backed:
+            inv_hash, inv_source = self._fallback_mem_hash(config)
+            snap = InventorySnapshot(
+                config=config,
+                services=services,
+                inventory_hash=inv_hash,
+                inventory_hash_source=inv_source,
+                loaded_at=loaded_at,
+                revision=0,
+                stale=False,
+                last_reload_error=None,
+            )
+            self._state: tuple[InventorySnapshot, tuple[FileFingerprint, ...], float] = (
+                snap,
+                (),
+                time.monotonic(),
+            )
+            return
+
+        conf_path = os.path.abspath(cfg_file)
+        try:
+            fps, raw_map = self._read_tracked_startup(config, conf_path)
+            conf_fp = fps[0]
+            inv_hash = f"file:sha256:{conf_fp.sha256_hex}"
+            inv_source = "file"
+            stale = False
+            last_err: str | None = None
+            try:
+                disk_obj = yaml.safe_load(raw_map[conf_path].decode("utf-8"))
+            except (UnicodeDecodeError, yaml.YAMLError):
+                disk_obj = None
+            if not isinstance(disk_obj, dict):
+                self._initial_disk_mismatch = True
+                stale = True
+                last_err = "Invalid startup YAML configuration on disk"
+                self.reload_error_count = 1
+            else:
+                with getattr(config, "_mutation_lock", contextlib.nullcontext()):
+                    ram_digest = _canonical_sections_digest(
+                        {
+                            "config": getattr(config, "config", {}),
+                            "connections": getattr(config, "connections", {}),
+                            "profiles": getattr(config, "profiles", {}),
+                        }
+                    )
+                if _canonical_sections_digest(disk_obj) != ram_digest:
+                    self._initial_disk_mismatch = True
+        except Exception as exc:  # noqa: BLE001
+            self._startup_trusted = False
+            stale = True
+            last_err = sanitize_log_message(str(exc)) or "Startup config target check failed"
+            self.reload_error_count = 1
+            fps = ()
+            inv_hash, inv_source = self._fallback_mem_hash(config)
+
+        snap = InventorySnapshot(
+            config=config,
+            services=services,
+            inventory_hash=inv_hash,
+            inventory_hash_source=inv_source,
+            loaded_at=loaded_at,
+            revision=0,
+            stale=stale,
+            last_reload_error=last_err,
+        )
+        self._state = (snap, fps, time.monotonic())
+
+    def _fallback_mem_hash(self, config: Any) -> tuple[str, str]:
+        if self._inv_hash_fn is not None:
+            with contextlib.suppress(Exception):
+                return self._inv_hash_fn(config)
+        return "mem:sha256:empty", "memory"
+
+    def _tracked_paths(self, cfg: Any, conf_path: str) -> tuple[str, str | None, str, str | None]:
+        shared_cfg = getattr(cfg, "_shared_config", None)
+        shared_file = getattr(shared_cfg, "file", None) if shared_cfg is not None else None
+        shared_path = (
+            os.path.abspath(shared_file)
+            if isinstance(shared_file, str) and shared_file
+            else None
+        )
+        raw_key = getattr(cfg, "key", None)
+        osk_path = (
+            os.path.abspath(raw_key)
+            if isinstance(raw_key, str) and raw_key
+            else os.path.join(os.path.dirname(conf_path), ".osk")
+        )
+        anchor_dir = (
+            getattr(cfg, "anchor_path", None)
+            or self._anchor_dir
+            or getattr(cfg, "defaultdir", None)
+        )
+        folder_path = (
+            os.path.join(os.path.abspath(anchor_dir), ".folder")
+            if isinstance(anchor_dir, str) and anchor_dir
+            else None
+        )
+        return conf_path, shared_path, osk_path, folder_path
+
+    def _read_tracked_startup(
+        self, cfg: Any, conf_path: str
+    ) -> tuple[tuple[FileFingerprint, ...], dict[str, bytes]]:
+        conf_path, shared_path, osk_path, folder_path = self._tracked_paths(cfg, conf_path)
+        raw_map: dict[str, bytes] = {}
+        fps: list[FileFingerprint] = []
+
+        conf_fp, conf_bytes = _read_trusted_file_bytes(conf_path)
+        raw_map[conf_path] = conf_bytes
+        fps.append(conf_fp)
+
+        for opt_path in (shared_path, osk_path, folder_path):
+            if not opt_path:
+                continue
+            if os.path.lexists(opt_path):
+                o_fp, o_bytes = _read_trusted_file_bytes(opt_path)
+                raw_map[opt_path] = o_bytes
+                fps.append(o_fp)
+            else:
+                fps.append(_missing_fingerprint(opt_path))
+        return tuple(fps), raw_map
+
+    @property
+    def current_snapshot(self) -> InventorySnapshot:
+        """Return currently published immutable snapshot without performing disk I/O."""
+        return self._state[0]
+
+    def _is_file_backed(self, snap: InventorySnapshot) -> bool:
+        mode = getattr(snap.services, "mode", "local") if snap.services is not None else "local"
+        cfg_file = getattr(snap.config, "file", None)
+        return (
+            mode == "local"
+            and isinstance(cfg_file, str)
+            and bool(cfg_file)
+            and not hasattr(snap.config, "assert_called")
+        )
+
+    def _stat_all_unchanged(
+        self,
+        paths: list[str],
+        prev_map: dict[str, FileFingerprint],
+    ) -> bool:
+        for p in paths:
+            prev_fp = prev_map.get(p)
+            if prev_fp is None:
+                return False
+            try:
+                st = os.stat(p)
+            except FileNotFoundError:
+                if prev_fp.exists:
+                    return False
+                continue
+            except OSError:
+                return False
+            if not prev_fp.exists:
+                return False
+            if (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)) != (
+                prev_fp.st_ino,
+                prev_fp.st_mtime_ns,
+                prev_fp.st_size,
+            ):
+                return False
+        return True
+
+    def _record_reload_error(
+        self, exc: BaseException, *, timeout: float = 0.05
+    ) -> InventorySnapshot:
+        err_msg = sanitize_log_message(str(exc)) or type(exc).__name__
+        logger.warning("Inventory auto-reload failed (serving stale snapshot): %s", err_msg)
+        acquired = self._lock.acquire(timeout=timeout)
+        if not acquired:
+            cur_snap = self._state[0]
+            return replace(cur_snap, stale=True, last_reload_error=err_msg)
+        try:
+            cur_snap, cur_fps, _ = self._state
+            self.reload_error_count += 1
+            stale_snap = replace(cur_snap, stale=True, last_reload_error=err_msg)
+            self._state = (stale_snap, cur_fps, time.monotonic())
+            return stale_snap
+        finally:
+            self._lock.release()
+
+    def ensure_fresh(
+        self,
+        *,
+        force: bool = False,
+        allow_busy_fallback: bool = True,
+    ) -> InventorySnapshot:
+        """Return a fresh immutable InventorySnapshot, reloading lock-free where possible."""
+        snap, prev_fps, last_mono = self._state
+        mode = getattr(snap.services, "mode", "local") if snap.services is not None else "local"
+        if mode == "remote":
+            return snap
+
+        if not self._is_file_backed(snap):
+            mem_hash, mem_src = self._fallback_mem_hash(snap.config)
+            if mem_hash != snap.inventory_hash or mem_src != snap.inventory_hash_source:
+                return replace(snap, inventory_hash=mem_hash, inventory_hash_source=mem_src)
+            return snap
+
+        if (
+            self._min_interval_s > 0
+            and not force
+            and not self._initial_disk_mismatch
+            and self._startup_trusted
+            and (time.monotonic() - last_mono) < self._min_interval_s
+        ):
+            return snap
+
+        conf_path, shared_path, osk_path, folder_path = self._tracked_paths(
+            snap.config, os.path.abspath(snap.config.file)
+        )
+        prev_map = {fp.path: fp for fp in prev_fps}
+
+        if not force and not self._initial_disk_mismatch and self._startup_trusted:
+            prev_conf = prev_map.get(conf_path)
+            if prev_conf is not None and prev_conf.st_size > _LARGE_CONFIG_STAT_THRESHOLD:
+                tracked = [p for p in (conf_path, shared_path, osk_path, folder_path) if p]
+                if self._stat_all_unchanged(tracked, prev_map):
+                    return snap
+
+        # Phase 1: Single-Read Trusted Fetch completely outside reloader._lock
+        raw_map: dict[str, bytes] = {}
+        new_fps: list[FileFingerprint] = []
+        try:
+            conf_fp, conf_bytes = _read_trusted_file_bytes(conf_path)
+            raw_map[conf_path] = conf_bytes
+            new_fps.append(conf_fp)
+
+            if shared_path:
+                if os.path.lexists(shared_path):
+                    s_fp, s_bytes = _read_trusted_file_bytes(shared_path)
+                    raw_map[shared_path] = s_bytes
+                    new_fps.append(s_fp)
+                else:
+                    new_fps.append(_missing_fingerprint(shared_path))
+
+            for opt_path in (osk_path, folder_path):
+                if not opt_path:
+                    continue
+                prev_opt = prev_map.get(opt_path)
+                try:
+                    st = os.stat(opt_path)
+                except FileNotFoundError:
+                    new_fps.append(_missing_fingerprint(opt_path))
+                    continue
+                if (
+                    not force
+                    and not self._initial_disk_mismatch
+                    and self._startup_trusted
+                    and prev_opt is not None
+                    and prev_opt.exists
+                    and (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+                    == (prev_opt.st_ino, prev_opt.st_mtime_ns, prev_opt.st_size)
+                ):
+                    new_fps.append(prev_opt)
+                else:
+                    o_fp, o_bytes = _read_trusted_file_bytes(opt_path)
+                    raw_map[opt_path] = o_bytes
+                    new_fps.append(o_fp)
+        except Exception as exc:  # noqa: BLE001
+            return self._record_reload_error(
+                exc, timeout=30.0 if (force or not allow_busy_fallback) else 0.05
+            )
+
+        new_fps_tuple = tuple(new_fps)
+        if (
+            not force
+            and not self._initial_disk_mismatch
+            and self._startup_trusted
+            and new_fps_tuple == prev_fps
+        ):
+            if self._min_interval_s > 0 and self._lock.acquire(blocking=False):
+                try:
+                    if self._state[0] is snap:
+                        self._state = (snap, prev_fps, time.monotonic())
+                finally:
+                    self._lock.release()
+            return snap
+
+        # Phase 2: Acquire lock strictly to swap CoW snapshot
+        lock_timeout = 0.05 if (allow_busy_fallback and not force) else 30.0
+        if not self._lock.acquire(timeout=lock_timeout):
+            if allow_busy_fallback and not force:
+                return self._state[0]
+            raise HostBusyError("Inventory reload lock busy")
+
+        try:
+            cur_snap, cur_fps, _ = self._state
+            if (
+                not force
+                and not self._initial_disk_mismatch
+                and self._startup_trusted
+                and new_fps_tuple == cur_fps
+            ):
+                return cur_snap
+
+            from connpy.configfile import configfile
+            from connpy.services.provider import ServiceProvider
+
+            anchor_dir = (
+                getattr(cur_snap.config, "anchor_path", None)
+                or self._anchor_dir
+                or getattr(cur_snap.config, "defaultdir", None)
+            )
+            new_shared = None
+            if shared_path and shared_path in raw_map:
+                new_shared = configfile.load_validated_snapshot(
+                    shared_path,
+                    raw_bytes=raw_map[shared_path],
+                )
+
+            key_bytes = raw_map.get(osk_path)
+            if key_bytes is None:
+                osk_fp = next((fp for fp in new_fps_tuple if fp.path == osk_path), None)
+                if (
+                    osk_fp is not None
+                    and osk_fp.exists
+                    and getattr(cur_snap.config, "_privatekey_obj", None) is None
+                ):
+                    _, key_bytes = _read_trusted_file_bytes(osk_path)
+            new_config = configfile.load_validated_snapshot(
+                conf_path,
+                raw_bytes=raw_map[conf_path],
+                key_path=osk_path,
+                key_bytes=key_bytes,
+                shared_config=new_shared,
+                anchor_path=anchor_dir,
+            )
+            if osk_path not in raw_map and key_bytes is None:
+                osk_fp = next((fp for fp in new_fps_tuple if fp.path == osk_path), None)
+                if osk_fp is not None and osk_fp.exists:
+                    new_config._privatekey_obj = getattr(
+                        cur_snap.config, "_privatekey_obj", None
+                    )
+                    new_config._publickey_obj = getattr(
+                        cur_snap.config, "_publickey_obj", None
+                    )
+
+            enforce_context = getattr(
+                cur_snap.services,
+                "enforce_context",
+                getattr(cur_snap.config, "_enforce_context", True),
+            )
+            svc_mode = (
+                getattr(cur_snap.services, "mode", "local")
+                if cur_snap.services is not None
+                else "local"
+            )
+            remote_host = (
+                getattr(cur_snap.services, "remote_host", None)
+                if cur_snap.services is not None
+                else None
+            )
+            new_services = ServiceProvider(
+                new_config,
+                mode=svc_mode,
+                remote_host=remote_host,
+                enforce_context=enforce_context,
+            )
+            if cur_snap.services is not None and hasattr(cur_snap.services, "auth_tracker"):
+                new_services.auth_tracker = cur_snap.services.auth_tracker
+
+            new_snap = InventorySnapshot(
+                config=new_config,
+                services=new_services,
+                inventory_hash=f"file:sha256:{conf_fp.sha256_hex}",
+                inventory_hash_source="file",
+                loaded_at=_utc_iso(),
+                revision=cur_snap.revision + 1,
+                stale=False,
+                last_reload_error=None,
+            )
+            self.reload_count += 1
+            self._initial_disk_mismatch = False
+            self._startup_trusted = True
+            self._state = (new_snap, new_fps_tuple, time.monotonic())
+            if self._on_publish is not None:
+                self._on_publish(new_snap)
+            return new_snap
+        except Exception as exc:  # noqa: BLE001
+            return self._record_reload_error(exc, timeout=30.0)
+        finally:
+            self._lock.release()
+
+    def reload_inventory(self, *, force: bool = False) -> dict[str, Any]:
+        """Explicitly reload inventory from disk (no-op in remote mode) and return status dict."""
+        snap_before = self.current_snapshot
+        mode = (
+            getattr(snap_before.services, "mode", "local")
+            if snap_before.services is not None
+            else "local"
+        )
+        if mode == "remote" or not self._is_file_backed(snap_before):
+            snap_now = self.ensure_fresh(force=force, allow_busy_fallback=False)
+            return {
+                "status": "success",
+                "success": True,
+                "reloaded": False,
+                "stale": snap_now.stale,
+                "revision": snap_now.revision,
+                "inventory_hash": snap_now.inventory_hash,
+                "inventory_hash_source": snap_now.inventory_hash_source,
+                "loaded_at": snap_now.loaded_at,
+                "reload_count": self.reload_count,
+                "error": snap_now.last_reload_error,
+            }
+
+        prev_rev = snap_before.revision
+        prev_err_count = self.reload_error_count
+        snap_after = self.ensure_fresh(force=True, allow_busy_fallback=False)
+        failed = snap_after.stale and (self.reload_error_count > prev_err_count or force)
+        return {
+            "status": "error" if failed else "success",
+            "success": not failed,
+            "reloaded": snap_after.revision > prev_rev,
+            "stale": snap_after.stale,
+            "revision": snap_after.revision,
+            "inventory_hash": snap_after.inventory_hash,
+            "inventory_hash_source": snap_after.inventory_hash_source,
+            "loaded_at": snap_after.loaded_at,
+            "reload_count": self.reload_count,
+            "error": snap_after.last_reload_error if failed else None,
+        }
+
+    def publish_after_local_mutation(
+        self,
+        working_cfg: Any,
+        *,
+        conf_path: str,
+        prev_snap: InventorySnapshot,
+    ) -> InventorySnapshot:
+        """Publish a brand-new CoW snapshot inside reloader._lock after CAS commit."""
+        fps, _ = self._read_tracked_startup(working_cfg, conf_path)
+        conf_fp = fps[0]
+        from connpy.services.provider import ServiceProvider
+
+        enforce_context = getattr(
+            prev_snap.services,
+            "enforce_context",
+            getattr(prev_snap.config, "_enforce_context", True),
+        )
+        new_services = ServiceProvider(
+            working_cfg,
+            mode=getattr(prev_snap.services, "mode", "local"),
+            remote_host=getattr(prev_snap.services, "remote_host", None),
+            enforce_context=enforce_context,
+        )
+        if prev_snap.services is not None and hasattr(prev_snap.services, "auth_tracker"):
+            new_services.auth_tracker = prev_snap.services.auth_tracker
+
+        new_snap = InventorySnapshot(
+            config=working_cfg,
+            services=new_services,
+            inventory_hash=f"file:sha256:{conf_fp.sha256_hex}",
+            inventory_hash_source="file",
+            loaded_at=_utc_iso(),
+            revision=prev_snap.revision + 1,
+            stale=False,
+            last_reload_error=None,
+        )
+        self.reload_count += 1
+        self._initial_disk_mismatch = False
+        self._startup_trusted = True
+        self._state = (new_snap, fps, time.monotonic())
+        if self._on_publish is not None:
+            self._on_publish(new_snap)
+        return new_snap
+
+    def publish_in_memory_snapshot(self, new_snap: InventorySnapshot) -> InventorySnapshot:
+        """Publish an updated in-memory snapshot under reloader._lock."""
+        with self._lock:
+            self.reload_count += 1
+            self._state = (new_snap, self._state[1], time.monotonic())
+            if self._on_publish is not None:
+                self._on_publish(new_snap)
+            return new_snap

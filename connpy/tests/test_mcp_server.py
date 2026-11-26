@@ -235,7 +235,7 @@ class TestLevel2Tools:
         res = mcp_server.run_commands("router1", ["show version", "reboot"])
         assert res["success"] is False
         assert res["status"] == "denied"
-        assert res["policy_mode"] == "legacy_safe_commands"
+        assert res["policy_mode"] == "native_2axis"
         assert "Permission denied" in res["error"]
         assert "reboot" in res["error"]
 
@@ -246,7 +246,7 @@ class TestLevel2Tools:
             res = trusted_mcp_server.run_commands("router1", ["reboot"])
             assert res["success"] is True
             assert res["status"] == "success"
-            assert res["policy_mode"] == "legacy_safe_commands"
+            assert res["policy_mode"] == "native_2axis"
             assert res["returncode_semantics"] == "transport"
             assert isinstance(res["results"], list)
             assert len(res["results"]) == 1
@@ -270,7 +270,7 @@ class TestLevel2Tools:
             )
             assert res["success"] is True
             assert res["status"] == "success"
-            assert res["policy_mode"] == "legacy_safe_commands"
+            assert res["policy_mode"] == "native_2axis"
             assert isinstance(res["results"], list)
             assert len(res["results"]) == 1
             assert res["results"][0]["node"] == "router1"
@@ -349,7 +349,7 @@ tasks:
             res = trusted_mcp_server.run_playbook(playbook)
             assert res["success"] is True
             assert res["status"] == "success"
-            assert res["policy_mode"] == "legacy_safe_commands"
+            assert res["policy_mode"] == "native_2axis"
             assert "Safe Task" in res["results"]
             assert res["results"]["Safe Task"]["status"] == "success"
             assert res["results"]["Safe Task"]["results"][0]["stdout"] == "ok"
