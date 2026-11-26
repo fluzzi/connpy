@@ -1,21 +1,44 @@
+import contextlib
+import json
 import sys
 import threading
-import io
 
 _local = threading.local()
+_redirect_lock = threading.Lock()
+_stdout_write_lock = threading.Lock()
+_global_stderr_redirect_count: int = 0
+_redirect_epoch: int = 0
+
 
 class ThreadLocalStream:
-    def __init__(self, original):
+    def __init__(self, original, *, is_stdout: bool = False):
         self._original = original
-    
+        self._is_stdout = is_stdout
+
+    @property
+    def buffer(self):
+        return self._original.buffer
+
+    def fileno(self):
+        return self._original.fileno()
+
+    @property
+    def encoding(self):
+        return getattr(self._original, "encoding", "utf-8")
+
     def _get_stream(self):
-        s = getattr(_local, 'stream', None)
-        return s if s is not None else self._original
-    
+        s = getattr(_local, "stream", None)
+        if s is not None and s is not self:
+            return s
+        if self._is_stdout and _global_stderr_redirect_count > 0:
+            return get_original_stderr()
+        return self._original
+
     def write(self, data):
         stream = self._get_stream()
         if stream:
             import time
+
             retries = 0
             while True:
                 try:
@@ -26,57 +49,100 @@ class ThreadLocalStream:
                         raise
                     time.sleep(0.01)
                     retries += 1
-    
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
     def flush(self):
         stream = self._get_stream()
         if stream:
             stream.flush()
-    
+
     def isatty(self):
         stream = self._get_stream()
         return stream.isatty() if stream else False
 
     def __getattr__(self, name):
         # Avoid recursion during initialization or if _original is not yet set
-        if name in ('_original', '_get_stream'):
+        if name in ("_original", "_get_stream", "_is_stdout"):
             raise AttributeError(name)
         stream = self._get_stream()
         if stream:
             return getattr(stream, name)
         raise AttributeError(f"'NoneType' object has no attribute '{name}'")
 
+
 # Patch stdout/stderr only once at module level
 if not isinstance(sys.stdout, ThreadLocalStream):
-    sys.stdout = ThreadLocalStream(sys.stdout)
+    sys.stdout = ThreadLocalStream(sys.stdout, is_stdout=True)
 if not isinstance(sys.stderr, ThreadLocalStream):
-    sys.stderr = ThreadLocalStream(sys.stderr)
+    sys.stderr = ThreadLocalStream(sys.stderr, is_stdout=False)
+
 
 def _get_local():
-    if not hasattr(_local, 'console'):
+    if not hasattr(_local, "console"):
         _local.console = None
-    if not hasattr(_local, 'err_console'):
+    if not hasattr(_local, "err_console"):
         _local.err_console = None
-    if not hasattr(_local, 'theme') or _local.theme is None:
+    if not hasattr(_local, "theme") or _local.theme is None:
         from rich.theme import Theme
+
         _local.theme = Theme(_global_active_styles)
     return _local
 
+
 def set_thread_stream(stream):
     if stream is None:
-        if hasattr(_local, 'stream'):
+        if hasattr(_local, "stream"):
             del _local.stream
     else:
         _local.stream = stream
+
 
 def get_original_stdout():
     if isinstance(sys.stdout, ThreadLocalStream):
         return sys.stdout._original
     return sys.stdout
 
+
 def get_original_stderr():
     if isinstance(sys.stderr, ThreadLocalStream):
         return sys.stderr._original
     return sys.stderr
+
+
+@contextlib.contextmanager
+def redirect_stdout_to_stderr():
+    """Reentrant thread-safe redirection of text stdout/Rich output to original stderr."""
+    global _global_stderr_redirect_count, _redirect_epoch
+    with _redirect_lock:
+        _global_stderr_redirect_count += 1
+        _redirect_epoch += 1
+    try:
+        yield
+    finally:
+        with _redirect_lock:
+            _global_stderr_redirect_count = max(0, _global_stderr_redirect_count - 1)
+            _redirect_epoch += 1
+
+
+def write_json_stdout(payload) -> None:
+    """Serialize payload as single-line UTF-8 JSON directly to the original stdout."""
+    text_utf8 = json.dumps(payload, ensure_ascii=False) + "\n"
+    with _stdout_write_lock:
+        orig_out = get_original_stdout()
+        orig_out.flush()
+        buf = getattr(orig_out, "buffer", None)
+        if buf is not None:
+            buf.write(text_utf8.encode("utf-8"))
+            buf.flush()
+        else:
+            try:
+                orig_out.write(text_utf8)
+            except UnicodeEncodeError:
+                orig_out.write(json.dumps(payload, ensure_ascii=True) + "\n")
+            orig_out.flush()
 
 # Centralized design system
 STYLES = {
@@ -121,21 +187,25 @@ _global_active_styles = STYLES.copy()
 
 def _get_console():
     local = _get_local()
-    
+
     # Self-healing patch: if sys.stdout was replaced (e.g. by pytest), re-wrap it.
     if not isinstance(sys.stdout, ThreadLocalStream):
-        sys.stdout = ThreadLocalStream(sys.stdout)
-        
+        sys.stdout = ThreadLocalStream(sys.stdout, is_stdout=True)
+
     current_out = sys.stdout
-    
-    # Detect if we need to recreate the console (stream changed or closed)
-    needs_recreate = (local.console is None or 
-                     getattr(local, '_last_stdout', None) is not current_out)
-    
+    cur_epoch = _redirect_epoch
+
+    # Detect if we need to recreate the console (stream changed, redirect epoch changed, or closed)
+    needs_recreate = (
+        local.console is None
+        or getattr(local, "_last_stdout", None) is not current_out
+        or getattr(local, "_redirect_epoch", -1) != cur_epoch
+    )
+
     # Extra check for closed files in test environments
     if not needs_recreate and local.console is not None:
         try:
-            if hasattr(local.console.file, 'closed') and local.console.file.closed:
+            if hasattr(local.console.file, "closed") and local.console.file.closed:
                 needs_recreate = True
         except Exception:
             pass
@@ -143,28 +213,35 @@ def _get_console():
     if needs_recreate:
         from rich.console import Console
         from rich.theme import Theme
+
         if local.theme is None:
             local.theme = Theme(STYLES)
         local.console = Console(theme=local.theme, file=current_out)
         local._last_stdout = current_out
-        
+        local._redirect_epoch = cur_epoch
+
     return local.console
+
 
 def _get_err_console():
     local = _get_local()
-    
+
     # Self-healing patch for stderr
     if not isinstance(sys.stderr, ThreadLocalStream):
-        sys.stderr = ThreadLocalStream(sys.stderr)
-        
+        sys.stderr = ThreadLocalStream(sys.stderr, is_stdout=False)
+
     current_err = sys.stderr
-    
-    needs_recreate = (local.err_console is None or 
-                     getattr(local, '_last_stderr', None) is not current_err)
-                     
+    cur_epoch = _redirect_epoch
+
+    needs_recreate = (
+        local.err_console is None
+        or getattr(local, "_last_stderr", None) is not current_err
+        or getattr(local, "_err_redirect_epoch", -1) != cur_epoch
+    )
+
     if not needs_recreate and local.err_console is not None:
         try:
-            if hasattr(local.err_console.file, 'closed') and local.err_console.file.closed:
+            if hasattr(local.err_console.file, "closed") and local.err_console.file.closed:
                 needs_recreate = True
         except Exception:
             pass
@@ -172,22 +249,36 @@ def _get_err_console():
     if needs_recreate:
         from rich.console import Console
         from rich.theme import Theme
+
         if local.theme is None:
             local.theme = Theme(STYLES)
         local.err_console = Console(stderr=True, theme=local.theme, file=current_err)
         local._last_stderr = current_err
-        
+        local._err_redirect_epoch = cur_epoch
+
     return local.err_console
+
 
 def set_thread_console(console):
     _get_local().console = console
 
+
 def set_thread_err_console(console):
     _get_local().err_console = console
 
+
 def clear_thread_state():
     """Removes all thread-local printer state. Useful for gRPC thread reuse."""
-    for attr in ["stream", "console", "err_console", "theme", "_last_stdout", "_last_stderr"]:
+    for attr in [
+        "stream",
+        "console",
+        "err_console",
+        "theme",
+        "_last_stdout",
+        "_last_stderr",
+        "_redirect_epoch",
+        "_err_redirect_epoch",
+    ]:
         if hasattr(_local, attr):
             delattr(_local, attr)
 

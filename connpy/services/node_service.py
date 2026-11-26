@@ -1,8 +1,9 @@
 import inspect
 import re
+import string
 import sys
 from copy import deepcopy
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from .base import BaseService
 from .exceptions import (
@@ -11,6 +12,70 @@ from .exceptions import (
     NodeNotFoundError,
     ReservedNameError,
 )
+
+_ALLOWED_FORMAT_LOWER: frozenset[str] = frozenset({
+    "name",
+    "location",
+    "id",
+    "folder",
+    "subfolder",
+    "host",
+    "port",
+    "protocol",
+    "user",
+    "jumphost",
+    "os",
+})
+_ALLOWED_FORMAT_FIELDS: frozenset[str] = _ALLOWED_FORMAT_LOWER | frozenset(
+    k.upper() for k in _ALLOWED_FORMAT_LOWER
+)
+_SAFE_FORMAT_SPEC_RE = re.compile(r"^[<>^]?[0-9]{0,3}$", re.ASCII)
+
+
+def validate_safe_format_str(format_str: str) -> None:
+    """Validate format_str strictly against _ALLOWED_FORMAT_FIELDS before evaluating."""
+    allowed_msg = ", ".join(sorted(_ALLOWED_FORMAT_LOWER))
+    if not isinstance(format_str, str) or len(format_str) > 256:
+        raise InvalidConfigurationError(
+            f"Invalid format_str (max 256 chars). Allowed fields: {allowed_msg}"
+        )
+
+    try:
+        parsed = list(string.Formatter().parse(format_str))
+    except ValueError:
+        raise InvalidConfigurationError(
+            f"Malformed format_str syntax. Allowed fields: {allowed_msg}"
+        ) from None
+
+    for _, field_name, format_spec, conversion in parsed:
+        if field_name is None:
+            continue
+        if conversion is not None:
+            raise InvalidConfigurationError(
+                f"Format conversions (!{conversion}) are disallowed. Allowed fields: {allowed_msg}"
+            )
+        if (
+            field_name == ""
+            or "." in field_name
+            or "[" in field_name
+            or "]" in field_name
+            or field_name not in _ALLOWED_FORMAT_FIELDS
+        ):
+            raise InvalidConfigurationError(
+                f"Disallowed format field '{field_name}'. Allowed fields: {allowed_msg}"
+            )
+        if format_spec:
+            if "{" in format_spec or "}" in format_spec or not _SAFE_FORMAT_SPEC_RE.fullmatch(
+                format_spec
+            ):
+                raise InvalidConfigurationError(
+                    f"Disallowed format specification '{format_spec}'. Allowed fields: {allowed_msg}"
+                )
+            width_digits = format_spec.lstrip("<>^")
+            if width_digits and int(width_digits) > 256:
+                raise InvalidConfigurationError(
+                    f"Format width '{width_digits}' exceeds maximum 256. Allowed fields: {allowed_msg}"
+                )
 
 
 def _supports_transactional_update(cfg):
@@ -166,11 +231,41 @@ class NodeService(BaseService):
             raise InvalidConfigurationError(str(exc)) from None
 
 
+    def resolve_public_node_metadata(self, unique_id: str) -> dict[str, Any]:
+        """Resolve public node metadata without reading, resolving, or decrypting secrets."""
+        try:
+            details = self.config.getitem(unique_id, extract=False)
+        except (KeyError, TypeError):
+            details = None
+        if not details:
+            raise NodeNotFoundError(f"Node '{unique_id}' not found.")
+
+        from .profile_service import ProfileService
+
+        profile_service = ProfileService(self.config)
+        resolved = profile_service.resolve_node_metadata(details)
+        raw_tags = resolved.get("tags")
+        public_tags = raw_tags if isinstance(raw_tags, dict) else {}
+        os_name = str(public_tags.get("os") or "unknown").lower()
+
+        return {
+            "host": resolved.get("host", ""),
+            "port": resolved.get("port", ""),
+            "protocol": resolved.get("protocol", "ssh") or "ssh",
+            "user": resolved.get("user", ""),
+            "jumphost": resolved.get("jumphost", ""),
+            "tags": public_tags,
+            "os": os_name,
+        }
+
     def list_nodes(self, filter_str=None, format_str=None):
         """Return a listed filtered by regex match and formatted if needed."""
+        if format_str:
+            validate_safe_format_str(format_str)
+
         nodes = self.config._getallnodes()
         case_sensitive = self.config.config.get("case", False)
-        
+
         if filter_str:
             flags = re.IGNORECASE if not case_sensitive else 0
             nodes = [n for n in nodes if re.search(filter_str, n, flags)]
@@ -181,44 +276,39 @@ class NodeService(BaseService):
 
         if not format_str:
             return nodes
-            
-        from .profile_service import ProfileService
-        profile_service = ProfileService(self.config)
-        
+
         formatted_nodes = []
         for n_id in nodes:
-            # Use ProfileService to resolve profiles for dynamic formatting
-            details = self.config.getitem(n_id, extract=False)
-            if details:
-                details = profile_service.resolve_node_data(details)
-                
-                name = n_id.split("@")[0]
-                location = n_id.partition("@")[2] or "root"
-                
-                # Prepare context for .format() with all details
-                context = details.copy()
-                context.update({
-                    "name": name,
-                    "NAME": name.upper(),
-                    "location": location,
-                    "LOCATION": location.upper(),
-                })
-                
-                # Add exploded uniques (id, folder, subfolder)
-                uniques = self.config._explode_unique(n_id)
-                if uniques:
-                    context.update(uniques)
-                
-                # Add uppercase versions of all keys for convenience
-                for k, v in list(context.items()):
-                    if isinstance(v, str):
-                        context[k.upper()] = v.upper()
-                
-                try:
-                    formatted_nodes.append(format_str.format(**context))
-                except (KeyError, IndexError, ValueError):
-                    # Fallback to original string if format fails
-                    formatted_nodes.append(n_id)
+            try:
+                public_meta = self.resolve_public_node_metadata(n_id)
+            except NodeNotFoundError:
+                continue
+
+            name = n_id.split("@")[0]
+            location = n_id.partition("@")[2] or "root"
+
+            safe_context: dict[str, str] = {k: "" for k in _ALLOWED_FORMAT_LOWER}
+            for key in ("host", "port", "protocol", "user", "jumphost"):
+                val = public_meta.get(key, "")
+                safe_context[key] = "" if val is None else str(val)[:1024]
+
+            safe_context["name"] = name[:1024]
+            safe_context["location"] = location[:1024]
+            safe_context["os"] = str(public_meta.get("os") or "unknown")[:1024]
+
+            uniques = self.config._explode_unique(n_id)
+            if isinstance(uniques, dict):
+                for key in ("id", "folder", "subfolder"):
+                    if key in uniques and uniques[key] is not None:
+                        safe_context[key] = str(uniques[key])[:1024]
+
+            for key in _ALLOWED_FORMAT_LOWER:
+                safe_context[key.upper()] = safe_context[key].upper()
+
+            try:
+                formatted_nodes.append(format_str.format_map(safe_context))
+            except (KeyError, IndexError, ValueError):
+                formatted_nodes.append(n_id)
         return formatted_nodes
 
     def list_folders(self, filter_str=None):

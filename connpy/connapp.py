@@ -276,6 +276,7 @@ class connapp:
         lsparser.add_argument("ls", action=self._store_type, choices=["profiles","nodes","folders"], help="List profiles, nodes or folders", default=False)
         lsparser.add_argument("--filter", nargs=1, help="Filter results")
         lsparser.add_argument("--format", nargs=1, help="Format of the output of nodes using {name}, {NAME}, {location}, {LOCATION}, {host} and {HOST}")
+        lsparser.add_argument("--json", dest="json_output", action="store_true", help="Output results as clean machine-readable JSON")
         lsparser.set_defaults(func=self._ls)
         #BULKPARSER
         bulkparser = subparsers.add_parser("bulk", help="Add nodes in bulk", description="Add nodes in bulk", formatter_class=RichHelpFormatter) 
@@ -322,6 +323,8 @@ class connapp:
         runparser.add_argument("--generate-ai", dest="action", action="store_const", help="Generate a playbook interactively with AI assistance", const="generate_ai")
         runparser.add_argument("--analyze", nargs='?', const="", help="Analyze actual command execution results using AI")
         runparser.add_argument("--preflight-ai", action="store_true", help="Simulate and predict command execution on devices using AI preventively")
+        runparser.add_argument("--json", dest="json_output", action="store_true", help="Output results as clean machine-readable JSON")
+        runparser.add_argument("--no-redact", dest="no_redact", action="store_true", help="Disable automatic secret redaction in local CLI --json output")
         runparser.set_defaults(func=self._run.dispatch)
         #APIPARSER
         apiparser = subparsers.add_parser("api", help="Start and stop connpy API", description="Start and stop connpy API", formatter_class=RichHelpFormatter) 
@@ -598,7 +601,40 @@ class connapp:
     def _ls(self, args):
         filter_str = args.filter[0] if args.filter else None
         format_str = args.format[0] if args.format else None
-        
+        json_output = getattr(args, "json_output", False) is True
+
+        if json_output:
+            from .auth_utils import sanitize_log_message
+
+            with printer.redirect_stdout_to_stderr():
+                try:
+                    if args.data == "nodes":
+                        items = self.services.nodes.list_nodes(filter_str, format_str)
+                    elif args.data == "folders":
+                        items = self.services.nodes.list_folders(filter_str)
+                    elif args.data == "profiles":
+                        items = self.services.profiles.list_profiles(filter_str)
+                    else:
+                        items = []
+                    printer.write_json_stdout({
+                        "status": "success",
+                        "success": True,
+                        "resource": args.data,
+                        "count": len(items),
+                        "items": items,
+                    })
+                except Exception as e:  # noqa: BLE001
+                    safe_err = sanitize_log_message(str(e))
+                    printer.write_json_stdout({
+                        "status": "error",
+                        "success": False,
+                        "resource": args.data,
+                        "error": safe_err,
+                        "items": [],
+                    })
+                    sys.exit(1)
+            return
+
         try:
             if args.data == "nodes":
                 items = self.services.nodes.list_nodes(filter_str, format_str)

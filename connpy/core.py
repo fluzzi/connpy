@@ -541,6 +541,7 @@ class node:
                 self.jumphost = ""
 
         self.last_fallback_used = False
+        self.duration_ms: int = 0
         self.output = ""
         self.status = 1
         self.result = {}
@@ -1974,104 +1975,108 @@ class node:
             str: Output of the commands you ran on the node.
 
         '''
-        force_ssh = self.protocol == "mosh"
-        effective_protocol = "ssh" if force_ssh else self.protocol
+        t0 = _time_mod.monotonic()
         try:
-            _, _, eff_cmd, _, _ = resolve_timeouts(
-                effective_protocol,
-                self.tags,
-                getattr(self, "_hop_chain_meta", None) or [],
+            force_ssh = self.protocol == "mosh"
+            effective_protocol = "ssh" if force_ssh else self.protocol
+            try:
+                _, _, eff_cmd, _, _ = resolve_timeouts(
+                    effective_protocol,
+                    self.tags,
+                    getattr(self, "_hop_chain_meta", None) or [],
+                    timeout=timeout,
+                    connect_timeout=connect_timeout,
+                    auth_timeout=auth_timeout,
+                    _default_cmd_timeout=_default_cmd_timeout,
+                )
+            except ValueError as e:
+                err = f"Connection failed code: 12\nInvalid timeout configuration: {e}"
+                self.output = err
+                self.status = 1
+                if logger:
+                    logger("error", f"Connection failed: {err}")
+                return err
+
+            connect = self._connect(
                 timeout=timeout,
+                logger=logger,
+                force_ssh=force_ssh,
                 connect_timeout=connect_timeout,
                 auth_timeout=auth_timeout,
                 _default_cmd_timeout=_default_cmd_timeout,
+                unattended=unattended,
+                attempt_tracker=attempt_tracker,
             )
-        except ValueError as e:
-            err = f"Connection failed code: 12\nInvalid timeout configuration: {e}"
-            self.output = err
-            self.status = 1
-            if logger:
-                logger("error", f"Connection failed: {err}")
-            return err
+            now = datetime.datetime.now().strftime('%Y-%m-%d_%H%M%S')
+            if connect is True:
+                if logger:
+                    port_str = f":{self.port}" if self.port and effective_protocol not in ["ssm", "kubectl", "docker"] else ""
+                    logger("success", f"Connected to {self.unique} at {self.host}{port_str} via: {effective_protocol}")
 
-        connect = self._connect(
-            timeout=timeout,
-            logger=logger,
-            force_ssh=force_ssh,
-            connect_timeout=connect_timeout,
-            auth_timeout=auth_timeout,
-            _default_cmd_timeout=_default_cmd_timeout,
-            unattended=unattended,
-            attempt_tracker=attempt_tracker,
-        )
-        now = datetime.datetime.now().strftime('%Y-%m-%d_%H%M%S')
-        if connect is True:
-            if logger:
-                port_str = f":{self.port}" if self.port and effective_protocol not in ["ssm", "kubectl", "docker"] else ""
-                logger("success", f"Connected to {self.unique} at {self.host}{port_str} via: {effective_protocol}")
-
-            if isinstance(self.tags, dict) and "prompt" in self.tags:
-                prompt = self.tags["prompt"]
-            prompt_pat = re.compile(prompt.encode("utf-8"), re.DOTALL)
-            expects = [prompt_pat, pexpect.EOF, pexpect.TIMEOUT]
-            output = ''
-            result = 0
-            if not isinstance(commands, list):
-                commands = [commands]
-            if isinstance(self.tags, dict) and "screen_length_command" in self.tags:
-                commands.insert(0, self.tags["screen_length_command"])
-            self.mylog = io.BytesIO()
-            self.child.logfile_read = self.mylog
-            for c in commands:
-                if vars is not None:
-                    try:
-                        c = c.format(**vars)
-                    except KeyError as e:
-                        self.output = f"Error: Variable {e} not defined in task or inventory"
-                        self.status = 1
-                        return self.output
-                result = self.child.expect(expects, timeout=eff_cmd)
-                # Only set terminal size on devices without a
-                # screen_length_command (e.g. Linux/bash servers).
-                # Routers already disable pagination via that command.
-                # After setwinsize, consume any SIGWINCH re-render
-                # prompt (~40ms on bash) with a short timeout.
-                if c == commands[0] and (not isinstance(self.tags, dict) or "screen_length_command" not in self.tags):
-                    try:
-                        self.child.setwinsize(65535, 65535)
-                    except Exception:  # noqa: BLE001
+                if isinstance(self.tags, dict) and "prompt" in self.tags:
+                    prompt = self.tags["prompt"]
+                prompt_pat = re.compile(prompt.encode("utf-8"), re.DOTALL)
+                expects = [prompt_pat, pexpect.EOF, pexpect.TIMEOUT]
+                output = ''
+                result = 0
+                if not isinstance(commands, list):
+                    commands = [commands]
+                if isinstance(self.tags, dict) and "screen_length_command" in self.tags:
+                    commands.insert(0, self.tags["screen_length_command"])
+                self.mylog = io.BytesIO()
+                self.child.logfile_read = self.mylog
+                for c in commands:
+                    if vars is not None:
                         try:
-                            self.child.setwinsize(10000, 10000)
-                        except Exception as exc:  # noqa: BLE001
-                            _LOGGER.debug("Fallback setwinsize failed in run: %s", exc)
-                    self.child.expect(expects, timeout=1)
-                self.child.sendline(c)
+                            c = c.format(**vars)
+                        except KeyError as e:
+                            self.output = f"Error: Variable {e} not defined in task or inventory"
+                            self.status = 1
+                            return self.output
+                    result = self.child.expect(expects, timeout=eff_cmd)
+                    # Only set terminal size on devices without a
+                    # screen_length_command (e.g. Linux/bash servers).
+                    # Routers already disable pagination via that command.
+                    # After setwinsize, consume any SIGWINCH re-render
+                    # prompt (~40ms on bash) with a short timeout.
+                    if c == commands[0] and (not isinstance(self.tags, dict) or "screen_length_command" not in self.tags):
+                        try:
+                            self.child.setwinsize(65535, 65535)
+                        except Exception:  # noqa: BLE001
+                            try:
+                                self.child.setwinsize(10000, 10000)
+                            except Exception as exc:  # noqa: BLE001
+                                _LOGGER.debug("Fallback setwinsize failed in run: %s", exc)
+                        self.child.expect(expects, timeout=1)
+                    self.child.sendline(c)
+                    if result == 2:
+                        break
+                if result != 2:
+                    result = self.child.expect(expects, timeout=eff_cmd)
+                self.child.close()
+                output = self._logclean(self.mylog.getvalue().decode("utf-8", errors="replace"), True)
+                if logger:
+                    logger("output", output)
+                if folder != '':
+                    with open(folder + "/" + self.unique + "_" + now + ".txt", "w") as f:
+                        f.write(output)
+                self.output = output
                 if result == 2:
-                    break
-            if result != 2:
-                result = self.child.expect(expects, timeout=eff_cmd)
-            self.child.close()
-            output = self._logclean(self.mylog.getvalue().decode("utf-8", errors="replace"), True)
-            if logger:
-                logger("output", output)
-            if folder != '':
-                with open(folder + "/" + self.unique + "_" + now + ".txt", "w") as f:
-                    f.write(output)
-            self.output = output
-            if result == 2:
-                self.status = 2
+                    self.status = 2
+                else:
+                    self.status = 0
+                return output
             else:
-                self.status = 0
-            return output
-        else:
-            self.output = connect
-            self.status = 1
-            if logger:
-                logger("error", f"Connection failed: {connect}")
-            if folder != '':
-                with open(folder + "/" + self.unique + "_" + now + ".txt", "w") as f:
-                    f.write(connect)
-            return connect
+                self.output = connect
+                self.status = 1
+                if logger:
+                    logger("error", f"Connection failed: {connect}")
+                if folder != '':
+                    with open(folder + "/" + self.unique + "_" + now + ".txt", "w") as f:
+                        f.write(connect)
+                return connect
+        finally:
+            self.duration_ms = max(0, int((_time_mod.monotonic() - t0) * 1000))
 
     @MethodHook
     def test(
@@ -2132,132 +2137,131 @@ class node:
                   false if prompt is found before.
 
         '''
-        now = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        force_ssh = self.protocol == "mosh"
-        effective_protocol = "ssh" if force_ssh else self.protocol
+        t0 = _time_mod.monotonic()
         try:
-            _, _, eff_cmd, _, _ = resolve_timeouts(
-                effective_protocol,
-                self.tags,
-                getattr(self, "_hop_chain_meta", None) or [],
+            now = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            force_ssh = self.protocol == "mosh"
+            effective_protocol = "ssh" if force_ssh else self.protocol
+            try:
+                _, _, eff_cmd, _, _ = resolve_timeouts(
+                    effective_protocol,
+                    self.tags,
+                    getattr(self, "_hop_chain_meta", None) or [],
+                    timeout=timeout,
+                    connect_timeout=connect_timeout,
+                    auth_timeout=auth_timeout,
+                    _default_cmd_timeout=_default_cmd_timeout,
+                )
+            except ValueError as e:
+                err = f"Connection failed code: 12\nInvalid timeout configuration: {e}"
+                self.result = None
+                self.output = err
+                self.status = 1
+                if logger:
+                    logger("error", f"Connection failed: {err}")
+                return err
+
+            connect = self._connect(
                 timeout=timeout,
+                logger=logger,
+                force_ssh=force_ssh,
                 connect_timeout=connect_timeout,
                 auth_timeout=auth_timeout,
                 _default_cmd_timeout=_default_cmd_timeout,
+                unattended=unattended,
+                attempt_tracker=attempt_tracker,
             )
-        except ValueError as e:
-            err = f"Connection failed code: 12\nInvalid timeout configuration: {e}"
-            self.result = None
-            self.output = err
-            self.status = 1
-            if logger:
-                logger("error", f"Connection failed: {err}")
-            return err
+            if connect is True:
+                if logger:
+                    port_str = f":{self.port}" if self.port and effective_protocol not in ["ssm", "kubectl", "docker"] else ""
+                    logger("success", f"Connected to {self.unique} at {self.host}{port_str} via: {effective_protocol}")
 
-        connect = self._connect(
-            timeout=timeout,
-            logger=logger,
-            force_ssh=force_ssh,
-            connect_timeout=connect_timeout,
-            auth_timeout=auth_timeout,
-            _default_cmd_timeout=_default_cmd_timeout,
-            unattended=unattended,
-            attempt_tracker=attempt_tracker,
-        )
-        if connect is True:
-            if logger:
-                port_str = f":{self.port}" if self.port and effective_protocol not in ["ssm", "kubectl", "docker"] else ""
-                logger("success", f"Connected to {self.unique} at {self.host}{port_str} via: {effective_protocol}")
-
-            if isinstance(self.tags, dict) and "prompt" in self.tags:
-                prompt = self.tags["prompt"]
-            prompt_pat = re.compile(prompt.encode("utf-8"), re.DOTALL)
-            expects = [prompt_pat, pexpect.EOF, pexpect.TIMEOUT]
-            output = ''
-            result = 0
-            if not isinstance(commands, list):
-                commands = [commands]
-            if not isinstance(expected, list):
-                expected = [expected]
-            if isinstance(self.tags, dict) and "screen_length_command" in self.tags:
-                commands.insert(0, self.tags["screen_length_command"])
-            self.mylog = io.BytesIO()
-            self.child.logfile_read = self.mylog
-            for c in commands:
-                if vars is not None:
-                    try:
-                        c = c.format(**vars)
-                    except KeyError as e:
-                        self.output = f"Error: Variable {e} not defined in task or inventory"
-                        self.status = 1
-                        return self.output
-                result = self.child.expect(expects, timeout=eff_cmd)
-                if c == commands[0] and (not isinstance(self.tags, dict) or "screen_length_command" not in self.tags):
-                    try:
-                        self.child.setwinsize(65535, 65535)
-                    except Exception:  # noqa: BLE001
-                        try:
-                            self.child.setwinsize(10000, 10000)
-                        except Exception as exc:  # noqa: BLE001
-                            _LOGGER.debug("Fallback setwinsize failed in test: %s", exc)
-                    self.child.expect(expects, timeout=1)
-                self.child.sendline(c)
-                if result == 2:
-                    break
-            if result != 2:
-                result = self.child.expect(expects, timeout=eff_cmd)
-            self.child.close()
-            output = self._logclean(self.mylog.getvalue().decode("utf-8", errors="replace"), True)
-            if logger:
-                logger("output", output)
-            if folder != '':
-                with open(folder + "/" + self.unique + "_" + now + ".txt", "w") as f:
-                    f.write(output)
-            self.output = output
-            if result in [0, 1]:
-                # lastcommand = commands[-1]
-                # if vars is not None:
-                    # lastcommand = lastcommand.format(**vars)
-                # last_command_index = output.rfind(lastcommand)
-                # cleaned_output = output[last_command_index + len(lastcommand):].strip()
-                self.result = {}
-                for e in expected:
+                if isinstance(self.tags, dict) and "prompt" in self.tags:
+                    prompt = self.tags["prompt"]
+                prompt_pat = re.compile(prompt.encode("utf-8"), re.DOTALL)
+                expects = [prompt_pat, pexpect.EOF, pexpect.TIMEOUT]
+                output = ''
+                result = 0
+                if not isinstance(commands, list):
+                    commands = [commands]
+                if not isinstance(expected, list):
+                    expected = [expected]
+                if isinstance(self.tags, dict) and "screen_length_command" in self.tags:
+                    commands.insert(0, self.tags["screen_length_command"])
+                self.mylog = io.BytesIO()
+                self.child.logfile_read = self.mylog
+                for c in commands:
                     if vars is not None:
-                        e = e.format(**vars)
-                    updatedprompt = re.sub(r'(?<!\\)\$', '', prompt)
-                    cleaned_output = output
-                    try:
-                        newpattern = f".*({updatedprompt}).*{e}.*"
-                        cleaned_output = re.sub(newpattern, '', cleaned_output)
-                    except re.error:
                         try:
-                            escaped_e = re.escape(e)
-                            newpattern = f".*({updatedprompt}).*{escaped_e}.*"
+                            c = c.format(**vars)
+                        except KeyError as e:
+                            self.output = f"Error: Variable {e} not defined in task or inventory"
+                            self.status = 1
+                            return self.output
+                    result = self.child.expect(expects, timeout=eff_cmd)
+                    if c == commands[0] and (not isinstance(self.tags, dict) or "screen_length_command" not in self.tags):
+                        try:
+                            self.child.setwinsize(65535, 65535)
+                        except Exception:  # noqa: BLE001
+                            try:
+                                self.child.setwinsize(10000, 10000)
+                            except Exception as exc:  # noqa: BLE001
+                                _LOGGER.debug("Fallback setwinsize failed in test: %s", exc)
+                        self.child.expect(expects, timeout=1)
+                    self.child.sendline(c)
+                    if result == 2:
+                        break
+                if result != 2:
+                    result = self.child.expect(expects, timeout=eff_cmd)
+                self.child.close()
+                output = self._logclean(self.mylog.getvalue().decode("utf-8", errors="replace"), True)
+                if logger:
+                    logger("output", output)
+                if folder != '':
+                    with open(folder + "/" + self.unique + "_" + now + ".txt", "w") as f:
+                        f.write(output)
+                self.output = output
+                if result in [0, 1]:
+                    self.result = {}
+                    for e in expected:
+                        if vars is not None:
+                            e = e.format(**vars)
+                        updatedprompt = re.sub(r'(?<!\\)\$', '', prompt)
+                        cleaned_output = output
+                        try:
+                            newpattern = f".*({updatedprompt}).*{e}.*"
                             cleaned_output = re.sub(newpattern, '', cleaned_output)
                         except re.error:
-                            pass
+                            try:
+                                escaped_e = re.escape(e)
+                                newpattern = f".*({updatedprompt}).*{escaped_e}.*"
+                                cleaned_output = re.sub(newpattern, '', cleaned_output)
+                            except re.error:
+                                pass
 
-                    if e in cleaned_output:
-                        self.result[e] = True
-                    else:
-                        try:
-                            if re.search(e, cleaned_output):
-                                self.result[e] = True
-                            else:
+                        if e in cleaned_output:
+                            self.result[e] = True
+                        else:
+                            try:
+                                if re.search(e, cleaned_output):
+                                    self.result[e] = True
+                                else:
+                                    self.result[e] = False
+                            except re.error:
                                 self.result[e] = False
-                        except re.error:
-                            self.result[e] = False
-                self.status = 0
-                return self.result
-            if result == 2:
+                    self.status = 0
+                    return self.result
+                if result == 2:
+                    self.result = None
+                    self.status = 2
+                    return output
+            else:
                 self.result = None
-                self.status = 2
-                return output
-        else:
-            self.result = None
-            self.output = connect
-            self.status = 1
-            return connect
+                self.output = connect
+                self.status = 1
+                return connect
+        finally:
+            self.duration_ms = max(0, int((_time_mod.monotonic() - t0) * 1000))
 
     @staticmethod
     def _inject_ssh_timeouts(raw_opts: str, connect_timeout: int | None) -> str:
@@ -3806,6 +3810,7 @@ class nodes:
         self.nodelist = []
         self.config = config
         self.fallback_used = {}
+        self.durations_ms: dict[str, int] = {}
         for n, node_cfg in nodes.items():
             this = node(n, **node_cfg, config=config)
             self.nodelist.append(this)
@@ -3952,13 +3957,19 @@ class nodes:
                 i.start()
             for i in t:
                 i.join()
+        durations_ms = {}
         for i in self.nodelist:
             output[i.unique] = i.output
             status[i.unique] = i.status
             fallback_used[i.unique] = bool(getattr(i, "last_fallback_used", False))
+            raw_dur = getattr(i, "duration_ms", 0)
+            durations_ms[i.unique] = (
+                int(raw_dur) if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool else 0
+            )
         self.output = output
         self.status = status
         self.fallback_used = fallback_used
+        self.durations_ms = durations_ms
         return output
 
     @MethodHook
@@ -4091,15 +4102,21 @@ class nodes:
                 i.start()
             for i in t:
                 i.join()
+        durations_ms = {}
         for i in self.nodelist:
             result[i.unique] = i.result
             output[i.unique] = i.output
             status[i.unique] = i.status
             fallback_used[i.unique] = bool(getattr(i, "last_fallback_used", False))
+            raw_dur = getattr(i, "duration_ms", 0)
+            durations_ms[i.unique] = (
+                int(raw_dur) if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool else 0
+            )
         self.output = output
         self.result = result
         self.status = status
         self.fallback_used = fallback_used
+        self.durations_ms = durations_ms
         return result
 
 # script

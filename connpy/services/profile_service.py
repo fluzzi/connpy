@@ -1,6 +1,6 @@
 from contextlib import suppress
 from copy import deepcopy
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from .base import BaseService
 from .exceptions import (
@@ -10,6 +10,70 @@ from .exceptions import (
 )
 
 MAX_PROFILE_DEPTH = 5
+_PUBLIC_META_KEYS: frozenset[str] = frozenset({
+    "host",
+    "port",
+    "protocol",
+    "user",
+    "jumphost",
+    "tags",
+})
+
+
+def _sanitize_public_tags(
+    value: Any,
+    *,
+    depth: int = 0,
+    visiting: set[int] | None = None,
+) -> Any:
+    """Recursively strip private/secret keys from tags up to depth 4 and cap leaf strings."""
+    from ..mcp_core.models import is_sensitive_key
+
+    if visiting is None:
+        visiting = set()
+
+    if isinstance(value, dict):
+        if depth >= 4:
+            return "[TRUNCATED_DEPTH]"
+        obj_id = id(value)
+        if obj_id in visiting:
+            return "[TRUNCATED_DEPTH]"
+        visiting.add(obj_id)
+        try:
+            clean_dict: dict[str, Any] = {}
+            for k, v in value.items():
+                k_str = str(k)
+                if k_str.startswith("_") or is_sensitive_key(k_str):
+                    continue
+                clean_dict[k_str] = _sanitize_public_tags(
+                    v,
+                    depth=depth + 1,
+                    visiting=visiting,
+                )
+            return clean_dict
+        finally:
+            visiting.discard(obj_id)
+
+    if isinstance(value, (list, tuple)):
+        if depth >= 4:
+            return "[TRUNCATED_DEPTH]"
+        obj_id = id(value)
+        if obj_id in visiting:
+            return "[TRUNCATED_DEPTH]"
+        visiting.add(obj_id)
+        try:
+            return [
+                _sanitize_public_tags(item, depth=depth + 1, visiting=visiting)
+                for item in value
+            ]
+        finally:
+            visiting.discard(obj_id)
+
+    if isinstance(value, str):
+        return value[:4096]
+    if isinstance(value, (bool, int, float)) or value is None:
+        return value
+    return str(value)[:4096]
 
 
 def _supports_transactional_update(cfg):
@@ -239,6 +303,85 @@ class ProfileService(BaseService):
                 resolved["protocol"] = default_profile.get("protocol", "ssh") or "ssh"
             except ProfileNotFoundError:
                 resolved["protocol"] = "ssh"
+
+        return resolved
+
+    def resolve_node_metadata(
+        self,
+        node_data: dict[str, Any],
+        *,
+        _visited: frozenset[str] = frozenset(),
+        _depth: int = 0,
+        _profiles_snapshot: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve @profile inheritance exclusively for public non-secret metadata fields."""
+        if _depth > MAX_PROFILE_DEPTH:
+            raise InvalidConfigurationError("Profile inheritance exceeds maximum depth.")
+
+        profiles = (
+            _profiles_snapshot
+            if _profiles_snapshot is not None
+            else self._get_profiles_snapshot()
+        )
+        src = node_data if isinstance(node_data, dict) else {}
+        resolved: dict[str, Any] = {}
+
+        def _get_public_ref(prof_name: str) -> dict[str, Any]:
+            if prof_name in _visited or _depth >= MAX_PROFILE_DEPTH:
+                raise InvalidConfigurationError(
+                    f"Circular or overly deep profile reference involving '{prof_name}'."
+                )
+            prof_raw = profiles.get(prof_name)
+            if not prof_raw:
+                raise ProfileNotFoundError(f"Profile '{prof_name}' not found.")
+            return self.resolve_node_metadata(
+                prof_raw,
+                _visited=_visited | {prof_name},
+                _depth=_depth + 1,
+                _profiles_snapshot=profiles,
+            )
+
+        for key in _PUBLIC_META_KEYS:
+            if key not in src:
+                continue
+            value = deepcopy(src[key])
+            if isinstance(value, str) and value.startswith("@"):
+                prof_name = value[1:]
+                try:
+                    profile = _get_public_ref(prof_name)
+                    resolved[key] = profile.get(key, "" if key != "tags" else {})
+                except ProfileNotFoundError:
+                    resolved[key] = {} if key == "tags" else ""
+            else:
+                resolved[key] = value
+
+        raw_user = src.get("user")
+        if isinstance(raw_user, str) and raw_user.startswith("@"):
+            with suppress(ProfileNotFoundError):
+                base_prof = _get_public_ref(raw_user[1:])
+                if (
+                    "user" not in resolved or resolved["user"] in ("", None)
+                ) and base_prof.get("user") not in ("", None):
+                    resolved["user"] = deepcopy(base_prof["user"])
+
+        if resolved.get("protocol") in ("", None):
+            if "default" in _visited:
+                resolved["protocol"] = "ssh"
+            else:
+                try:
+                    default_profile = _get_public_ref("default")
+                    resolved["protocol"] = default_profile.get("protocol", "ssh") or "ssh"
+                except ProfileNotFoundError:
+                    resolved["protocol"] = "ssh"
+
+        if "tags" in resolved:
+            raw_tags = resolved["tags"]
+            if raw_tags in ("", None):
+                resolved["tags"] = {}
+            else:
+                resolved["tags"] = _sanitize_public_tags(raw_tags, depth=0)
+        else:
+            resolved["tags"] = {}
 
         return resolved
 

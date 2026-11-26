@@ -1,12 +1,59 @@
 """Tests for ConnpyMCPServer (spec-03-mcp-server)."""
 
+import os
 import sys
-from unittest.mock import MagicMock, patch
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import MagicMock, call, patch
 
 import pytest
+import yaml
+from Crypto.PublicKey import RSA
 
+from connpy.configfile import configfile
 from connpy.mcp_server import ConnpyMCPServer
 from connpy.services.provider import ServiceProvider
+from connpy.tests.conftest import SAMPLE_CONNECTIONS, SAMPLE_PROFILES
+
+
+@pytest.fixture(scope="module")
+def shared_osk_pem() -> bytes:
+    """Generate a single 2048-bit RSA key for this module to avoid redundant keygen."""
+    return RSA.generate(2048).export_key("PEM")
+
+
+@pytest.fixture
+def populated_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shared_osk_pem: bytes,
+) -> configfile:
+    """Provide populated configfile reusing the module-scoped RSA key."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg_dir = tmp_path / ".config" / "conn"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "plugins").mkdir()
+    conf_file = cfg_dir / "config.yaml"
+    data = {
+        "config": {
+            "case": False,
+            "idletime": 30,
+            "fzf": False,
+            "mcp": {"output": {"cache_dir": str(tmp_path / "mcp_cache")}},
+        },
+        "connections": deepcopy(SAMPLE_CONNECTIONS),
+        "profiles": deepcopy(SAMPLE_PROFILES),
+    }
+    conf_file.write_text(
+        yaml.dump(data, default_flow_style=False, sort_keys=False),
+        encoding="utf-8",
+    )
+    os.chmod(str(conf_file), 0o600)
+    (cfg_dir / ".folder").write_text(str(cfg_dir), encoding="utf-8")
+    key_path = cfg_dir / ".osk"
+    key_path.write_bytes(shared_osk_pem)
+    os.chmod(str(key_path), 0o600)
+    return configfile(conf=str(conf_file), key=str(key_path))
 
 
 @pytest.fixture
@@ -110,6 +157,9 @@ class TestLevel1Tools:
         assert ctx["context"] == "all"
         assert "patterns" in ctx
         assert ".*" in ctx["patterns"]
+        assert "inventory_hash" in ctx
+        assert ctx["inventory_hash"].startswith(("file:sha256:", "mem:sha256:"))
+        assert ctx["inventory_hash_source"] in ("file", "memory")
 
 
 # =============================================================================
@@ -184,6 +234,8 @@ class TestLevel2Tools:
     def test_run_commands_blocks_unsafe_when_untrusted(self, mcp_server):
         res = mcp_server.run_commands("router1", ["show version", "reboot"])
         assert res["success"] is False
+        assert res["status"] == "denied"
+        assert res["policy_mode"] == "legacy_safe_commands"
         assert "Permission denied" in res["error"]
         assert "reboot" in res["error"]
 
@@ -193,12 +245,20 @@ class TestLevel2Tools:
             mock_exec.return_value = {"router1": {"output": "ok", "status": 0}}
             res = trusted_mcp_server.run_commands("router1", ["reboot"])
             assert res["success"] is True
-            assert res["results"]["router1"]["output"] == "ok"
+            assert res["status"] == "success"
+            assert res["policy_mode"] == "legacy_safe_commands"
+            assert res["returncode_semantics"] == "transport"
+            assert isinstance(res["results"], list)
+            assert len(res["results"]) == 1
+            assert res["results"][0]["node"] == "router1"
+            assert res["results"][0]["stdout"] == "ok"
+            assert res["results"][0]["returncode"] == 0
             mock_exec.assert_called_once()
 
     def test_test_commands_blocks_unsafe_when_untrusted(self, mcp_server):
         res = mcp_server.test_commands("router1", ["rm -rf /"], expected=["root"])
         assert res["success"] is False
+        assert res["status"] == "denied"
         assert "Permission denied" in res["error"]
 
     def test_test_commands_executes_when_trusted(self, trusted_mcp_server):
@@ -209,7 +269,13 @@ class TestLevel2Tools:
                 "router1", ["rm -rf /"], expected=["root"]
             )
             assert res["success"] is True
-            assert res["results"]["router1"]["rm -rf /"] is True
+            assert res["status"] == "success"
+            assert res["policy_mode"] == "legacy_safe_commands"
+            assert isinstance(res["results"], list)
+            assert len(res["results"]) == 1
+            assert res["results"][0]["node"] == "router1"
+            assert res["results"][0]["assertions"]["rm -rf /"] is True
+            assert res["results"][0]["test_passed"] is True
 
     def test_validate_playbook_valid(self, mcp_server):
         valid_yaml = """
@@ -282,7 +348,11 @@ tasks:
             mock_exec.return_value = {"router1": {"output": "ok", "status": 0}}
             res = trusted_mcp_server.run_playbook(playbook)
             assert res["success"] is True
+            assert res["status"] == "success"
+            assert res["policy_mode"] == "legacy_safe_commands"
             assert "Safe Task" in res["results"]
+            assert res["results"]["Safe Task"]["status"] == "success"
+            assert res["results"]["Safe Task"]["results"][0]["stdout"] == "ok"
 
 
 # =============================================================================
@@ -334,7 +404,8 @@ class TestTransportAndRedirection:
         with patch.object(mcp_server.server, "run") as mock_run, \
              patch("connpy.printer.set_thread_stream") as mock_set_stream:
             mcp_server.run(transport="stdio")
-            mock_set_stream.assert_called_once_with(sys.stderr)
+            mock_set_stream.assert_has_calls([call(sys.stderr), call(None)])
+            assert mock_set_stream.call_count == 2
             mock_run.assert_called_once_with(transport="stdio")
 
     def test_sse_passes_host_and_port(self, mcp_server):

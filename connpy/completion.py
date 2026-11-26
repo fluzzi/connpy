@@ -164,13 +164,18 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
 
     # --- Stateful/Looping Nodes ---
     
-    # list nodes
+    # list nodes / folders / profiles
     list_nodes = {"__exclude_used__": True}
     list_nodes.update({
         "--format": {"*": list_nodes},
         "--filter": {"*": list_nodes},
-        "*": list_nodes
+        "--json": list_nodes,
+        "*": list_nodes,
     })
+    list_folders = {"__exclude_used__": True}
+    list_folders["--json"] = list_folders
+    list_profiles = {"__exclude_used__": True}
+    list_profiles["--json"] = list_profiles
 
     # export / import / run loops
     export_dict = {"--help": None, "-h": None}
@@ -194,6 +199,8 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
         "-t": {"*": run_after_node},
         "--analyze": {"*": run_after_node},
         "--preflight-ai": run_after_node,
+        "--json": run_after_node,
+        "--no-redact": run_after_node,
         "*": run_after_node  # Consume commands
     })
 
@@ -203,6 +210,8 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
         "--generate-ai": {"__extra__": lambda w: get_cwd(w, "--generate-ai")},
         "--analyze": {"*": run_after_node},
         "--preflight-ai": run_after_node,
+        "--json": run_after_node,
+        "--no-redact": run_after_node,
         "--test": {"*": None},
         "-t": {"*": None},
         "--help": None,
@@ -311,9 +320,9 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
     mv_state = {"__extra__": _nodes, "--help": None, "-h": None}
     cp_state = {"__extra__": _nodes, "--help": None, "-h": None}
     ls_state = {
-        "profiles": None,
+        "profiles": list_profiles,
         "nodes": list_nodes,
-        "folders": None,
+        "folders": list_folders,
     }
 
     # --- Connect (default command) ---

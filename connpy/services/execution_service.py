@@ -2,6 +2,7 @@ import inspect
 import os
 import re
 import sys
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
@@ -34,6 +35,7 @@ class ExecutionService(BaseService):
         )
         self.enforce_context = bool(enforce_context)
         self.last_fallback_used: dict[str, bool] = {}
+        self.last_remote_duration_ms: int | None = None
 
     def _get_context_service(self):
         if (
@@ -187,6 +189,7 @@ class ExecutionService(BaseService):
             )
 
             if self._is_remote_backend():
+                t0 = time.monotonic()
                 batches = self._build_remote_filter_batches(nodes_filter)
                 stub = self._get_remote_stub()
                 batch_results = [
@@ -204,8 +207,12 @@ class ExecutionService(BaseService):
                     )
                     for batch in batches
                 ]
-                return self._aggregate_remote_results(batch_results)
+                agg = self._aggregate_remote_results(batch_results)
+                elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+                self.last_remote_duration_ms = elapsed_ms
+                return agg
 
+            self.last_remote_duration_ms = None
             matched_names = self.config._getallnodes(nodes_filter)
             ctx_svc = self._get_context_service()
             if ctx_svc is not None and not ctx_svc.is_default_all_context():
@@ -240,16 +247,25 @@ class ExecutionService(BaseService):
 
             fb_map = getattr(executor, "fallback_used", {})
             fb_dict = fb_map if isinstance(fb_map, dict) else {}
+            dur_map = getattr(executor, "durations_ms", {})
+            dur_dict = dur_map if isinstance(dur_map, dict) else {}
 
-            # Combine output, status, and fallback metadata for the caller
+            # Combine output, status, fallback, and duration metadata for the caller
             full_results = {}
             self.last_fallback_used = {}
             for unique in results:
                 fb_used = bool(fb_dict.get(unique, False))
+                raw_dur = dur_dict.get(unique, 0)
+                dur_ms = (
+                    int(raw_dur)
+                    if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool
+                    else 0
+                )
                 full_results[unique] = {
                     "output": results[unique],
                     "status": executor.status.get(unique, 1),
                     "fallback_used": fb_used,
+                    "duration_ms": dur_ms,
                 }
                 self.last_fallback_used[unique] = fb_used
 
@@ -274,7 +290,8 @@ class ExecutionService(BaseService):
         name: str | None = None,
         connect_timeout: int | None = None,
         auth_timeout: int | None = None,
-    ) -> dict[str, dict[str, bool]]:
+        include_details: bool = False,
+    ) -> dict[str, Any]:
         """Run commands and verify expected output on a set of nodes."""
         try:
             self._ensure_backend_supports_stage_timeouts(
@@ -283,6 +300,7 @@ class ExecutionService(BaseService):
             )
 
             if self._is_remote_backend():
+                t0 = time.monotonic()
                 batches = self._build_remote_filter_batches(nodes_filter)
                 stub = self._get_remote_stub()
                 batch_results = [
@@ -301,7 +319,22 @@ class ExecutionService(BaseService):
                     )
                     for batch in batches
                 ]
-                return self._aggregate_remote_results(batch_results)
+                agg = self._aggregate_remote_results(batch_results)
+                if not include_details:
+                    return agg
+                elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+                if isinstance(agg, dict):
+                    return {
+                        unique: {
+                            "assertions": val if isinstance(val, dict) else {},
+                            "output": "",
+                            "status": 0 if (isinstance(val, dict) and val) else 1,
+                            "fallback_used": False,
+                            "duration_ms": elapsed_ms,
+                        }
+                        for unique, val in agg.items()
+                    }
+                return agg
 
             matched_names = self.config._getallnodes(nodes_filter)
             ctx_svc = self._get_context_service()
@@ -341,7 +374,35 @@ class ExecutionService(BaseService):
                 self.last_fallback_used = {u: bool(fb_dict.get(u, False)) for u in res}
             else:
                 self.last_fallback_used = {}
-            return res
+
+            if not include_details:
+                return res
+
+            out_map = getattr(executor, "output", {})
+            out_dict = out_map if isinstance(out_map, dict) else {}
+            status_map = getattr(executor, "status", {})
+            status_dict = status_map if isinstance(status_map, dict) else {}
+            dur_map = getattr(executor, "durations_ms", {})
+            dur_dict = dur_map if isinstance(dur_map, dict) else {}
+
+            detailed: dict[str, dict[str, Any]] = {}
+            if isinstance(res, dict):
+                for unique, val in res.items():
+                    assertions = val if isinstance(val, dict) else {}
+                    raw_dur = dur_dict.get(unique, 0)
+                    dur_ms = (
+                        int(raw_dur)
+                        if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool
+                        else 0
+                    )
+                    detailed[unique] = {
+                        "assertions": assertions,
+                        "output": out_dict.get(unique, ""),
+                        "status": status_dict.get(unique, 0 if assertions else 1),
+                        "fallback_used": bool(fb_dict.get(unique, False)),
+                        "duration_ms": dur_ms,
+                    }
+            return detailed
         except ConnpyError:
             raise
         except Exception as e:  # noqa: BLE001
