@@ -79,7 +79,62 @@ ENDPOINT_IDENTITY_FIELDS: tuple[str, ...] = ("host", "port", "protocol", "jumpho
 _VALID_INVENTORY_MODES: frozenset[str] = frozenset({"readonly", "approval", "readwrite"})
 _VALID_DEVICE_MODES: frozenset[str] = frozenset({"readonly", "configure", "full"})
 _VALID_PROTOCOLS: frozenset[str] = frozenset({"ssh", "telnet", "kubectl", "docker", "ssm", "mosh"})
-_OS_TOKEN_RE = re.compile(r"^[a-z0-9._-]+$", re.ASCII)
+_OS_RAW_ALLOWED_RE = re.compile(r"\A[A-Za-z0-9 ._-]+\Z", re.ASCII)
+_OS_ALIAS_TOKEN_RE = re.compile(r"\A[a-z0-9][a-z0-9 ._-]{0,63}\Z", re.ASCII)
+
+OS_ALIAS_MAP: dict[str, str] = {
+    "cisco ios xr": "iosxr",
+    "cisco_xr": "iosxr",
+    "cisco-xr": "iosxr",
+    "cisco ios-xr": "iosxr",
+    "ios-xr": "iosxr",
+    "ios xr": "iosxr",
+    "iosxr": "iosxr",
+    "cisco ios xe": "iosxe",
+    "cisco_xe": "iosxe",
+    "cisco-xe": "iosxe",
+    "cisco ios-xe": "iosxe",
+    "ios-xe": "iosxe",
+    "ios xe": "iosxe",
+    "iosxe": "iosxe",
+    "cisco nx-os": "nxos",
+    "cisco nxos": "nxos",
+    "cisco_nxos": "nxos",
+    "nx-os": "nxos",
+    "nx os": "nxos",
+    "nxos": "nxos",
+    "cisco ios": "cisco",
+    "cisco_ios": "cisco",
+    "cisco-ios": "cisco",
+    "ios": "cisco",
+    "nos_cisco": "cisco",
+    "cisco": "cisco",
+    "junos router": "junos",
+    "juniper": "junos",
+    "juniper junos": "junos",
+    "nos_junos": "junos",
+    "junos": "junos",
+    "debian": "linux",
+    "ubuntu": "linux",
+    "openwrt": "linux",
+    "rhel": "linux",
+    "centos": "linux",
+    "rocky": "linux",
+    "alma": "linux",
+    "fedora": "linux",
+    "alpine": "linux",
+    "linux": "linux",
+    "6wind": "6wind",
+    "vrouter": "6wind",
+    "6wind_vrouter": "6wind",
+    "6wind vrouter": "6wind",
+    "nos_6wind": "6wind",
+    "arista": "arista",
+    "arista_eos": "arista",
+    "arista eos": "arista",
+    "eos": "arista",
+    "nos_arista": "arista",
+}
 
 _TRUSTED_PATTERN_CANARIES: tuple[str, ...] = (
     "reboot",
@@ -125,12 +180,36 @@ class CommandTier(str, Enum):
     BLOCKED_INJECTION = "BLOCKED_INJECTION"
 
 
+def _normalize_os_raw_with_validity(raw_os: Any) -> tuple[str, bool]:
+    """Normalize raw OS string while reporting whether the input passed strict syntax checks."""
+    if not isinstance(raw_os, str) or len(raw_os) > 256:
+        return "unknown", False
+    if not _OS_RAW_ALLOWED_RE.fullmatch(raw_os):
+        return "unknown", False
+    stripped = raw_os.strip(" ").lower()
+    collapsed = re.sub(r" +", " ", stripped)
+    if not _OS_ALIAS_TOKEN_RE.fullmatch(collapsed):
+        return "unknown", False
+    return collapsed, True
+
+
+def normalize_os_raw(raw_os: Any) -> str:
+    """Normalize a raw OS tag/string into lowercase collapsed form or 'unknown'."""
+    return _normalize_os_raw_with_validity(raw_os)[0]
+
+
+def normalize_os_alias(raw_os: Any) -> str:
+    """Normalize a raw OS string and map known vendor/platform aliases to canonical tokens."""
+    collapsed = normalize_os_raw(raw_os)
+    if collapsed == "unknown":
+        return "unknown"
+    return OS_ALIAS_MAP.get(collapsed, collapsed)
+
+
 def resolve_os_family(raw_os: Any) -> str:
     """Normalize an OS string into a known OS family or 'unknown'."""
-    if not isinstance(raw_os, str):
-        return "unknown"
-    norm = raw_os.strip().lower()
-    if not norm or not _OS_TOKEN_RE.fullmatch(norm):
+    norm = normalize_os_alias(raw_os)
+    if norm == "unknown":
         return "unknown"
     for family, aliases in OS_FAMILIES.items():
         if norm in aliases:
@@ -1277,7 +1356,7 @@ _SAFE_JUMPHOST_ITEM_RE = re.compile(
     re.ASCII,
 )
 _SAFE_LOG_FILE_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$", re.ASCII)
-_SAFE_OS_TAG_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$", re.ASCII)
+_SAFE_OS_TAG_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}\Z", re.ASCII)
 
 _SAFE_SSH_BOOL_FLAGS: frozenset[str] = frozenset({
     "-4",
@@ -1507,9 +1586,7 @@ def resolve_effective_os_from_raw(
         raw_tags = prof.get("tags")
         depth += 1
     if isinstance(raw_tags, dict):
-        os_val = raw_tags.get("os")
-        if isinstance(os_val, str) and os_val.strip():
-            return os_val.strip().lower()
+        return normalize_os_raw(raw_tags.get("os"))
     return "unknown"
 
 
@@ -1616,7 +1693,12 @@ def validate_mcp_node_fields(payload: dict[str, Any], *, partial: bool = False) 
             _validate_tags_dict_recursive(tags)
             if "os" in tags and tags["os"] not in ("", None):
                 os_val = tags["os"]
-                if not isinstance(os_val, str) or not _SAFE_OS_TAG_RE.fullmatch(os_val):
+                if (
+                    not isinstance(os_val, str)
+                    or not _OS_RAW_ALLOWED_RE.fullmatch(os_val)
+                    or os_val.strip(" ") != os_val
+                    or not _SAFE_OS_TAG_RE.fullmatch(os_val)
+                ):
                     raise ValueError(f"Invalid tags.os '{os_val}'")
         else:
             raise ValueError("Invalid tags: expected dict or @profile")
@@ -2415,6 +2497,7 @@ class PolicyDecision:
     tier: CommandTier | None = None
     os_family: str = "unknown"
     warnings: tuple[str, ...] = ()
+    normalized_os: str = "unknown"
 
 
 class PolicyEngine:
@@ -2457,6 +2540,7 @@ class PolicyEngine:
 
     def evaluate_command(self, cmd: str, os_name: str = "unknown") -> PolicyDecision:
         """Classify cmd for os_name and enforce Axis B Device Plane matrix."""
+        norm_os = normalize_os_alias(os_name)
         fam = resolve_os_family(os_name)
         tier, cls_reason = classify_command(
             cmd,
@@ -2472,6 +2556,7 @@ class PolicyEngine:
                     reason="Allowed under deprecated legacy trust mode",
                     tier=tier,
                     os_family=fam,
+                    normalized_os=norm_os,
                 )
             return PolicyDecision(
                 allowed=False,
@@ -2479,6 +2564,7 @@ class PolicyEngine:
                 reason=cls_reason,
                 tier=tier,
                 os_family=fam,
+                normalized_os=norm_os,
             )
 
         if self.config.legacy_trust_effective:
@@ -2490,6 +2576,7 @@ class PolicyEngine:
                 tier=tier,
                 os_family=fam,
                 warnings=warnings,
+                normalized_os=norm_os,
             )
 
         if tier == CommandTier.L0_READONLY:
@@ -2501,6 +2588,7 @@ class PolicyEngine:
                 tier=tier,
                 os_family=fam,
                 warnings=warnings,
+                normalized_os=norm_os,
             )
 
         if tier == CommandTier.L1_CONFIGURE:
@@ -2517,6 +2605,7 @@ class PolicyEngine:
                 tier=tier,
                 os_family=fam,
                 warnings=warnings,
+                normalized_os=norm_os,
             )
 
         # L2_DESTRUCTIVE or UNKNOWN_CMD
@@ -2531,6 +2620,7 @@ class PolicyEngine:
             ),
             tier=tier,
             os_family=fam,
+            normalized_os=norm_os,
         )
 
     def is_command_allowed(self, cmd: str, os_name: str = "unknown") -> bool:

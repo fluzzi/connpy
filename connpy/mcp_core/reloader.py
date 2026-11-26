@@ -23,6 +23,7 @@ logger = logging.getLogger("connpy.mcp_core.reloader")
 
 MAX_CONFIG_BYTES = 16_777_216
 _LARGE_CONFIG_STAT_THRESHOLD = 1_048_576
+_BYPASS_COOLDOWN_FLOOR_S: float = 0.25
 _MISSING_SHA = "MISSING"
 
 
@@ -107,14 +108,30 @@ def _missing_fingerprint(path: str) -> FileFingerprint:
     )
 
 
-def _read_trusted_file_bytes(path: str) -> tuple[FileFingerprint, bytes]:
-    """Open path once without O_NOFOLLOW, verify real target trust, and read bounded bytes."""
-    fd = os.open(path, os.O_RDONLY)
+def _open_trusted_ro_fd(path: str) -> tuple[int, os.stat_result]:
+    """Open path non-blockingly, verify regular file and target trust, and return (fd, stat)."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
     fd_owned = True
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Config target is not a regular file: {path}")
         if not _is_trusted_config_target(path, fd):
             raise PermissionError(f"Untrusted config file or directory target: {path}")
-        st = os.fstat(fd)
+        fd_owned = False
+        return fd, st
+    finally:
+        if fd_owned:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _read_trusted_file_bytes(path: str) -> tuple[FileFingerprint, bytes]:
+    """Open path once without O_NOFOLLOW, verify regular file & target trust, and read bounded bytes."""
+    fd, st = _open_trusted_ro_fd(path)
+    fd_owned = True
+    try:
         if st.st_size > MAX_CONFIG_BYTES:
             raise ValueError(
                 f"Config file exceeds maximum allowed size of {MAX_CONFIG_BYTES} bytes"
@@ -139,6 +156,14 @@ def _read_trusted_file_bytes(path: str) -> tuple[FileFingerprint, bytes]:
         if fd_owned:
             with contextlib.suppress(OSError):
                 os.close(fd)
+
+
+def _reconstruct_check_exc(exc_cls: type[Exception], msg: str) -> Exception:
+    """Instantiate a fresh exception instance per coalesced waiter without sharing tracebacks."""
+    try:
+        return exc_cls(msg)
+    except Exception:  # noqa: BLE001
+        return RuntimeError(f"{exc_cls.__name__}: {msg}")
 
 
 def _canonical_sections_digest(data: dict[str, Any]) -> str:
@@ -264,6 +289,13 @@ class InventoryReloader:
         self.reload_error_count = 0
         self._initial_disk_mismatch = False
         self._startup_trusted = True
+        self._last_bypass_mono: float = 0.0
+        self._check_cond = threading.Condition(threading.Lock())
+        self._check_inflight: bool = False
+        self._check_epoch: int = 0
+        self._check_completed_epoch: int = 0
+        self._check_result: InventorySnapshot | None = None
+        self._check_exc_info: tuple[type[Exception], str] | None = None
 
         loaded_at = _utc_iso()
         mode = getattr(services, "mode", "local") if services is not None else "local"
@@ -411,7 +443,10 @@ class InventoryReloader:
             and not hasattr(snap.config, "assert_called")
         )
 
-    def _stat_all_unchanged(
+    def _bypass_cooldown_window(self) -> float:
+        return max(_BYPASS_COOLDOWN_FLOOR_S, min(self._min_interval_s, 0.5))
+
+    def _stat_and_trust_all_unchanged(
         self,
         paths: list[str],
         prev_map: dict[str, FileFingerprint],
@@ -420,22 +455,26 @@ class InventoryReloader:
             prev_fp = prev_map.get(p)
             if prev_fp is None:
                 return False
-            try:
-                st = os.stat(p)
-            except FileNotFoundError:
+            if not os.path.lexists(p):
                 if prev_fp.exists:
                     return False
                 continue
+            try:
+                fd, st = _open_trusted_ro_fd(p)
             except OSError:
                 return False
-            if not prev_fp.exists:
-                return False
-            if (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)) != (
-                prev_fp.st_ino,
-                prev_fp.st_mtime_ns,
-                prev_fp.st_size,
-            ):
-                return False
+            try:
+                if not prev_fp.exists:
+                    return False
+                if (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)) != (
+                    prev_fp.st_ino,
+                    prev_fp.st_mtime_ns,
+                    prev_fp.st_size,
+                ):
+                    return False
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
         return True
 
     def _record_reload_error(
@@ -456,52 +495,20 @@ class InventoryReloader:
         finally:
             self._lock.release()
 
-    def ensure_fresh(
+    def _execute_phase1_and_phase2(
         self,
         *,
-        force: bool = False,
-        allow_busy_fallback: bool = True,
+        snap: InventorySnapshot,
+        prev_fps: tuple[FileFingerprint, ...],
+        conf_path: str,
+        shared_path: str | None,
+        osk_path: str,
+        folder_path: str | None,
+        force: bool,
+        allow_busy_fallback: bool,
     ) -> InventorySnapshot:
-        """Return a fresh immutable InventorySnapshot, reloading lock-free where possible."""
-        snap, prev_fps, last_mono = self._state
-        mode = getattr(snap.services, "mode", "local") if snap.services is not None else "local"
-        if mode == "remote":
-            return snap
-
-        if not self._is_file_backed(snap):
-            mem_hash, mem_src = self._fallback_mem_hash(snap.config)
-            if mem_hash != snap.inventory_hash or mem_src != snap.inventory_hash_source:
-                return replace(snap, inventory_hash=mem_hash, inventory_hash_source=mem_src)
-            return snap
-
-        if (
-            self._min_interval_s > 0
-            and not force
-            and not snap.stale
-            and not self._initial_disk_mismatch
-            and self._startup_trusted
-            and (time.monotonic() - last_mono) < self._min_interval_s
-        ):
-            return snap
-
-        conf_path, shared_path, osk_path, folder_path = self._tracked_paths(
-            snap.config, os.path.abspath(snap.config.file)
-        )
+        """Read tracked files outside lock (Phase 1) and swap CoW snapshot under lock (Phase 2)."""
         prev_map = {fp.path: fp for fp in prev_fps}
-
-        if (
-            not force
-            and not snap.stale
-            and not self._initial_disk_mismatch
-            and self._startup_trusted
-        ):
-            prev_conf = prev_map.get(conf_path)
-            if prev_conf is not None and prev_conf.st_size > _LARGE_CONFIG_STAT_THRESHOLD:
-                tracked = [p for p in (conf_path, shared_path, osk_path, folder_path) if p]
-                if self._stat_all_unchanged(tracked, prev_map):
-                    return snap
-
-        # Phase 1: Single-Read Trusted Fetch completely outside reloader._lock
         raw_map: dict[str, bytes] = {}
         new_fps: list[FileFingerprint] = []
         try:
@@ -668,8 +675,214 @@ class InventoryReloader:
         finally:
             self._lock.release()
 
+    def _run_leader_check(
+        self,
+        *,
+        force: bool,
+        allow_busy_fallback: bool,
+        bypass_throttle: bool,
+    ) -> InventorySnapshot:
+        """Re-read snapshot state outside _check_cond and re-check Layer 1/2 before Phase 1/2."""
+        snap, prev_fps, _ = self._state
+        mode = getattr(snap.services, "mode", "local") if snap.services is not None else "local"
+        if mode == "remote":
+            return snap
+        if not self._is_file_backed(snap):
+            mem_hash, mem_src = self._fallback_mem_hash(snap.config)
+            if mem_hash != snap.inventory_hash or mem_src != snap.inventory_hash_source:
+                return replace(snap, inventory_hash=mem_hash, inventory_hash_source=mem_src)
+            return snap
+
+        conf_path, shared_path, osk_path, folder_path = self._tracked_paths(
+            snap.config, os.path.abspath(snap.config.file)
+        )
+        prev_map = {fp.path: fp for fp in prev_fps}
+        tracked = [p for p in (conf_path, shared_path, osk_path, folder_path) if p]
+        can_skip_read = (
+            not force
+            and not snap.stale
+            and not self._initial_disk_mismatch
+            and self._startup_trusted
+        )
+
+        if can_skip_read:
+            prev_conf = prev_map.get(conf_path)
+            if (
+                prev_conf is not None
+                and prev_conf.st_size > _LARGE_CONFIG_STAT_THRESHOLD
+                and self._stat_and_trust_all_unchanged(tracked, prev_map)
+            ):
+                return snap
+            if bypass_throttle:
+                with self._check_cond:
+                    last_bypass_mono = self._last_bypass_mono
+                if (
+                    last_bypass_mono > 0.0
+                    and (time.monotonic() - last_bypass_mono) < self._bypass_cooldown_window()
+                    and self._stat_and_trust_all_unchanged(tracked, prev_map)
+                ):
+                    return snap
+
+        return self._execute_phase1_and_phase2(
+            snap=snap,
+            prev_fps=prev_fps,
+            conf_path=conf_path,
+            shared_path=shared_path,
+            osk_path=osk_path,
+            folder_path=folder_path,
+            force=force,
+            allow_busy_fallback=allow_busy_fallback,
+        )
+
+    def ensure_fresh(
+        self,
+        *,
+        force: bool = False,
+        allow_busy_fallback: bool = True,
+        bypass_throttle: bool = False,
+    ) -> InventorySnapshot:
+        """Return a fresh immutable InventorySnapshot, reloading lock-free where possible."""
+        snap, prev_fps, last_mono = self._state
+        mode = getattr(snap.services, "mode", "local") if snap.services is not None else "local"
+        if mode == "remote":
+            return snap
+
+        if not self._is_file_backed(snap):
+            mem_hash, mem_src = self._fallback_mem_hash(snap.config)
+            if mem_hash != snap.inventory_hash or mem_src != snap.inventory_hash_source:
+                return replace(snap, inventory_hash=mem_hash, inventory_hash_source=mem_src)
+            return snap
+
+        can_skip_read = (
+            not force
+            and not snap.stale
+            and not self._initial_disk_mismatch
+            and self._startup_trusted
+        )
+
+        # Layer 0: min_interval throttle for normal implicit calls
+        if (
+            self._min_interval_s > 0
+            and not bypass_throttle
+            and can_skip_read
+            and (time.monotonic() - last_mono) < self._min_interval_s
+        ):
+            return snap
+
+        conf_path, shared_path, osk_path, folder_path = self._tracked_paths(
+            snap.config, os.path.abspath(snap.config.file)
+        )
+        prev_map = {fp.path: fp for fp in prev_fps}
+        tracked = [p for p in (conf_path, shared_path, osk_path, folder_path) if p]
+
+        # Layer 1: > 1 MiB stat+trust fast-path
+        if can_skip_read:
+            prev_conf = prev_map.get(conf_path)
+            if (
+                prev_conf is not None
+                and prev_conf.st_size > _LARGE_CONFIG_STAT_THRESHOLD
+                and self._stat_and_trust_all_unchanged(tracked, prev_map)
+            ):
+                return snap
+
+        # Layer 2: Non-degenerate cooldown stat+trust fast-path for bypass_throttle calls
+        if bypass_throttle and can_skip_read:
+            with self._check_cond:
+                last_bypass_mono = self._last_bypass_mono
+            if (
+                last_bypass_mono > 0.0
+                and (time.monotonic() - last_bypass_mono) < self._bypass_cooldown_window()
+                and self._stat_and_trust_all_unchanged(tracked, prev_map)
+            ):
+                return snap
+
+        # Epoch-based single-flight coalescing for explicit non-force reloads
+        if bypass_throttle and not force:
+            with self._check_cond:
+                deadline = time.monotonic() + 30.0
+                min_epoch = self._check_epoch + 1 if self._check_inflight else 0
+                while True:
+                    if min_epoch > 0 and self._check_completed_epoch >= min_epoch:
+                        if self._check_exc_info is not None:
+                            exc_cls, exc_msg = self._check_exc_info
+                            raise _reconstruct_check_exc(exc_cls, exc_msg)
+                        assert self._check_result is not None
+                        return self._check_result
+                    if not self._check_inflight:
+                        self._check_inflight = True
+                        self._check_epoch += 1
+                        my_epoch = self._check_epoch
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise HostBusyError(
+                            "Timed out waiting for concurrent inventory reload check"
+                        )
+                    self._check_cond.wait(timeout=remaining)
+
+            res_snap: InventorySnapshot | None = None
+            res_exc_info: tuple[type[Exception], str] | None = None
+            completed = False
+            try:
+                res_snap = self._run_leader_check(
+                    force=False,
+                    allow_busy_fallback=allow_busy_fallback,
+                    bypass_throttle=True,
+                )
+                completed = True
+            except Exception as exc:
+                safe_msg = sanitize_log_message(str(exc)) or type(exc).__name__
+                res_exc_info = (type(exc), safe_msg)
+                completed = True
+                raise
+            finally:
+                with self._check_cond:
+                    if completed:
+                        if res_exc_info is not None:
+                            self._check_result = None
+                            self._check_exc_info = res_exc_info
+                        else:
+                            self._check_result = res_snap
+                            self._check_exc_info = None
+                            if res_snap is not None and not res_snap.stale:
+                                self._last_bypass_mono = time.monotonic()
+                        self._check_completed_epoch = my_epoch
+                    self._check_inflight = False
+                    self._check_cond.notify_all()
+            assert res_snap is not None
+            return res_snap
+
+        return self._execute_phase1_and_phase2(
+            snap=snap,
+            prev_fps=prev_fps,
+            conf_path=conf_path,
+            shared_path=shared_path,
+            osk_path=osk_path,
+            folder_path=folder_path,
+            force=force,
+            allow_busy_fallback=allow_busy_fallback,
+        )
+
     def reload_inventory(self, *, force: bool = False) -> dict[str, Any]:
-        """Explicitly reload inventory from disk (no-op in remote mode) and return status dict."""
+        """Reload inventory from disk or return a status summary dict.
+
+        Args:
+            force: When ``False`` (default), bypasses ``min_interval_ms`` throttling and checks
+                tracked files via an O(1) stat + trust check (``st_ino``, ``st_mtime_ns``,
+                ``st_size``, regular-file and permission/ownership verification) within the
+                cooldown / large-file fast-path, returning a no-op (``reloaded=False``) without
+                bumping ``revision`` or ``reload_count`` when disk state is unchanged. When
+                ``True``, bypasses all stat/cooldown fast-paths and single-flight coalescing to
+                unconditionally re-read and rebuild the snapshot from disk.
+
+        Notes:
+            - Remote and non-file-backed modes short-circuit as a safe no-op returning
+              ``success=True`` and ``reloaded=False``.
+            - Accepted O(1) stat + trust trade-off: an in-place same-size overwrite that
+              preserves ``st_mtime_ns`` requires ``force=True`` to trigger a reload.
+            - ``revision`` and ``reload_count`` advance monotonically only when a snapshot is
+              rebuilt or published; ``reloaded`` is ``True`` iff ``revision`` increased.
+        """
         snap_before = self.current_snapshot
         mode = (
             getattr(snap_before.services, "mode", "local")
@@ -693,8 +906,14 @@ class InventoryReloader:
 
         prev_rev = snap_before.revision
         prev_err_count = self.reload_error_count
-        snap_after = self.ensure_fresh(force=True, allow_busy_fallback=False)
-        failed = snap_after.stale and (self.reload_error_count > prev_err_count or force)
+        snap_after = self.ensure_fresh(
+            force=bool(force),
+            allow_busy_fallback=False,
+            bypass_throttle=True,
+        )
+        failed = snap_after.stale and (
+            self.reload_error_count > prev_err_count or bool(force) or snap_before.stale
+        )
         return {
             "status": "error" if failed else "success",
             "success": not failed,

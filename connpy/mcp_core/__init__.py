@@ -20,6 +20,7 @@ from .models import (
 from .output_cache import OutputCache
 from .policy import (
     ENDPOINT_IDENTITY_FIELDS,
+    OS_ALIAS_MAP,
     OS_FAMILIES,
     SAFE_PIPE_FILTERS,
     CommandTier,
@@ -29,6 +30,8 @@ from .policy import (
     classify_command,
     extract_secret_profile_refs,
     has_stored_secrets,
+    normalize_os_alias,
+    normalize_os_raw,
     resolve_effective_os_from_raw,
     resolve_os_family,
     validate_and_normalize_node_payload,
@@ -69,6 +72,7 @@ __all__ = [
     "ENDPOINT_IDENTITY_FIELDS",
     "MAX_PLAYBOOK_YAML_BYTES",
     "MAX_PROPOSAL_DIFF_CHARS",
+    "OS_ALIAS_MAP",
     "OS_FAMILIES",
     "SAFE_PIPE_FILTERS",
     "ApprovalMode",
@@ -113,6 +117,8 @@ __all__ = [
     "extract_secret_profile_refs",
     "has_stored_secrets",
     "is_sensitive_key",
+    "normalize_os_alias",
+    "normalize_os_raw",
     "payload_has_plaintext_secrets",
     "redact_output",
     "resolve_effective_os_from_raw",
