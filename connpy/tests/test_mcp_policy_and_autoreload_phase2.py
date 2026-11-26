@@ -666,6 +666,9 @@ class TestPhase2PolicyPrecedenceAndCLI:
         # Conflicting flags reject with ValueError (and AIHandler exits code 2)
         for bad_args in (
             ["sse", "--stdio"],
+            ["--http", "--sse"],
+            ["--streamable-http", "--stdio"],
+            ["http", "--sse"],
             ["--allow-jumphost-targets", "--no-block-jumphosts"],
             ["trust", "--no-trust"],
             ["--port", "70000"],
@@ -694,6 +697,8 @@ class TestPhase2PolicyPrecedenceAndCLI:
         # Completion tree includes new flags and enums
         tree = _build_tree(["r1"], [], [], {}, str(tmp_path))
         serve_map = tree["ai"]["--mcp"]["serve"]
+        assert "--http" in serve_map
+        assert "--streamable-http" in serve_map
         assert "--inventory-mode" in serve_map
         assert "approval" in serve_map["--inventory-mode"]
         assert "--no-trust" in serve_map

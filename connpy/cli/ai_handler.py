@@ -26,6 +26,12 @@ class _ServeArgumentParser(argparse.ArgumentParser):
         self.add_argument("--help", action="store_true", dest="help_flag")
         self.add_argument("--sse", action="store_true", dest="sse")
         self.add_argument("--stdio", action="store_true", dest="stdio")
+        self.add_argument(
+            "--http",
+            "--streamable-http",
+            action="store_true",
+            dest="streamable_http",
+        )
         self.add_argument("-p", "--port", type=int, default=8000, dest="port")
         self.add_argument("-h", "--host", default="127.0.0.1", dest="host")
         self.add_argument("--trust", action=argparse.BooleanOptionalAction, default=None)
@@ -149,14 +155,13 @@ def _parse_serve_cli_args(raw_tokens: list[str], *, base_trust: bool = False):
             else:
                 idx += 1
             continue
-        if tok == "sse":
-            if bare_transport == "stdio":
-                raise ValueError("Conflicting transport flags: sse and stdio")
-            bare_transport = "sse"
-        elif tok == "stdio":
-            if bare_transport == "sse":
-                raise ValueError("Conflicting transport flags: sse and stdio")
-            bare_transport = "stdio"
+        if tok in ("sse", "stdio", "http", "streamable-http"):
+            norm_tok = "streamable-http" if tok in ("http", "streamable-http") else tok
+            if bare_transport is not None and bare_transport != norm_tok:
+                raise ValueError(
+                    f"Conflicting transport flags: {bare_transport} and {norm_tok}"
+                )
+            bare_transport = norm_tok
         elif tok == "trust":
             bare_trust = True
         else:
@@ -169,14 +174,23 @@ def _parse_serve_cli_args(raw_tokens: list[str], *, base_trust: bool = False):
         parser.print_help(file=printer.get_original_stderr())
         sys.exit(0)
 
-    if ns.sse and ns.stdio:
-        raise ValueError("Conflicting flags: --sse and --stdio cannot be combined")
-    if bare_transport == "sse" and ns.stdio:
-        raise ValueError("Conflicting flags: sse and --stdio cannot be combined")
-    if bare_transport == "stdio" and ns.sse:
-        raise ValueError("Conflicting flags: stdio and --sse cannot be combined")
+    selected_transports: set[str] = set()
+    if bare_transport is not None:
+        selected_transports.add(bare_transport)
+    if ns.sse:
+        selected_transports.add("sse")
+    if ns.stdio:
+        selected_transports.add("stdio")
+    if ns.streamable_http:
+        selected_transports.add("streamable-http")
 
-    transport = "sse" if (ns.sse or bare_transport == "sse") else "stdio"
+    if len(selected_transports) > 1:
+        raise ValueError(
+            "Conflicting transport flags cannot be combined: "
+            + ", ".join(sorted(selected_transports))
+        )
+
+    transport = next(iter(selected_transports)) if selected_transports else "stdio"
     if not (1 <= ns.port <= 65535):
         raise ValueError(f"Invalid port {ns.port}: must be in 1..65535")
 

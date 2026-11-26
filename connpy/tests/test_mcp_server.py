@@ -413,6 +413,38 @@ class TestTransportAndRedirection:
             mcp_server.run(transport="sse", host="0.0.0.0", port=9090)
             mock_run.assert_called_once_with(transport="sse", host="0.0.0.0", port=9090)
 
+    def test_streamable_http_passes_host_and_port(self, mcp_server):
+        with patch.object(mcp_server.server, "run") as mock_run:
+            mcp_server.run(transport="streamable-http", host="0.0.0.0", port=8050)
+            mock_run.assert_called_once_with(
+                transport="streamable-http", host="0.0.0.0", port=8050
+            )
+            assert mcp_server.server.settings.host == "0.0.0.0"
+            assert mcp_server.server.settings.port == 8050
+
+    def test_http_alias_and_typeerror_fallback(self, mcp_server):
+        calls = []
+
+        def fake_run(*, transport, **kwargs):
+            calls.append((transport, kwargs))
+            if "host" in kwargs or "port" in kwargs:
+                raise TypeError("unexpected keyword argument 'host'")
+            return "ok"
+
+        with patch.object(mcp_server.server, "run", side_effect=fake_run):
+            res = mcp_server.run(transport="http", host="0.0.0.0", port=8051)
+            assert res == "ok"
+            assert mcp_server.server.settings.host == "0.0.0.0"
+            assert mcp_server.server.settings.port == 8051
+            assert calls == [
+                ("streamable-http", {"host": "0.0.0.0", "port": 8051}),
+                ("streamable-http", {}),
+            ]
+
+    def test_unknown_transport_raises_value_error(self, mcp_server):
+        with pytest.raises(ValueError, match="streamable-http"):
+            mcp_server.run(transport="websocket")
+
 
 # =============================================================================
 # Async MCP Protocol Tool Invocation Tests
@@ -461,6 +493,29 @@ class TestCLIDispatchAndCompletion:
                 transport="sse", host="127.0.0.1", port=9191
             )
 
+    def test_ai_handler_configure_mcp_serve_dispatch_streamable_http(
+        self, populated_config, services
+    ):
+        from connpy.cli.ai_handler import AIHandler
+
+        class DummyApp:
+            def __init__(self, conf, svcs):
+                self.config = conf
+                self.services = svcs
+
+        app = DummyApp(populated_config, services)
+        handler = AIHandler(app)
+
+        for flag in ("--http", "--streamable-http"):
+            args = MagicMock()
+            args.mcp = ["serve", flag, "--host", "0.0.0.0", "--port", "8050"]
+            args.trust = False
+            with patch("connpy.mcp_server.ConnpyMCPServer.run") as mock_run:
+                handler.configure_mcp(args)
+                mock_run.assert_called_once_with(
+                    transport="streamable-http", host="0.0.0.0", port=8050
+                )
+
     def test_completion_contains_serve_flags(self):
         from connpy.completion import _build_tree, resolve_completion
         tree = _build_tree([], [], [], {}, "/tmp")
@@ -469,12 +524,16 @@ class TestCLIDispatchAndCompletion:
         assert "serve" in tree["ai"]["--mcp"]
         serve_sub = tree["ai"]["--mcp"]["serve"]
         assert "--sse" in serve_sub
+        assert "--http" in serve_sub
+        assert "--streamable-http" in serve_sub
         assert "--port" in serve_sub
         assert "--trust" in serve_sub
 
         # Verify completions resolution
         comp_base = resolve_completion(["ai", "--mcp", "serve", ""], tree)
         assert "--sse" in comp_base
+        assert "--http" in comp_base
+        assert "--streamable-http" in comp_base
         assert "--port" in comp_base
         assert "--trust" in comp_base
 

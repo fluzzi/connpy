@@ -225,6 +225,8 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
     serve_dict.update({
         "--sse": serve_dict,
         "--stdio": serve_dict,
+        "--http": serve_dict,
+        "--streamable-http": serve_dict,
         "--port": {"*": serve_dict},
         "--host": {"*": serve_dict},
         "--trust": serve_dict,

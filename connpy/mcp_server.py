@@ -3753,7 +3753,7 @@ class ConnpyMCPServer:
         return await self.server.call_tool(name, arguments or {})
 
     def run(self, transport: str = "stdio", host: str = "127.0.0.1", port: int = 8000, **kwargs):
-        """Run the MCP server using either stdio or sse transport."""
+        """Run the MCP server using stdio, sse, or streamable-http transport."""
         if not self.server:
             raise RuntimeError("MCP server cannot start: 'mcp' package is not installed.")
 
@@ -3774,18 +3774,26 @@ class ConnpyMCPServer:
                 finally:
                     printer.set_thread_stream(None)
 
-            if transport == "sse":
+            if transport in ("sse", "streamable-http", "http"):
+                effective_transport = (
+                    "streamable-http" if transport in ("streamable-http", "http") else "sse"
+                )
                 if hasattr(self.server, "settings"):
                     if hasattr(self.server.settings, "host"):
                         self.server.settings.host = host
                     if hasattr(self.server.settings, "port"):
                         self.server.settings.port = port
                 try:
-                    return self.server.run(transport="sse", host=host, port=port, **kwargs)
+                    return self.server.run(
+                        transport=effective_transport, host=host, port=port, **kwargs
+                    )
                 except TypeError:
-                    return self.server.run(transport="sse", **kwargs)
+                    return self.server.run(transport=effective_transport, **kwargs)
 
-            msg = f"Unknown transport: {transport}. Supported transports: 'stdio', 'sse'"
+            msg = (
+                f"Unknown transport: {transport}. "
+                "Supported transports: 'stdio', 'sse', 'streamable-http'"
+            )
             raise ValueError(msg)
         finally:
             if prev_active is None:

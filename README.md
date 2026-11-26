@@ -3,7 +3,7 @@
 </p>
 
 
-# Connpy (v6.5.0b2)
+# Connpy (v6.5.0b3)
 [![](https://img.shields.io/pypi/v/connpy.svg?style=flat-square)](https://pypi.org/pypi/connpy/)
 [![](https://img.shields.io/pypi/pyversions/connpy.svg?style=flat-square)](https://pypi.org/pypi/connpy/)
 [![](https://img.shields.io/pypi/dm/connpy.svg?style=flat-square&cacheSeconds=86400)](https://pypi.org/pypi/connpy/)
@@ -51,6 +51,7 @@ conn ai --mcp add <name> <url> [os]  # Add a remote SSE MCP server
 # MCP Server: Serve connpy inventory, diagnostic tools, and playbooks
 conn ai --mcp serve                                                      # Default safe mode (stdio, readonly inventory & devices)
 conn ai --mcp serve --sse --host 127.0.0.1 --port 8080                   # Remote SSE mode
+conn ai --mcp serve --http --host 127.0.0.1 --port 8080                  # Remote Streamable HTTP mode (/mcp)
 conn ai --mcp serve --device-mode configure --inventory-mode approval    # Explicit 2-axis policy (approval workflow for CRUD)
 conn ai --mcp serve --audit-log stderr --audit-fail-closed               # K8s JSONL audit logging to stderr
 ```
