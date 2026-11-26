@@ -1078,7 +1078,7 @@ class TestPhase2AxisBDevicePlaneAndClassifier:
         assert srv.run_commands("router[1]", ["hostname"])["status"] == "denied"
         assert srv.run_commands("@prod_f", ["hostname"])["status"] == "denied"
         assert srv.run_commands("k8s_node", ["hostname"])["status"] == "denied"
-        assert srv.run_commands("behind_jh", ["hostname"])["status"] == "denied"
+        assert srv.run_commands("behind_jh", ["hostname"])["status"] == "success"
         assert srv.run_commands("bastion", ["hostname"])["status"] == "denied"
 
         # is_safe_command retains `;` strict block even under device_mode=full, allow_destructive=True
@@ -1412,3 +1412,342 @@ class TestPhase2AuditLogger:
             assert crud_res["committed"] is True
             assert "audit_error" in crud_res
             assert "r_post" in srv_fc.list_nodes()
+
+
+# =============================================================================
+# Block 2D: Post-Flight Security, Jumphost, Stale Recovery & Playbook Tests
+# =============================================================================
+
+
+class TestPhase2PostFlightFixes:
+    def test_remote_mode_block_jumphosts_fails_closed_and_local_jumphost_hops(self, tmp_path):
+        conf_path = _write_inventory(
+            str(tmp_path / "inv"),
+            connections={
+                "bastion": _base_node("bastion", host="10.0.0.10", protocol="ssh"),
+                "k8s_jh": _base_node("k8s_jh", host="10.0.0.11", protocol="kubectl"),
+                "leaf_ssh": _base_node(
+                    "leaf_ssh", host="10.0.0.20", protocol="ssh", jumphost="bastion"
+                ),
+                "leaf_bad_jh": _base_node(
+                    "leaf_bad_jh", host="10.0.0.21", protocol="ssh", jumphost="k8s_jh"
+                ),
+            },
+        )
+        cfg = configfile(conf_path)
+
+        # Remote mode + default block_jumphosts=True must fail closed
+        rem_svc = ServiceProvider(cfg, mode="remote", remote_host="ctrl:50051")
+        rem_svc.nodes.list_nodes = MagicMock(return_value=["leaf_ssh"])
+        rem_svc.nodes.get_node_details = MagicMock(
+            return_value={
+                "host": "10.0.0.20",
+                "port": 22,
+                "protocol": "ssh",
+                "user": "admin",
+                "jumphost": "",
+                "tags": {"os": "linux"},
+            }
+        )
+        rem_srv = ConnpyMCPServer(
+            config=cfg, services=rem_svc, policy={"audit_log_path": "stderr"}
+        )
+        rem_res = rem_srv.run_commands("leaf_ssh", ["hostname"])
+        assert rem_res["status"] == "error"
+        assert "block_jumphosts=False" in rem_res["error"]
+
+        # Local mode with block_jumphosts=True:
+        # - direct jumphost target denied
+        # - leaf behind allowed SSH jumphost allowed
+        # - leaf behind forbidden-protocol jumphost denied
+        srv = ConnpyMCPServer(
+            config=cfg,
+            policy={
+                "device_mode": "readonly",
+                "block_jumphosts": True,
+                "audit_log_path": "stderr",
+            },
+        )
+        srv.services.execution.run_commands = MagicMock(
+            return_value={"leaf_ssh": {"output": "leaf-ok", "status": 0}}
+        )
+        res_direct_jh = srv.run_commands("bastion", ["hostname"])
+        assert res_direct_jh["status"] == "denied"
+        assert "acts as a jumphost" in res_direct_jh["error"]
+
+        res_leaf_ok = srv.run_commands("leaf_ssh", ["hostname"])
+        assert res_leaf_ok["success"] is True
+
+        res_leaf_bad = srv.run_commands("leaf_bad_jh", ["hostname"])
+        assert res_leaf_bad["status"] == "denied"
+        assert "kubectl" in res_leaf_bad["error"]
+
+    def test_stale_recovery_on_identical_fingerprint_and_post_mutation_stale_hooks(
+        self, tmp_path
+    ):
+        inv_dir = str(tmp_path / "inv")
+        backup_dir = str(tmp_path / "backups")
+        conf_path = _write_inventory(inv_dir, connections={"r1": _base_node("r1")})
+        srv = ConnpyMCPServer(
+            config=configfile(conf_path),
+            policy={
+                "inventory_mode": "readwrite",
+                "backup_dir": backup_dir,
+                "reload_min_interval_ms": 5000,
+                "audit_log_path": "stderr",
+            },
+        )
+        # Force a transient error via reload_inventory so stale=True on identical disk state
+        with patch(
+            "connpy.mcp_core.reloader._read_trusted_file_bytes",
+            side_effect=OSError("transient disk error"),
+        ):
+            err_rel = srv.reload_inventory()
+            assert err_rel["status"] == "error"
+            assert err_rel["stale"] is True
+            assert srv.reloader.current_snapshot.stale is True
+
+        # Fingerprint-identical ensure_fresh within min_interval must still recover stale -> False
+        snap_recovered = srv.reloader.ensure_fresh()
+        assert snap_recovered.stale is False
+        assert snap_recovered.last_reload_error is None
+        assert srv.get_health_status()["healthy"] is True
+
+        # publish_after_local_mutation with untrusted .folder sets stale=True & invokes post-hooks
+        folder_file = os.path.join(inv_dir, ".folder")
+        with open(folder_file, "w", encoding="utf-8") as fp:
+            fp.write("prod")
+        os.chmod(folder_file, 0o666)
+
+        post_hook_calls: list[str] = []
+        raw_cls = configfile.cls
+        orig_post = raw_cls._run_saveconfig_post_hooks
+
+        def _spy_post(self_cfg, filename, ret_val):
+            post_hook_calls.append(filename)
+            return orig_post(self_cfg, filename, ret_val)
+
+        with (
+            patch("connpy.mcp_core.reloader._is_readonly_mount", return_value=False),
+            patch.object(raw_cls, "_run_saveconfig_post_hooks", _spy_post),
+        ):
+            res_mut = srv.add_node("r2", host="10.0.0.2", user="admin")
+        assert res_mut["success"] is True
+        assert res_mut["stale"] is True
+        assert res_mut["inventory_hash"].startswith("file:sha256:")
+        assert srv.reloader.current_snapshot.stale is True
+        assert srv.reloader.current_snapshot.last_reload_error is not None
+        assert post_hook_calls == [os.path.abspath(conf_path)]
+
+    def test_reload_inventory_host_busy_error_returns_structured_error(self, tmp_path):
+        conf_path = _write_inventory(str(tmp_path / "inv"), connections={"r1": _base_node("r1")})
+        audit_file = str(tmp_path / "audit.jsonl")
+        srv = ConnpyMCPServer(
+            config=configfile(conf_path),
+            policy={"audit_log_path": audit_file},
+        )
+        with patch.object(
+            srv.reloader,
+            "ensure_fresh",
+            side_effect=HostBusyError("Inventory reload lock busy"),
+        ):
+            res = srv.reload_inventory(force=True)
+        assert res["status"] == "error"
+        assert res["success"] is False
+        assert res["reloaded"] is False
+        assert "Inventory reload lock busy" in res["error"]
+        with open(audit_file, encoding="utf-8") as fp:
+            records = [json.loads(line) for line in fp if line.strip()]
+        assert any(r["tool"] == "reload_inventory" and r["decision"] == "error" for r in records)
+
+    def test_legacy_trust_write_folder_on_injection_and_explain_policy_fields(self, tmp_path):
+        conf_path = _write_inventory(
+            str(tmp_path / "inv"),
+            connections={
+                "r1": _base_node("r1", host="10.0.0.1", os_name="6wind"),
+                "prod_f": {
+                    "type": "folder",
+                    "r_p": _base_node("r_p", host="10.0.0.2", os_name="linux"),
+                },
+            },
+        )
+        # legacy_trust_effective=True enforces deny_write_folders on BLOCKED_INJECTION
+        srv_trust = ConnpyMCPServer(
+            config=configfile(conf_path),
+            trust=True,
+            policy={"deny_write_folders": ["prod_f"], "audit_log_path": "stderr"},
+        )
+        srv_trust.services.execution.run_commands = MagicMock(return_value={})
+        res_inj = srv_trust.run_commands("r_p@prod_f", ["show version; reboot"])
+        assert res_inj["status"] == "denied"
+        srv_trust.services.execution.run_commands.assert_not_called()
+
+        # explain_policy: os_override_used, actual_os_family, and no cross-command contamination
+        srv_ro = ConnpyMCPServer(
+            config=configfile(conf_path),
+            policy={"device_mode": "readonly", "audit_log_path": "stderr"},
+        )
+        exp = srv_ro.explain_policy("r1", ["hostname", "reboot"], os_name="linux")
+        assert exp["allowed"] is False
+        assert exp["decision"] == "denied"
+        ev0, ev1 = exp["evaluations"]
+        assert ev0["command"] == "hostname"
+        assert ev0["allowed"] is True
+        assert ev0["os_override_used"] is True
+        assert ev0["actual_os_family"] == "nos_6wind"
+        assert ev0["os_family"] == "linux"
+        assert ev1["command"] == "reboot"
+        assert ev1["allowed"] is False
+        assert ev1["os_override_used"] is True
+        assert ev1["actual_os_family"] == "nos_6wind"
+
+    def test_clone_node_merges_tags_preserving_os_and_private_tags(
+        self, tmp_path, shared_osk_pem
+    ):
+        inv_dir = str(tmp_path / "inv")
+        backup_dir = str(tmp_path / "backups")
+        enc_pw = _encrypt_with_pem(shared_osk_pem, "CloneSecret!")
+        conf_path = _write_inventory(
+            inv_dir,
+            connections={
+                "src": _base_node(
+                    "src",
+                    host="10.0.0.1",
+                    password=enc_pw,
+                    os_name="6wind",
+                    tags={"site": "dc1", "_custom": "keep_priv", "_fallback": "fb_secret"},
+                )
+            },
+            osk_pem=shared_osk_pem,
+        )
+        srv = ConnpyMCPServer(
+            config=configfile(conf_path),
+            policy={
+                "inventory_mode": "readwrite",
+                "backup_dir": backup_dir,
+                "audit_log_path": "stderr",
+            },
+        )
+        res_keep = srv.clone_node(
+            "src", "dst_keep", tags={"env": "staging", "site": "dc2"}, copy_secrets=True
+        )
+        assert res_keep["success"] is True
+
+        res_strip = srv.clone_node(
+            "src", "dst_strip", tags={"env": "staging"}, copy_secrets=False
+        )
+        assert res_strip["success"] is True
+
+        with open(conf_path, encoding="utf-8") as fp:
+            disk = yaml.safe_load(fp)
+        keep_tags = disk["connections"]["dst_keep"]["tags"]
+        assert keep_tags["os"] == "6wind"
+        assert keep_tags["env"] == "staging"
+        assert keep_tags["site"] == "dc2"
+        assert keep_tags["_custom"] == "keep_priv"
+        assert keep_tags["_fallback"] == "fb_secret"
+
+        strip_tags = disk["connections"]["dst_strip"]["tags"]
+        assert strip_tags["os"] == "6wind"
+        assert strip_tags["env"] == "staging"
+        assert strip_tags["_custom"] == "keep_priv"
+        assert "_fallback" not in strip_tags
+
+    def test_delete_missing_crud_sanitization_playbook_hardening_and_cas_fd_cleanup(
+        self, tmp_path, shared_osk_pem
+    ):
+        inv_dir = str(tmp_path / "inv")
+        backup_dir = str(tmp_path / "backups")
+        audit_file = str(tmp_path / "audit.jsonl")
+        enc_pw = _encrypt_with_pem(shared_osk_pem, "NodeAuditSecret99")
+        conf_path = _write_inventory(
+            inv_dir,
+            connections={"r1": _base_node("r1", host="10.0.0.1", password=enc_pw)},
+            osk_pem=shared_osk_pem,
+        )
+        srv_rw = ConnpyMCPServer(
+            config=configfile(conf_path),
+            policy={
+                "inventory_mode": "readwrite",
+                "allow_inventory_delete": True,
+                "backup_dir": backup_dir,
+                "audit_log_path": audit_file,
+            },
+        )
+        srv_app = ConnpyMCPServer(
+            config=configfile(conf_path),
+            policy={
+                "inventory_mode": "approval",
+                "allow_inventory_delete": True,
+                "audit_log_path": "stderr",
+            },
+        )
+
+        # Missing node & folder fail cleanly in both readwrite and approval modes
+        for srv in (srv_rw, srv_app):
+            res_missing_n = srv.delete_node("no_such_node")
+            assert res_missing_n["status"] == "error"
+            assert res_missing_n["success"] is False
+            res_missing_f = srv.delete_node("@no_such_folder", is_folder=True)
+            assert res_missing_f["status"] == "error"
+            assert res_missing_f["success"] is False
+
+        # Denied audit log scrubs known_secrets
+        den_res = srv_rw.run_commands("r1", ["reboot NodeAuditSecret99"])
+        assert den_res["status"] == "denied"
+        with open(audit_file, encoding="utf-8") as fp:
+            assert "NodeAuditSecret99" not in fp.read()
+
+        # CRUD error envelope sanitizes control chars & secret tokens
+        with patch.object(
+            NodeService,
+            "add_node",
+            side_effect=RuntimeError("bad\npassword=LeakSecretValue1\x1b[31m"),
+        ):
+            crud_err = srv_rw.add_node("r_err", host="10.0.0.9", user="u")
+        assert crud_err["status"] == "error"
+        assert "\n" not in crud_err["error"]
+        assert "\x1b" not in crud_err["error"]
+        assert "LeakSecretValue1" not in crud_err["error"]
+
+        # Playbook rejects YAML alias bomb & > 65536 byte YAML
+        alias_pb = "a: &a ['x', 'x']\ntasks:\n  - name: t1\n    action: run\n    nodes: r1\n    commands: *a\n    output: stdout\n"
+        val_alias = srv_rw.validate_playbook(alias_pb)
+        assert val_alias["valid"] is False
+        assert "anchors and aliases" in val_alias["error"]
+        run_alias = srv_rw.run_playbook(alias_pb)
+        assert run_alias["status"] == "error"
+
+        big_pb = "tasks: []\n# " + ("A" * 66_000)
+        val_big = srv_rw.validate_playbook(big_pb)
+        assert val_big["valid"] is False
+        assert "8192" in val_big["error"]
+        run_big = srv_rw.run_playbook(big_pb)
+        assert run_big["status"] == "error"
+
+        # CAS _atomic_write_text_unlocked closes cur_fd when os.fdopen(cur_fd, "rb") raises
+        cfg_cas = configfile(conf_path)
+        orig_fdopen = os.fdopen
+        orig_close = os.close
+        closed_fds: list[int] = []
+
+        def _spy_fdopen(fd, mode="r", *args, **kwargs):
+            if mode == "rb":
+                raise OSError("fdopen rb failed")
+            return orig_fdopen(fd, mode, *args, **kwargs)
+
+        def _spy_close(fd):
+            closed_fds.append(fd)
+            return orig_close(fd)
+
+        with (
+            patch("os.fdopen", side_effect=_spy_fdopen),
+            patch("os.close", side_effect=_spy_close),
+            pytest.raises(OSError, match="fdopen rb failed"),
+        ):
+            cfg_cas._atomic_write_text_unlocked(
+                conf_path,
+                lambda f: f.write("test: 1\n"),
+                expected_fingerprint=(1, 1, 1, "abc"),
+            )
+        assert len(closed_fds) == 1

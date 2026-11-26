@@ -382,9 +382,9 @@ class configfile:
                     ) from None
                 cur_fd_owned = True
                 try:
-                    cur_st = os.fstat(cur_fd)
-                    cur_fd_owned = False
                     with os.fdopen(cur_fd, "rb") as cur_fp:
+                        cur_fd_owned = False
+                        cur_st = os.fstat(cur_fp.fileno())
                         cur_bytes = cur_fp.read()
                 finally:
                     if cur_fd_owned:

@@ -477,6 +477,7 @@ class InventoryReloader:
         if (
             self._min_interval_s > 0
             and not force
+            and not snap.stale
             and not self._initial_disk_mismatch
             and self._startup_trusted
             and (time.monotonic() - last_mono) < self._min_interval_s
@@ -488,7 +489,12 @@ class InventoryReloader:
         )
         prev_map = {fp.path: fp for fp in prev_fps}
 
-        if not force and not self._initial_disk_mismatch and self._startup_trusted:
+        if (
+            not force
+            and not snap.stale
+            and not self._initial_disk_mismatch
+            and self._startup_trusted
+        ):
             prev_conf = prev_map.get(conf_path)
             if prev_conf is not None and prev_conf.st_size > _LARGE_CONFIG_STAT_THRESHOLD:
                 tracked = [p for p in (conf_path, shared_path, osk_path, folder_path) if p]
@@ -522,6 +528,7 @@ class InventoryReloader:
                     continue
                 if (
                     not force
+                    and not snap.stale
                     and not self._initial_disk_mismatch
                     and self._startup_trusted
                     and prev_opt is not None
@@ -542,6 +549,7 @@ class InventoryReloader:
         new_fps_tuple = tuple(new_fps)
         if (
             not force
+            and not snap.stale
             and not self._initial_disk_mismatch
             and self._startup_trusted
             and new_fps_tuple == prev_fps
@@ -565,6 +573,7 @@ class InventoryReloader:
             cur_snap, cur_fps, _ = self._state
             if (
                 not force
+                and not cur_snap.stale
                 and not self._initial_disk_mismatch
                 and self._startup_trusted
                 and new_fps_tuple == cur_fps
@@ -707,8 +716,31 @@ class InventoryReloader:
         prev_snap: InventorySnapshot,
     ) -> InventorySnapshot:
         """Publish a brand-new CoW snapshot inside reloader._lock after CAS commit."""
-        fps, _ = self._read_tracked_startup(working_cfg, conf_path)
-        conf_fp = fps[0]
+        stale = False
+        last_err: str | None = None
+        fps: tuple[FileFingerprint, ...] = ()
+        try:
+            fps, _ = self._read_tracked_startup(working_cfg, conf_path)
+            conf_fp = fps[0]
+            inv_hash = f"file:sha256:{conf_fp.sha256_hex}"
+            inv_source = "file"
+        except Exception as exc:  # noqa: BLE001
+            stale = True
+            last_err = sanitize_log_message(str(exc)) or type(exc).__name__
+            self.reload_error_count += 1
+            logger.warning(
+                "Post-commit tracked file read failed (publishing mutated snapshot as stale): %s",
+                last_err,
+            )
+            try:
+                conf_fp, _ = _read_trusted_file_bytes(conf_path)
+                fps = (conf_fp,)
+                inv_hash = f"file:sha256:{conf_fp.sha256_hex}"
+                inv_source = "file"
+            except Exception:  # noqa: BLE001
+                fps = ()
+                inv_hash, inv_source = self._fallback_mem_hash(working_cfg)
+
         from connpy.services.provider import ServiceProvider
 
         enforce_context = getattr(
@@ -728,16 +760,16 @@ class InventoryReloader:
         new_snap = InventorySnapshot(
             config=working_cfg,
             services=new_services,
-            inventory_hash=f"file:sha256:{conf_fp.sha256_hex}",
-            inventory_hash_source="file",
+            inventory_hash=inv_hash,
+            inventory_hash_source=inv_source,
             loaded_at=_utc_iso(),
             revision=prev_snap.revision + 1,
-            stale=False,
-            last_reload_error=None,
+            stale=stale,
+            last_reload_error=last_err,
         )
         self.reload_count += 1
         self._initial_disk_mismatch = False
-        self._startup_trusted = True
+        self._startup_trusted = not stale
         self._state = (new_snap, fps, time.monotonic())
         if self._on_publish is not None:
             self._on_publish(new_snap)

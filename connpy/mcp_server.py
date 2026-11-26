@@ -14,6 +14,7 @@ import stat
 import sys
 import threading
 import time
+from collections.abc import Iterable
 from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any, ClassVar
@@ -57,6 +58,7 @@ from .mcp_core.policy import (
     check_profile_endpoint_binding,
     extract_secret_profile_refs,
     has_stored_secrets,
+    resolve_os_family,
     validate_mcp_node_fields,
 )
 from .mcp_core.redactor import collect_node_known_secrets, redact_output
@@ -67,7 +69,7 @@ from .mcp_core.reloader import (
     InventorySnapshot,
     _read_trusted_file_bytes,
 )
-from .services.exceptions import InvalidConfigurationError
+from .services.exceptions import InvalidConfigurationError, NodeNotFoundError
 from .services.node_service import NodeService
 
 try:
@@ -81,6 +83,16 @@ except ImportError:
 logger = logging.getLogger("connpy.mcp_server")
 
 _WILDCARD_META_CHARS = frozenset("*?[]()|+{}^$\\")
+
+
+class _NoAliasSafeLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects anchors and aliases in playbooks."""
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        event = self.peek_event()
+        if isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None) is not None:
+            raise yaml.YAMLError("YAML anchors and aliases are not allowed in playbooks")
+        return super().compose_node(parent, index)
 
 
 def _redact_tags_leaves(value: Any) -> Any:
@@ -507,7 +519,31 @@ class ConnpyMCPServer:
 
     def reload_inventory(self, force: bool = False) -> dict[str, Any]:
         """Explicitly trigger inventory reload from disk (no-op in remote mode)."""
-        res = self.reloader.reload_inventory(force=bool(force))
+        try:
+            res = self.reloader.reload_inventory(force=bool(force))
+        except HostBusyError as exc:
+            cur = self.reloader.current_snapshot
+            err_msg = sanitize_log_message(str(exc))
+            self._safe_audit_nonfatal(
+                event_type="reload",
+                tool="reload_inventory",
+                decision="error",
+                reason=err_msg,
+                snap=cur,
+                status="error",
+            )
+            return {
+                "status": "error",
+                "success": False,
+                "reloaded": False,
+                "stale": cur.stale,
+                "revision": cur.revision,
+                "inventory_hash": cur.inventory_hash,
+                "inventory_hash_source": cur.inventory_hash_source,
+                "loaded_at": cur.loaded_at,
+                "reload_count": self.reloader.reload_count,
+                "error": err_msg,
+            }
         snap = self.reloader.current_snapshot
         with contextlib.suppress(OSError):
             self.audit_logger.log(
@@ -615,6 +651,20 @@ class ConnpyMCPServer:
         if extra:
             payload.update(extra)
         return payload
+
+    _CRUD_KV_SECRET_RE: ClassVar[re.Pattern[str]] = re.compile(
+        r"(?i)\b(password|passphrase|secret|token|api_key|apikey)(\s*=\s*)(\S+)"
+    )
+
+    def _format_crud_error(
+        self, exc: BaseException | str, known_secrets: Iterable[str] = ()
+    ) -> str:
+        """Sanitize control sequences and redact secrets in CRUD error envelopes."""
+        raw_msg = str(exc)
+        if self.output_config.redact_secrets:
+            raw_msg, _ = redact_output(raw_msg, known_secrets=known_secrets, enabled=True)
+            raw_msg = self._CRUD_KV_SECRET_RE.sub(r"\1\2[REDACTED]", raw_msg)
+        return sanitize_log_message(raw_msg)
 
     def _crud_envelope(
         self,
@@ -737,7 +787,7 @@ class ConnpyMCPServer:
     def _check_jumphost_chain_protocols(
         self, cfg: Any, raw_jumphost: str
     ) -> tuple[bool, str, str]:
-        """Verify all jumphost hops against allowed/denied protocols when block_jumphosts=False."""
+        """Verify all jumphost hops against allowed/denied protocols."""
         if not raw_jumphost or cfg is None or hasattr(cfg, "assert_called"):
             return True, "allowed", ""
         with _mutation_lock_for(cfg):
@@ -997,6 +1047,14 @@ class ConnpyMCPServer:
 
         node_meta_map: dict[str, dict[str, Any]] = {}
         mode = getattr(svcs, "mode", "local") if svcs is not None else "local"
+        if mode == "remote" and pol.block_jumphosts and not pol.legacy_trust_effective:
+            return (
+                "error",
+                resolved,
+                "",
+                node_meta_map,
+                "Remote mode cannot verify jumphost membership across inventory; set block_jumphosts=False explicitly or use local mode",
+            )
         jh_set = self.deduce_jumphost_set(snap.config) if mode == "local" else set()
 
         for nid in resolved:
@@ -1023,13 +1081,13 @@ class ConnpyMCPServer:
 
             jh_val = str(meta.get("jumphost") or "").strip()
             nid_norm = nid if case_sens else nid.lower()
-            if pol.block_jumphosts and (jh_val or nid_norm in jh_set):
+            if pol.block_jumphosts and nid_norm in jh_set:
                 return (
                     "denied",
                     resolved,
                     "",
                     node_meta_map,
-                    f"Permission denied: target '{nid}' uses or acts as a jumphost (block_jumphosts=True)",
+                    f"Permission denied: target '{nid}' acts as a jumphost (block_jumphosts=True)",
                 )
 
             proto = str(meta.get("protocol") or "ssh").strip().lower() or "ssh"
@@ -1089,6 +1147,7 @@ class ConnpyMCPServer:
                     CommandTier.L1_CONFIGURE,
                     CommandTier.L2_DESTRUCTIVE,
                     CommandTier.UNKNOWN_CMD,
+                    CommandTier.BLOCKED_INJECTION,
                 ):
                     ok_wf, wf_err = self.policy_engine.check_write_folder_allowed(
                         nid, is_folder=False, case_sensitive=case_sens
@@ -1126,6 +1185,25 @@ class ConnpyMCPServer:
     # -------------------------------------------------------------------------
     # Execution Result Builders & Lock-Free Internal Helpers
     # -------------------------------------------------------------------------
+
+    def _collect_targets_known_secrets(
+        self,
+        snap: InventorySnapshot,
+        targets: list[str] | tuple[str, ...],
+    ) -> set[str]:
+        """Collect known secrets for targets when redaction is enabled in local mode."""
+        if (
+            not self.output_config.redact_secrets
+            or not targets
+            or snap.config is None
+            or (snap.services is not None and getattr(snap.services, "mode", "local") == "remote")
+        ):
+            return set()
+        secrets_out: set[str] = set()
+        with _mutation_lock_for(snap.config):
+            for nid in targets:
+                secrets_out.update(collect_node_known_secrets(nid, snap.config))
+        return secrets_out
 
     def _resolve_node_exec_context(
         self,
@@ -1618,7 +1696,7 @@ class ConnpyMCPServer:
             )
 
         decision_status, resolved, _, node_meta_map, err_msg = self._resolve_and_authorize_targets(
-            snap, nodes_filter, parsed_commands
+            snap, nodes_filter, []
         )
         evaluations: list[dict[str, Any]] = []
         cfg_dict = getattr(snap.config, "config", None)
@@ -1641,11 +1719,13 @@ class ConnpyMCPServer:
         for nid in resolved:
             meta = node_meta_map.get(nid, {})
             nsec = node_secrets_map.get(nid, ())
-            eff_os = os_name or str(
+            actual_os = str(
                 meta.get("os")
                 or (meta.get("tags").get("os") if isinstance(meta.get("tags"), dict) else "")
                 or "unknown"
             )
+            eff_os = os_name or actual_os
+            actual_os_family = resolve_os_family(actual_os)
             for cmd in parsed_commands:
                 dec = self.policy_engine.evaluate_command(cmd, os_name=eff_os)
                 cmd_allowed = dec.allowed
@@ -1654,6 +1734,7 @@ class ConnpyMCPServer:
                     CommandTier.L1_CONFIGURE,
                     CommandTier.L2_DESTRUCTIVE,
                     CommandTier.UNKNOWN_CMD,
+                    CommandTier.BLOCKED_INJECTION,
                 ):
                     ok_wf, wf_err = self.policy_engine.check_write_folder_allowed(
                         nid, is_folder=False, case_sensitive=case_sens
@@ -1671,6 +1752,8 @@ class ConnpyMCPServer:
                     {
                         "node": nid,
                         "os_family": dec.os_family,
+                        "actual_os_family": actual_os_family,
+                        "os_override_used": bool(os_name),
                         "command": red_cmd,
                         "tier": dec.tier.value if dec.tier else None,
                         "allowed": cmd_allowed,
@@ -1688,10 +1771,15 @@ class ConnpyMCPServer:
         overall_allowed = decision_status == "allowed" and bool(evaluations) and all(
             e["allowed"] for e in evaluations
         )
+        overall_decision = (
+            "allowed"
+            if overall_allowed
+            else ("error" if decision_status == "error" else "denied")
+        )
         self._safe_audit_nonfatal(
             event_type="explain",
             tool="explain_policy",
-            decision="allowed" if overall_allowed else ("denied" if decision_status == "denied" else "error"),
+            decision=overall_decision,
             reason=red_err_msg or ("Policy allows execution" if overall_allowed else "Policy denies execution"),
             snap=snap,
             targets=resolved,
@@ -1704,7 +1792,7 @@ class ConnpyMCPServer:
             snap=snap,
             extra={
                 "allowed": overall_allowed,
-                "decision": "allowed" if overall_allowed else decision_status,
+                "decision": overall_decision,
                 "resolved_nodes": resolved,
                 "evaluations": evaluations,
                 "error": red_err_msg,
@@ -1792,6 +1880,7 @@ class ConnpyMCPServer:
                 targets=resolved,
                 commands=parsed_commands,
                 status=decision_status,
+                known_secrets=self._collect_targets_known_secrets(snap, resolved),
             )
             return self._execution_envelope(
                 status=decision_status,
@@ -1835,6 +1924,7 @@ class ConnpyMCPServer:
                 commands=parsed_commands,
                 status="error",
                 duration_ms=int((time.monotonic() - t0) * 1000),
+                known_secrets=self._collect_targets_known_secrets(snap, resolved),
             )
             return self._execution_envelope(
                 status="error",
@@ -1858,6 +1948,7 @@ class ConnpyMCPServer:
                 commands=parsed_commands,
                 status="error",
                 duration_ms=int((time.monotonic() - t0) * 1000),
+                known_secrets=self._collect_targets_known_secrets(snap, resolved),
             )
             return self._execution_envelope(
                 status="error",
@@ -1964,6 +2055,7 @@ class ConnpyMCPServer:
                 targets=resolved,
                 commands=parsed_commands,
                 status=decision_status,
+                known_secrets=self._collect_targets_known_secrets(snap, resolved),
             )
             return self._execution_envelope(
                 status=decision_status,
@@ -2008,6 +2100,7 @@ class ConnpyMCPServer:
                 commands=parsed_commands,
                 status="error",
                 duration_ms=int((time.monotonic() - t0) * 1000),
+                known_secrets=self._collect_targets_known_secrets(snap, resolved),
             )
             return self._execution_envelope(
                 status="error",
@@ -2031,6 +2124,7 @@ class ConnpyMCPServer:
                 commands=parsed_commands,
                 status="error",
                 duration_ms=int((time.monotonic() - t0) * 1000),
+                known_secrets=self._collect_targets_known_secrets(snap, resolved),
             )
             return self._execution_envelope(
                 status="error",
@@ -2075,12 +2169,24 @@ class ConnpyMCPServer:
             extra={"fallback_used": fb_used},
         )
 
+    @staticmethod
+    def _load_playbook_yaml(playbook_yaml: str) -> Any:
+        if not isinstance(playbook_yaml, str):
+            raise TypeError("Playbook YAML must be a string.")
+        if len(playbook_yaml.encode("utf-8", errors="replace")) > MAX_JSON_INPUT_BYTES:
+            raise ValueError(
+                f"Playbook YAML exceeds maximum allowed size of {MAX_JSON_INPUT_BYTES} bytes."
+            )
+        return yaml.load(playbook_yaml, Loader=_NoAliasSafeLoader)
+
     def validate_playbook(self, playbook_yaml: str) -> dict:
         """Validate the syntax, schema, and tasks of a Connpy YAML playbook."""
         try:
-            data = yaml.safe_load(playbook_yaml)
+            data = self._load_playbook_yaml(playbook_yaml)
+        except (TypeError, ValueError) as e:
+            return {"valid": False, "error": sanitize_log_message(str(e))}
         except Exception as e:  # noqa: BLE001
-            return {"valid": False, "error": f"YAML Syntax Error: {e}"}
+            return {"valid": False, "error": f"YAML Syntax Error: {sanitize_log_message(str(e))}"}
 
         if not isinstance(data, dict):
             return {"valid": False, "error": "Playbook must be a YAML dictionary."}
@@ -2163,7 +2269,15 @@ class ConnpyMCPServer:
                 extra={"error": f"Invalid playbook: {val.get('error')}"},
             )
 
-        data = yaml.safe_load(playbook_yaml)
+        try:
+            data = self._load_playbook_yaml(playbook_yaml)
+        except Exception as exc:  # noqa: BLE001
+            return self._execution_envelope(
+                status="error",
+                results={},
+                snap=snap,
+                extra={"error": f"Invalid playbook: {sanitize_log_message(str(exc))}"},
+            )
         tasks = data.get("tasks", [])
 
         seen_names: set[str] = set()
@@ -2255,6 +2369,7 @@ class ConnpyMCPServer:
                     targets=resolved,
                     commands=commands,
                     status=decision_status,
+                    known_secrets=self._collect_targets_known_secrets(snap, resolved),
                 )
                 return self._execution_envelope(
                     status=decision_status,
@@ -2354,7 +2469,8 @@ class ConnpyMCPServer:
                             status="error",
                             duration_ms=int((time.monotonic() - t0) * 1000),
                             output_ids=output_ids,
-                            known_secrets=all_secrets,
+                            known_secrets=all_secrets
+                            | self._collect_targets_known_secrets(snap, all_resolved),
                         )
                         return self._execution_envelope(
                             status="error",
@@ -2373,6 +2489,7 @@ class ConnpyMCPServer:
                 commands=all_commands,
                 status="error",
                 duration_ms=int((time.monotonic() - t0) * 1000),
+                known_secrets=self._collect_targets_known_secrets(snap, all_resolved),
             )
             return self._execution_envelope(
                 status="error",
@@ -2730,9 +2847,17 @@ class ConnpyMCPServer:
                 )
                 new_snap = self.reloader.publish_in_memory_snapshot(new_snap)
             except (ValueError, TypeError, SanitizedAuthError, InvalidConfigurationError, OSError) as exc:
-                return self._crud_envelope(status="error", snap=snap, extra={"error": str(exc)})
+                return self._crud_envelope(
+                    status="error",
+                    snap=snap,
+                    extra={"error": self._format_crud_error(exc, known_secrets=known_secrets)},
+                )
             except Exception as exc:  # noqa: BLE001
-                return self._crud_envelope(status="error", snap=snap, extra={"error": str(exc)})
+                return self._crud_envelope(
+                    status="error",
+                    snap=snap,
+                    extra={"error": self._format_crud_error(exc, known_secrets=known_secrets)},
+                )
 
             try:
                 self._emit_audit(
@@ -2805,7 +2930,11 @@ class ConnpyMCPServer:
                 prev_snap=self.reloader.current_snapshot,
             )
         except ConcurrentModificationError as exc:
-            return self._crud_envelope(status="error", snap=snap, extra={"error": str(exc)})
+            return self._crud_envelope(
+                status="error",
+                snap=snap,
+                extra={"error": self._format_crud_error(exc, known_secrets=known_secrets)},
+            )
         except (
             FileNotFoundError,
             OSError,
@@ -2814,9 +2943,17 @@ class ConnpyMCPServer:
             SanitizedAuthError,
             InvalidConfigurationError,
         ) as exc:
-            return self._crud_envelope(status="error", snap=snap, extra={"error": str(exc)})
+            return self._crud_envelope(
+                status="error",
+                snap=snap,
+                extra={"error": self._format_crud_error(exc, known_secrets=known_secrets)},
+            )
         except Exception as exc:  # noqa: BLE001
-            return self._crud_envelope(status="error", snap=snap, extra={"error": str(exc)})
+            return self._crud_envelope(
+                status="error",
+                snap=snap,
+                extra={"error": self._format_crud_error(exc, known_secrets=known_secrets)},
+            )
         finally:
             self.reloader._lock.release()
 
@@ -2892,7 +3029,9 @@ class ConnpyMCPServer:
             if not is_folder:
                 validate_mcp_node_fields(node_data)
         except (ValueError, TypeError, SanitizedAuthError) as exc:
-            return self._crud_envelope(status="error", snap=snap, extra={"error": str(exc)})
+            return self._crud_envelope(
+                status="error", snap=snap, extra={"error": self._format_crud_error(exc)}
+            )
 
         cfg_dict = getattr(snap.config, "config", None)
         case_sens = bool(cfg_dict.get("case", False)) if isinstance(cfg_dict, dict) else False
@@ -2977,7 +3116,9 @@ class ConnpyMCPServer:
                     tmp_cfg._connections_add_unlocked(**payload)
                     after_obj = {unique_id: tmp_cfg.getitem_unlocked(unique_id, extract=False)}
             except Exception as exc:  # noqa: BLE001
-                return self._crud_envelope(status="error", snap=snap, extra={"error": str(exc)})
+                return self._crud_envelope(
+                    status="error", snap=snap, extra={"error": self._format_crud_error(exc)}
+                )
 
             return self._build_approval_proposal(
                 snap=snap,
@@ -3081,7 +3222,9 @@ class ConnpyMCPServer:
             node_updates = self._validate_and_normalize_node_payload(node_updates)
             validate_mcp_node_fields(node_updates, partial=True)
         except (ValueError, TypeError, SanitizedAuthError) as exc:
-            return self._crud_envelope(status="error", snap=snap, extra={"error": str(exc)})
+            return self._crud_envelope(
+                status="error", snap=snap, extra={"error": self._format_crud_error(exc)}
+            )
 
         cfg_dict = getattr(snap.config, "config", None)
         case_sens = bool(cfg_dict.get("case", False)) if isinstance(cfg_dict, dict) else False
@@ -3180,7 +3323,16 @@ class ConnpyMCPServer:
                 tmp_cfg._connections_add_unlocked(**payload)
                 after_obj = {unique_id: tmp_cfg.getitem_unlocked(unique_id, extract=False)}
             except Exception as exc:  # noqa: BLE001
-                return self._crud_envelope(status="error", snap=snap, extra={"error": str(exc)})
+                return self._crud_envelope(
+                    status="error",
+                    snap=snap,
+                    extra={
+                        "error": self._format_crud_error(
+                            exc,
+                            known_secrets=self._collect_targets_known_secrets(snap, [unique_id]),
+                        )
+                    },
+                )
 
             return self._build_approval_proposal(
                 snap=snap,
@@ -3228,6 +3380,7 @@ class ConnpyMCPServer:
             target=unique_id,
             reason_ok=reason_ok,
             mutator_fn=_mutator,
+            known_secrets=self._collect_targets_known_secrets(snap, [unique_id]),
         )
 
     def clone_node(
@@ -3288,7 +3441,9 @@ class ConnpyMCPServer:
             overrides = self._validate_and_normalize_node_payload(overrides)
             validate_mcp_node_fields(overrides, partial=True)
         except (ValueError, TypeError, SanitizedAuthError) as exc:
-            return self._crud_envelope(status="error", snap=snap, extra={"error": str(exc)})
+            return self._crud_envelope(
+                status="error", snap=snap, extra={"error": self._format_crud_error(exc)}
+            )
 
         cfg_dict = getattr(snap.config, "config", None)
         case_sens = bool(cfg_dict.get("case", False)) if isinstance(cfg_dict, dict) else False
@@ -3381,9 +3536,20 @@ class ConnpyMCPServer:
                     clone_meta = {"secrets_copied": False, "secrets_stripped": had_secrets}
                 else:
                     clone_meta = {"secrets_copied": had_secrets, "secrets_stripped": False}
-                for fk in ("host", "port", "protocol", "jumphost", "options", "logs", "tags"):
+                for fk in ("host", "port", "protocol", "jumphost", "options", "logs"):
                     if fk in overrides and overrides[fk] not in ("", None):
                         cloned[fk] = deepcopy(overrides[fk])
+                if "tags" in overrides and overrides["tags"] not in ("", None):
+                    if isinstance(overrides["tags"], dict):
+                        merged_tags = (
+                            deepcopy(cloned.get("tags"))
+                            if isinstance(cloned.get("tags"), dict)
+                            else {}
+                        )
+                        merged_tags.update(deepcopy(overrides["tags"]))
+                        cloned["tags"] = merged_tags
+                    else:
+                        cloned["tags"] = deepcopy(overrides["tags"])
                 cloned["folder"] = new_uniques.get("folder", "")
                 cloned["subfolder"] = new_uniques.get("subfolder", "")
                 cloned["id"] = new_uniques["id"]
@@ -3392,7 +3558,16 @@ class ConnpyMCPServer:
                 tmp_cfg._connections_add_unlocked(**filtered)
                 after_obj = {new_unique_id: tmp_cfg.getitem_unlocked(new_unique_id, extract=False)}
             except Exception as exc:  # noqa: BLE001
-                return self._crud_envelope(status="error", snap=snap, extra={"error": str(exc)})
+                return self._crud_envelope(
+                    status="error",
+                    snap=snap,
+                    extra={
+                        "error": self._format_crud_error(
+                            exc,
+                            known_secrets=self._collect_targets_known_secrets(snap, [source_node]),
+                        )
+                    },
+                )
 
             return self._build_approval_proposal(
                 snap=snap,
@@ -3456,6 +3631,7 @@ class ConnpyMCPServer:
             target=new_unique_id,
             reason_ok=f"Cloned '{source_node}' to '{new_unique_id}' (copy_secrets={bool(copy_secrets)})",
             mutator_fn=_mutator,
+            known_secrets=self._collect_targets_known_secrets(snap, [source_node]),
         )
 
     def delete_node(self, unique_id: str, is_folder: bool = False) -> dict:
@@ -3528,17 +3704,26 @@ class ConnpyMCPServer:
                     raise ValueError(f"Invalid target '{unique_id}'")
                 if is_folder:
                     if unique_id not in tmp_cfg._getallfolders_unlocked():
-                        raise ValueError(f"Folder '{unique_id}' not found.")
+                        raise NodeNotFoundError(f"Folder '{unique_id}' not found.")
                     before_obj = {unique_id: {"type": "folder"}}
                     tmp_cfg._folder_del_unlocked(**uniques)
                 else:
                     if unique_id not in tmp_cfg._getallnodes_unlocked():
-                        raise ValueError(f"Node '{unique_id}' not found.")
+                        raise NodeNotFoundError(f"Node '{unique_id}' not found.")
                     before_obj = {unique_id: tmp_cfg.getitem_unlocked(unique_id, extract=False)}
                     tmp_cfg._connections_del_unlocked(**uniques)
                 after_obj = {unique_id: {}}
             except Exception as exc:  # noqa: BLE001
-                return self._crud_envelope(status="error", snap=snap, extra={"error": str(exc)})
+                return self._crud_envelope(
+                    status="error",
+                    snap=snap,
+                    extra={
+                        "error": self._format_crud_error(
+                            exc,
+                            known_secrets=self._collect_targets_known_secrets(snap, [unique_id]),
+                        )
+                    },
+                )
 
             return self._build_approval_proposal(
                 snap=snap,
@@ -3562,9 +3747,9 @@ class ConnpyMCPServer:
             svc = NodeService(cfg, enforce_context=enforce_ctx)
             svc._ensure_in_active_context(unique_id, is_folder=is_folder)
             if is_folder and unique_id not in cfg._getallfolders_unlocked():
-                raise ValueError(f"Folder '{unique_id}' not found.")
+                raise NodeNotFoundError(f"Folder '{unique_id}' not found.")
             if not is_folder and unique_id not in cfg._getallnodes_unlocked():
-                raise ValueError(f"Node '{unique_id}' not found.")
+                raise NodeNotFoundError(f"Node '{unique_id}' not found.")
             if is_cow and raw_bytes is not None and conf_path is not None:
                 _create_mandatory_backup(
                     conf_path,
@@ -3588,6 +3773,7 @@ class ConnpyMCPServer:
             target=unique_id,
             reason_ok=f"Deleted {'folder' if is_folder else 'node'} '{unique_id}'",
             mutator_fn=_mutator,
+            known_secrets=self._collect_targets_known_secrets(snap, [unique_id]),
         )
 
     # -------------------------------------------------------------------------

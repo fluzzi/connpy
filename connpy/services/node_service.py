@@ -595,9 +595,21 @@ class NodeService(BaseService):
                 secrets_copied = False
                 secrets_stripped = had_secrets
 
-            for field_key in ("host", "port", "protocol", "jumphost", "options", "logs", "tags"):
+            for field_key in ("host", "port", "protocol", "jumphost", "options", "logs"):
                 if field_key in clean_overrides and clean_overrides[field_key] not in ("", None):
                     cloned[field_key] = deepcopy(clean_overrides[field_key])
+
+            if "tags" in clean_overrides and clean_overrides["tags"] not in ("", None):
+                if isinstance(clean_overrides["tags"], dict):
+                    merged_tags = (
+                        deepcopy(cloned.get("tags"))
+                        if isinstance(cloned.get("tags"), dict)
+                        else {}
+                    )
+                    merged_tags.update(deepcopy(clean_overrides["tags"]))
+                    cloned["tags"] = merged_tags
+                else:
+                    cloned["tags"] = deepcopy(clean_overrides["tags"])
 
             cloned["folder"] = new_uniques.get("folder", "")
             cloned["subfolder"] = new_uniques.get("subfolder", "")
