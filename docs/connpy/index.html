@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.6">
+<meta name="generator" content="pdoc3 0.11.5">
 <title>connpy API documentation</title>
 <meta name="description" content="&lt;p align=&#34;center&#34;&gt;
 &lt;img src=&#34;https://nginx.gederico.dynu.net/images/CONNPY-resized.png&#34; alt=&#34;App Logo&#34;&gt;
@@ -41,7 +41,7 @@ el.replaceWith(d);
 <p align="center">
 <img src="https://nginx.gederico.dynu.net/images/CONNPY-resized.png" alt="App Logo">
 </p>
-<h1 id="connpy-v650b1">Connpy (v6.5.0b1)</h1>
+<h1 id="connpy-v650b2">Connpy (v6.5.0b2)</h1>
 <p><a href="https://pypi.org/pypi/connpy/"><img alt="" src="https://img.shields.io/pypi/v/connpy.svg?style=flat-square"></a>
 <a href="https://pypi.org/pypi/connpy/"><img alt="" src="https://img.shields.io/pypi/pyversions/connpy.svg?style=flat-square"></a>
 <a href="https://pypi.org/pypi/connpy/"><img alt="" src="https://img.shields.io/pypi/dm/connpy.svg?style=flat-square&amp;cacheSeconds=86400"></a>
@@ -77,10 +77,22 @@ conn ai --mcp list                   # List configured MCP servers
 conn ai --mcp add &lt;name&gt; &lt;url&gt; [os]  # Add a remote SSE MCP server
 
 # MCP Server: Serve connpy inventory, diagnostic tools, and playbooks
-conn ai --mcp serve                  # Standard I/O mode (default, for local clients)
-conn ai --mcp serve --sse --port 8080 # Remote SSE mode
-conn ai --mcp serve --trust          # Enable inventory mutations (CRUD) &amp; configuration commands
+conn ai --mcp serve                                                      # Default safe mode (stdio, readonly inventory &amp; devices)
+conn ai --mcp serve --sse --host 127.0.0.1 --port 8080                   # Remote SSE mode
+conn ai --mcp serve --device-mode configure --inventory-mode approval    # Explicit 2-axis policy (approval workflow for CRUD)
+conn ai --mcp serve --audit-log stderr --audit-fail-closed               # K8s JSONL audit logging to stderr
 </code></pre>
+<ul>
+<li><strong>2-Axis Startup-Frozen Policy Engine &amp; Command Classifier</strong>: Separates <strong>device execution</strong> (<code>--device-mode readonly|configure|full</code>, <code>--allow-destructive</code>, <code>--max-target-nodes</code>, <code>--allow-folder-targets</code>, <code>--allow-wildcards</code>, <code>--block-jumphosts</code> / <code>--allow-jumphost-targets</code>) from <strong>inventory mutations</strong> (<code>--inventory-mode readonly|approval|readwrite</code>, <code>--allow-inventory-delete</code>, <code>--backup-dir</code>, <code>--backup-keep</code>, <code>--allow-os-retag</code>), configurable via CLI flags or <code>CONNPY_MCP_*</code> environment variables. Includes an OS-aware deterministic command classifier (<code>6wind</code>, <code>cisco</code>, <code>junos</code>, <code>arista</code>, <code>linux</code>), safe pipe allowlisting, and <code>explain_policy</code> dry-run introspection (legacy <code>--trust</code> / <code>CONNPY_MCP_TRUST</code> is deprecated).</li>
+<li><strong>Structured Output Cache, Redaction &amp; Tools</strong>: Bounded head+tail inline truncation backed by an ephemeral POSIX-hardened <code>OutputCache</code> (<code>mcp.output.*</code> config) and automatic secret redaction across responses. Includes <code>search_nodes</code>, <code>validate_playbook</code>, <code>query_output</code>, <code>diff_outputs</code>, <code>clone_node</code>, <code>reload_inventory</code>, and <code>explain_policy</code>.</li>
+<li><strong>Kubernetes-Safe Auto-Reload &amp; Audit Logging</strong>: Lock-free fingerprinting and Copy-on-Write inventory reload supporting atomic ConfigMap <code>..data</code> symlink swaps, per-host execution locking, and secret-redacted JSONL audit logging (<code>--audit-log stderr|&lt;path&gt;</code>).</li>
+<li><strong>Offline Proposal Store &amp; CLI Approval Workflow</strong>: In <code>--inventory-mode approval</code>, MCP CRUD calls stage HMAC-SHA256-signed proposals (<code>--proposal-dir</code>, <code>--proposal-key-file</code>, <code>--proposal-ttl</code>, <code>--max-pending-proposals</code>) instead of modifying <code>config.yaml</code>. Agents can only inspect proposals (<code>list_proposals</code>, <code>get_proposal</code>); operators review and commit them out-of-band with WYSIWYS masked diffs and mandatory backups (<code>-y</code>/<code>--yes</code> is blocked when <code>CONNPY_MCP_SERVER_ACTIVE=1</code>):
+<code>bash
+conn ai --mcp proposals list [--status pending] [--json]
+conn ai --mcp proposals show &lt;proposal_id&gt; [--json]
+conn ai --mcp proposals approve &lt;proposal_id&gt; [--reason "..."] [-y] [--json]
+conn ai --mcp proposals reject &lt;proposal_id&gt; [--reason "..."] [--json]</code></li>
+</ul>
 <h3 id="1d-local-interactive-shell-conn-shell">1d. Local Interactive Shell (conn shell)</h3>
 <p>Launch a local interactive shell with AI Copilot support enabled directly on your host machine:</p>
 <pre><code class="language-bash">conn shell                     # Start local shell (default: $SHELL or /bin/bash)
@@ -120,6 +132,14 @@ conn config --shell-os ubuntu
 <h3 id="2c-ai-assisted-automation">2c. AI-Assisted Automation</h3>
 <p>Leverage AI to generate playbook templates (<code>--generate-ai</code>), simulate command changes before execution (<code>--preflight-ai</code>), or analyze consolidated execution logs post-run (<code>--analyze</code>). Use <code>--test "expected text1" "expected text2"</code> to specify assert-style output validations.
 * <em>To generate an empty template:</em> <code>conn run --generate</code></p>
+<h3 id="2d-machine-readable-json-output-secret-redaction">2d. Machine-Readable JSON Output &amp; Secret Redaction</h3>
+<p>Run commands, playbooks, or inventory queries with <code>--json</code> to emit clean structured JSON envelopes to <code>stdout</code> (redirecting console logs to <code>stderr</code>) with automatic secret redaction enabled by default (opt-out locally via <code>--no-redact</code>):</p>
+<pre><code class="language-bash">conn run router1 &quot;show ip int brief&quot; --json
+conn run example_playbook.yaml --json --no-redact
+conn list nodes --json
+conn list folders --json
+conn list profiles --json
+</code></pre>
 <hr>
 <h2 id="3-inventory-management">3. 📂 Inventory Management</h2>
 <h3 id="3a-nodes">3a. Nodes</h3>
@@ -265,7 +285,7 @@ print(response)
 <p>Run <code><a title="connpy" href="#connpy">connpy</a></code> containerized and silent:</p>
 <pre><code class="language-bash">docker compose run --rm connpy-app [command]
 </code></pre>
-<p>Add <code>alias conn='docker compose run --rm connpy-app'</code> for a transparent container experience.</p>
+<p>Add <code>alias conn='docker compose run --rm connpy-app'</code> to your shell for a transparent container experience.</p>
 <hr>
 <h2 id="13-license">13. 📜 License</h2>
 <p><a href="LICENSE">PolyForm Noncommercial 1.0.0</a></p>
@@ -292,6 +312,10 @@ print(response)
 <dt><code class="name"><a title="connpy.mcp_client" href="mcp_client.html">connpy.mcp_client</a></code></dt>
 <dd>
 <div class="desc"></div>
+</dd>
+<dt><code class="name"><a title="connpy.mcp_core" href="mcp_core/index.html">connpy.mcp_core</a></code></dt>
+<dd>
+<div class="desc"><p>Core MCP foundation package for connpy (named mcp_core to avoid shadowing the mcp SDK).</p></div>
 </dd>
 <dt><code class="name"><a title="connpy.mcp_server" href="mcp_server.html">connpy.mcp_server</a></code></dt>
 <dd>
@@ -857,11 +881,74 @@ class configfile:
         if not os.path.exists(self.fzf_cachefile) or not os.path.exists(self.folders_cachefile) or not os.path.exists(self.profiles_cachefile):
             self._generate_nodes_cache()
 
+    @classmethod
+    def load_validated_snapshot(
+        cls,
+        conf_path,
+        *,
+        raw_bytes=None,
+        key_path=None,
+        key_bytes=None,
+        shared_config=None,
+        anchor_path=None,
+    ):
+        &#34;&#34;&#34;Build an isolated read-only snapshot without invoking __init__ or write side effects.&#34;&#34;&#34;
+        abs_conf = os.path.abspath(conf_path)
+        if raw_bytes is None:
+            with open(abs_conf, &#34;rb&#34;) as fp:
+                raw_bytes = fp.read()
+        try:
+            text = raw_bytes.decode(&#34;utf-8&#34;) if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes)
+        except UnicodeDecodeError as exc:
+            raise InvalidConfigurationError(f&#34;Invalid UTF-8 in configuration file: {exc}&#34;) from None
+        try:
+            data = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            raise InvalidConfigurationError(f&#34;Failed to parse YAML configuration: {exc}&#34;) from None
+
+        inst = cls.__new__(cls)
+        inst._validate_config_strict(data)
+
+        configdir = os.path.dirname(abs_conf)
+        inst._readonly_snapshot = True
+        inst._mutation_lock = threading.RLock()
+        inst._cache_dirty = False
+        inst._enforce_context = True
+        inst._shared_config = shared_config
+        inst.file = abs_conf
+        inst.defaultdir = configdir
+        inst.anchor_path = os.path.abspath(anchor_path) if anchor_path else configdir
+        inst.key = os.path.abspath(key_path) if key_path else os.path.join(configdir, &#34;.osk&#34;)
+        inst.cachefile = os.path.join(configdir, &#34;.config.cache.json&#34;)
+        inst.fzf_cachefile = os.path.join(configdir, &#34;.fzf_nodes_cache.txt&#34;)
+        inst.folders_cachefile = os.path.join(configdir, &#34;.folders_cache.txt&#34;)
+        inst.profiles_cachefile = os.path.join(configdir, &#34;.profiles_cache.txt&#34;)
+        inst._publickey_obj = None
+
+        if key_bytes is not None:
+            if not key_bytes:
+                raise InvalidConfigurationError(&#34;Failed to load RSA key file&#34;)
+            try:
+                from Crypto.PublicKey import RSA
+
+                inst._privatekey_obj = RSA.import_key(key_bytes)
+            except (ValueError, TypeError, IndexError):
+                raise InvalidConfigurationError(&#34;Failed to load RSA key file&#34;) from None
+        else:
+            inst._privatekey_obj = None
+
+        inst.config = deepcopy(data[&#34;config&#34;])
+        inst.connections = deepcopy(data[&#34;connections&#34;])
+        inst.profiles = deepcopy(data[&#34;profiles&#34;])
+        return inst
+
     @property
     def privatekey(self):
         if getattr(self, &#39;_privatekey_obj&#39;, None) is None:
             from Crypto.PublicKey import RSA
             if not os.path.exists(self.key):
+                if getattr(self, &#39;_readonly_snapshot&#39;, False):
+                    raise FileNotFoundError(f&#34;RSA key file not found: {self.key}&#34;)
                 self._createkey(self.key)
             with open(self.key) as f:
                 self._privatekey_obj = RSA.import_key(f.read())
@@ -975,8 +1062,8 @@ class configfile:
             return False
         return True
 
-    def _atomic_write_text_unlocked(self, target_path, writer):
-        &#34;&#34;&#34;Atomically write text file with symlink refusal, 0o600 mode, fsync, and os.replace.&#34;&#34;&#34;
+    def _atomic_write_text_unlocked(self, target_path, writer, *, expected_fingerprint=None):
+        &#34;&#34;&#34;Atomically write text file with symlink refusal, 0o600 mode, fsync, optional CAS, and os.replace.&#34;&#34;&#34;
         if os.path.islink(target_path):
             raise OSError(f&#34;Refusing to write through symlink: {target_path}&#34;)
         target_dir = os.path.dirname(os.path.abspath(target_path)) or &#34;.&#34;
@@ -992,6 +1079,34 @@ class configfile:
                 f.flush()
                 os.fsync(f.fileno())
             os.chmod(tmp_path, 0o600)
+            if expected_fingerprint is not None:
+                open_flags = os.O_RDONLY | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+                try:
+                    cur_fd = os.open(target_path, open_flags)
+                except OSError as exc:
+                    raise ConcurrentModificationError(
+                        f&#34;Concurrent modification check failed on {target_path}: {exc}&#34;
+                    ) from None
+                cur_fd_owned = True
+                try:
+                    with os.fdopen(cur_fd, &#34;rb&#34;) as cur_fp:
+                        cur_fd_owned = False
+                        cur_st = os.fstat(cur_fp.fileno())
+                        cur_bytes = cur_fp.read()
+                finally:
+                    if cur_fd_owned:
+                        with suppress(OSError):
+                            os.close(cur_fd)
+                cur_fp_tuple = (
+                    int(cur_st.st_ino),
+                    int(cur_st.st_mtime_ns),
+                    int(cur_st.st_size),
+                    hashlib.sha256(cur_bytes).hexdigest(),
+                )
+                if cur_fp_tuple != expected_fingerprint:
+                    raise ConcurrentModificationError(
+                        f&#34;Concurrent modification detected on {target_path}&#34;
+                    )
             os.replace(tmp_path, target_path)
         except BaseException:
             with suppress(OSError):
@@ -1072,7 +1187,7 @@ class configfile:
             self._atomic_write_text_unlocked(self.cachefile, lambda f: json.dump(defaultconfig, f))
         return defaultconfig
 
-    def _saveconfig_unlocked(self, conf, *, _raise_on_error=False):
+    def _saveconfig_unlocked(self, conf, *, _raise_on_error=False, expected_fingerprint=None):
         # Save config file atomically inside _mutation_lock without invoking hooks or printer
         newconfig = {
             &#34;config&#34;: self.config,
@@ -1089,6 +1204,7 @@ class configfile:
                     default_flow_style=False,
                     sort_keys=False,
                 ),
+                expected_fingerprint=expected_fingerprint,
             )
         except (OSError, TypeError, yaml.YAMLError) as e:
             if _raise_on_error:
@@ -1133,7 +1249,7 @@ class configfile:
             printer.error(err_msg)
         return rc
 
-    def transactional_update(self, mutator):
+    def transactional_update(self, mutator, *, expected_fingerprint=None, _run_post_hooks=True):
         &#34;&#34;&#34;Run mutator atomically inside _mutation_lock with in-place RAM rollback on error.&#34;&#34;&#34;
         save_desc = type(self).__dict__.get(&#34;_saveconfig&#34;)
         mocked_save = &#34;_saveconfig&#34; in self.__dict__ or not isinstance(save_desc, MethodHook)
@@ -1155,7 +1271,11 @@ class configfile:
                     if rc != 0:
                         raise OSError(&#34;Failed to save config&#34;)
                 else:
-                    self._saveconfig_unlocked(self.file, _raise_on_error=True)
+                    self._saveconfig_unlocked(
+                        self.file,
+                        _raise_on_error=True,
+                        expected_fingerprint=expected_fingerprint,
+                    )
             except BaseException:
                 self.config.clear()
                 self.config.update(snap_config)
@@ -1164,7 +1284,7 @@ class configfile:
                 self.profiles.clear()
                 self.profiles.update(snap_profiles)
                 raise
-        if not mocked_save:
+        if not mocked_save and _run_post_hooks:
             self._run_saveconfig_post_hooks(self.file, 0)
         return result
 
@@ -1816,14 +1936,17 @@ class configfile:
             str: Encrypted password.
 
         &#39;&#39;&#39;
-        if keyfile is None:
-            keyfile = self.key
-        with open(keyfile) as f:
-            from Crypto.PublicKey import RSA
-            from Crypto.Cipher import PKCS1_OAEP
-            key = RSA.import_key(f.read())
-            f.close()
-        publickey = key.publickey()
+        from Crypto.Cipher import PKCS1_OAEP
+        if keyfile is None and getattr(self, &#34;_readonly_snapshot&#34;, False):
+            publickey = self.publickey
+        else:
+            if keyfile is None:
+                keyfile = self.key
+            with open(keyfile) as f:
+                from Crypto.PublicKey import RSA
+                key = RSA.import_key(f.read())
+                f.close()
+            publickey = key.publickey()
         encryptor = PKCS1_OAEP.new(publickey)
         password = encryptor.encrypt(password.encode(&#34;utf-8&#34;))
         return str(password)</code></pre>
@@ -1849,6 +1972,15 @@ class configfile:
 - publickey    (obj): Object containing the public key to decrypt 
                       passwords.
 </code></pre></div>
+<h3>Static methods</h3>
+<dl>
+<dt id="connpy.configfile.load_validated_snapshot"><code class="name flex">
+<span>def <span class="ident">load_validated_snapshot</span></span>(<span>conf_path,<br>*,<br>raw_bytes=None,<br>key_path=None,<br>key_bytes=None,<br>shared_config=None,<br>anchor_path=None)</span>
+</code></dt>
+<dd>
+<div class="desc"><p>Build an isolated read-only snapshot without invoking <strong>init</strong> or write side effects.</p></div>
+</dd>
+</dl>
 <h3>Instance variables</h3>
 <dl>
 <dt id="connpy.configfile.privatekey"><code class="name">prop <span class="ident">privatekey</span></code></dt>
@@ -1862,6 +1994,8 @@ def privatekey(self):
     if getattr(self, &#39;_privatekey_obj&#39;, None) is None:
         from Crypto.PublicKey import RSA
         if not os.path.exists(self.key):
+            if getattr(self, &#39;_readonly_snapshot&#39;, False):
+                raise FileNotFoundError(f&#34;RSA key file not found: {self.key}&#34;)
             self._createkey(self.key)
         with open(self.key) as f:
             self._privatekey_obj = RSA.import_key(f.read())
@@ -1913,14 +2047,17 @@ def encrypt(self, password, keyfile=None):
         str: Encrypted password.
 
     &#39;&#39;&#39;
-    if keyfile is None:
-        keyfile = self.key
-    with open(keyfile) as f:
-        from Crypto.PublicKey import RSA
-        from Crypto.Cipher import PKCS1_OAEP
-        key = RSA.import_key(f.read())
-        f.close()
-    publickey = key.publickey()
+    from Crypto.Cipher import PKCS1_OAEP
+    if keyfile is None and getattr(self, &#34;_readonly_snapshot&#34;, False):
+        publickey = self.publickey
+    else:
+        if keyfile is None:
+            keyfile = self.key
+        with open(keyfile) as f:
+            from Crypto.PublicKey import RSA
+            key = RSA.import_key(f.read())
+            f.close()
+        publickey = key.publickey()
     encryptor = PKCS1_OAEP.new(publickey)
     password = encryptor.encrypt(password.encode(&#34;utf-8&#34;))
     return str(password)</code></pre>
@@ -2132,14 +2269,14 @@ def getitems(self, uniques, extract = False):
 <div class="desc"><p>Rebuild JSON and fzf sidecar caches atomically; returns True on success.</p></div>
 </dd>
 <dt id="connpy.configfile.transactional_update"><code class="name flex">
-<span>def <span class="ident">transactional_update</span></span>(<span>self, mutator)</span>
+<span>def <span class="ident">transactional_update</span></span>(<span>self, mutator, *, expected_fingerprint=None)</span>
 </code></dt>
 <dd>
 <details class="source">
 <summary>
 <span>Expand source code</span>
 </summary>
-<pre><code class="python">def transactional_update(self, mutator):
+<pre><code class="python">def transactional_update(self, mutator, *, expected_fingerprint=None, _run_post_hooks=True):
     &#34;&#34;&#34;Run mutator atomically inside _mutation_lock with in-place RAM rollback on error.&#34;&#34;&#34;
     save_desc = type(self).__dict__.get(&#34;_saveconfig&#34;)
     mocked_save = &#34;_saveconfig&#34; in self.__dict__ or not isinstance(save_desc, MethodHook)
@@ -2161,7 +2298,11 @@ def getitems(self, uniques, extract = False):
                 if rc != 0:
                     raise OSError(&#34;Failed to save config&#34;)
             else:
-                self._saveconfig_unlocked(self.file, _raise_on_error=True)
+                self._saveconfig_unlocked(
+                    self.file,
+                    _raise_on_error=True,
+                    expected_fingerprint=expected_fingerprint,
+                )
         except BaseException:
             self.config.clear()
             self.config.update(snap_config)
@@ -2170,7 +2311,7 @@ def getitems(self, uniques, extract = False):
             self.profiles.clear()
             self.profiles.update(snap_profiles)
             raise
-    if not mocked_save:
+    if not mocked_save and _run_post_hooks:
         self._run_saveconfig_post_hooks(self.file, 0)
     return result</code></pre>
 </details>
@@ -2408,6 +2549,7 @@ class node:
                 self.jumphost = &#34;&#34;
 
         self.last_fallback_used = False
+        self.duration_ms: int = 0
         self.output = &#34;&#34;
         self.status = 1
         self.result = {}
@@ -3841,104 +3983,108 @@ class node:
             str: Output of the commands you ran on the node.
 
         &#39;&#39;&#39;
-        force_ssh = self.protocol == &#34;mosh&#34;
-        effective_protocol = &#34;ssh&#34; if force_ssh else self.protocol
+        t0 = _time_mod.monotonic()
         try:
-            _, _, eff_cmd, _, _ = resolve_timeouts(
-                effective_protocol,
-                self.tags,
-                getattr(self, &#34;_hop_chain_meta&#34;, None) or [],
+            force_ssh = self.protocol == &#34;mosh&#34;
+            effective_protocol = &#34;ssh&#34; if force_ssh else self.protocol
+            try:
+                _, _, eff_cmd, _, _ = resolve_timeouts(
+                    effective_protocol,
+                    self.tags,
+                    getattr(self, &#34;_hop_chain_meta&#34;, None) or [],
+                    timeout=timeout,
+                    connect_timeout=connect_timeout,
+                    auth_timeout=auth_timeout,
+                    _default_cmd_timeout=_default_cmd_timeout,
+                )
+            except ValueError as e:
+                err = f&#34;Connection failed code: 12\nInvalid timeout configuration: {e}&#34;
+                self.output = err
+                self.status = 1
+                if logger:
+                    logger(&#34;error&#34;, f&#34;Connection failed: {err}&#34;)
+                return err
+
+            connect = self._connect(
                 timeout=timeout,
+                logger=logger,
+                force_ssh=force_ssh,
                 connect_timeout=connect_timeout,
                 auth_timeout=auth_timeout,
                 _default_cmd_timeout=_default_cmd_timeout,
+                unattended=unattended,
+                attempt_tracker=attempt_tracker,
             )
-        except ValueError as e:
-            err = f&#34;Connection failed code: 12\nInvalid timeout configuration: {e}&#34;
-            self.output = err
-            self.status = 1
-            if logger:
-                logger(&#34;error&#34;, f&#34;Connection failed: {err}&#34;)
-            return err
+            now = datetime.datetime.now().strftime(&#39;%Y-%m-%d_%H%M%S&#39;)
+            if connect is True:
+                if logger:
+                    port_str = f&#34;:{self.port}&#34; if self.port and effective_protocol not in [&#34;ssm&#34;, &#34;kubectl&#34;, &#34;docker&#34;] else &#34;&#34;
+                    logger(&#34;success&#34;, f&#34;Connected to {self.unique} at {self.host}{port_str} via: {effective_protocol}&#34;)
 
-        connect = self._connect(
-            timeout=timeout,
-            logger=logger,
-            force_ssh=force_ssh,
-            connect_timeout=connect_timeout,
-            auth_timeout=auth_timeout,
-            _default_cmd_timeout=_default_cmd_timeout,
-            unattended=unattended,
-            attempt_tracker=attempt_tracker,
-        )
-        now = datetime.datetime.now().strftime(&#39;%Y-%m-%d_%H%M%S&#39;)
-        if connect is True:
-            if logger:
-                port_str = f&#34;:{self.port}&#34; if self.port and effective_protocol not in [&#34;ssm&#34;, &#34;kubectl&#34;, &#34;docker&#34;] else &#34;&#34;
-                logger(&#34;success&#34;, f&#34;Connected to {self.unique} at {self.host}{port_str} via: {effective_protocol}&#34;)
-
-            if isinstance(self.tags, dict) and &#34;prompt&#34; in self.tags:
-                prompt = self.tags[&#34;prompt&#34;]
-            prompt_pat = re.compile(prompt.encode(&#34;utf-8&#34;), re.DOTALL)
-            expects = [prompt_pat, pexpect.EOF, pexpect.TIMEOUT]
-            output = &#39;&#39;
-            result = 0
-            if not isinstance(commands, list):
-                commands = [commands]
-            if isinstance(self.tags, dict) and &#34;screen_length_command&#34; in self.tags:
-                commands.insert(0, self.tags[&#34;screen_length_command&#34;])
-            self.mylog = io.BytesIO()
-            self.child.logfile_read = self.mylog
-            for c in commands:
-                if vars is not None:
-                    try:
-                        c = c.format(**vars)
-                    except KeyError as e:
-                        self.output = f&#34;Error: Variable {e} not defined in task or inventory&#34;
-                        self.status = 1
-                        return self.output
-                result = self.child.expect(expects, timeout=eff_cmd)
-                # Only set terminal size on devices without a
-                # screen_length_command (e.g. Linux/bash servers).
-                # Routers already disable pagination via that command.
-                # After setwinsize, consume any SIGWINCH re-render
-                # prompt (~40ms on bash) with a short timeout.
-                if c == commands[0] and (not isinstance(self.tags, dict) or &#34;screen_length_command&#34; not in self.tags):
-                    try:
-                        self.child.setwinsize(65535, 65535)
-                    except Exception:  # noqa: BLE001
+                if isinstance(self.tags, dict) and &#34;prompt&#34; in self.tags:
+                    prompt = self.tags[&#34;prompt&#34;]
+                prompt_pat = re.compile(prompt.encode(&#34;utf-8&#34;), re.DOTALL)
+                expects = [prompt_pat, pexpect.EOF, pexpect.TIMEOUT]
+                output = &#39;&#39;
+                result = 0
+                if not isinstance(commands, list):
+                    commands = [commands]
+                if isinstance(self.tags, dict) and &#34;screen_length_command&#34; in self.tags:
+                    commands.insert(0, self.tags[&#34;screen_length_command&#34;])
+                self.mylog = io.BytesIO()
+                self.child.logfile_read = self.mylog
+                for c in commands:
+                    if vars is not None:
                         try:
-                            self.child.setwinsize(10000, 10000)
-                        except Exception as exc:  # noqa: BLE001
-                            _LOGGER.debug(&#34;Fallback setwinsize failed in run: %s&#34;, exc)
-                    self.child.expect(expects, timeout=1)
-                self.child.sendline(c)
+                            c = c.format(**vars)
+                        except KeyError as e:
+                            self.output = f&#34;Error: Variable {e} not defined in task or inventory&#34;
+                            self.status = 1
+                            return self.output
+                    result = self.child.expect(expects, timeout=eff_cmd)
+                    # Only set terminal size on devices without a
+                    # screen_length_command (e.g. Linux/bash servers).
+                    # Routers already disable pagination via that command.
+                    # After setwinsize, consume any SIGWINCH re-render
+                    # prompt (~40ms on bash) with a short timeout.
+                    if c == commands[0] and (not isinstance(self.tags, dict) or &#34;screen_length_command&#34; not in self.tags):
+                        try:
+                            self.child.setwinsize(65535, 65535)
+                        except Exception:  # noqa: BLE001
+                            try:
+                                self.child.setwinsize(10000, 10000)
+                            except Exception as exc:  # noqa: BLE001
+                                _LOGGER.debug(&#34;Fallback setwinsize failed in run: %s&#34;, exc)
+                        self.child.expect(expects, timeout=1)
+                    self.child.sendline(c)
+                    if result == 2:
+                        break
+                if result != 2:
+                    result = self.child.expect(expects, timeout=eff_cmd)
+                self.child.close()
+                output = self._logclean(self.mylog.getvalue().decode(&#34;utf-8&#34;, errors=&#34;replace&#34;), True)
+                if logger:
+                    logger(&#34;output&#34;, output)
+                if folder != &#39;&#39;:
+                    with open(folder + &#34;/&#34; + self.unique + &#34;_&#34; + now + &#34;.txt&#34;, &#34;w&#34;) as f:
+                        f.write(output)
+                self.output = output
                 if result == 2:
-                    break
-            if result != 2:
-                result = self.child.expect(expects, timeout=eff_cmd)
-            self.child.close()
-            output = self._logclean(self.mylog.getvalue().decode(&#34;utf-8&#34;, errors=&#34;replace&#34;), True)
-            if logger:
-                logger(&#34;output&#34;, output)
-            if folder != &#39;&#39;:
-                with open(folder + &#34;/&#34; + self.unique + &#34;_&#34; + now + &#34;.txt&#34;, &#34;w&#34;) as f:
-                    f.write(output)
-            self.output = output
-            if result == 2:
-                self.status = 2
+                    self.status = 2
+                else:
+                    self.status = 0
+                return output
             else:
-                self.status = 0
-            return output
-        else:
-            self.output = connect
-            self.status = 1
-            if logger:
-                logger(&#34;error&#34;, f&#34;Connection failed: {connect}&#34;)
-            if folder != &#39;&#39;:
-                with open(folder + &#34;/&#34; + self.unique + &#34;_&#34; + now + &#34;.txt&#34;, &#34;w&#34;) as f:
-                    f.write(connect)
-            return connect
+                self.output = connect
+                self.status = 1
+                if logger:
+                    logger(&#34;error&#34;, f&#34;Connection failed: {connect}&#34;)
+                if folder != &#39;&#39;:
+                    with open(folder + &#34;/&#34; + self.unique + &#34;_&#34; + now + &#34;.txt&#34;, &#34;w&#34;) as f:
+                        f.write(connect)
+                return connect
+        finally:
+            self.duration_ms = max(0, int((_time_mod.monotonic() - t0) * 1000))
 
     @MethodHook
     def test(
@@ -3999,132 +4145,131 @@ class node:
                   false if prompt is found before.
 
         &#39;&#39;&#39;
-        now = datetime.datetime.now().strftime(&#34;%Y-%m-%d_%H-%M-%S&#34;)
-        force_ssh = self.protocol == &#34;mosh&#34;
-        effective_protocol = &#34;ssh&#34; if force_ssh else self.protocol
+        t0 = _time_mod.monotonic()
         try:
-            _, _, eff_cmd, _, _ = resolve_timeouts(
-                effective_protocol,
-                self.tags,
-                getattr(self, &#34;_hop_chain_meta&#34;, None) or [],
+            now = datetime.datetime.now().strftime(&#34;%Y-%m-%d_%H-%M-%S&#34;)
+            force_ssh = self.protocol == &#34;mosh&#34;
+            effective_protocol = &#34;ssh&#34; if force_ssh else self.protocol
+            try:
+                _, _, eff_cmd, _, _ = resolve_timeouts(
+                    effective_protocol,
+                    self.tags,
+                    getattr(self, &#34;_hop_chain_meta&#34;, None) or [],
+                    timeout=timeout,
+                    connect_timeout=connect_timeout,
+                    auth_timeout=auth_timeout,
+                    _default_cmd_timeout=_default_cmd_timeout,
+                )
+            except ValueError as e:
+                err = f&#34;Connection failed code: 12\nInvalid timeout configuration: {e}&#34;
+                self.result = None
+                self.output = err
+                self.status = 1
+                if logger:
+                    logger(&#34;error&#34;, f&#34;Connection failed: {err}&#34;)
+                return err
+
+            connect = self._connect(
                 timeout=timeout,
+                logger=logger,
+                force_ssh=force_ssh,
                 connect_timeout=connect_timeout,
                 auth_timeout=auth_timeout,
                 _default_cmd_timeout=_default_cmd_timeout,
+                unattended=unattended,
+                attempt_tracker=attempt_tracker,
             )
-        except ValueError as e:
-            err = f&#34;Connection failed code: 12\nInvalid timeout configuration: {e}&#34;
-            self.result = None
-            self.output = err
-            self.status = 1
-            if logger:
-                logger(&#34;error&#34;, f&#34;Connection failed: {err}&#34;)
-            return err
+            if connect is True:
+                if logger:
+                    port_str = f&#34;:{self.port}&#34; if self.port and effective_protocol not in [&#34;ssm&#34;, &#34;kubectl&#34;, &#34;docker&#34;] else &#34;&#34;
+                    logger(&#34;success&#34;, f&#34;Connected to {self.unique} at {self.host}{port_str} via: {effective_protocol}&#34;)
 
-        connect = self._connect(
-            timeout=timeout,
-            logger=logger,
-            force_ssh=force_ssh,
-            connect_timeout=connect_timeout,
-            auth_timeout=auth_timeout,
-            _default_cmd_timeout=_default_cmd_timeout,
-            unattended=unattended,
-            attempt_tracker=attempt_tracker,
-        )
-        if connect is True:
-            if logger:
-                port_str = f&#34;:{self.port}&#34; if self.port and effective_protocol not in [&#34;ssm&#34;, &#34;kubectl&#34;, &#34;docker&#34;] else &#34;&#34;
-                logger(&#34;success&#34;, f&#34;Connected to {self.unique} at {self.host}{port_str} via: {effective_protocol}&#34;)
-
-            if isinstance(self.tags, dict) and &#34;prompt&#34; in self.tags:
-                prompt = self.tags[&#34;prompt&#34;]
-            prompt_pat = re.compile(prompt.encode(&#34;utf-8&#34;), re.DOTALL)
-            expects = [prompt_pat, pexpect.EOF, pexpect.TIMEOUT]
-            output = &#39;&#39;
-            result = 0
-            if not isinstance(commands, list):
-                commands = [commands]
-            if not isinstance(expected, list):
-                expected = [expected]
-            if isinstance(self.tags, dict) and &#34;screen_length_command&#34; in self.tags:
-                commands.insert(0, self.tags[&#34;screen_length_command&#34;])
-            self.mylog = io.BytesIO()
-            self.child.logfile_read = self.mylog
-            for c in commands:
-                if vars is not None:
-                    try:
-                        c = c.format(**vars)
-                    except KeyError as e:
-                        self.output = f&#34;Error: Variable {e} not defined in task or inventory&#34;
-                        self.status = 1
-                        return self.output
-                result = self.child.expect(expects, timeout=eff_cmd)
-                if c == commands[0] and (not isinstance(self.tags, dict) or &#34;screen_length_command&#34; not in self.tags):
-                    try:
-                        self.child.setwinsize(65535, 65535)
-                    except Exception:  # noqa: BLE001
-                        try:
-                            self.child.setwinsize(10000, 10000)
-                        except Exception as exc:  # noqa: BLE001
-                            _LOGGER.debug(&#34;Fallback setwinsize failed in test: %s&#34;, exc)
-                    self.child.expect(expects, timeout=1)
-                self.child.sendline(c)
-                if result == 2:
-                    break
-            if result != 2:
-                result = self.child.expect(expects, timeout=eff_cmd)
-            self.child.close()
-            output = self._logclean(self.mylog.getvalue().decode(&#34;utf-8&#34;, errors=&#34;replace&#34;), True)
-            if logger:
-                logger(&#34;output&#34;, output)
-            if folder != &#39;&#39;:
-                with open(folder + &#34;/&#34; + self.unique + &#34;_&#34; + now + &#34;.txt&#34;, &#34;w&#34;) as f:
-                    f.write(output)
-            self.output = output
-            if result in [0, 1]:
-                # lastcommand = commands[-1]
-                # if vars is not None:
-                    # lastcommand = lastcommand.format(**vars)
-                # last_command_index = output.rfind(lastcommand)
-                # cleaned_output = output[last_command_index + len(lastcommand):].strip()
-                self.result = {}
-                for e in expected:
+                if isinstance(self.tags, dict) and &#34;prompt&#34; in self.tags:
+                    prompt = self.tags[&#34;prompt&#34;]
+                prompt_pat = re.compile(prompt.encode(&#34;utf-8&#34;), re.DOTALL)
+                expects = [prompt_pat, pexpect.EOF, pexpect.TIMEOUT]
+                output = &#39;&#39;
+                result = 0
+                if not isinstance(commands, list):
+                    commands = [commands]
+                if not isinstance(expected, list):
+                    expected = [expected]
+                if isinstance(self.tags, dict) and &#34;screen_length_command&#34; in self.tags:
+                    commands.insert(0, self.tags[&#34;screen_length_command&#34;])
+                self.mylog = io.BytesIO()
+                self.child.logfile_read = self.mylog
+                for c in commands:
                     if vars is not None:
-                        e = e.format(**vars)
-                    updatedprompt = re.sub(r&#39;(?&lt;!\\)\$&#39;, &#39;&#39;, prompt)
-                    cleaned_output = output
-                    try:
-                        newpattern = f&#34;.*({updatedprompt}).*{e}.*&#34;
-                        cleaned_output = re.sub(newpattern, &#39;&#39;, cleaned_output)
-                    except re.error:
                         try:
-                            escaped_e = re.escape(e)
-                            newpattern = f&#34;.*({updatedprompt}).*{escaped_e}.*&#34;
+                            c = c.format(**vars)
+                        except KeyError as e:
+                            self.output = f&#34;Error: Variable {e} not defined in task or inventory&#34;
+                            self.status = 1
+                            return self.output
+                    result = self.child.expect(expects, timeout=eff_cmd)
+                    if c == commands[0] and (not isinstance(self.tags, dict) or &#34;screen_length_command&#34; not in self.tags):
+                        try:
+                            self.child.setwinsize(65535, 65535)
+                        except Exception:  # noqa: BLE001
+                            try:
+                                self.child.setwinsize(10000, 10000)
+                            except Exception as exc:  # noqa: BLE001
+                                _LOGGER.debug(&#34;Fallback setwinsize failed in test: %s&#34;, exc)
+                        self.child.expect(expects, timeout=1)
+                    self.child.sendline(c)
+                    if result == 2:
+                        break
+                if result != 2:
+                    result = self.child.expect(expects, timeout=eff_cmd)
+                self.child.close()
+                output = self._logclean(self.mylog.getvalue().decode(&#34;utf-8&#34;, errors=&#34;replace&#34;), True)
+                if logger:
+                    logger(&#34;output&#34;, output)
+                if folder != &#39;&#39;:
+                    with open(folder + &#34;/&#34; + self.unique + &#34;_&#34; + now + &#34;.txt&#34;, &#34;w&#34;) as f:
+                        f.write(output)
+                self.output = output
+                if result in [0, 1]:
+                    self.result = {}
+                    for e in expected:
+                        if vars is not None:
+                            e = e.format(**vars)
+                        updatedprompt = re.sub(r&#39;(?&lt;!\\)\$&#39;, &#39;&#39;, prompt)
+                        cleaned_output = output
+                        try:
+                            newpattern = f&#34;.*({updatedprompt}).*{e}.*&#34;
                             cleaned_output = re.sub(newpattern, &#39;&#39;, cleaned_output)
                         except re.error:
-                            pass
+                            try:
+                                escaped_e = re.escape(e)
+                                newpattern = f&#34;.*({updatedprompt}).*{escaped_e}.*&#34;
+                                cleaned_output = re.sub(newpattern, &#39;&#39;, cleaned_output)
+                            except re.error:
+                                pass
 
-                    if e in cleaned_output:
-                        self.result[e] = True
-                    else:
-                        try:
-                            if re.search(e, cleaned_output):
-                                self.result[e] = True
-                            else:
+                        if e in cleaned_output:
+                            self.result[e] = True
+                        else:
+                            try:
+                                if re.search(e, cleaned_output):
+                                    self.result[e] = True
+                                else:
+                                    self.result[e] = False
+                            except re.error:
                                 self.result[e] = False
-                        except re.error:
-                            self.result[e] = False
-                self.status = 0
-                return self.result
-            if result == 2:
+                    self.status = 0
+                    return self.result
+                if result == 2:
+                    self.result = None
+                    self.status = 2
+                    return output
+            else:
                 self.result = None
-                self.status = 2
-                return output
-        else:
-            self.result = None
-            self.output = connect
-            self.status = 1
-            return connect
+                self.output = connect
+                self.status = 1
+                return connect
+        finally:
+            self.duration_ms = max(0, int((_time_mod.monotonic() - t0) * 1000))
 
     @staticmethod
     def _inject_ssh_timeouts(raw_opts: str, connect_timeout: int | None) -&gt; str:
@@ -5837,104 +5982,108 @@ def run(
         str: Output of the commands you ran on the node.
 
     &#39;&#39;&#39;
-    force_ssh = self.protocol == &#34;mosh&#34;
-    effective_protocol = &#34;ssh&#34; if force_ssh else self.protocol
+    t0 = _time_mod.monotonic()
     try:
-        _, _, eff_cmd, _, _ = resolve_timeouts(
-            effective_protocol,
-            self.tags,
-            getattr(self, &#34;_hop_chain_meta&#34;, None) or [],
+        force_ssh = self.protocol == &#34;mosh&#34;
+        effective_protocol = &#34;ssh&#34; if force_ssh else self.protocol
+        try:
+            _, _, eff_cmd, _, _ = resolve_timeouts(
+                effective_protocol,
+                self.tags,
+                getattr(self, &#34;_hop_chain_meta&#34;, None) or [],
+                timeout=timeout,
+                connect_timeout=connect_timeout,
+                auth_timeout=auth_timeout,
+                _default_cmd_timeout=_default_cmd_timeout,
+            )
+        except ValueError as e:
+            err = f&#34;Connection failed code: 12\nInvalid timeout configuration: {e}&#34;
+            self.output = err
+            self.status = 1
+            if logger:
+                logger(&#34;error&#34;, f&#34;Connection failed: {err}&#34;)
+            return err
+
+        connect = self._connect(
             timeout=timeout,
+            logger=logger,
+            force_ssh=force_ssh,
             connect_timeout=connect_timeout,
             auth_timeout=auth_timeout,
             _default_cmd_timeout=_default_cmd_timeout,
+            unattended=unattended,
+            attempt_tracker=attempt_tracker,
         )
-    except ValueError as e:
-        err = f&#34;Connection failed code: 12\nInvalid timeout configuration: {e}&#34;
-        self.output = err
-        self.status = 1
-        if logger:
-            logger(&#34;error&#34;, f&#34;Connection failed: {err}&#34;)
-        return err
+        now = datetime.datetime.now().strftime(&#39;%Y-%m-%d_%H%M%S&#39;)
+        if connect is True:
+            if logger:
+                port_str = f&#34;:{self.port}&#34; if self.port and effective_protocol not in [&#34;ssm&#34;, &#34;kubectl&#34;, &#34;docker&#34;] else &#34;&#34;
+                logger(&#34;success&#34;, f&#34;Connected to {self.unique} at {self.host}{port_str} via: {effective_protocol}&#34;)
 
-    connect = self._connect(
-        timeout=timeout,
-        logger=logger,
-        force_ssh=force_ssh,
-        connect_timeout=connect_timeout,
-        auth_timeout=auth_timeout,
-        _default_cmd_timeout=_default_cmd_timeout,
-        unattended=unattended,
-        attempt_tracker=attempt_tracker,
-    )
-    now = datetime.datetime.now().strftime(&#39;%Y-%m-%d_%H%M%S&#39;)
-    if connect is True:
-        if logger:
-            port_str = f&#34;:{self.port}&#34; if self.port and effective_protocol not in [&#34;ssm&#34;, &#34;kubectl&#34;, &#34;docker&#34;] else &#34;&#34;
-            logger(&#34;success&#34;, f&#34;Connected to {self.unique} at {self.host}{port_str} via: {effective_protocol}&#34;)
-
-        if isinstance(self.tags, dict) and &#34;prompt&#34; in self.tags:
-            prompt = self.tags[&#34;prompt&#34;]
-        prompt_pat = re.compile(prompt.encode(&#34;utf-8&#34;), re.DOTALL)
-        expects = [prompt_pat, pexpect.EOF, pexpect.TIMEOUT]
-        output = &#39;&#39;
-        result = 0
-        if not isinstance(commands, list):
-            commands = [commands]
-        if isinstance(self.tags, dict) and &#34;screen_length_command&#34; in self.tags:
-            commands.insert(0, self.tags[&#34;screen_length_command&#34;])
-        self.mylog = io.BytesIO()
-        self.child.logfile_read = self.mylog
-        for c in commands:
-            if vars is not None:
-                try:
-                    c = c.format(**vars)
-                except KeyError as e:
-                    self.output = f&#34;Error: Variable {e} not defined in task or inventory&#34;
-                    self.status = 1
-                    return self.output
-            result = self.child.expect(expects, timeout=eff_cmd)
-            # Only set terminal size on devices without a
-            # screen_length_command (e.g. Linux/bash servers).
-            # Routers already disable pagination via that command.
-            # After setwinsize, consume any SIGWINCH re-render
-            # prompt (~40ms on bash) with a short timeout.
-            if c == commands[0] and (not isinstance(self.tags, dict) or &#34;screen_length_command&#34; not in self.tags):
-                try:
-                    self.child.setwinsize(65535, 65535)
-                except Exception:  # noqa: BLE001
+            if isinstance(self.tags, dict) and &#34;prompt&#34; in self.tags:
+                prompt = self.tags[&#34;prompt&#34;]
+            prompt_pat = re.compile(prompt.encode(&#34;utf-8&#34;), re.DOTALL)
+            expects = [prompt_pat, pexpect.EOF, pexpect.TIMEOUT]
+            output = &#39;&#39;
+            result = 0
+            if not isinstance(commands, list):
+                commands = [commands]
+            if isinstance(self.tags, dict) and &#34;screen_length_command&#34; in self.tags:
+                commands.insert(0, self.tags[&#34;screen_length_command&#34;])
+            self.mylog = io.BytesIO()
+            self.child.logfile_read = self.mylog
+            for c in commands:
+                if vars is not None:
                     try:
-                        self.child.setwinsize(10000, 10000)
-                    except Exception as exc:  # noqa: BLE001
-                        _LOGGER.debug(&#34;Fallback setwinsize failed in run: %s&#34;, exc)
-                self.child.expect(expects, timeout=1)
-            self.child.sendline(c)
+                        c = c.format(**vars)
+                    except KeyError as e:
+                        self.output = f&#34;Error: Variable {e} not defined in task or inventory&#34;
+                        self.status = 1
+                        return self.output
+                result = self.child.expect(expects, timeout=eff_cmd)
+                # Only set terminal size on devices without a
+                # screen_length_command (e.g. Linux/bash servers).
+                # Routers already disable pagination via that command.
+                # After setwinsize, consume any SIGWINCH re-render
+                # prompt (~40ms on bash) with a short timeout.
+                if c == commands[0] and (not isinstance(self.tags, dict) or &#34;screen_length_command&#34; not in self.tags):
+                    try:
+                        self.child.setwinsize(65535, 65535)
+                    except Exception:  # noqa: BLE001
+                        try:
+                            self.child.setwinsize(10000, 10000)
+                        except Exception as exc:  # noqa: BLE001
+                            _LOGGER.debug(&#34;Fallback setwinsize failed in run: %s&#34;, exc)
+                    self.child.expect(expects, timeout=1)
+                self.child.sendline(c)
+                if result == 2:
+                    break
+            if result != 2:
+                result = self.child.expect(expects, timeout=eff_cmd)
+            self.child.close()
+            output = self._logclean(self.mylog.getvalue().decode(&#34;utf-8&#34;, errors=&#34;replace&#34;), True)
+            if logger:
+                logger(&#34;output&#34;, output)
+            if folder != &#39;&#39;:
+                with open(folder + &#34;/&#34; + self.unique + &#34;_&#34; + now + &#34;.txt&#34;, &#34;w&#34;) as f:
+                    f.write(output)
+            self.output = output
             if result == 2:
-                break
-        if result != 2:
-            result = self.child.expect(expects, timeout=eff_cmd)
-        self.child.close()
-        output = self._logclean(self.mylog.getvalue().decode(&#34;utf-8&#34;, errors=&#34;replace&#34;), True)
-        if logger:
-            logger(&#34;output&#34;, output)
-        if folder != &#39;&#39;:
-            with open(folder + &#34;/&#34; + self.unique + &#34;_&#34; + now + &#34;.txt&#34;, &#34;w&#34;) as f:
-                f.write(output)
-        self.output = output
-        if result == 2:
-            self.status = 2
+                self.status = 2
+            else:
+                self.status = 0
+            return output
         else:
-            self.status = 0
-        return output
-    else:
-        self.output = connect
-        self.status = 1
-        if logger:
-            logger(&#34;error&#34;, f&#34;Connection failed: {connect}&#34;)
-        if folder != &#39;&#39;:
-            with open(folder + &#34;/&#34; + self.unique + &#34;_&#34; + now + &#34;.txt&#34;, &#34;w&#34;) as f:
-                f.write(connect)
-        return connect</code></pre>
+            self.output = connect
+            self.status = 1
+            if logger:
+                logger(&#34;error&#34;, f&#34;Connection failed: {connect}&#34;)
+            if folder != &#39;&#39;:
+                with open(folder + &#34;/&#34; + self.unique + &#34;_&#34; + now + &#34;.txt&#34;, &#34;w&#34;) as f:
+                    f.write(connect)
+            return connect
+    finally:
+        self.duration_ms = max(0, int((_time_mod.monotonic() - t0) * 1000))</code></pre>
 </details>
 <div class="desc"><p>Run a command or list of commands on the node and return the output.</p>
 <h3 id="parameters">Parameters:</h3>
@@ -6036,132 +6185,131 @@ def test(
               false if prompt is found before.
 
     &#39;&#39;&#39;
-    now = datetime.datetime.now().strftime(&#34;%Y-%m-%d_%H-%M-%S&#34;)
-    force_ssh = self.protocol == &#34;mosh&#34;
-    effective_protocol = &#34;ssh&#34; if force_ssh else self.protocol
+    t0 = _time_mod.monotonic()
     try:
-        _, _, eff_cmd, _, _ = resolve_timeouts(
-            effective_protocol,
-            self.tags,
-            getattr(self, &#34;_hop_chain_meta&#34;, None) or [],
+        now = datetime.datetime.now().strftime(&#34;%Y-%m-%d_%H-%M-%S&#34;)
+        force_ssh = self.protocol == &#34;mosh&#34;
+        effective_protocol = &#34;ssh&#34; if force_ssh else self.protocol
+        try:
+            _, _, eff_cmd, _, _ = resolve_timeouts(
+                effective_protocol,
+                self.tags,
+                getattr(self, &#34;_hop_chain_meta&#34;, None) or [],
+                timeout=timeout,
+                connect_timeout=connect_timeout,
+                auth_timeout=auth_timeout,
+                _default_cmd_timeout=_default_cmd_timeout,
+            )
+        except ValueError as e:
+            err = f&#34;Connection failed code: 12\nInvalid timeout configuration: {e}&#34;
+            self.result = None
+            self.output = err
+            self.status = 1
+            if logger:
+                logger(&#34;error&#34;, f&#34;Connection failed: {err}&#34;)
+            return err
+
+        connect = self._connect(
             timeout=timeout,
+            logger=logger,
+            force_ssh=force_ssh,
             connect_timeout=connect_timeout,
             auth_timeout=auth_timeout,
             _default_cmd_timeout=_default_cmd_timeout,
+            unattended=unattended,
+            attempt_tracker=attempt_tracker,
         )
-    except ValueError as e:
-        err = f&#34;Connection failed code: 12\nInvalid timeout configuration: {e}&#34;
-        self.result = None
-        self.output = err
-        self.status = 1
-        if logger:
-            logger(&#34;error&#34;, f&#34;Connection failed: {err}&#34;)
-        return err
+        if connect is True:
+            if logger:
+                port_str = f&#34;:{self.port}&#34; if self.port and effective_protocol not in [&#34;ssm&#34;, &#34;kubectl&#34;, &#34;docker&#34;] else &#34;&#34;
+                logger(&#34;success&#34;, f&#34;Connected to {self.unique} at {self.host}{port_str} via: {effective_protocol}&#34;)
 
-    connect = self._connect(
-        timeout=timeout,
-        logger=logger,
-        force_ssh=force_ssh,
-        connect_timeout=connect_timeout,
-        auth_timeout=auth_timeout,
-        _default_cmd_timeout=_default_cmd_timeout,
-        unattended=unattended,
-        attempt_tracker=attempt_tracker,
-    )
-    if connect is True:
-        if logger:
-            port_str = f&#34;:{self.port}&#34; if self.port and effective_protocol not in [&#34;ssm&#34;, &#34;kubectl&#34;, &#34;docker&#34;] else &#34;&#34;
-            logger(&#34;success&#34;, f&#34;Connected to {self.unique} at {self.host}{port_str} via: {effective_protocol}&#34;)
-
-        if isinstance(self.tags, dict) and &#34;prompt&#34; in self.tags:
-            prompt = self.tags[&#34;prompt&#34;]
-        prompt_pat = re.compile(prompt.encode(&#34;utf-8&#34;), re.DOTALL)
-        expects = [prompt_pat, pexpect.EOF, pexpect.TIMEOUT]
-        output = &#39;&#39;
-        result = 0
-        if not isinstance(commands, list):
-            commands = [commands]
-        if not isinstance(expected, list):
-            expected = [expected]
-        if isinstance(self.tags, dict) and &#34;screen_length_command&#34; in self.tags:
-            commands.insert(0, self.tags[&#34;screen_length_command&#34;])
-        self.mylog = io.BytesIO()
-        self.child.logfile_read = self.mylog
-        for c in commands:
-            if vars is not None:
-                try:
-                    c = c.format(**vars)
-                except KeyError as e:
-                    self.output = f&#34;Error: Variable {e} not defined in task or inventory&#34;
-                    self.status = 1
-                    return self.output
-            result = self.child.expect(expects, timeout=eff_cmd)
-            if c == commands[0] and (not isinstance(self.tags, dict) or &#34;screen_length_command&#34; not in self.tags):
-                try:
-                    self.child.setwinsize(65535, 65535)
-                except Exception:  # noqa: BLE001
-                    try:
-                        self.child.setwinsize(10000, 10000)
-                    except Exception as exc:  # noqa: BLE001
-                        _LOGGER.debug(&#34;Fallback setwinsize failed in test: %s&#34;, exc)
-                self.child.expect(expects, timeout=1)
-            self.child.sendline(c)
-            if result == 2:
-                break
-        if result != 2:
-            result = self.child.expect(expects, timeout=eff_cmd)
-        self.child.close()
-        output = self._logclean(self.mylog.getvalue().decode(&#34;utf-8&#34;, errors=&#34;replace&#34;), True)
-        if logger:
-            logger(&#34;output&#34;, output)
-        if folder != &#39;&#39;:
-            with open(folder + &#34;/&#34; + self.unique + &#34;_&#34; + now + &#34;.txt&#34;, &#34;w&#34;) as f:
-                f.write(output)
-        self.output = output
-        if result in [0, 1]:
-            # lastcommand = commands[-1]
-            # if vars is not None:
-                # lastcommand = lastcommand.format(**vars)
-            # last_command_index = output.rfind(lastcommand)
-            # cleaned_output = output[last_command_index + len(lastcommand):].strip()
-            self.result = {}
-            for e in expected:
+            if isinstance(self.tags, dict) and &#34;prompt&#34; in self.tags:
+                prompt = self.tags[&#34;prompt&#34;]
+            prompt_pat = re.compile(prompt.encode(&#34;utf-8&#34;), re.DOTALL)
+            expects = [prompt_pat, pexpect.EOF, pexpect.TIMEOUT]
+            output = &#39;&#39;
+            result = 0
+            if not isinstance(commands, list):
+                commands = [commands]
+            if not isinstance(expected, list):
+                expected = [expected]
+            if isinstance(self.tags, dict) and &#34;screen_length_command&#34; in self.tags:
+                commands.insert(0, self.tags[&#34;screen_length_command&#34;])
+            self.mylog = io.BytesIO()
+            self.child.logfile_read = self.mylog
+            for c in commands:
                 if vars is not None:
-                    e = e.format(**vars)
-                updatedprompt = re.sub(r&#39;(?&lt;!\\)\$&#39;, &#39;&#39;, prompt)
-                cleaned_output = output
-                try:
-                    newpattern = f&#34;.*({updatedprompt}).*{e}.*&#34;
-                    cleaned_output = re.sub(newpattern, &#39;&#39;, cleaned_output)
-                except re.error:
                     try:
-                        escaped_e = re.escape(e)
-                        newpattern = f&#34;.*({updatedprompt}).*{escaped_e}.*&#34;
+                        c = c.format(**vars)
+                    except KeyError as e:
+                        self.output = f&#34;Error: Variable {e} not defined in task or inventory&#34;
+                        self.status = 1
+                        return self.output
+                result = self.child.expect(expects, timeout=eff_cmd)
+                if c == commands[0] and (not isinstance(self.tags, dict) or &#34;screen_length_command&#34; not in self.tags):
+                    try:
+                        self.child.setwinsize(65535, 65535)
+                    except Exception:  # noqa: BLE001
+                        try:
+                            self.child.setwinsize(10000, 10000)
+                        except Exception as exc:  # noqa: BLE001
+                            _LOGGER.debug(&#34;Fallback setwinsize failed in test: %s&#34;, exc)
+                    self.child.expect(expects, timeout=1)
+                self.child.sendline(c)
+                if result == 2:
+                    break
+            if result != 2:
+                result = self.child.expect(expects, timeout=eff_cmd)
+            self.child.close()
+            output = self._logclean(self.mylog.getvalue().decode(&#34;utf-8&#34;, errors=&#34;replace&#34;), True)
+            if logger:
+                logger(&#34;output&#34;, output)
+            if folder != &#39;&#39;:
+                with open(folder + &#34;/&#34; + self.unique + &#34;_&#34; + now + &#34;.txt&#34;, &#34;w&#34;) as f:
+                    f.write(output)
+            self.output = output
+            if result in [0, 1]:
+                self.result = {}
+                for e in expected:
+                    if vars is not None:
+                        e = e.format(**vars)
+                    updatedprompt = re.sub(r&#39;(?&lt;!\\)\$&#39;, &#39;&#39;, prompt)
+                    cleaned_output = output
+                    try:
+                        newpattern = f&#34;.*({updatedprompt}).*{e}.*&#34;
                         cleaned_output = re.sub(newpattern, &#39;&#39;, cleaned_output)
                     except re.error:
-                        pass
+                        try:
+                            escaped_e = re.escape(e)
+                            newpattern = f&#34;.*({updatedprompt}).*{escaped_e}.*&#34;
+                            cleaned_output = re.sub(newpattern, &#39;&#39;, cleaned_output)
+                        except re.error:
+                            pass
 
-                if e in cleaned_output:
-                    self.result[e] = True
-                else:
-                    try:
-                        if re.search(e, cleaned_output):
-                            self.result[e] = True
-                        else:
+                    if e in cleaned_output:
+                        self.result[e] = True
+                    else:
+                        try:
+                            if re.search(e, cleaned_output):
+                                self.result[e] = True
+                            else:
+                                self.result[e] = False
+                        except re.error:
                             self.result[e] = False
-                    except re.error:
-                        self.result[e] = False
-            self.status = 0
-            return self.result
-        if result == 2:
+                self.status = 0
+                return self.result
+            if result == 2:
+                self.result = None
+                self.status = 2
+                return output
+        else:
             self.result = None
-            self.status = 2
-            return output
-    else:
-        self.result = None
-        self.output = connect
-        self.status = 1
-        return connect</code></pre>
+            self.output = connect
+            self.status = 1
+            return connect
+    finally:
+        self.duration_ms = max(0, int((_time_mod.monotonic() - t0) * 1000))</code></pre>
 </details>
 <div class="desc"><p>Run a command or list of commands on the node, then check if expected value appears on the output after the last command.</p>
 <h3 id="parameters">Parameters:</h3>
@@ -6257,6 +6405,7 @@ class nodes:
         self.nodelist = []
         self.config = config
         self.fallback_used = {}
+        self.durations_ms: dict[str, int] = {}
         for n, node_cfg in nodes.items():
             this = node(n, **node_cfg, config=config)
             self.nodelist.append(this)
@@ -6403,13 +6552,19 @@ class nodes:
                 i.start()
             for i in t:
                 i.join()
+        durations_ms = {}
         for i in self.nodelist:
             output[i.unique] = i.output
             status[i.unique] = i.status
             fallback_used[i.unique] = bool(getattr(i, &#34;last_fallback_used&#34;, False))
+            raw_dur = getattr(i, &#34;duration_ms&#34;, 0)
+            durations_ms[i.unique] = (
+                int(raw_dur) if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool else 0
+            )
         self.output = output
         self.status = status
         self.fallback_used = fallback_used
+        self.durations_ms = durations_ms
         return output
 
     @MethodHook
@@ -6542,15 +6697,21 @@ class nodes:
                 i.start()
             for i in t:
                 i.join()
+        durations_ms = {}
         for i in self.nodelist:
             result[i.unique] = i.result
             output[i.unique] = i.output
             status[i.unique] = i.status
             fallback_used[i.unique] = bool(getattr(i, &#34;last_fallback_used&#34;, False))
+            raw_dur = getattr(i, &#34;duration_ms&#34;, 0)
+            durations_ms[i.unique] = (
+                int(raw_dur) if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool else 0
+            )
         self.output = output
         self.result = result
         self.status = status
         self.fallback_used = fallback_used
+        self.durations_ms = durations_ms
         return result</code></pre>
 </details>
 <div class="desc"><p>This class generates a nodes object. Contains a list of node class objects and methods to run multiple tasks on nodes simultaneously.</p>
@@ -6733,13 +6894,19 @@ def run(
             i.start()
         for i in t:
             i.join()
+    durations_ms = {}
     for i in self.nodelist:
         output[i.unique] = i.output
         status[i.unique] = i.status
         fallback_used[i.unique] = bool(getattr(i, &#34;last_fallback_used&#34;, False))
+        raw_dur = getattr(i, &#34;duration_ms&#34;, 0)
+        durations_ms[i.unique] = (
+            int(raw_dur) if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool else 0
+        )
     self.output = output
     self.status = status
     self.fallback_used = fallback_used
+    self.durations_ms = durations_ms
     return output</code></pre>
 </details>
 <div class="desc"><p>Run a command or list of commands on all the nodes in nodelist.</p>
@@ -6925,15 +7092,21 @@ def test(
             i.start()
         for i in t:
             i.join()
+    durations_ms = {}
     for i in self.nodelist:
         result[i.unique] = i.result
         output[i.unique] = i.output
         status[i.unique] = i.status
         fallback_used[i.unique] = bool(getattr(i, &#34;last_fallback_used&#34;, False))
+        raw_dur = getattr(i, &#34;duration_ms&#34;, 0)
+        durations_ms[i.unique] = (
+            int(raw_dur) if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool else 0
+        )
     self.output = output
     self.result = result
     self.status = status
     self.fallback_used = fallback_used
+    self.durations_ms = durations_ms
     return result</code></pre>
 </details>
 <div class="desc"><p>Run a command or list of commands on all the nodes in nodelist, then check if expected value appears on the output after the last command.</p>
@@ -6987,7 +7160,7 @@ def test(
 <nav id="sidebar">
 <div class="toc">
 <ul>
-<li><a href="#connpy-v650b1">Connpy (v6.5.0b1)</a><ul>
+<li><a href="#connpy-v650b2">Connpy (v6.5.0b2)</a><ul>
 <li><a href="#1-ai-system">1. 🤖 AI System</a><ul>
 <li><a href="#1a-terminal-copilot-ctrlspace">1a. Terminal Copilot (Ctrl+Space)</a></li>
 <li><a href="#1b-ai-chat-conn-ai">1b. AI Chat (conn ai)</a></li>
@@ -6999,6 +7172,7 @@ def test(
 <li><a href="#2a-quick-run-conn-run">2a. Quick Run (conn run)</a></li>
 <li><a href="#2b-yaml-playbook-engine">2b. YAML Playbook Engine</a></li>
 <li><a href="#2c-ai-assisted-automation">2c. AI-Assisted Automation</a></li>
+<li><a href="#2d-machine-readable-json-output-secret-redaction">2d. Machine-Readable JSON Output &amp; Secret Redaction</a></li>
 </ul>
 </li>
 <li><a href="#3-inventory-management">3. 📂 Inventory Management</a><ul>
@@ -7051,6 +7225,7 @@ def test(
 <li><code><a title="connpy.cli" href="cli/index.html">connpy.cli</a></code></li>
 <li><code><a title="connpy.grpc_layer" href="grpc_layer/index.html">connpy.grpc_layer</a></code></li>
 <li><code><a title="connpy.mcp_client" href="mcp_client.html">connpy.mcp_client</a></code></li>
+<li><code><a title="connpy.mcp_core" href="mcp_core/index.html">connpy.mcp_core</a></code></li>
 <li><code><a title="connpy.mcp_server" href="mcp_server.html">connpy.mcp_server</a></code></li>
 <li><code><a title="connpy.proto" href="proto/index.html">connpy.proto</a></code></li>
 <li><code><a title="connpy.services" href="services/index.html">connpy.services</a></code></li>
@@ -7074,6 +7249,7 @@ def test(
 <li><code><a title="connpy.configfile.getitem" href="#connpy.configfile.getitem">getitem</a></code></li>
 <li><code><a title="connpy.configfile.getitem_unlocked" href="#connpy.configfile.getitem_unlocked">getitem_unlocked</a></code></li>
 <li><code><a title="connpy.configfile.getitems" href="#connpy.configfile.getitems">getitems</a></code></li>
+<li><code><a title="connpy.configfile.load_validated_snapshot" href="#connpy.configfile.load_validated_snapshot">load_validated_snapshot</a></code></li>
 <li><code><a title="connpy.configfile.privatekey" href="#connpy.configfile.privatekey">privatekey</a></code></li>
 <li><code><a title="connpy.configfile.publickey" href="#connpy.configfile.publickey">publickey</a></code></li>
 <li><code><a title="connpy.configfile.refresh_cache" href="#connpy.configfile.refresh_cache">refresh_cache</a></code></li>
@@ -7102,7 +7278,7 @@ def test(
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
 </footer>
 </body>
 </html>

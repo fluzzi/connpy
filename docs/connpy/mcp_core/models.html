@@ -1,0 +1,1278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
+<meta name="generator" content="pdoc3 0.11.5">
+<title>connpy.mcp_core.models API documentation</title>
+<meta name="description" content="Shared MCP contracts, sensitivity predicates, safe regex AST validator, and result builders.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/typography.min.css" integrity="sha512-Y1DYSb995BAfxobCkKepB1BqJJTPrOp3zPL74AWFugHHmmdcvO+C48WLrUOlhGMc0QG7AE3f7gmvvcrmX2fDoA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/default.min.css" crossorigin>
+<style>:root{--highlight-color:#fe9}.flex{display:flex !important}body{line-height:1.5em}#content{padding:20px}#sidebar{padding:1.5em;overflow:hidden}#sidebar > *:last-child{margin-bottom:2cm}.http-server-breadcrumbs{font-size:130%;margin:0 0 15px 0}#footer{font-size:.75em;padding:5px 30px;border-top:1px solid #ddd;text-align:right}#footer p{margin:0 0 0 1em;display:inline-block}#footer p:last-child{margin-right:30px}h1,h2,h3,h4,h5{font-weight:300}h1{font-size:2.5em;line-height:1.1em}h2{font-size:1.75em;margin:2em 0 .50em 0}h3{font-size:1.4em;margin:1.6em 0 .7em 0}h4{margin:0;font-size:105%}h1:target,h2:target,h3:target,h4:target,h5:target,h6:target{background:var(--highlight-color);padding:.2em 0}a{color:#058;text-decoration:none;transition:color .2s ease-in-out}a:visited{color:#503}a:hover{color:#b62}.title code{font-weight:bold}h2[id^="header-"]{margin-top:2em}.ident{color:#900;font-weight:bold}pre code{font-size:.8em;line-height:1.4em;padding:1em;display:block}code{background:#f3f3f3;font-family:"DejaVu Sans Mono",monospace;padding:1px 4px;overflow-wrap:break-word}h1 code{background:transparent}pre{border-top:1px solid #ccc;border-bottom:1px solid #ccc;margin:1em 0}#http-server-module-list{display:flex;flex-flow:column}#http-server-module-list div{display:flex}#http-server-module-list dt{min-width:10%}#http-server-module-list p{margin-top:0}.toc ul,#index{list-style-type:none;margin:0;padding:0}#index code{background:transparent}#index h3{border-bottom:1px solid #ddd}#index ul{padding:0}#index h4{margin-top:.6em;font-weight:bold}@media (min-width:200ex){#index .two-column{column-count:2}}@media (min-width:300ex){#index .two-column{column-count:3}}dl{margin-bottom:2em}dl dl:last-child{margin-bottom:4em}dd{margin:0 0 1em 3em}#header-classes + dl > dd{margin-bottom:3em}dd dd{margin-left:2em}dd p{margin:10px 0}.name{background:#eee;font-size:.85em;padding:5px 10px;display:inline-block;min-width:40%}.name:hover{background:#e0e0e0}dt:target .name{background:var(--highlight-color)}.name > span:first-child{white-space:nowrap}.name.class > span:nth-child(2){margin-left:.4em}.inherited{color:#999;border-left:5px solid #eee;padding-left:1em}.inheritance em{font-style:normal;font-weight:bold}.desc h2{font-weight:400;font-size:1.25em}.desc h3{font-size:1em}.desc dt code{background:inherit}.source > summary,.git-link-div{color:#666;text-align:right;font-weight:400;font-size:.8em;text-transform:uppercase}.source summary > *{white-space:nowrap;cursor:pointer}.git-link{color:inherit;margin-left:1em}.source pre{max-height:500px;overflow:auto;margin:0}.source pre code{font-size:12px;overflow:visible;min-width:max-content}.hlist{list-style:none}.hlist li{display:inline}.hlist li:after{content:',\2002'}.hlist li:last-child:after{content:none}.hlist .hlist{display:inline;padding-left:1em}img{max-width:100%}td{padding:0 .5em}.admonition{padding:.1em 1em;margin:1em 0}.admonition-title{font-weight:bold}.admonition.note,.admonition.info,.admonition.important{background:#aef}.admonition.todo,.admonition.versionadded,.admonition.tip,.admonition.hint{background:#dfd}.admonition.warning,.admonition.versionchanged,.admonition.deprecated{background:#fd4}.admonition.error,.admonition.danger,.admonition.caution{background:lightpink}</style>
+<style media="screen and (min-width: 700px)">@media screen and (min-width:700px){#sidebar{width:30%;height:100vh;overflow:auto;position:sticky;top:0}#content{width:70%;max-width:100ch;padding:3em 4em;border-left:1px solid #ddd}pre code{font-size:1em}.name{font-size:1em}main{display:flex;flex-direction:row-reverse;justify-content:flex-end}.toc ul ul,#index ul ul{padding-left:1em}.toc > ul > li{margin-top:.5em}}</style>
+<style media="print">@media print{#sidebar h1{page-break-before:always}.source{display:none}}@media print{*{background:transparent !important;color:#000 !important;box-shadow:none !important;text-shadow:none !important}a[href]:after{content:" (" attr(href) ")";font-size:90%}a[href][title]:after{content:none}abbr[title]:after{content:" (" attr(title) ")"}.ir a:after,a[href^="javascript:"]:after,a[href^="#"]:after{content:""}pre,blockquote{border:1px solid #999;page-break-inside:avoid}thead{display:table-header-group}tr,img{page-break-inside:avoid}img{max-width:100% !important}@page{margin:0.5cm}p,h2,h3{orphans:3;widows:3}h1,h2,h3,h4,h5,h6{page-break-after:avoid}}</style>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha512-D9gUyxqja7hBtkWpPWGt9wfbfaMGVt9gnyCvYa+jojwwPHLCzUm5i8rpk7vD7wNee9bA35eYIjobYPaQuKS1MQ==" crossorigin></script>
+<script>window.addEventListener('DOMContentLoaded', () => {
+hljs.configure({languages: ['bash', 'css', 'diff', 'graphql', 'ini', 'javascript', 'json', 'plaintext', 'python', 'python-repl', 'rust', 'shell', 'sql', 'typescript', 'xml', 'yaml']});
+hljs.highlightAll();
+/* Collapse source docstrings */
+setTimeout(() => {
+[...document.querySelectorAll('.hljs.language-python > .hljs-string')]
+.filter(el => el.innerHTML.length > 200 && ['"""', "'''"].includes(el.innerHTML.substring(0, 3)))
+.forEach(el => {
+let d = document.createElement('details');
+d.classList.add('hljs-string');
+d.innerHTML = '<summary>"""</summary>' + el.innerHTML.substring(3);
+el.replaceWith(d);
+});
+}, 100);
+})</script>
+</head>
+<body>
+<main>
+<article id="content">
+<header>
+<h1 class="title">Module <code>connpy.mcp_core.models</code></h1>
+</header>
+<section id="section-intro">
+<p>Shared MCP contracts, sensitivity predicates, safe regex AST validator, and result builders.</p>
+</section>
+<section>
+</section>
+<section>
+</section>
+<section>
+<h2 class="section-title" id="header-functions">Functions</h2>
+<dl>
+<dt id="connpy.mcp_core.models.build_node_execution_result"><code class="name flex">
+<span>def <span class="ident">build_node_execution_result</span></span>(<span>*,<br>node_name: str,<br>public_meta: dict[str, Any],<br>commands: list[str],<br>raw_output: str,<br>node_status: int,<br>duration_ms: int,<br>fallback_used: bool,<br>known_secrets: Iterable[str] = (),<br>redact_enabled: bool = True,<br>output_cache: OutputCache | None = None,<br>max_inline_chars: int | None = None,<br>max_file_bytes: int = 10485760,<br>principal_id: str | None = None,<br>context_name: str | None = None,<br>assertions: dict[str, bool] | None = None) ‑> <a title="connpy.mcp_core.models.NodeExecutionResult" href="#connpy.mcp_core.models.NodeExecutionResult">NodeExecutionResult</a></span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def build_node_execution_result(
+    *,
+    node_name: str,
+    public_meta: dict[str, Any],
+    commands: list[str],
+    raw_output: str,
+    node_status: int,
+    duration_ms: int,
+    fallback_used: bool,
+    known_secrets: Iterable[str] = (),
+    redact_enabled: bool = True,
+    output_cache: OutputCache | None = None,
+    max_inline_chars: int | None = None,
+    max_file_bytes: int = 10_485_760,
+    principal_id: str | None = None,
+    context_name: str | None = None,
+    assertions: dict[str, bool] | None = None,
+) -&gt; NodeExecutionResult:
+    &#34;&#34;&#34;Build a unified, redacted, and optionally cached NodeExecutionResult.&#34;&#34;&#34;
+    from .redactor import redact_output
+
+    meta = public_meta if isinstance(public_meta, dict) else {}
+    host = str(meta.get(&#34;host&#34;) or &#34;&#34;)
+    protocol = str(meta.get(&#34;protocol&#34;) or &#34;ssh&#34;)
+    tags = meta.get(&#34;tags&#34;)
+    raw_os = meta.get(&#34;os&#34;) or (tags.get(&#34;os&#34;) if isinstance(tags, dict) else &#34;&#34;) or &#34;unknown&#34;
+    os_name = str(raw_os).lower()
+    port = _resolve_port(meta.get(&#34;port&#34;), protocol)
+
+    cmds_list = [str(c) for c in commands]
+    single_cmd = cmds_list[0] if len(cmds_list) == 1 else None
+    dur_ms = max(0, int(duration_ms))
+    fb_used = bool(fallback_used)
+
+    if node_status in (0, 2):
+        raw_str = raw_output if isinstance(raw_output, str) else str(raw_output or &#34;&#34;)
+        orig_total_chars = len(raw_str)
+        orig_total_lines = len(raw_str.splitlines())
+
+        work_text = raw_str
+        pre_capped = False
+        cap_marker = &#34;\n[CACHE_CAPPED_AT_MAX_FILE_BYTES]\n&#34;
+        if output_cache is not None:
+            raw_bytes_len = len(raw_str.encode(&#34;utf-8&#34;, errors=&#34;replace&#34;))
+            if raw_bytes_len &gt; max_file_bytes:
+                work_text = _pre_cap_at_newline(raw_str, max_file_bytes, cap_marker)
+                pre_capped = True
+
+        redacted_out, redacted_count = redact_output(
+            work_text,
+            known_secrets=known_secrets,
+            enabled=redact_enabled,
+        )
+        cache_text = f&#34;{redacted_out}{cap_marker}&#34; if pre_capped else redacted_out
+
+        if output_cache is not None:
+            eff_inline = (
+                max_inline_chars
+                if max_inline_chars is not None
+                else output_cache.config.max_inline_chars
+            )
+            stored = output_cache.store_and_format(
+                cache_text,
+                max_inline_chars=eff_inline,
+                node_name=node_name,
+                principal_id=principal_id,
+                context_name=context_name,
+                orig_total_chars=orig_total_chars,
+                orig_total_lines=orig_total_lines,
+                pre_capped=pre_capped,
+            )
+            output_id = stored[&#34;output_id&#34;]
+            inline_stdout = stored[&#34;inline_text&#34;]
+            total_chars = stored[&#34;total_chars&#34;]
+            total_lines = stored[&#34;total_lines&#34;]
+            truncated = stored[&#34;truncated&#34;]
+            cached_truncated = stored[&#34;cached_truncated&#34;]
+            cached_total_lines = stored[&#34;cached_total_lines&#34;]
+        else:
+            output_id = None
+            inline_stdout = redacted_out
+            total_chars = orig_total_chars
+            total_lines = orig_total_lines
+            truncated = False
+            cached_truncated = False
+            cached_total_lines = None
+
+        returncode = 0 if node_status == 0 else 124
+        stderr = &#34;&#34; if node_status == 0 else &#34;[COMMAND_TIMEOUT] Timed out waiting for device prompt&#34;
+    else:
+        returncode = 1
+        err_raw = (raw_output if isinstance(raw_output, str) else str(raw_output or &#34;&#34;))[:8192]
+        san_err = sanitize_log_message(err_raw, secrets=known_secrets)
+        stderr, redacted_count = redact_output(
+            san_err,
+            known_secrets=known_secrets,
+            enabled=True,
+        )
+        inline_stdout = &#34;&#34;
+        total_lines = 0
+        total_chars = 0
+        truncated = False
+        output_id = None
+        cached_truncated = False
+        cached_total_lines = 0
+
+    assertions_copy: dict[str, bool] | None = None
+    test_passed: bool | None = None
+    if assertions is not None:
+        assertions_copy = dict(assertions)
+        test_passed = bool(
+            returncode == 0 and bool(assertions_copy) and all(assertions_copy.values())
+        )
+
+    return NodeExecutionResult(
+        node=node_name,
+        host=host,
+        os=os_name,
+        protocol=protocol,
+        port=port,
+        commands=cmds_list,
+        command=single_cmd,
+        returncode=returncode,
+        duration_ms=dur_ms,
+        fallback_used=fb_used,
+        output_id=output_id,
+        total_lines=total_lines,
+        total_chars=total_chars,
+        truncated=truncated,
+        redacted_secrets_count=redacted_count,
+        stdout=inline_stdout,
+        stderr=stderr,
+        cached_truncated=cached_truncated,
+        cached_total_lines=cached_total_lines,
+        assertions=assertions_copy,
+        test_passed=test_passed,
+    )</code></pre>
+</details>
+<div class="desc"><p>Build a unified, redacted, and optionally cached NodeExecutionResult.</p></div>
+</dd>
+<dt id="connpy.mcp_core.models.is_sensitive_key"><code class="name flex">
+<span>def <span class="ident">is_sensitive_key</span></span>(<span>key: str) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def is_sensitive_key(key: str) -&gt; bool:
+    &#34;&#34;&#34;Return True if a dictionary key name represents a credential or secret.&#34;&#34;&#34;
+    k_low = str(key).strip().lower()
+    if k_low in _NON_SECRET_KEYS:
+        return False
+    return (
+        k_low in _MASKED_SECRET_EXACT_KEYS
+        or k_low in (&#34;fallback&#34;, &#34;_fallback&#34;)
+        or k_low.endswith(_MASKED_SECRET_SUFFIXES)
+    )</code></pre>
+</details>
+<div class="desc"><p>Return True if a dictionary key name represents a credential or secret.</p></div>
+</dd>
+<dt id="connpy.mcp_core.models.validate_safe_regex"><code class="name flex">
+<span>def <span class="ident">validate_safe_regex</span></span>(<span>pattern: str, *, max_len: int = 256, flags: int = 0) ‑> re.Pattern[str]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def validate_safe_regex(pattern: str, *, max_len: int = 256, flags: int = 0) -&gt; re.Pattern[str]:
+    &#34;&#34;&#34;Compile pattern only after passing a fail-closed AST anti-ReDoS allowlist check.
+
+    Note: This validation is a structural heuristic over Python&#39;s ``re`` AST designed
+    to block catastrophic and polynomial backtracking patterns. For literal substring
+    searches by autonomous agents, ``fixed_strings=True`` is the recommended mode.
+    &#34;&#34;&#34;
+    if not isinstance(pattern, str) or pattern == &#34;&#34; or len(pattern) &gt; max_len:
+        raise ValueError(
+            f&#34;Invalid regex pattern: expected non-empty string up to {max_len} characters&#34;
+        )
+
+    try:
+        parsed = _re_parser.parse(pattern)
+    except re.error as exc:
+        raise ValueError(f&#34;Invalid regex pattern: {exc}&#34;) from None
+
+    state_flags = int(getattr(getattr(parsed, &#34;state&#34;, None), &#34;flags&#34;, 0) or 0)
+    root_ic = bool((flags | state_flags) &amp; re.IGNORECASE)
+    _check_syntactic_group_hazards(
+        pattern,
+        verbose=bool((flags | state_flags) &amp; re.VERBOSE),
+    )
+
+    total_repeats = 0
+    any_wide_repeats = 0
+    ambiguous_wide_repeats = 0
+    non_any_wide_repeats = 0
+
+    def _walk_sequence(
+        seq_items: list[tuple[Any, Any]],
+        cur_ic: bool,
+        *,
+        in_repeat: bool,
+        outer_tails: Sequence[tuple[list[tuple[Any, Any]], bool]],
+    ) -&gt; tuple[bool, bool, tuple[int, Any, bool] | None, tuple[int, Any, bool] | None]:
+        &#34;&#34;&#34;Walk sequence returning (can_be_empty, starts_with_repeat, head_rep, tail_rep).&#34;&#34;&#34;
+        nonlocal total_repeats, any_wide_repeats, ambiguous_wide_repeats, non_any_wide_repeats
+
+        seq_can_be_empty = True
+        seq_starts_with_repeat = False
+        first_head_rep: tuple[int, Any, bool] | None = None
+        active_tail_rep: tuple[int, Any, bool] | None = None
+
+        for idx, (op, av) in enumerate(seq_items):
+            oname = _op_name(op)
+            if oname not in _ALLOWED_REGEX_OPCODES:
+                raise ValueError(f&#34;Disallowed regex construct: {oname}&#34;)
+
+            if oname == &#34;AT&#34;:
+                continue
+
+            if oname == &#34;IN&#34;:
+                for sub_op, _ in av:
+                    sname = _op_name(sub_op)
+                    if sname not in _ALLOWED_IN_SUBOPCODES:
+                        raise ValueError(
+                            f&#34;Disallowed regex character class construct: {sname}&#34;
+                        )
+                seq_can_be_empty = False
+                active_tail_rep = None
+                continue
+
+            if oname in (&#34;LITERAL&#34;, &#34;NOT_LITERAL&#34;, &#34;ANY&#34;, &#34;CATEGORY&#34;):
+                seq_can_be_empty = False
+                active_tail_rep = None
+                continue
+
+            if oname == &#34;SUBPATTERN&#34;:
+                add_flags, del_flags, sub_items = _unpack_subpattern(av)
+                child_ic = (cur_ic or bool(add_flags &amp; re.IGNORECASE)) and not bool(
+                    del_flags &amp; re.IGNORECASE
+                )
+                next_tails = (
+                    [(seq_items[idx + 1 :], cur_ic), *outer_tails]
+                    if idx + 1 &lt; len(seq_items)
+                    else outer_tails
+                )
+                sub_empty, sub_starts_rep, sub_head_rep, sub_tail_rep = _walk_sequence(
+                    list(sub_items),
+                    child_ic,
+                    in_repeat=in_repeat,
+                    outer_tails=next_tails,
+                )
+                if active_tail_rep is not None and sub_starts_rep:
+                    raise ValueError(_ADJACENT_QUANTIFIER_MSG)
+                if seq_can_be_empty and sub_starts_rep:
+                    seq_starts_with_repeat = True
+                    if first_head_rep is None:
+                        first_head_rep = sub_head_rep
+                if not sub_empty:
+                    seq_can_be_empty = False
+                    active_tail_rep = sub_tail_rep
+                elif sub_tail_rep is not None:
+                    active_tail_rep = sub_tail_rep
+                continue
+
+            if oname == &#34;BRANCH&#34;:
+                if in_repeat:
+                    raise ValueError(_ALT_REPEAT_MSG)
+                branches = list(av[1])
+                next_tails = (
+                    [(seq_items[idx + 1 :], cur_ic), *outer_tails]
+                    if idx + 1 &lt; len(seq_items)
+                    else outer_tails
+                )
+                any_branch_empty = False
+                any_branch_starts_rep = False
+                any_branch_ends_rep = False
+                for br in branches:
+                    br_empty, br_starts_rep, _, br_tail_rep = _walk_sequence(
+                        list(br),
+                        cur_ic,
+                        in_repeat=False,
+                        outer_tails=next_tails,
+                    )
+                    if active_tail_rep is not None and br_starts_rep:
+                        raise ValueError(_ADJACENT_QUANTIFIER_MSG)
+                    any_branch_empty = any_branch_empty or br_empty
+                    any_branch_starts_rep = any_branch_starts_rep or br_starts_rep
+                    any_branch_ends_rep = any_branch_ends_rep or (br_tail_rep is not None)
+                if seq_can_be_empty and any_branch_starts_rep:
+                    seq_starts_with_repeat = True
+                if not any_branch_empty:
+                    seq_can_be_empty = False
+                    active_tail_rep = (0, None, cur_ic) if any_branch_ends_rep else None
+                elif any_branch_ends_rep:
+                    active_tail_rep = (0, None, cur_ic)
+                continue
+
+            if oname in _REPEAT_OPCODES:
+                if in_repeat:
+                    raise ValueError(
+                        &#34;Nested regex repetitions are disallowed due to ReDoS risk&#34;
+                    )
+                total_repeats += 1
+                if total_repeats &gt; 8:
+                    raise ValueError(
+                        &#34;Regex contains too many repetition quantifiers &#34;
+                        &#34;(maximum 8 allowed)&#34;
+                    )
+
+                min_rep = int(av[0])
+                max_rep = int(av[1])
+                body = av[2]
+                if max_rep &lt; _MAXREPEAT and max_rep &gt; 64:
+                    raise ValueError(&#34;Bounded regex quantifier exceeds maximum of 64&#34;)
+
+                # Validate body inside repeat (blocks nested repeats and BRANCH)
+                _walk_sequence(
+                    list(body),
+                    cur_ic,
+                    in_repeat=True,
+                    outer_tails=(),
+                )
+
+                # Wide repeat accounting
+                if max_rep &gt;= _MAXREPEAT or max_rep &gt; 32:
+                    repeat_atom = _extract_repeat_atom(body, cur_ic, allow_subpattern=True)
+                    if repeat_atom is not None and repeat_atom[0] == &#34;ANY&#34;:
+                        any_wide_repeats += 1
+                        ambiguous_wide_repeats += 1
+                    else:
+                        non_any_wide_repeats += 1
+                        next_tails = (
+                            [(seq_items[idx + 1 :], cur_ic), *outer_tails]
+                            if idx + 1 &lt; len(seq_items)
+                            else outer_tails
+                        )
+                        next_node = _first_consuming_from_tail(next_tails)
+                        if not _is_wide_repeat_non_ambiguous(
+                            repeat_atom, min_rep, next_node
+                        ):
+                            ambiguous_wide_repeats += 1
+
+                    if any_wide_repeats &gt; 1:
+                        raise ValueError(
+                            &#34;Multiple unbounded &#39;.*&#39; wildcards are disallowed; matching &#34;
+                            &#34;uses re.search, so omit leading/trailing &#39;.*&#39; &#34;
+                            &#34;(use &#39;core&#39; instead of &#39;.*core.*&#39;)&#34;
+                        )
+                    if ambiguous_wide_repeats &gt; 1:
+                        raise ValueError(
+                            &#34;Multiple ambiguous unbounded regex quantifiers are &#34;
+                            &#34;disallowed due to ReDoS risk&#34;
+                        )
+                    if non_any_wide_repeats &gt; 5:
+                        raise ValueError(
+                            &#34;Too many wide regex quantifiers &#34;
+                            &#34;(maximum 5 non-wildcard repeats allowed)&#34;
+                        )
+
+                cur_direct_atom = _extract_repeat_atom(body, cur_ic, allow_subpattern=False)
+                cur_rep_info = (min_rep, cur_direct_atom, cur_ic)
+
+                if active_tail_rep is not None:
+                    prev_min, prev_atom, prev_ic = active_tail_rep
+                    can_allow_adjacent = (
+                        prev_min &gt;= 1
+                        and min_rep &gt;= 1
+                        and prev_atom is not None
+                        and cur_direct_atom is not None
+                        and _atoms_disjoint(
+                            (prev_atom[0], prev_atom[1]),
+                            (cur_direct_atom[0], cur_direct_atom[1]),
+                            ignore_case=(
+                                prev_ic or prev_atom[2] or cur_ic or cur_direct_atom[2]
+                            ),
+                        )
+                    )
+                    if not can_allow_adjacent:
+                        raise ValueError(_ADJACENT_QUANTIFIER_MSG)
+
+                if seq_can_be_empty:
+                    seq_starts_with_repeat = True
+                    if first_head_rep is None:
+                        first_head_rep = cur_rep_info
+                if min_rep &gt;= 1:
+                    seq_can_be_empty = False
+                active_tail_rep = cur_rep_info
+
+        return seq_can_be_empty, seq_starts_with_repeat, first_head_rep, active_tail_rep
+
+    _walk_sequence(list(parsed), root_ic, in_repeat=False, outer_tails=())
+
+    try:
+        return re.compile(pattern, flags)
+    except re.error as exc:
+        raise ValueError(f&#34;Invalid regex pattern: {exc}&#34;) from None</code></pre>
+</details>
+<div class="desc"><p>Compile pattern only after passing a fail-closed AST anti-ReDoS allowlist check.</p>
+<p>Note: This validation is a structural heuristic over Python's <code>re</code> AST designed
+to block catastrophic and polynomial backtracking patterns. For literal substring
+searches by autonomous agents, <code>fixed_strings=True</code> is the recommended mode.</p></div>
+</dd>
+</dl>
+</section>
+<section>
+<h2 class="section-title" id="header-classes">Classes</h2>
+<dl>
+<dt id="connpy.mcp_core.models.ApprovalMode"><code class="flex name class">
+<span>class <span class="ident">ApprovalMode</span></span>
+<span>(</span><span>*args, **kwds)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class ApprovalMode(str, Enum):
+    &#34;&#34;&#34;Approval workflow modes introduced in Phase 3.&#34;&#34;&#34;
+
+    CLIENT = &#34;client&#34;
+    CLI_SIGNED = &#34;cli-signed&#34;
+    HYBRID = &#34;hybrid&#34;</code></pre>
+</details>
+<div class="desc"><p>Approval workflow modes introduced in Phase 3.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li>builtins.str</li>
+<li>enum.Enum</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.mcp_core.models.ApprovalMode.CLIENT"><code class="name">var <span class="ident">CLIENT</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.ApprovalMode.CLI_SIGNED"><code class="name">var <span class="ident">CLI_SIGNED</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.ApprovalMode.HYBRID"><code class="name">var <span class="ident">HYBRID</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.mcp_core.models.DeviceMode"><code class="flex name class">
+<span>class <span class="ident">DeviceMode</span></span>
+<span>(</span><span>*args, **kwds)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class DeviceMode(str, Enum):
+    &#34;&#34;&#34;Device command execution policy modes across Phase 1-3.&#34;&#34;&#34;
+
+    LEGACY_READONLY = &#34;legacy_readonly&#34;
+    READONLY = &#34;readonly&#34;
+    CONFIGURE = &#34;configure&#34;
+    FULL = &#34;full&#34;</code></pre>
+</details>
+<div class="desc"><p>Device command execution policy modes across Phase 1-3.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li>builtins.str</li>
+<li>enum.Enum</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.mcp_core.models.DeviceMode.CONFIGURE"><code class="name">var <span class="ident">CONFIGURE</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.DeviceMode.FULL"><code class="name">var <span class="ident">FULL</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.DeviceMode.LEGACY_READONLY"><code class="name">var <span class="ident">LEGACY_READONLY</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.DeviceMode.READONLY"><code class="name">var <span class="ident">READONLY</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.mcp_core.models.ExecutionStatus"><code class="flex name class">
+<span>class <span class="ident">ExecutionStatus</span></span>
+<span>(</span><span>*args, **kwds)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class ExecutionStatus(str, Enum):
+    &#34;&#34;&#34;Unified execution status enumeration for CLI and MCP responses.&#34;&#34;&#34;
+
+    SUCCESS = &#34;success&#34;
+    PARTIAL_ERROR = &#34;partial_error&#34;
+    ERROR = &#34;error&#34;
+    DENIED = &#34;denied&#34;
+    APPROVAL_REQUIRED = &#34;approval_required&#34;</code></pre>
+</details>
+<div class="desc"><p>Unified execution status enumeration for CLI and MCP responses.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li>builtins.str</li>
+<li>enum.Enum</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.mcp_core.models.ExecutionStatus.APPROVAL_REQUIRED"><code class="name">var <span class="ident">APPROVAL_REQUIRED</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.ExecutionStatus.DENIED"><code class="name">var <span class="ident">DENIED</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.ExecutionStatus.ERROR"><code class="name">var <span class="ident">ERROR</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.ExecutionStatus.PARTIAL_ERROR"><code class="name">var <span class="ident">PARTIAL_ERROR</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.ExecutionStatus.SUCCESS"><code class="name">var <span class="ident">SUCCESS</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.mcp_core.models.InventoryMode"><code class="flex name class">
+<span>class <span class="ident">InventoryMode</span></span>
+<span>(</span><span>*args, **kwds)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class InventoryMode(str, Enum):
+    &#34;&#34;&#34;Inventory mutation policy modes across Phase 1-3.&#34;&#34;&#34;
+
+    LEGACY_READONLY = &#34;legacy_readonly&#34;
+    READONLY = &#34;readonly&#34;
+    APPROVAL = &#34;approval&#34;
+    READWRITE = &#34;readwrite&#34;</code></pre>
+</details>
+<div class="desc"><p>Inventory mutation policy modes across Phase 1-3.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li>builtins.str</li>
+<li>enum.Enum</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.mcp_core.models.InventoryMode.APPROVAL"><code class="name">var <span class="ident">APPROVAL</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.InventoryMode.LEGACY_READONLY"><code class="name">var <span class="ident">LEGACY_READONLY</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.InventoryMode.READONLY"><code class="name">var <span class="ident">READONLY</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.InventoryMode.READWRITE"><code class="name">var <span class="ident">READWRITE</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult"><code class="flex name class">
+<span>class <span class="ident">NodeExecutionResult</span></span>
+<span>(</span><span>node: str,<br>host: str,<br>os: str,<br>protocol: str,<br>port: int | None,<br>commands: list[str],<br>command: str | None,<br>returncode: int,<br>duration_ms: int,<br>fallback_used: bool,<br>output_id: str | None,<br>total_lines: int,<br>total_chars: int,<br>truncated: bool,<br>redacted_secrets_count: int,<br>stdout: str,<br>stderr: str,<br>cached_truncated: bool = False,<br>cached_total_lines: int | None = None,<br>assertions: dict[str, bool] | None = None,<br>test_passed: bool | None = None)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">@dataclass
+class NodeExecutionResult:
+    &#34;&#34;&#34;Structured per-node execution result shared by CLI --json and ConnpyMCPServer.&#34;&#34;&#34;
+
+    node: str
+    host: str
+    os: str
+    protocol: str
+    port: int | None
+    commands: list[str]
+    command: str | None
+    returncode: int
+    duration_ms: int
+    fallback_used: bool
+    output_id: str | None
+    total_lines: int
+    total_chars: int
+    truncated: bool
+    redacted_secrets_count: int
+    stdout: str
+    stderr: str
+    cached_truncated: bool = False
+    cached_total_lines: int | None = None
+    assertions: dict[str, bool] | None = None
+    test_passed: bool | None = None
+
+    def to_dict(self) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Serialize execution result to JSON-safe dictionary omitting absent optional fields.&#34;&#34;&#34;
+        payload: dict[str, Any] = {
+            &#34;node&#34;: self.node,
+            &#34;host&#34;: self.host,
+            &#34;os&#34;: self.os,
+            &#34;protocol&#34;: self.protocol,
+            &#34;port&#34;: self.port,
+            &#34;commands&#34;: list(self.commands),
+            &#34;command&#34;: self.command,
+            &#34;returncode&#34;: self.returncode,
+            &#34;duration_ms&#34;: self.duration_ms,
+            &#34;fallback_used&#34;: self.fallback_used,
+            &#34;output_id&#34;: self.output_id,
+            &#34;total_lines&#34;: self.total_lines,
+            &#34;total_chars&#34;: self.total_chars,
+            &#34;truncated&#34;: self.truncated,
+            &#34;cached_truncated&#34;: self.cached_truncated,
+            &#34;redacted_secrets_count&#34;: self.redacted_secrets_count,
+            &#34;stdout&#34;: self.stdout,
+            &#34;stderr&#34;: self.stderr,
+        }
+        if self.cached_truncated:
+            payload[&#34;cached_total_lines&#34;] = self.cached_total_lines
+        if self.assertions is not None:
+            payload[&#34;assertions&#34;] = dict(self.assertions)
+        if self.test_passed is not None:
+            payload[&#34;test_passed&#34;] = self.test_passed
+        return payload</code></pre>
+</details>
+<div class="desc"><p>Structured per-node execution result shared by CLI &ndash;json and ConnpyMCPServer.</p></div>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.assertions"><code class="name">var <span class="ident">assertions</span> : dict[str, bool] | None</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.cached_total_lines"><code class="name">var <span class="ident">cached_total_lines</span> : int | None</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.cached_truncated"><code class="name">var <span class="ident">cached_truncated</span> : bool</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.command"><code class="name">var <span class="ident">command</span> : str | None</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.commands"><code class="name">var <span class="ident">commands</span> : list[str]</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.duration_ms"><code class="name">var <span class="ident">duration_ms</span> : int</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.fallback_used"><code class="name">var <span class="ident">fallback_used</span> : bool</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.host"><code class="name">var <span class="ident">host</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.node"><code class="name">var <span class="ident">node</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.os"><code class="name">var <span class="ident">os</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.output_id"><code class="name">var <span class="ident">output_id</span> : str | None</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.port"><code class="name">var <span class="ident">port</span> : int | None</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.protocol"><code class="name">var <span class="ident">protocol</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.redacted_secrets_count"><code class="name">var <span class="ident">redacted_secrets_count</span> : int</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.returncode"><code class="name">var <span class="ident">returncode</span> : int</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.stderr"><code class="name">var <span class="ident">stderr</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.stdout"><code class="name">var <span class="ident">stdout</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.test_passed"><code class="name">var <span class="ident">test_passed</span> : bool | None</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.total_chars"><code class="name">var <span class="ident">total_chars</span> : int</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.total_lines"><code class="name">var <span class="ident">total_lines</span> : int</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.truncated"><code class="name">var <span class="ident">truncated</span> : bool</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+<h3>Methods</h3>
+<dl>
+<dt id="connpy.mcp_core.models.NodeExecutionResult.to_dict"><code class="name flex">
+<span>def <span class="ident">to_dict</span></span>(<span>self) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def to_dict(self) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Serialize execution result to JSON-safe dictionary omitting absent optional fields.&#34;&#34;&#34;
+    payload: dict[str, Any] = {
+        &#34;node&#34;: self.node,
+        &#34;host&#34;: self.host,
+        &#34;os&#34;: self.os,
+        &#34;protocol&#34;: self.protocol,
+        &#34;port&#34;: self.port,
+        &#34;commands&#34;: list(self.commands),
+        &#34;command&#34;: self.command,
+        &#34;returncode&#34;: self.returncode,
+        &#34;duration_ms&#34;: self.duration_ms,
+        &#34;fallback_used&#34;: self.fallback_used,
+        &#34;output_id&#34;: self.output_id,
+        &#34;total_lines&#34;: self.total_lines,
+        &#34;total_chars&#34;: self.total_chars,
+        &#34;truncated&#34;: self.truncated,
+        &#34;cached_truncated&#34;: self.cached_truncated,
+        &#34;redacted_secrets_count&#34;: self.redacted_secrets_count,
+        &#34;stdout&#34;: self.stdout,
+        &#34;stderr&#34;: self.stderr,
+    }
+    if self.cached_truncated:
+        payload[&#34;cached_total_lines&#34;] = self.cached_total_lines
+    if self.assertions is not None:
+        payload[&#34;assertions&#34;] = dict(self.assertions)
+    if self.test_passed is not None:
+        payload[&#34;test_passed&#34;] = self.test_passed
+    return payload</code></pre>
+</details>
+<div class="desc"><p>Serialize execution result to JSON-safe dictionary omitting absent optional fields.</p></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.mcp_core.models.OutputConfig"><code class="flex name class">
+<span>class <span class="ident">OutputConfig</span></span>
+<span>(</span><span>max_inline_chars: int = 16000,<br>cache_dir: str | None = None,<br>cache_ttl_seconds: int = 3600,<br>max_file_bytes: int = 10485760,<br>max_total_cache_bytes: int = 268435456,<br>redact_secrets: bool = True)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">@dataclass
+class OutputConfig:
+    &#34;&#34;&#34;Validated MCP output truncation, caching, and redaction settings.&#34;&#34;&#34;
+
+    max_inline_chars: int = 16000
+    cache_dir: str | None = None
+    cache_ttl_seconds: int = 3600
+    max_file_bytes: int = 10_485_760
+    max_total_cache_bytes: int = 268_435_456
+    redact_secrets: bool = True
+
+    def __post_init__(self) -&gt; None:
+        validate_strict_int_range(
+            self.max_inline_chars,
+            &#34;mcp.output.max_inline_chars&#34;,
+            512,
+            1_000_000,
+        )
+        validate_strict_int_range(
+            self.cache_ttl_seconds,
+            &#34;mcp.output.cache_ttl_seconds&#34;,
+            60,
+            86_400,
+        )
+        validate_strict_int_range(
+            self.max_file_bytes,
+            &#34;mcp.output.max_file_bytes&#34;,
+            65_536,
+            52_428_800,
+        )
+        validate_strict_int_range(
+            self.max_total_cache_bytes,
+            &#34;mcp.output.max_total_cache_bytes&#34;,
+            1_048_576,
+            2_147_483_648,
+        )
+        if not isinstance(self.redact_secrets, bool):
+            raise TypeError(
+                f&#34;Invalid mcp.output.redact_secrets: expected bool, got {self.redact_secrets!r}&#34;
+            )
+        if self.cache_dir == &#34;&#34;:
+            self.cache_dir = None
+        elif self.cache_dir is not None and not isinstance(self.cache_dir, str):
+            raise ValueError(
+                f&#34;Invalid mcp.output.cache_dir: expected str or None, got {self.cache_dir!r}&#34;
+            )
+        if self.max_inline_chars &gt; self.max_file_bytes:
+            raise ValueError(&#34;mcp.output.max_inline_chars must be &lt;= mcp.output.max_file_bytes&#34;)
+
+    @classmethod
+    def from_config(cls, config_obj: Any) -&gt; OutputConfig:
+        &#34;&#34;&#34;Build OutputConfig from a connpy configfile or dictionary.&#34;&#34;&#34;
+        mcp_cfg: Any = {}
+        if isinstance(config_obj, dict):
+            mcp_cfg = config_obj.get(&#34;mcp&#34;, {})
+        elif config_obj is not None:
+            if callable(getattr(config_obj, &#34;get_effective_setting&#34;, None)):
+                candidate = config_obj.get_effective_setting(&#34;mcp&#34;, {})
+                if isinstance(candidate, dict):
+                    mcp_cfg = candidate
+            if not mcp_cfg and isinstance(getattr(config_obj, &#34;config&#34;, None), dict):
+                mcp_cfg = config_obj.config.get(&#34;mcp&#34;, {})
+
+        out_cfg = mcp_cfg.get(&#34;output&#34;, {}) if isinstance(mcp_cfg, dict) else {}
+        if not isinstance(out_cfg, dict):
+            out_cfg = {}
+
+        raw_cache_dir = out_cfg.get(&#34;cache_dir&#34;)
+        cache_dir = None if raw_cache_dir in (None, &#34;&#34;) else raw_cache_dir
+
+        return cls(
+            max_inline_chars=out_cfg.get(&#34;max_inline_chars&#34;, 16000),
+            cache_dir=cache_dir,
+            cache_ttl_seconds=out_cfg.get(&#34;cache_ttl_seconds&#34;, 3600),
+            max_file_bytes=out_cfg.get(&#34;max_file_bytes&#34;, 10_485_760),
+            max_total_cache_bytes=out_cfg.get(&#34;max_total_cache_bytes&#34;, 268_435_456),
+            redact_secrets=out_cfg.get(&#34;redact_secrets&#34;, True),
+        )</code></pre>
+</details>
+<div class="desc"><p>Validated MCP output truncation, caching, and redaction settings.</p></div>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.mcp_core.models.OutputConfig.cache_dir"><code class="name">var <span class="ident">cache_dir</span> : str | None</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.OutputConfig.cache_ttl_seconds"><code class="name">var <span class="ident">cache_ttl_seconds</span> : int</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.OutputConfig.max_file_bytes"><code class="name">var <span class="ident">max_file_bytes</span> : int</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.OutputConfig.max_inline_chars"><code class="name">var <span class="ident">max_inline_chars</span> : int</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.OutputConfig.max_total_cache_bytes"><code class="name">var <span class="ident">max_total_cache_bytes</span> : int</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.OutputConfig.redact_secrets"><code class="name">var <span class="ident">redact_secrets</span> : bool</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+<h3>Static methods</h3>
+<dl>
+<dt id="connpy.mcp_core.models.OutputConfig.from_config"><code class="name flex">
+<span>def <span class="ident">from_config</span></span>(<span>config_obj: Any) ‑> <a title="connpy.mcp_core.models.OutputConfig" href="#connpy.mcp_core.models.OutputConfig">OutputConfig</a></span>
+</code></dt>
+<dd>
+<div class="desc"><p>Build OutputConfig from a connpy configfile or dictionary.</p></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.mcp_core.models.SearchNodeItem"><code class="flex name class">
+<span>class <span class="ident">SearchNodeItem</span></span>
+<span>(</span><span>node: str,<br>id: str,<br>folder: str,<br>subfolder: str,<br>host: str,<br>port: int | None,<br>protocol: str,<br>user: str,<br>jumphost: str,<br>os: str,<br>tags: dict[str, Any])</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">@dataclass
+class SearchNodeItem:
+    &#34;&#34;&#34;Closed-allowlist public node item returned by ConnpyMCPServer.search_nodes.&#34;&#34;&#34;
+
+    node: str
+    id: str
+    folder: str
+    subfolder: str
+    host: str
+    port: int | None
+    protocol: str
+    user: str
+    jumphost: str
+    os: str
+    tags: dict[str, Any]
+
+    def to_dict(self) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Serialize strictly the public allowlisted node fields.&#34;&#34;&#34;
+        return {
+            &#34;node&#34;: self.node,
+            &#34;id&#34;: self.id,
+            &#34;folder&#34;: self.folder,
+            &#34;subfolder&#34;: self.subfolder,
+            &#34;host&#34;: self.host,
+            &#34;port&#34;: self.port,
+            &#34;protocol&#34;: self.protocol,
+            &#34;user&#34;: self.user,
+            &#34;jumphost&#34;: self.jumphost,
+            &#34;os&#34;: self.os,
+            &#34;tags&#34;: dict(self.tags),
+        }</code></pre>
+</details>
+<div class="desc"><p>Closed-allowlist public node item returned by ConnpyMCPServer.search_nodes.</p></div>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.mcp_core.models.SearchNodeItem.folder"><code class="name">var <span class="ident">folder</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SearchNodeItem.host"><code class="name">var <span class="ident">host</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SearchNodeItem.id"><code class="name">var <span class="ident">id</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SearchNodeItem.jumphost"><code class="name">var <span class="ident">jumphost</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SearchNodeItem.node"><code class="name">var <span class="ident">node</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SearchNodeItem.os"><code class="name">var <span class="ident">os</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SearchNodeItem.port"><code class="name">var <span class="ident">port</span> : int | None</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SearchNodeItem.protocol"><code class="name">var <span class="ident">protocol</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SearchNodeItem.subfolder"><code class="name">var <span class="ident">subfolder</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SearchNodeItem.tags"><code class="name">var <span class="ident">tags</span> : dict[str, typing.Any]</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SearchNodeItem.user"><code class="name">var <span class="ident">user</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+<h3>Methods</h3>
+<dl>
+<dt id="connpy.mcp_core.models.SearchNodeItem.to_dict"><code class="name flex">
+<span>def <span class="ident">to_dict</span></span>(<span>self) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def to_dict(self) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Serialize strictly the public allowlisted node fields.&#34;&#34;&#34;
+    return {
+        &#34;node&#34;: self.node,
+        &#34;id&#34;: self.id,
+        &#34;folder&#34;: self.folder,
+        &#34;subfolder&#34;: self.subfolder,
+        &#34;host&#34;: self.host,
+        &#34;port&#34;: self.port,
+        &#34;protocol&#34;: self.protocol,
+        &#34;user&#34;: self.user,
+        &#34;jumphost&#34;: self.jumphost,
+        &#34;os&#34;: self.os,
+        &#34;tags&#34;: dict(self.tags),
+    }</code></pre>
+</details>
+<div class="desc"><p>Serialize strictly the public allowlisted node fields.</p></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.mcp_core.models.SupportedOS"><code class="flex name class">
+<span>class <span class="ident">SupportedOS</span></span>
+<span>(</span><span>*args, **kwds)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class SupportedOS(str, Enum):
+    &#34;&#34;&#34;Closed set of recognized network operating systems.&#34;&#34;&#34;
+
+    SIXWIND = &#34;6wind&#34;
+    IOSXR = &#34;iosxr&#34;
+    IOSXE = &#34;iosxe&#34;
+    NXOS = &#34;nxos&#34;
+    CISCO = &#34;cisco&#34;
+    JUNOS = &#34;junos&#34;
+    LINUX = &#34;linux&#34;
+    UNKNOWN = &#34;unknown&#34;</code></pre>
+</details>
+<div class="desc"><p>Closed set of recognized network operating systems.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li>builtins.str</li>
+<li>enum.Enum</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.mcp_core.models.SupportedOS.CISCO"><code class="name">var <span class="ident">CISCO</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SupportedOS.IOSXE"><code class="name">var <span class="ident">IOSXE</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SupportedOS.IOSXR"><code class="name">var <span class="ident">IOSXR</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SupportedOS.JUNOS"><code class="name">var <span class="ident">JUNOS</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SupportedOS.LINUX"><code class="name">var <span class="ident">LINUX</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SupportedOS.NXOS"><code class="name">var <span class="ident">NXOS</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SupportedOS.SIXWIND"><code class="name">var <span class="ident">SIXWIND</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.models.SupportedOS.UNKNOWN"><code class="name">var <span class="ident">UNKNOWN</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+</dl>
+</section>
+</article>
+<nav id="sidebar">
+<div class="toc">
+<ul></ul>
+</div>
+<ul id="index">
+<li><h3>Super-module</h3>
+<ul>
+<li><code><a title="connpy.mcp_core" href="index.html">connpy.mcp_core</a></code></li>
+</ul>
+</li>
+<li><h3><a href="#header-functions">Functions</a></h3>
+<ul class="">
+<li><code><a title="connpy.mcp_core.models.build_node_execution_result" href="#connpy.mcp_core.models.build_node_execution_result">build_node_execution_result</a></code></li>
+<li><code><a title="connpy.mcp_core.models.is_sensitive_key" href="#connpy.mcp_core.models.is_sensitive_key">is_sensitive_key</a></code></li>
+<li><code><a title="connpy.mcp_core.models.validate_safe_regex" href="#connpy.mcp_core.models.validate_safe_regex">validate_safe_regex</a></code></li>
+</ul>
+</li>
+<li><h3><a href="#header-classes">Classes</a></h3>
+<ul>
+<li>
+<h4><code><a title="connpy.mcp_core.models.ApprovalMode" href="#connpy.mcp_core.models.ApprovalMode">ApprovalMode</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.mcp_core.models.ApprovalMode.CLIENT" href="#connpy.mcp_core.models.ApprovalMode.CLIENT">CLIENT</a></code></li>
+<li><code><a title="connpy.mcp_core.models.ApprovalMode.CLI_SIGNED" href="#connpy.mcp_core.models.ApprovalMode.CLI_SIGNED">CLI_SIGNED</a></code></li>
+<li><code><a title="connpy.mcp_core.models.ApprovalMode.HYBRID" href="#connpy.mcp_core.models.ApprovalMode.HYBRID">HYBRID</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.mcp_core.models.DeviceMode" href="#connpy.mcp_core.models.DeviceMode">DeviceMode</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.mcp_core.models.DeviceMode.CONFIGURE" href="#connpy.mcp_core.models.DeviceMode.CONFIGURE">CONFIGURE</a></code></li>
+<li><code><a title="connpy.mcp_core.models.DeviceMode.FULL" href="#connpy.mcp_core.models.DeviceMode.FULL">FULL</a></code></li>
+<li><code><a title="connpy.mcp_core.models.DeviceMode.LEGACY_READONLY" href="#connpy.mcp_core.models.DeviceMode.LEGACY_READONLY">LEGACY_READONLY</a></code></li>
+<li><code><a title="connpy.mcp_core.models.DeviceMode.READONLY" href="#connpy.mcp_core.models.DeviceMode.READONLY">READONLY</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.mcp_core.models.ExecutionStatus" href="#connpy.mcp_core.models.ExecutionStatus">ExecutionStatus</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.mcp_core.models.ExecutionStatus.APPROVAL_REQUIRED" href="#connpy.mcp_core.models.ExecutionStatus.APPROVAL_REQUIRED">APPROVAL_REQUIRED</a></code></li>
+<li><code><a title="connpy.mcp_core.models.ExecutionStatus.DENIED" href="#connpy.mcp_core.models.ExecutionStatus.DENIED">DENIED</a></code></li>
+<li><code><a title="connpy.mcp_core.models.ExecutionStatus.ERROR" href="#connpy.mcp_core.models.ExecutionStatus.ERROR">ERROR</a></code></li>
+<li><code><a title="connpy.mcp_core.models.ExecutionStatus.PARTIAL_ERROR" href="#connpy.mcp_core.models.ExecutionStatus.PARTIAL_ERROR">PARTIAL_ERROR</a></code></li>
+<li><code><a title="connpy.mcp_core.models.ExecutionStatus.SUCCESS" href="#connpy.mcp_core.models.ExecutionStatus.SUCCESS">SUCCESS</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.mcp_core.models.InventoryMode" href="#connpy.mcp_core.models.InventoryMode">InventoryMode</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.mcp_core.models.InventoryMode.APPROVAL" href="#connpy.mcp_core.models.InventoryMode.APPROVAL">APPROVAL</a></code></li>
+<li><code><a title="connpy.mcp_core.models.InventoryMode.LEGACY_READONLY" href="#connpy.mcp_core.models.InventoryMode.LEGACY_READONLY">LEGACY_READONLY</a></code></li>
+<li><code><a title="connpy.mcp_core.models.InventoryMode.READONLY" href="#connpy.mcp_core.models.InventoryMode.READONLY">READONLY</a></code></li>
+<li><code><a title="connpy.mcp_core.models.InventoryMode.READWRITE" href="#connpy.mcp_core.models.InventoryMode.READWRITE">READWRITE</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.mcp_core.models.NodeExecutionResult" href="#connpy.mcp_core.models.NodeExecutionResult">NodeExecutionResult</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.assertions" href="#connpy.mcp_core.models.NodeExecutionResult.assertions">assertions</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.cached_total_lines" href="#connpy.mcp_core.models.NodeExecutionResult.cached_total_lines">cached_total_lines</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.cached_truncated" href="#connpy.mcp_core.models.NodeExecutionResult.cached_truncated">cached_truncated</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.command" href="#connpy.mcp_core.models.NodeExecutionResult.command">command</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.commands" href="#connpy.mcp_core.models.NodeExecutionResult.commands">commands</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.duration_ms" href="#connpy.mcp_core.models.NodeExecutionResult.duration_ms">duration_ms</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.fallback_used" href="#connpy.mcp_core.models.NodeExecutionResult.fallback_used">fallback_used</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.host" href="#connpy.mcp_core.models.NodeExecutionResult.host">host</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.node" href="#connpy.mcp_core.models.NodeExecutionResult.node">node</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.os" href="#connpy.mcp_core.models.NodeExecutionResult.os">os</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.output_id" href="#connpy.mcp_core.models.NodeExecutionResult.output_id">output_id</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.port" href="#connpy.mcp_core.models.NodeExecutionResult.port">port</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.protocol" href="#connpy.mcp_core.models.NodeExecutionResult.protocol">protocol</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.redacted_secrets_count" href="#connpy.mcp_core.models.NodeExecutionResult.redacted_secrets_count">redacted_secrets_count</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.returncode" href="#connpy.mcp_core.models.NodeExecutionResult.returncode">returncode</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.stderr" href="#connpy.mcp_core.models.NodeExecutionResult.stderr">stderr</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.stdout" href="#connpy.mcp_core.models.NodeExecutionResult.stdout">stdout</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.test_passed" href="#connpy.mcp_core.models.NodeExecutionResult.test_passed">test_passed</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.to_dict" href="#connpy.mcp_core.models.NodeExecutionResult.to_dict">to_dict</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.total_chars" href="#connpy.mcp_core.models.NodeExecutionResult.total_chars">total_chars</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.total_lines" href="#connpy.mcp_core.models.NodeExecutionResult.total_lines">total_lines</a></code></li>
+<li><code><a title="connpy.mcp_core.models.NodeExecutionResult.truncated" href="#connpy.mcp_core.models.NodeExecutionResult.truncated">truncated</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.mcp_core.models.OutputConfig" href="#connpy.mcp_core.models.OutputConfig">OutputConfig</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.mcp_core.models.OutputConfig.cache_dir" href="#connpy.mcp_core.models.OutputConfig.cache_dir">cache_dir</a></code></li>
+<li><code><a title="connpy.mcp_core.models.OutputConfig.cache_ttl_seconds" href="#connpy.mcp_core.models.OutputConfig.cache_ttl_seconds">cache_ttl_seconds</a></code></li>
+<li><code><a title="connpy.mcp_core.models.OutputConfig.from_config" href="#connpy.mcp_core.models.OutputConfig.from_config">from_config</a></code></li>
+<li><code><a title="connpy.mcp_core.models.OutputConfig.max_file_bytes" href="#connpy.mcp_core.models.OutputConfig.max_file_bytes">max_file_bytes</a></code></li>
+<li><code><a title="connpy.mcp_core.models.OutputConfig.max_inline_chars" href="#connpy.mcp_core.models.OutputConfig.max_inline_chars">max_inline_chars</a></code></li>
+<li><code><a title="connpy.mcp_core.models.OutputConfig.max_total_cache_bytes" href="#connpy.mcp_core.models.OutputConfig.max_total_cache_bytes">max_total_cache_bytes</a></code></li>
+<li><code><a title="connpy.mcp_core.models.OutputConfig.redact_secrets" href="#connpy.mcp_core.models.OutputConfig.redact_secrets">redact_secrets</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.mcp_core.models.SearchNodeItem" href="#connpy.mcp_core.models.SearchNodeItem">SearchNodeItem</a></code></h4>
+<ul class="two-column">
+<li><code><a title="connpy.mcp_core.models.SearchNodeItem.folder" href="#connpy.mcp_core.models.SearchNodeItem.folder">folder</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SearchNodeItem.host" href="#connpy.mcp_core.models.SearchNodeItem.host">host</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SearchNodeItem.id" href="#connpy.mcp_core.models.SearchNodeItem.id">id</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SearchNodeItem.jumphost" href="#connpy.mcp_core.models.SearchNodeItem.jumphost">jumphost</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SearchNodeItem.node" href="#connpy.mcp_core.models.SearchNodeItem.node">node</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SearchNodeItem.os" href="#connpy.mcp_core.models.SearchNodeItem.os">os</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SearchNodeItem.port" href="#connpy.mcp_core.models.SearchNodeItem.port">port</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SearchNodeItem.protocol" href="#connpy.mcp_core.models.SearchNodeItem.protocol">protocol</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SearchNodeItem.subfolder" href="#connpy.mcp_core.models.SearchNodeItem.subfolder">subfolder</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SearchNodeItem.tags" href="#connpy.mcp_core.models.SearchNodeItem.tags">tags</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SearchNodeItem.to_dict" href="#connpy.mcp_core.models.SearchNodeItem.to_dict">to_dict</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SearchNodeItem.user" href="#connpy.mcp_core.models.SearchNodeItem.user">user</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.mcp_core.models.SupportedOS" href="#connpy.mcp_core.models.SupportedOS">SupportedOS</a></code></h4>
+<ul class="two-column">
+<li><code><a title="connpy.mcp_core.models.SupportedOS.CISCO" href="#connpy.mcp_core.models.SupportedOS.CISCO">CISCO</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SupportedOS.IOSXE" href="#connpy.mcp_core.models.SupportedOS.IOSXE">IOSXE</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SupportedOS.IOSXR" href="#connpy.mcp_core.models.SupportedOS.IOSXR">IOSXR</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SupportedOS.JUNOS" href="#connpy.mcp_core.models.SupportedOS.JUNOS">JUNOS</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SupportedOS.LINUX" href="#connpy.mcp_core.models.SupportedOS.LINUX">LINUX</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SupportedOS.NXOS" href="#connpy.mcp_core.models.SupportedOS.NXOS">NXOS</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SupportedOS.SIXWIND" href="#connpy.mcp_core.models.SupportedOS.SIXWIND">SIXWIND</a></code></li>
+<li><code><a title="connpy.mcp_core.models.SupportedOS.UNKNOWN" href="#connpy.mcp_core.models.SupportedOS.UNKNOWN">UNKNOWN</a></code></li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</nav>
+</main>
+<footer id="footer">
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+</footer>
+</body>
+</html>

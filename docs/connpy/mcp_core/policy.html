@@ -1,0 +1,1735 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
+<meta name="generator" content="pdoc3 0.11.5">
+<title>connpy.mcp_core.policy API documentation</title>
+<meta name="description" content="Native 2-axis startup-frozen policy engine, multi-stage command classifier, and field guards.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/typography.min.css" integrity="sha512-Y1DYSb995BAfxobCkKepB1BqJJTPrOp3zPL74AWFugHHmmdcvO+C48WLrUOlhGMc0QG7AE3f7gmvvcrmX2fDoA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/default.min.css" crossorigin>
+<style>:root{--highlight-color:#fe9}.flex{display:flex !important}body{line-height:1.5em}#content{padding:20px}#sidebar{padding:1.5em;overflow:hidden}#sidebar > *:last-child{margin-bottom:2cm}.http-server-breadcrumbs{font-size:130%;margin:0 0 15px 0}#footer{font-size:.75em;padding:5px 30px;border-top:1px solid #ddd;text-align:right}#footer p{margin:0 0 0 1em;display:inline-block}#footer p:last-child{margin-right:30px}h1,h2,h3,h4,h5{font-weight:300}h1{font-size:2.5em;line-height:1.1em}h2{font-size:1.75em;margin:2em 0 .50em 0}h3{font-size:1.4em;margin:1.6em 0 .7em 0}h4{margin:0;font-size:105%}h1:target,h2:target,h3:target,h4:target,h5:target,h6:target{background:var(--highlight-color);padding:.2em 0}a{color:#058;text-decoration:none;transition:color .2s ease-in-out}a:visited{color:#503}a:hover{color:#b62}.title code{font-weight:bold}h2[id^="header-"]{margin-top:2em}.ident{color:#900;font-weight:bold}pre code{font-size:.8em;line-height:1.4em;padding:1em;display:block}code{background:#f3f3f3;font-family:"DejaVu Sans Mono",monospace;padding:1px 4px;overflow-wrap:break-word}h1 code{background:transparent}pre{border-top:1px solid #ccc;border-bottom:1px solid #ccc;margin:1em 0}#http-server-module-list{display:flex;flex-flow:column}#http-server-module-list div{display:flex}#http-server-module-list dt{min-width:10%}#http-server-module-list p{margin-top:0}.toc ul,#index{list-style-type:none;margin:0;padding:0}#index code{background:transparent}#index h3{border-bottom:1px solid #ddd}#index ul{padding:0}#index h4{margin-top:.6em;font-weight:bold}@media (min-width:200ex){#index .two-column{column-count:2}}@media (min-width:300ex){#index .two-column{column-count:3}}dl{margin-bottom:2em}dl dl:last-child{margin-bottom:4em}dd{margin:0 0 1em 3em}#header-classes + dl > dd{margin-bottom:3em}dd dd{margin-left:2em}dd p{margin:10px 0}.name{background:#eee;font-size:.85em;padding:5px 10px;display:inline-block;min-width:40%}.name:hover{background:#e0e0e0}dt:target .name{background:var(--highlight-color)}.name > span:first-child{white-space:nowrap}.name.class > span:nth-child(2){margin-left:.4em}.inherited{color:#999;border-left:5px solid #eee;padding-left:1em}.inheritance em{font-style:normal;font-weight:bold}.desc h2{font-weight:400;font-size:1.25em}.desc h3{font-size:1em}.desc dt code{background:inherit}.source > summary,.git-link-div{color:#666;text-align:right;font-weight:400;font-size:.8em;text-transform:uppercase}.source summary > *{white-space:nowrap;cursor:pointer}.git-link{color:inherit;margin-left:1em}.source pre{max-height:500px;overflow:auto;margin:0}.source pre code{font-size:12px;overflow:visible;min-width:max-content}.hlist{list-style:none}.hlist li{display:inline}.hlist li:after{content:',\2002'}.hlist li:last-child:after{content:none}.hlist .hlist{display:inline;padding-left:1em}img{max-width:100%}td{padding:0 .5em}.admonition{padding:.1em 1em;margin:1em 0}.admonition-title{font-weight:bold}.admonition.note,.admonition.info,.admonition.important{background:#aef}.admonition.todo,.admonition.versionadded,.admonition.tip,.admonition.hint{background:#dfd}.admonition.warning,.admonition.versionchanged,.admonition.deprecated{background:#fd4}.admonition.error,.admonition.danger,.admonition.caution{background:lightpink}</style>
+<style media="screen and (min-width: 700px)">@media screen and (min-width:700px){#sidebar{width:30%;height:100vh;overflow:auto;position:sticky;top:0}#content{width:70%;max-width:100ch;padding:3em 4em;border-left:1px solid #ddd}pre code{font-size:1em}.name{font-size:1em}main{display:flex;flex-direction:row-reverse;justify-content:flex-end}.toc ul ul,#index ul ul{padding-left:1em}.toc > ul > li{margin-top:.5em}}</style>
+<style media="print">@media print{#sidebar h1{page-break-before:always}.source{display:none}}@media print{*{background:transparent !important;color:#000 !important;box-shadow:none !important;text-shadow:none !important}a[href]:after{content:" (" attr(href) ")";font-size:90%}a[href][title]:after{content:none}abbr[title]:after{content:" (" attr(title) ")"}.ir a:after,a[href^="javascript:"]:after,a[href^="#"]:after{content:""}pre,blockquote{border:1px solid #999;page-break-inside:avoid}thead{display:table-header-group}tr,img{page-break-inside:avoid}img{max-width:100% !important}@page{margin:0.5cm}p,h2,h3{orphans:3;widows:3}h1,h2,h3,h4,h5,h6{page-break-after:avoid}}</style>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha512-D9gUyxqja7hBtkWpPWGt9wfbfaMGVt9gnyCvYa+jojwwPHLCzUm5i8rpk7vD7wNee9bA35eYIjobYPaQuKS1MQ==" crossorigin></script>
+<script>window.addEventListener('DOMContentLoaded', () => {
+hljs.configure({languages: ['bash', 'css', 'diff', 'graphql', 'ini', 'javascript', 'json', 'plaintext', 'python', 'python-repl', 'rust', 'shell', 'sql', 'typescript', 'xml', 'yaml']});
+hljs.highlightAll();
+/* Collapse source docstrings */
+setTimeout(() => {
+[...document.querySelectorAll('.hljs.language-python > .hljs-string')]
+.filter(el => el.innerHTML.length > 200 && ['"""', "'''"].includes(el.innerHTML.substring(0, 3)))
+.forEach(el => {
+let d = document.createElement('details');
+d.classList.add('hljs-string');
+d.innerHTML = '<summary>"""</summary>' + el.innerHTML.substring(3);
+el.replaceWith(d);
+});
+}, 100);
+})</script>
+</head>
+<body>
+<main>
+<article id="content">
+<header>
+<h1 class="title">Module <code>connpy.mcp_core.policy</code></h1>
+</header>
+<section id="section-intro">
+<p>Native 2-axis startup-frozen policy engine, multi-stage command classifier, and field guards.</p>
+</section>
+<section>
+</section>
+<section>
+</section>
+<section>
+<h2 class="section-title" id="header-functions">Functions</h2>
+<dl>
+<dt id="connpy.mcp_core.policy.check_profile_endpoint_binding"><code class="name flex">
+<span>def <span class="ident">check_profile_endpoint_binding</span></span>(<span>node_data: dict[str, Any], profiles: dict[str, Any]) ‑> tuple[bool, str]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def check_profile_endpoint_binding(
+    node_data: dict[str, Any],
+    profiles: dict[str, Any],
+) -&gt; tuple[bool, str]:
+    &#34;&#34;&#34;Verify any @profile secret references match the profile&#39;s own endpoint identity.&#34;&#34;&#34;
+    secret_refs = extract_secret_profile_refs(node_data, profiles)
+    if not secret_refs:
+        return True, &#34;&#34;
+    for pname in sorted(secret_refs):
+        for field in ENDPOINT_IDENTITY_FIELDS:
+            node_val = _resolve_node_endpoint_field(node_data, field, profiles)
+            if node_val == &#34;&#34;:
+                continue
+            prof_val = _norm_field_str(_resolve_profile_field(pname, field, profiles))
+            if node_val != prof_val:
+                return (
+                    False,
+                    f&#34;Credential redirection blocked: field &#39;{field}&#39; ({node_val!r}) does not match secret profile &#39;@{pname}&#39; ({prof_val!r})&#34;,
+                )
+    return True, &#34;&#34;</code></pre>
+</details>
+<div class="desc"><p>Verify any @profile secret references match the profile's own endpoint identity.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.classify_command"><code class="name flex">
+<span>def <span class="ident">classify_command</span></span>(<span>cmd: str,<br>*,<br>os_family: str = 'unknown',<br>trusted_patterns: Iterable[re.Pattern[str]] = ()) ‑> tuple[<a title="connpy.mcp_core.policy.CommandTier" href="#connpy.mcp_core.policy.CommandTier">CommandTier</a>, str]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def classify_command(
+    cmd: str,
+    *,
+    os_family: str = &#34;unknown&#34;,
+    trusted_patterns: Iterable[re.Pattern[str]] = (),
+) -&gt; tuple[CommandTier, str]:
+    &#34;&#34;&#34;Classify a single command fail-closed across Stages 1-4.&#34;&#34;&#34;
+    if not isinstance(cmd, str):
+        return (CommandTier.BLOCKED_INJECTION, &#34;Non-string command blocked&#34;)
+
+    fam = (
+        os_family
+        if os_family in (*OS_FAMILIES.keys(), &#34;linux&#34;, &#34;unknown&#34;)
+        else resolve_os_family(os_family)
+    )
+    stripped = cmd.strip()
+    if not stripped or not cmd.isascii():
+        return (CommandTier.BLOCKED_INJECTION, &#34;Empty or non-ASCII command blocked&#34;)
+
+    # Stage 1: Universal control char and shell metacharacter gate
+    if _CTRL_CHAR_RE.search(cmd) or any(tok in cmd for tok in _UNIVERSAL_INJECTION_TOKS):
+        return (CommandTier.BLOCKED_INJECTION, &#34;Shell control or metacharacter injection blocked&#34;)
+
+    if (fam == &#34;linux&#34; or (fam == &#34;unknown&#34; and not _is_show_or_display_head(stripped))) and any(
+        ch in _EXTRA_LINUX_INJECTION_CHARS for ch in cmd
+    ):
+        return (
+            CommandTier.BLOCKED_INJECTION,
+            f&#34;Shell metacharacter blocked for os_family={fam}&#34;,
+        )
+
+    # Stage 2: Hardened Pipe &#39;|&#39; Validation
+    if &#34;|&#34; in stripped:
+        if fam == &#34;linux&#34;:
+            return (CommandTier.BLOCKED_INJECTION, &#34;Pipes are disallowed on linux&#34;)
+        segments = stripped.split(&#34;|&#34;)
+        head_seg = segments[0].strip()
+        if not head_seg:
+            return (CommandTier.BLOCKED_INJECTION, &#34;Empty command before pipe&#34;)
+        if fam == &#34;unknown&#34; and not _is_show_or_display_head(head_seg):
+            return (
+                CommandTier.BLOCKED_INJECTION,
+                &#34;Pipes on unknown OS are permitted only on show/display commands&#34;,
+            )
+        for post_seg in segments[1:]:
+            if not post_seg.strip():
+                return (CommandTier.BLOCKED_INJECTION, &#34;Empty pipe segment&#34;)
+            if not _POST_PIPE_RE.match(post_seg):
+                return (CommandTier.BLOCKED_INJECTION, &#34;Disallowed pipe filter&#34;)
+            seg_toks = re.split(r&#34;[\s=:,]+&#34;, post_seg.strip().lower())
+            if any(tok in _FORBIDDEN_PIPE_TOKENS for tok in seg_toks):
+                return (CommandTier.BLOCKED_INJECTION, &#34;Disallowed file/output pipe keyword&#34;)
+        head_cmd = head_seg
+    else:
+        head_cmd = stripped
+
+    # Stage 3a: Bounded VRF Prefix Loop (nos_6wind and unknown ONLY)
+    effective_head = head_cmd
+    if fam in (&#34;nos_6wind&#34;, &#34;unknown&#34;):
+        vrf_count = 0
+        while True:
+            vm = _VRF_PREFIX_RE.match(effective_head)
+            if not vm:
+                break
+            vrf_count += 1
+            if vrf_count &gt; 4:
+                return (
+                    CommandTier.BLOCKED_INJECTION,
+                    &#34;Exceeded maximum VRF prefix depth (4)&#34;,
+                )
+            rest = (vm.group(2) or &#34;&#34;).strip()
+            if not rest:
+                return (CommandTier.L1_CONFIGURE, &#34;Bare VRF context entry&#34;)
+            effective_head = rest
+
+    tokens = _tokenize_head(effective_head, fam)
+    if not tokens:
+        return (CommandTier.BLOCKED_INJECTION, &#34;Empty command&#34;)
+    toks_low = [t.lower() for t in tokens]
+
+    # Stage 3b: L2_DESTRUCTIVE (before L1, L0, and trusted_patterns)
+    if fam.startswith(&#34;nos_&#34;):
+        if _check_nos_l2(toks_low):
+            return (CommandTier.L2_DESTRUCTIVE, f&#34;Destructive NOS command for os_family={fam}&#34;)
+    elif fam == &#34;linux&#34;:
+        if _check_linux_l2(toks_low):
+            return (CommandTier.L2_DESTRUCTIVE, &#34;Destructive Linux command&#34;)
+    else:  # unknown: union of NOS + Linux
+        if _check_nos_l2(toks_low) or _check_linux_l2(toks_low):
+            return (CommandTier.L2_DESTRUCTIVE, &#34;Destructive command on unknown OS&#34;)
+
+    # Stage 3c: L1_CONFIGURE (before L0 and trusted_patterns)
+    if fam.startswith(&#34;nos_&#34;):
+        t0 = toks_low[0]
+        if (
+            t0.startswith(&#34;conf&#34;)
+            or t0 in _NOS_FULL_L1_VERBS
+            or (
+                t0 == &#34;copy&#34;
+                and len(toks_low) &gt;= 3
+                and toks_low[1] == &#34;running-config&#34;
+                and toks_low[2] == &#34;startup-config&#34;
+            )
+        ):
+            return (CommandTier.L1_CONFIGURE, f&#34;NOS configuration command for os_family={fam}&#34;)
+    elif fam == &#34;linux&#34;:
+        if _check_linux_l1(tokens, toks_low):
+            return (CommandTier.L1_CONFIGURE, &#34;Closed-grammar Linux configuration command&#34;)
+    else:  # unknown: non-colliding NOS subset + closed-grammar Linux L1
+        if _check_nos_unknown_l1(tokens, toks_low) or _check_linux_l1(tokens, toks_low):
+            return (CommandTier.L1_CONFIGURE, &#34;Configuration command on unknown OS&#34;)
+
+    # Stage 3d: L0_READONLY (closed default-deny per-binary grammar)
+    if fam.startswith(&#34;nos_&#34;):
+        if toks_low[0] in {&#34;show&#34;, &#34;display&#34;} or _is_safe_nos_ping_traceroute(tokens, toks_low):
+            return (CommandTier.L0_READONLY, f&#34;Read-only NOS command for os_family={fam}&#34;)
+    elif fam == &#34;linux&#34;:
+        if _check_linux_l0(tokens, toks_low):
+            return (CommandTier.L0_READONLY, &#34;Read-only Linux command&#34;)
+    else:  # unknown
+        if (
+            toks_low[0] in {&#34;show&#34;, &#34;display&#34;}
+            or _check_linux_l0(tokens, toks_low)
+            or _is_safe_nos_ping_traceroute(tokens, toks_low)
+            or _check_kubectl_l0(tokens)
+        ):
+            return (CommandTier.L0_READONLY, &#34;Read-only command on unknown OS&#34;)
+
+    # Stage 3e: Startup-validated trusted_commands (fullmatch ONLY)
+    for pat in trusted_patterns:
+        if pat.fullmatch(head_cmd) is not None:
+            return (CommandTier.L0_READONLY, &#34;Matched startup-validated trusted_commands pattern&#34;)
+
+    # Stage 4: Default fail-closed fallback
+    return (CommandTier.UNKNOWN_CMD, f&#34;Unclassified command for os_family={fam}&#34;)</code></pre>
+</details>
+<div class="desc"><p>Classify a single command fail-closed across Stages 1-4.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.extract_secret_profile_refs"><code class="name flex">
+<span>def <span class="ident">extract_secret_profile_refs</span></span>(<span>payload: dict[str, Any], profiles: dict[str, Any]) ‑> set[str]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def extract_secret_profile_refs(payload: dict[str, Any], profiles: dict[str, Any]) -&gt; set[str]:
+    &#34;&#34;&#34;Return all referenced profile names that resolve to a non-empty password or fallback.&#34;&#34;&#34;
+    if not isinstance(payload, dict) or not isinstance(profiles, dict):
+        return set()
+    seed_obj: dict[str, Any] = {}
+    for k in (&#34;password&#34;, &#34;fallback&#34;, &#34;user&#34;):
+        if k in payload:
+            seed_obj[k] = payload[k]
+    tags = payload.get(&#34;tags&#34;)
+    if isinstance(tags, dict):
+        for fk in (&#34;fallback&#34;, &#34;_fallback&#34;):
+            if fk in tags:
+                seed_obj[f&#34;tags_{fk}&#34;] = tags[fk]
+
+    frontier = list(extract_profile_refs_from_value(seed_obj))
+    visited: dict[str, int] = {}
+    queue: list[tuple[str, int]] = [(ref, 0) for ref in frontier]
+
+    while queue:
+        pname, depth = queue.pop(0)
+        if pname in visited or depth &gt;= MAX_PROFILE_DEPTH:
+            continue
+        visited[pname] = depth
+        prof = profiles.get(pname)
+        if not isinstance(prof, dict):
+            continue
+        sub_obj = {k: prof[k] for k in (&#34;password&#34;, &#34;fallback&#34;, &#34;user&#34;) if k in prof}
+        for sub_ref in extract_profile_refs_from_value(sub_obj):
+            if sub_ref not in visited and depth + 1 &lt; MAX_PROFILE_DEPTH:
+                queue.append((sub_ref, depth + 1))
+
+    secret_refs: set[str] = set()
+    for pname in visited:
+        if _is_nonempty_secret_value(_resolve_profile_field(pname, &#34;password&#34;, profiles)) or (
+            _is_nonempty_secret_value(_resolve_profile_field(pname, &#34;fallback&#34;, profiles))
+        ):
+            secret_refs.add(pname)
+    return secret_refs</code></pre>
+</details>
+<div class="desc"><p>Return all referenced profile names that resolve to a non-empty password or fallback.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.has_stored_secrets"><code class="name flex">
+<span>def <span class="ident">has_stored_secrets</span></span>(<span>node_raw: dict[str, Any], profiles: dict[str, Any]) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def has_stored_secrets(node_raw: dict[str, Any], profiles: dict[str, Any]) -&gt; bool:
+    &#34;&#34;&#34;Return True if node_raw has direct or @profile-inherited password or fallback secrets.&#34;&#34;&#34;
+    if not isinstance(node_raw, dict):
+        return False
+    prof_map = profiles if isinstance(profiles, dict) else {}
+    if _value_has_secret(node_raw.get(&#34;password&#34;), &#34;password&#34;, prof_map):
+        return True
+    if _value_has_secret(node_raw.get(&#34;fallback&#34;), &#34;fallback&#34;, prof_map):
+        return True
+    tags = node_raw.get(&#34;tags&#34;)
+    if isinstance(tags, dict):
+        if _value_has_secret(tags.get(&#34;fallback&#34;), &#34;fallback&#34;, prof_map):
+            return True
+        if _value_has_secret(tags.get(&#34;_fallback&#34;), &#34;fallback&#34;, prof_map):
+            return True
+    user_val = node_raw.get(&#34;user&#34;)
+    if isinstance(user_val, str) and _PROFILE_REF_RE.fullmatch(user_val):
+        ref = user_val[1:]
+        if ref in prof_map and (
+            _is_nonempty_secret_value(_resolve_profile_field(ref, &#34;password&#34;, prof_map))
+            or _is_nonempty_secret_value(_resolve_profile_field(ref, &#34;fallback&#34;, prof_map))
+        ):
+            return True
+    return False</code></pre>
+</details>
+<div class="desc"><p>Return True if node_raw has direct or @profile-inherited password or fallback secrets.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.resolve_effective_os_from_raw"><code class="name flex">
+<span>def <span class="ident">resolve_effective_os_from_raw</span></span>(<span>node_raw: dict[str, Any] | Any, profiles: dict[str, Any] | Any) ‑> str</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def resolve_effective_os_from_raw(
+    node_raw: dict[str, Any] | Any,
+    profiles: dict[str, Any] | Any,
+) -&gt; str:
+    &#34;&#34;&#34;Resolve effective lowercase OS tag from a raw node dict and @profile tags chain.&#34;&#34;&#34;
+    if not isinstance(node_raw, dict):
+        return &#34;unknown&#34;
+    prof_map = profiles if isinstance(profiles, dict) else {}
+    raw_tags = node_raw.get(&#34;tags&#34;)
+    visited: set[str] = set()
+    depth = 0
+    while isinstance(raw_tags, str) and raw_tags.startswith(&#34;@&#34;) and depth &lt; MAX_PROFILE_DEPTH:
+        pname = raw_tags[1:]
+        if not pname or pname in visited:
+            raw_tags = None
+            break
+        visited.add(pname)
+        prof = prof_map.get(pname)
+        if not isinstance(prof, dict):
+            raw_tags = None
+            break
+        raw_tags = prof.get(&#34;tags&#34;)
+        depth += 1
+    if isinstance(raw_tags, dict):
+        os_val = raw_tags.get(&#34;os&#34;)
+        if isinstance(os_val, str) and os_val.strip():
+            return os_val.strip().lower()
+    return &#34;unknown&#34;</code></pre>
+</details>
+<div class="desc"><p>Resolve effective lowercase OS tag from a raw node dict and @profile tags chain.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.resolve_os_family"><code class="name flex">
+<span>def <span class="ident">resolve_os_family</span></span>(<span>raw_os: Any) ‑> str</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def resolve_os_family(raw_os: Any) -&gt; str:
+    &#34;&#34;&#34;Normalize an OS string into a known OS family or &#39;unknown&#39;.&#34;&#34;&#34;
+    if not isinstance(raw_os, str):
+        return &#34;unknown&#34;
+    norm = raw_os.strip().lower()
+    if not norm or not _OS_TOKEN_RE.fullmatch(norm):
+        return &#34;unknown&#34;
+    for family, aliases in OS_FAMILIES.items():
+        if norm in aliases:
+            return family
+    return &#34;unknown&#34;</code></pre>
+</details>
+<div class="desc"><p>Normalize an OS string into a known OS family or 'unknown'.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.validate_and_normalize_node_payload"><code class="name flex">
+<span>def <span class="ident">validate_and_normalize_node_payload</span></span>(<span>node_data: dict[str, Any], *, max_bytes: int = 8192) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def validate_and_normalize_node_payload(
+    node_data: dict[str, Any],
+    *,
+    max_bytes: int = MAX_JSON_INPUT_BYTES,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Validate depth/size, normalize tags/fallback, and reject C0/C1/DEL/BiDi controls.&#34;&#34;&#34;
+    if not isinstance(node_data, dict):
+        raise TypeError(&#34;Node payload must be a dict&#34;)
+    validate_json_depth_and_size(
+        node_data,
+        max_bytes=max_bytes,
+        max_depth=MAX_JSON_INPUT_DEPTH,
+    )
+    if len(json.dumps(node_data, default=str).encode(&#34;utf-8&#34;, errors=&#34;replace&#34;)) &gt; max_bytes:
+        raise ValueError(f&#34;Node payload exceeds maximum size of {max_bytes} bytes&#34;)
+
+    normalized = deepcopy(node_data)
+    if &#34;tags&#34; in normalized and normalized[&#34;tags&#34;] not in (&#34;&#34;, None):
+        tags_val = normalized[&#34;tags&#34;]
+        if isinstance(tags_val, str) and tags_val.strip().startswith(&#34;{&#34;):
+            tags_val = validate_json_depth_and_size(
+                tags_val,
+                max_bytes=max_bytes,
+                max_depth=MAX_JSON_INPUT_DEPTH,
+            )
+            normalized[&#34;tags&#34;] = tags_val
+        validate_auth_budget_tags(tags_val)
+        _check_no_ctrl_or_bidi(tags_val, &#34;tags&#34;)
+
+    for field_key in _CTRL_BIDI_CHECK_FIELDS:
+        if field_key in normalized and normalized[field_key] not in (&#34;&#34;, None):
+            _check_no_ctrl_or_bidi(normalized[field_key], field_key)
+
+    if &#34;fallback&#34; in normalized and normalized[&#34;fallback&#34;] not in (None, &#34;&#34;, []):
+        fb_val = normalized[&#34;fallback&#34;]
+        if isinstance(fb_val, str) and fb_val.strip().startswith((&#34;[&#34;, &#34;{&#34;)):
+            fb_val = validate_json_depth_and_size(
+                fb_val,
+                max_bytes=max_bytes,
+                max_depth=MAX_JSON_INPUT_DEPTH,
+            )
+        norm_fb = validate_fallback_entries(
+            fb_val,
+            max_entries=MAX_FALLBACK_ENTRIES,
+        )
+        for entry in norm_fb:
+            if isinstance(entry, dict) and entry.get(&#34;user&#34;) not in (&#34;&#34;, None):
+                _check_no_ctrl_or_bidi(entry[&#34;user&#34;], &#34;fallback.user&#34;)
+        normalized[&#34;fallback&#34;] = norm_fb
+
+    pw = normalized.get(&#34;password&#34;)
+    if is_compose_expression(pw):
+        validate_compose_syntax(pw)
+    elif isinstance(pw, (list, tuple)):
+        for item in pw:
+            if is_compose_expression(item):
+                validate_compose_syntax(item)
+    return normalized</code></pre>
+</details>
+<div class="desc"><p>Validate depth/size, normalize tags/fallback, and reject C0/C1/DEL/BiDi controls.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.validate_mcp_node_fields"><code class="name flex">
+<span>def <span class="ident">validate_mcp_node_fields</span></span>(<span>payload: dict[str, Any], *, partial: bool = False) ‑> None</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def validate_mcp_node_fields(payload: dict[str, Any], *, partial: bool = False) -&gt; None:
+    &#34;&#34;&#34;Strictly validate MCP node fields unconditionally across add/update/clone.&#34;&#34;&#34;
+    del partial  # Reserved for caller clarity; validation inspects all present keys.
+    if not isinstance(payload, dict):
+        raise TypeError(&#34;Node payload must be a dict&#34;)
+
+    if &#34;host&#34; in payload and payload[&#34;host&#34;] not in (&#34;&#34;, None):
+        host = payload[&#34;host&#34;]
+        if not isinstance(host, str):
+            raise ValueError(&#34;Invalid host: expected string&#34;)
+        if host.startswith(&#34;-&#34;):
+            raise ValueError(f&#34;Invalid host &#39;{host}&#39;: must not start with &#39;-&#39;&#34;)
+        if not _PROFILE_REF_RE.fullmatch(host):
+            bare = host[1:-1] if (host.startswith(&#34;[&#34;) and host.endswith(&#34;]&#34;)) else host
+            is_ip = False
+            try:
+                ipaddress.ip_address(bare)
+                is_ip = True
+            except ValueError:
+                is_ip = False
+            if not is_ip and (&#34;..&#34; in host or not _SAFE_HOSTNAME_RE.fullmatch(host)):
+                raise ValueError(f&#34;Invalid host &#39;{host}&#39;&#34;)
+
+    if &#34;port&#34; in payload and payload[&#34;port&#34;] not in (&#34;&#34;, None):
+        port = payload[&#34;port&#34;]
+        if isinstance(port, (bool, float)):
+            raise ValueError(f&#34;Invalid port: {port!r}&#34;)
+        if isinstance(port, int):
+            if not (1 &lt;= port &lt;= 65535):
+                raise ValueError(f&#34;Invalid port &#39;{port}&#39;: must be in 1..65535&#34;)
+        elif isinstance(port, str):
+            ps = port.strip()
+            if (
+                ps
+                and not _PROFILE_REF_RE.fullmatch(ps)
+                and (not re.fullmatch(r&#34;[0-9]+&#34;, ps, re.ASCII) or not (1 &lt;= int(ps) &lt;= 65535))
+            ):
+                raise ValueError(f&#34;Invalid port &#39;{port}&#39;: must be in 1..65535&#34;)
+        else:
+            raise ValueError(f&#34;Invalid port: {port!r}&#34;)
+
+    if &#34;protocol&#34; in payload and payload[&#34;protocol&#34;] not in (&#34;&#34;, None):
+        proto = payload[&#34;protocol&#34;]
+        if not isinstance(proto, str):
+            raise ValueError(&#34;Invalid protocol: expected string&#34;)
+        if not _PROFILE_REF_RE.fullmatch(proto) and proto.strip().lower() not in _VALID_PROTOCOLS:
+            raise ValueError(
+                f&#34;Invalid protocol &#39;{proto}&#39;: allowed values are {sorted(_VALID_PROTOCOLS)}&#34;
+            )
+
+    if &#34;user&#34; in payload and payload[&#34;user&#34;] not in (&#34;&#34;, None):
+        user = payload[&#34;user&#34;]
+        if not isinstance(user, str):
+            raise ValueError(&#34;Invalid user: expected string&#34;)
+        if user.startswith(&#34;-&#34;):
+            raise ValueError(f&#34;Invalid user &#39;{user}&#39;: must not start with &#39;-&#39;&#34;)
+        if not _PROFILE_REF_RE.fullmatch(user) and not _SAFE_USER_RE.fullmatch(user):
+            raise ValueError(f&#34;Invalid user &#39;{user}&#39;&#34;)
+
+    if &#34;jumphost&#34; in payload and payload[&#34;jumphost&#34;] not in (&#34;&#34;, None):
+        jh = payload[&#34;jumphost&#34;]
+        if not isinstance(jh, str):
+            raise ValueError(&#34;Invalid jumphost: expected string&#34;)
+        if not _PROFILE_REF_RE.fullmatch(jh):
+            hops = [h.strip() for h in jh.split(&#34;,&#34;)]
+            if not hops or any(not h for h in hops):
+                raise ValueError(f&#34;Invalid jumphost &#39;{jh}&#39;&#34;)
+            for hop in hops:
+                if (
+                    hop.startswith(&#34;-&#34;)
+                    or &#34;..&#34; in hop
+                    or not _SAFE_JUMPHOST_ITEM_RE.fullmatch(hop)
+                ):
+                    raise ValueError(f&#34;Invalid jumphost node ID &#39;{hop}&#39;&#34;)
+
+    if &#34;options&#34; in payload:
+        _validate_ssh_options_strict(payload[&#34;options&#34;])
+
+    if &#34;logs&#34; in payload and payload[&#34;logs&#34;] not in (&#34;&#34;, None):
+        logs = payload[&#34;logs&#34;]
+        if not isinstance(logs, str):
+            raise ValueError(&#34;Invalid logs: expected string&#34;)
+        if (
+            not _PROFILE_REF_RE.fullmatch(logs)
+            and (
+                logs in (&#34;.&#34;, &#34;..&#34;)
+                or &#34;..&#34; in logs
+                or not _SAFE_LOG_FILE_RE.fullmatch(logs)
+            )
+        ):
+            raise ValueError(
+                f&#34;Invalid logs &#39;{logs}&#39;: must be @profile or safe flat filename&#34;
+            )
+
+    if &#34;tags&#34; in payload and payload[&#34;tags&#34;] not in (&#34;&#34;, None):
+        tags = payload[&#34;tags&#34;]
+        if isinstance(tags, str):
+            if not _PROFILE_REF_RE.fullmatch(tags):
+                raise ValueError(&#34;Invalid tags: expected dict or @profile&#34;)
+        elif isinstance(tags, dict):
+            _validate_tags_dict_recursive(tags)
+            if &#34;os&#34; in tags and tags[&#34;os&#34;] not in (&#34;&#34;, None):
+                os_val = tags[&#34;os&#34;]
+                if not isinstance(os_val, str) or not _SAFE_OS_TAG_RE.fullmatch(os_val):
+                    raise ValueError(f&#34;Invalid tags.os &#39;{os_val}&#39;&#34;)
+        else:
+            raise ValueError(&#34;Invalid tags: expected dict or @profile&#34;)</code></pre>
+</details>
+<div class="desc"><p>Strictly validate MCP node fields unconditionally across add/update/clone.</p></div>
+</dd>
+</dl>
+</section>
+<section>
+<h2 class="section-title" id="header-classes">Classes</h2>
+<dl>
+<dt id="connpy.mcp_core.policy.CommandTier"><code class="flex name class">
+<span>class <span class="ident">CommandTier</span></span>
+<span>(</span><span>*args, **kwds)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class CommandTier(str, Enum):
+    &#34;&#34;&#34;Deterministic command classification tiers.&#34;&#34;&#34;
+
+    L0_READONLY = &#34;L0_READONLY&#34;
+    L1_CONFIGURE = &#34;L1_CONFIGURE&#34;
+    L2_DESTRUCTIVE = &#34;L2_DESTRUCTIVE&#34;
+    UNKNOWN_CMD = &#34;UNKNOWN_CMD&#34;
+    BLOCKED_INJECTION = &#34;BLOCKED_INJECTION&#34;</code></pre>
+</details>
+<div class="desc"><p>Deterministic command classification tiers.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li>builtins.str</li>
+<li>enum.Enum</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.mcp_core.policy.CommandTier.BLOCKED_INJECTION"><code class="name">var <span class="ident">BLOCKED_INJECTION</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.CommandTier.L0_READONLY"><code class="name">var <span class="ident">L0_READONLY</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.CommandTier.L1_CONFIGURE"><code class="name">var <span class="ident">L1_CONFIGURE</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.CommandTier.L2_DESTRUCTIVE"><code class="name">var <span class="ident">L2_DESTRUCTIVE</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.CommandTier.UNKNOWN_CMD"><code class="name">var <span class="ident">UNKNOWN_CMD</span></code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig"><code class="flex name class">
+<span>class <span class="ident">PolicyConfig</span></span>
+<span>(</span><span>inventory_mode: str = 'readonly',<br>allow_inventory_delete: bool = False,<br>allow_clone_endpoint_override: bool = False,<br>backup_dir: str | None = None,<br>backup_keep: int = 20,<br>device_mode: str = 'readonly',<br>allow_destructive: bool = False,<br>max_target_nodes: int = 1,<br>allow_folder_targets: bool = False,<br>allow_wildcards: bool = False,<br>block_jumphosts: bool = True,<br>allowed_protocols: tuple[str, ...] = ('ssh', 'telnet'),<br>denied_protocols: tuple[str, ...] = ('kubectl', 'docker', 'ssm', 'mosh'),<br>allowed_write_folders: tuple[str, ...] = (),<br>deny_write_folders: tuple[str, ...] = (),<br>deny_target_patterns: tuple[str, ...] = (),<br>reload_min_interval_ms: int = 0,<br>audit_log_path: str | None = None,<br>audit_fail_closed: bool = False,<br>trust_requested: bool = False,<br>legacy_trust_effective: bool = False,<br>trusted_commands: tuple[str, ...] = (),<br>approval_mode: str = 'cli-signed',<br>proposal_dir: str | None = None,<br>proposal_key_file: str | None = None,<br>proposal_ttl_seconds: int = 900,<br>max_pending_proposals: int = 256,<br>allow_os_retag: bool = False)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">@dataclass(frozen=True)
+class PolicyConfig:
+    &#34;&#34;&#34;Startup-frozen 2-axis MCP policy configuration.&#34;&#34;&#34;
+
+    inventory_mode: str = &#34;readonly&#34;
+    allow_inventory_delete: bool = False
+    allow_clone_endpoint_override: bool = False
+    backup_dir: str | None = None
+    backup_keep: int = 20
+    device_mode: str = &#34;readonly&#34;
+    allow_destructive: bool = False
+    max_target_nodes: int = 1
+    allow_folder_targets: bool = False
+    allow_wildcards: bool = False
+    block_jumphosts: bool = True
+    allowed_protocols: tuple[str, ...] = (&#34;ssh&#34;, &#34;telnet&#34;)
+    denied_protocols: tuple[str, ...] = (&#34;kubectl&#34;, &#34;docker&#34;, &#34;ssm&#34;, &#34;mosh&#34;)
+    allowed_write_folders: tuple[str, ...] = ()
+    deny_write_folders: tuple[str, ...] = ()
+    deny_target_patterns: tuple[str, ...] = ()
+    reload_min_interval_ms: int = 0
+    audit_log_path: str | None = None
+    audit_fail_closed: bool = False
+    trust_requested: bool = False
+    legacy_trust_effective: bool = False
+    trusted_commands: tuple[str, ...] = ()
+    approval_mode: str = &#34;cli-signed&#34;
+    proposal_dir: str | None = None
+    proposal_key_file: str | None = None
+    proposal_ttl_seconds: int = 900
+    max_pending_proposals: int = 256
+    allow_os_retag: bool = False
+
+    def semantic_policy_dict(self) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Return persistent inventory/write-guard policy rules for server/CLI parity.&#34;&#34;&#34;
+        return {
+            &#34;allow_inventory_delete&#34;: bool(self.allow_inventory_delete),
+            &#34;allow_clone_endpoint_override&#34;: bool(self.allow_clone_endpoint_override),
+            &#34;allow_os_retag&#34;: bool(self.allow_os_retag),
+            &#34;allowed_write_folders&#34;: list(self.allowed_write_folders),
+            &#34;deny_write_folders&#34;: list(self.deny_write_folders),
+            &#34;approval_mode&#34;: str(self.approval_mode),
+        }
+
+    def semantic_proposal_policy_hash(self) -&gt; str:
+        &#34;&#34;&#34;Return canonical SHA-256 digest of semantic_policy_dict().&#34;&#34;&#34;
+        canonical = json.dumps(
+            self.semantic_policy_dict(),
+            sort_keys=True,
+            separators=(&#34;,&#34;, &#34;:&#34;),
+        ).encode(&#34;utf-8&#34;)
+        return f&#34;sha256:{hashlib.sha256(canonical).hexdigest()}&#34;
+
+    @classmethod
+    def from_sources(
+        cls,
+        *,
+        config: Any = None,
+        trust: bool = False,
+        policy: PolicyConfig | dict[str, Any] | None = None,
+    ) -&gt; PolicyConfig:
+        &#34;&#34;&#34;Resolve PolicyConfig with precedence: CLI/override &gt; Env &gt; YAML &gt; Defaults/Legacy Preset.&#34;&#34;&#34;
+        # Extract config YAML sections safely
+        mcp_cfg: dict[str, Any] = {}
+        ai_cfg: dict[str, Any] = {}
+        if isinstance(config, dict):
+            raw_mcp = config.get(&#34;mcp&#34;, {})
+            raw_ai = config.get(&#34;ai&#34;, {})
+        elif config is not None:
+            if callable(getattr(config, &#34;get_effective_setting&#34;, None)):
+                raw_mcp = config.get_effective_setting(&#34;mcp&#34;, {})
+                raw_ai = config.get_effective_setting(&#34;ai&#34;, {})
+            else:
+                cfg_dict = getattr(config, &#34;config&#34;, {})
+                raw_mcp = cfg_dict.get(&#34;mcp&#34;, {}) if isinstance(cfg_dict, dict) else {}
+                raw_ai = cfg_dict.get(&#34;ai&#34;, {}) if isinstance(cfg_dict, dict) else {}
+        else:
+            raw_mcp = {}
+            raw_ai = {}
+
+        if raw_mcp is not None and not isinstance(raw_mcp, dict):
+            raise InvalidConfigurationError(&#34;Invalid config.mcp: expected dict&#34;)
+        if isinstance(raw_mcp, dict):
+            mcp_cfg = raw_mcp
+        if isinstance(raw_ai, dict):
+            ai_cfg = raw_ai
+
+        yaml_pol = mcp_cfg.get(&#34;policy&#34;, {})
+        if yaml_pol is None:
+            yaml_pol = {}
+        if not isinstance(yaml_pol, dict):
+            raise InvalidConfigurationError(&#34;Invalid config.mcp.policy: expected dict&#34;)
+
+        tier1: dict[str, Any] = {}
+        if isinstance(policy, PolicyConfig):
+            tier1 = asdict(policy)
+        elif isinstance(policy, dict):
+            tier1 = {k: v for k, v in policy.items() if v is not None}
+            if &#34;audit_log&#34; in tier1 and &#34;audit_log_path&#34; not in tier1:
+                tier1[&#34;audit_log_path&#34;] = tier1.pop(&#34;audit_log&#34;)
+            if &#34;trust&#34; in tier1 and &#34;trust_requested&#34; not in tier1:
+                tier1[&#34;trust_requested&#34;] = tier1.pop(&#34;trust&#34;)
+            if &#34;proposal_ttl&#34; in tier1 and &#34;proposal_ttl_seconds&#34; not in tier1:
+                tier1[&#34;proposal_ttl_seconds&#34;] = tier1.pop(&#34;proposal_ttl&#34;)
+        elif policy is not None:
+            raise InvalidConfigurationError(&#34;Invalid policy argument: expected PolicyConfig or dict&#34;)
+
+        yaml_norm = dict(yaml_pol)
+        if &#34;audit_log&#34; in yaml_norm and &#34;audit_log_path&#34; not in yaml_norm:
+            yaml_norm[&#34;audit_log_path&#34;] = yaml_norm.pop(&#34;audit_log&#34;)
+        if &#34;proposal_ttl&#34; in yaml_norm and &#34;proposal_ttl_seconds&#34; not in yaml_norm:
+            yaml_norm[&#34;proposal_ttl_seconds&#34;] = yaml_norm.pop(&#34;proposal_ttl&#34;)
+
+        # Determine trust_requested (Tier 1 &gt; Env &gt; arg)
+        if &#34;trust_requested&#34; in tier1 and tier1[&#34;trust_requested&#34;] is not None:
+            trust_requested = _parse_bool_strict(tier1[&#34;trust_requested&#34;], &#34;trust&#34;)
+        else:
+            env_trust = (
+                _parse_bool_strict(os.environ[&#34;CONNPY_MCP_TRUST&#34;], &#34;CONNPY_MCP_TRUST&#34;)
+                if &#34;CONNPY_MCP_TRUST&#34; in os.environ
+                else False
+            )
+            if not isinstance(trust, bool) and trust is not None:
+                trust_arg = _parse_bool_strict(trust, &#34;trust&#34;)
+            else:
+                trust_arg = bool(trust)
+            trust_requested = bool(trust_arg or env_trust)
+
+        if trust_requested:
+            defaults: dict[str, Any] = {
+                &#34;inventory_mode&#34;: &#34;readwrite&#34;,
+                &#34;allow_inventory_delete&#34;: True,
+                &#34;allow_clone_endpoint_override&#34;: False,
+                &#34;backup_dir&#34;: None,
+                &#34;backup_keep&#34;: 20,
+                &#34;device_mode&#34;: &#34;full&#34;,
+                &#34;allow_destructive&#34;: True,
+                &#34;max_target_nodes&#34;: 0,
+                &#34;allow_folder_targets&#34;: True,
+                &#34;allow_wildcards&#34;: True,
+                &#34;block_jumphosts&#34;: False,
+                &#34;allowed_protocols&#34;: (),
+                &#34;denied_protocols&#34;: (),
+                &#34;allowed_write_folders&#34;: (),
+                &#34;deny_write_folders&#34;: (),
+                &#34;deny_target_patterns&#34;: (),
+                &#34;reload_min_interval_ms&#34;: 0,
+                &#34;audit_log_path&#34;: None,
+                &#34;audit_fail_closed&#34;: False,
+                &#34;approval_mode&#34;: &#34;cli-signed&#34;,
+                &#34;proposal_dir&#34;: None,
+                &#34;proposal_key_file&#34;: None,
+                &#34;proposal_ttl_seconds&#34;: 900,
+                &#34;max_pending_proposals&#34;: 256,
+                &#34;allow_os_retag&#34;: False,
+            }
+        else:
+            defaults = {
+                &#34;inventory_mode&#34;: &#34;readonly&#34;,
+                &#34;allow_inventory_delete&#34;: False,
+                &#34;allow_clone_endpoint_override&#34;: False,
+                &#34;backup_dir&#34;: None,
+                &#34;backup_keep&#34;: 20,
+                &#34;device_mode&#34;: &#34;readonly&#34;,
+                &#34;allow_destructive&#34;: False,
+                &#34;max_target_nodes&#34;: 1,
+                &#34;allow_folder_targets&#34;: False,
+                &#34;allow_wildcards&#34;: False,
+                &#34;block_jumphosts&#34;: True,
+                &#34;allowed_protocols&#34;: (&#34;ssh&#34;, &#34;telnet&#34;),
+                &#34;denied_protocols&#34;: (&#34;kubectl&#34;, &#34;docker&#34;, &#34;ssm&#34;, &#34;mosh&#34;),
+                &#34;allowed_write_folders&#34;: (),
+                &#34;deny_write_folders&#34;: (),
+                &#34;deny_target_patterns&#34;: (),
+                &#34;reload_min_interval_ms&#34;: 0,
+                &#34;audit_log_path&#34;: None,
+                &#34;audit_fail_closed&#34;: False,
+                &#34;approval_mode&#34;: &#34;cli-signed&#34;,
+                &#34;proposal_dir&#34;: None,
+                &#34;proposal_key_file&#34;: None,
+                &#34;proposal_ttl_seconds&#34;: 900,
+                &#34;max_pending_proposals&#34;: 256,
+                &#34;allow_os_retag&#34;: False,
+            }
+
+        env_map: dict[str, str] = {
+            &#34;inventory_mode&#34;: &#34;CONNPY_MCP_INVENTORY_MODE&#34;,
+            &#34;allow_inventory_delete&#34;: &#34;CONNPY_MCP_ALLOW_INVENTORY_DELETE&#34;,
+            &#34;allow_clone_endpoint_override&#34;: &#34;CONNPY_MCP_ALLOW_CLONE_ENDPOINT_OVERRIDE&#34;,
+            &#34;backup_dir&#34;: &#34;CONNPY_MCP_BACKUP_DIR&#34;,
+            &#34;backup_keep&#34;: &#34;CONNPY_MCP_BACKUP_KEEP&#34;,
+            &#34;device_mode&#34;: &#34;CONNPY_MCP_DEVICE_MODE&#34;,
+            &#34;allow_destructive&#34;: &#34;CONNPY_MCP_ALLOW_DESTRUCTIVE&#34;,
+            &#34;max_target_nodes&#34;: &#34;CONNPY_MCP_MAX_TARGET_NODES&#34;,
+            &#34;allow_folder_targets&#34;: &#34;CONNPY_MCP_ALLOW_FOLDER_TARGETS&#34;,
+            &#34;allow_wildcards&#34;: &#34;CONNPY_MCP_ALLOW_WILDCARDS&#34;,
+            &#34;block_jumphosts&#34;: &#34;CONNPY_MCP_BLOCK_JUMPHOSTS&#34;,
+            &#34;allowed_protocols&#34;: &#34;CONNPY_MCP_ALLOWED_PROTOCOLS&#34;,
+            &#34;denied_protocols&#34;: &#34;CONNPY_MCP_DENIED_PROTOCOLS&#34;,
+            &#34;allowed_write_folders&#34;: &#34;CONNPY_MCP_ALLOWED_WRITE_FOLDERS&#34;,
+            &#34;deny_write_folders&#34;: &#34;CONNPY_MCP_DENY_WRITE_FOLDERS&#34;,
+            &#34;deny_target_patterns&#34;: &#34;CONNPY_MCP_DENY_TARGET_PATTERNS&#34;,
+            &#34;reload_min_interval_ms&#34;: &#34;CONNPY_MCP_RELOAD_MIN_INTERVAL_MS&#34;,
+            &#34;audit_log_path&#34;: &#34;CONNPY_MCP_AUDIT_LOG&#34;,
+            &#34;audit_fail_closed&#34;: &#34;CONNPY_MCP_AUDIT_FAIL_CLOSED&#34;,
+            &#34;approval_mode&#34;: &#34;CONNPY_MCP_APPROVAL_MODE&#34;,
+            &#34;proposal_dir&#34;: &#34;CONNPY_MCP_PROPOSAL_DIR&#34;,
+            &#34;proposal_key_file&#34;: &#34;CONNPY_MCP_PROPOSAL_KEY_FILE&#34;,
+            &#34;proposal_ttl_seconds&#34;: &#34;CONNPY_MCP_PROPOSAL_TTL&#34;,
+            &#34;max_pending_proposals&#34;: &#34;CONNPY_MCP_MAX_PENDING_PROPOSALS&#34;,
+            &#34;allow_os_retag&#34;: &#34;CONNPY_MCP_ALLOW_OS_RETAG&#34;,
+        }
+
+        def _pick(field: str) -&gt; Any:
+            if field in tier1 and tier1[field] is not None:
+                return tier1[field]
+            env_key = env_map.get(field)
+            if env_key and env_key in os.environ:
+                return os.environ[env_key]
+            if field in yaml_norm and yaml_norm[field] is not None:
+                return yaml_norm[field]
+            return defaults[field]
+
+        inventory_mode = _parse_enum_strict(
+            _pick(&#34;inventory_mode&#34;), &#34;inventory_mode&#34;, _VALID_INVENTORY_MODES
+        )
+        allow_inventory_delete = _parse_bool_strict(
+            _pick(&#34;allow_inventory_delete&#34;), &#34;allow_inventory_delete&#34;
+        )
+        allow_clone_endpoint_override = _parse_bool_strict(
+            _pick(&#34;allow_clone_endpoint_override&#34;), &#34;allow_clone_endpoint_override&#34;
+        )
+        allow_os_retag = _parse_bool_strict(_pick(&#34;allow_os_retag&#34;), &#34;allow_os_retag&#34;)
+        raw_approval_mode = _pick(&#34;approval_mode&#34;)
+        if not isinstance(raw_approval_mode, str):
+            raise InvalidConfigurationError(
+                f&#34;Invalid approval_mode: expected &#39;cli-signed&#39;, got {raw_approval_mode!r}&#34;
+            )
+        approval_mode = raw_approval_mode.strip().lower()
+        if approval_mode != &#34;cli-signed&#34;:
+            raise InvalidConfigurationError(
+                f&#34;Invalid approval_mode {raw_approval_mode!r}: only &#39;cli-signed&#39; is permitted in Phase 3&#34;
+            )
+
+        raw_proposal_dir = _pick(&#34;proposal_dir&#34;)
+        if raw_proposal_dir is not None and not isinstance(raw_proposal_dir, str):
+            raise InvalidConfigurationError(
+                f&#34;Invalid proposal_dir: expected string or None, got {raw_proposal_dir!r}&#34;
+            )
+        if not raw_proposal_dir or not str(raw_proposal_dir).strip():
+            proposal_dir = os.path.join(
+                os.path.realpath(tempfile.gettempdir()),
+                f&#34;connpy_mcp_proposals_{os.getuid()}&#34;,
+            )
+        else:
+            proposal_dir = os.path.abspath(str(raw_proposal_dir).strip())
+
+        raw_proposal_key_file = _pick(&#34;proposal_key_file&#34;)
+        if raw_proposal_key_file is not None and not isinstance(raw_proposal_key_file, str):
+            raise InvalidConfigurationError(
+                f&#34;Invalid proposal_key_file: expected string or None, got {raw_proposal_key_file!r}&#34;
+            )
+        if not raw_proposal_key_file or not str(raw_proposal_key_file).strip():
+            proposal_key_file = os.path.join(proposal_dir, &#34;.proposal_hmac.key&#34;)
+        else:
+            proposal_key_file = os.path.abspath(str(raw_proposal_key_file).strip())
+
+        proposal_ttl_seconds = _parse_int_range_strict(
+            _pick(&#34;proposal_ttl_seconds&#34;), &#34;proposal_ttl_seconds&#34;, 60, 86400
+        )
+        max_pending_proposals = _parse_int_range_strict(
+            _pick(&#34;max_pending_proposals&#34;), &#34;max_pending_proposals&#34;, 1, 10000
+        )
+
+        raw_backup_dir = _pick(&#34;backup_dir&#34;)
+        if raw_backup_dir is not None and not isinstance(raw_backup_dir, str):
+            raise InvalidConfigurationError(
+                f&#34;Invalid backup_dir: expected string or None, got {raw_backup_dir!r}&#34;
+            )
+        if not raw_backup_dir:
+            base_dir = getattr(config, &#34;defaultdir&#34;, None)
+            if not isinstance(base_dir, str) or not base_dir:
+                cfg_file = getattr(config, &#34;file&#34;, None)
+                if isinstance(cfg_file, str) and cfg_file:
+                    base_dir = os.path.dirname(os.path.abspath(cfg_file))
+                else:
+                    base_dir = os.path.join(
+                        os.path.realpath(tempfile.gettempdir()),
+                        f&#34;connpy_mcp_backups_{os.getuid()}&#34;,
+                    )
+            backup_dir = os.path.join(base_dir, &#34;.backups&#34;)
+        else:
+            backup_dir = str(raw_backup_dir).strip()
+
+        backup_keep = _parse_int_range_strict(_pick(&#34;backup_keep&#34;), &#34;backup_keep&#34;, 1, 1000)
+        device_mode = _parse_enum_strict(_pick(&#34;device_mode&#34;), &#34;device_mode&#34;, _VALID_DEVICE_MODES)
+        allow_destructive = _parse_bool_strict(_pick(&#34;allow_destructive&#34;), &#34;allow_destructive&#34;)
+        max_target_nodes = _parse_int_range_strict(
+            _pick(&#34;max_target_nodes&#34;), &#34;max_target_nodes&#34;, 0, 10000
+        )
+        allow_folder_targets = _parse_bool_strict(
+            _pick(&#34;allow_folder_targets&#34;), &#34;allow_folder_targets&#34;
+        )
+        allow_wildcards = _parse_bool_strict(_pick(&#34;allow_wildcards&#34;), &#34;allow_wildcards&#34;)
+        block_jumphosts = _parse_bool_strict(_pick(&#34;block_jumphosts&#34;), &#34;block_jumphosts&#34;)
+        allowed_protocols = _validate_protocol_tuple(
+            _pick(&#34;allowed_protocols&#34;), &#34;allowed_protocols&#34;
+        )
+        denied_protocols = _validate_protocol_tuple(
+            _pick(&#34;denied_protocols&#34;), &#34;denied_protocols&#34;
+        )
+        allowed_write_folders = _parse_str_tuple_strict(
+            _pick(&#34;allowed_write_folders&#34;), &#34;allowed_write_folders&#34;
+        )
+        deny_write_folders = _parse_str_tuple_strict(
+            _pick(&#34;deny_write_folders&#34;), &#34;deny_write_folders&#34;
+        )
+        deny_target_patterns = _validate_regex_tuple(
+            _pick(&#34;deny_target_patterns&#34;), &#34;deny_target_patterns&#34;
+        )
+        reload_min_interval_ms = _parse_int_range_strict(
+            _pick(&#34;reload_min_interval_ms&#34;), &#34;reload_min_interval_ms&#34;, 0, 60000
+        )
+        raw_audit_log = _pick(&#34;audit_log_path&#34;)
+        if raw_audit_log is not None and not isinstance(raw_audit_log, str):
+            raise InvalidConfigurationError(
+                f&#34;Invalid audit_log_path: expected string or None, got {raw_audit_log!r}&#34;
+            )
+        if not raw_audit_log or not str(raw_audit_log).strip():
+            audit_log_path = os.path.join(
+                os.path.realpath(tempfile.gettempdir()),
+                f&#34;connpy_mcp_audit_{os.getuid()}&#34;,
+                &#34;audit.jsonl&#34;,
+            )
+        elif str(raw_audit_log).strip().lower() == &#34;stderr&#34;:
+            audit_log_path = &#34;stderr&#34;
+        else:
+            audit_log_path = os.path.abspath(str(raw_audit_log).strip())
+
+        audit_fail_closed = _parse_bool_strict(
+            _pick(&#34;audit_fail_closed&#34;), &#34;audit_fail_closed&#34;
+        )
+
+        # Trusted commands from tier1 or ai.trusted_commands
+        raw_trusted = (
+            tier1[&#34;trusted_commands&#34;]
+            if (&#34;trusted_commands&#34; in tier1 and tier1[&#34;trusted_commands&#34;] is not None)
+            else ai_cfg.get(&#34;trusted_commands&#34;, ())
+        )
+        if raw_trusted in (None, &#34;&#34;):
+            trusted_commands: tuple[str, ...] = ()
+        else:
+            trusted_commands = _parse_str_tuple_strict(raw_trusted, &#34;ai.trusted_commands&#34;)
+            for pat in trusted_commands:
+                try:
+                    compiled = validate_safe_regex(pat, max_len=256)
+                except ValueError as exc:
+                    raise InvalidConfigurationError(
+                        f&#34;Invalid ai.trusted_commands pattern {pat!r}: {exc}&#34;
+                    ) from None
+                for canary in _TRUSTED_PATTERN_CANARIES:
+                    if compiled.fullmatch(canary) is not None:
+                        raise InvalidConfigurationError(
+                            f&#34;Overbroad ai.trusted_commands pattern {pat!r} matches canary command {canary!r}&#34;
+                        )
+
+        legacy_trust_effective = bool(
+            trust_requested and device_mode == &#34;full&#34; and allow_destructive
+        )
+
+        return cls(
+            inventory_mode=inventory_mode,
+            allow_inventory_delete=allow_inventory_delete,
+            allow_clone_endpoint_override=allow_clone_endpoint_override,
+            backup_dir=backup_dir,
+            backup_keep=backup_keep,
+            device_mode=device_mode,
+            allow_destructive=allow_destructive,
+            max_target_nodes=max_target_nodes,
+            allow_folder_targets=allow_folder_targets,
+            allow_wildcards=allow_wildcards,
+            block_jumphosts=block_jumphosts,
+            allowed_protocols=allowed_protocols,
+            denied_protocols=denied_protocols,
+            allowed_write_folders=allowed_write_folders,
+            deny_write_folders=deny_write_folders,
+            deny_target_patterns=deny_target_patterns,
+            reload_min_interval_ms=reload_min_interval_ms,
+            audit_log_path=audit_log_path,
+            audit_fail_closed=audit_fail_closed,
+            trust_requested=trust_requested,
+            legacy_trust_effective=legacy_trust_effective,
+            trusted_commands=trusted_commands,
+            approval_mode=approval_mode,
+            proposal_dir=proposal_dir,
+            proposal_key_file=proposal_key_file,
+            proposal_ttl_seconds=proposal_ttl_seconds,
+            max_pending_proposals=max_pending_proposals,
+            allow_os_retag=allow_os_retag,
+        )</code></pre>
+</details>
+<div class="desc"><p>Startup-frozen 2-axis MCP policy configuration.</p></div>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.mcp_core.policy.PolicyConfig.allow_clone_endpoint_override"><code class="name">var <span class="ident">allow_clone_endpoint_override</span> : bool</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.allow_destructive"><code class="name">var <span class="ident">allow_destructive</span> : bool</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.allow_folder_targets"><code class="name">var <span class="ident">allow_folder_targets</span> : bool</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.allow_inventory_delete"><code class="name">var <span class="ident">allow_inventory_delete</span> : bool</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.allow_os_retag"><code class="name">var <span class="ident">allow_os_retag</span> : bool</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.allow_wildcards"><code class="name">var <span class="ident">allow_wildcards</span> : bool</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.allowed_protocols"><code class="name">var <span class="ident">allowed_protocols</span> : tuple[str, ...]</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.allowed_write_folders"><code class="name">var <span class="ident">allowed_write_folders</span> : tuple[str, ...]</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.approval_mode"><code class="name">var <span class="ident">approval_mode</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.audit_fail_closed"><code class="name">var <span class="ident">audit_fail_closed</span> : bool</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.audit_log_path"><code class="name">var <span class="ident">audit_log_path</span> : str | None</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.backup_dir"><code class="name">var <span class="ident">backup_dir</span> : str | None</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.backup_keep"><code class="name">var <span class="ident">backup_keep</span> : int</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.block_jumphosts"><code class="name">var <span class="ident">block_jumphosts</span> : bool</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.denied_protocols"><code class="name">var <span class="ident">denied_protocols</span> : tuple[str, ...]</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.deny_target_patterns"><code class="name">var <span class="ident">deny_target_patterns</span> : tuple[str, ...]</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.deny_write_folders"><code class="name">var <span class="ident">deny_write_folders</span> : tuple[str, ...]</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.device_mode"><code class="name">var <span class="ident">device_mode</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.inventory_mode"><code class="name">var <span class="ident">inventory_mode</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.legacy_trust_effective"><code class="name">var <span class="ident">legacy_trust_effective</span> : bool</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.max_pending_proposals"><code class="name">var <span class="ident">max_pending_proposals</span> : int</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.max_target_nodes"><code class="name">var <span class="ident">max_target_nodes</span> : int</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.proposal_dir"><code class="name">var <span class="ident">proposal_dir</span> : str | None</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.proposal_key_file"><code class="name">var <span class="ident">proposal_key_file</span> : str | None</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.proposal_ttl_seconds"><code class="name">var <span class="ident">proposal_ttl_seconds</span> : int</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.reload_min_interval_ms"><code class="name">var <span class="ident">reload_min_interval_ms</span> : int</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.trust_requested"><code class="name">var <span class="ident">trust_requested</span> : bool</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.trusted_commands"><code class="name">var <span class="ident">trusted_commands</span> : tuple[str, ...]</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+<h3>Static methods</h3>
+<dl>
+<dt id="connpy.mcp_core.policy.PolicyConfig.from_sources"><code class="name flex">
+<span>def <span class="ident">from_sources</span></span>(<span>*,<br>config: Any = None,<br>trust: bool = False,<br>policy: <a title="connpy.mcp_core.policy.PolicyConfig" href="#connpy.mcp_core.policy.PolicyConfig">PolicyConfig</a> | dict[str, Any] | None = None) ‑> <a title="connpy.mcp_core.policy.PolicyConfig" href="#connpy.mcp_core.policy.PolicyConfig">PolicyConfig</a></span>
+</code></dt>
+<dd>
+<div class="desc"><p>Resolve PolicyConfig with precedence: CLI/override &gt; Env &gt; YAML &gt; Defaults/Legacy Preset.</p></div>
+</dd>
+</dl>
+<h3>Methods</h3>
+<dl>
+<dt id="connpy.mcp_core.policy.PolicyConfig.semantic_policy_dict"><code class="name flex">
+<span>def <span class="ident">semantic_policy_dict</span></span>(<span>self) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def semantic_policy_dict(self) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Return persistent inventory/write-guard policy rules for server/CLI parity.&#34;&#34;&#34;
+    return {
+        &#34;allow_inventory_delete&#34;: bool(self.allow_inventory_delete),
+        &#34;allow_clone_endpoint_override&#34;: bool(self.allow_clone_endpoint_override),
+        &#34;allow_os_retag&#34;: bool(self.allow_os_retag),
+        &#34;allowed_write_folders&#34;: list(self.allowed_write_folders),
+        &#34;deny_write_folders&#34;: list(self.deny_write_folders),
+        &#34;approval_mode&#34;: str(self.approval_mode),
+    }</code></pre>
+</details>
+<div class="desc"><p>Return persistent inventory/write-guard policy rules for server/CLI parity.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.semantic_proposal_policy_hash"><code class="name flex">
+<span>def <span class="ident">semantic_proposal_policy_hash</span></span>(<span>self) ‑> str</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def semantic_proposal_policy_hash(self) -&gt; str:
+    &#34;&#34;&#34;Return canonical SHA-256 digest of semantic_policy_dict().&#34;&#34;&#34;
+    canonical = json.dumps(
+        self.semantic_policy_dict(),
+        sort_keys=True,
+        separators=(&#34;,&#34;, &#34;:&#34;),
+    ).encode(&#34;utf-8&#34;)
+    return f&#34;sha256:{hashlib.sha256(canonical).hexdigest()}&#34;</code></pre>
+</details>
+<div class="desc"><p>Return canonical SHA-256 digest of semantic_policy_dict().</p></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyDecision"><code class="flex name class">
+<span>class <span class="ident">PolicyDecision</span></span>
+<span>(</span><span>allowed: bool,<br>decision: str,<br>reason: str,<br>tier: <a title="connpy.mcp_core.policy.CommandTier" href="#connpy.mcp_core.policy.CommandTier">CommandTier</a> | None = None,<br>os_family: str = 'unknown',<br>warnings: tuple[str, ...] = ())</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">@dataclass(frozen=True)
+class PolicyDecision:
+    &#34;&#34;&#34;Result of evaluating a command or policy rule.&#34;&#34;&#34;
+
+    allowed: bool
+    decision: str
+    reason: str
+    tier: CommandTier | None = None
+    os_family: str = &#34;unknown&#34;
+    warnings: tuple[str, ...] = ()</code></pre>
+</details>
+<div class="desc"><p>Result of evaluating a command or policy rule.</p></div>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.mcp_core.policy.PolicyDecision.allowed"><code class="name">var <span class="ident">allowed</span> : bool</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyDecision.decision"><code class="name">var <span class="ident">decision</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyDecision.os_family"><code class="name">var <span class="ident">os_family</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyDecision.reason"><code class="name">var <span class="ident">reason</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyDecision.tier"><code class="name">var <span class="ident">tier</span> : <a title="connpy.mcp_core.policy.CommandTier" href="#connpy.mcp_core.policy.CommandTier">CommandTier</a> | None</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyDecision.warnings"><code class="name">var <span class="ident">warnings</span> : tuple[str, ...]</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyEngine"><code class="flex name class">
+<span>class <span class="ident">PolicyEngine</span></span>
+<span>(</span><span>config: <a title="connpy.mcp_core.policy.PolicyConfig" href="#connpy.mcp_core.policy.PolicyConfig">PolicyConfig</a>)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class PolicyEngine:
+    &#34;&#34;&#34;Startup-frozen 2-axis authoritative MCP policy evaluator.&#34;&#34;&#34;
+
+    def __init__(self, config: PolicyConfig) -&gt; None:
+        if config.approval_mode != &#34;cli-signed&#34;:
+            raise InvalidConfigurationError(
+                f&#34;Invalid approval_mode {config.approval_mode!r}: only &#39;cli-signed&#39; is permitted in Phase 3&#34;
+            )
+        self.config = config
+        self._compiled_deny_targets: tuple[re.Pattern[str], ...] = tuple(
+            validate_safe_regex(pat, max_len=256) for pat in config.deny_target_patterns
+        )
+        compiled_trusted: list[re.Pattern[str]] = []
+        for pat in config.trusted_commands:
+            cpat = validate_safe_regex(pat, max_len=256)
+            for canary in _TRUSTED_PATTERN_CANARIES:
+                if cpat.fullmatch(canary) is not None:
+                    raise InvalidConfigurationError(
+                        f&#34;Overbroad ai.trusted_commands pattern {pat!r} matches canary command {canary!r}&#34;
+                    )
+            compiled_trusted.append(cpat)
+        self._compiled_trusted: tuple[re.Pattern[str], ...] = tuple(compiled_trusted)
+        canonical = json.dumps(asdict(config), sort_keys=True, separators=(&#34;,&#34;, &#34;:&#34;)).encode(
+            &#34;utf-8&#34;
+        )
+        self.policy_hash = f&#34;sha256:{hashlib.sha256(canonical).hexdigest()}&#34;
+
+    @classmethod
+    def from_sources(
+        cls,
+        *,
+        config: Any = None,
+        trust: bool = False,
+        policy: PolicyConfig | dict[str, Any] | None = None,
+    ) -&gt; PolicyEngine:
+        &#34;&#34;&#34;Build a startup-frozen PolicyEngine from constructor, env, YAML, and defaults.&#34;&#34;&#34;
+        return cls(PolicyConfig.from_sources(config=config, trust=trust, policy=policy))
+
+    def evaluate_command(self, cmd: str, os_name: str = &#34;unknown&#34;) -&gt; PolicyDecision:
+        &#34;&#34;&#34;Classify cmd for os_name and enforce Axis B Device Plane matrix.&#34;&#34;&#34;
+        fam = resolve_os_family(os_name)
+        tier, cls_reason = classify_command(
+            cmd,
+            os_family=fam,
+            trusted_patterns=self._compiled_trusted,
+        )
+
+        if tier == CommandTier.BLOCKED_INJECTION:
+            if self.config.legacy_trust_effective:
+                return PolicyDecision(
+                    allowed=True,
+                    decision=&#34;allowed&#34;,
+                    reason=&#34;Allowed under deprecated legacy trust mode&#34;,
+                    tier=tier,
+                    os_family=fam,
+                )
+            return PolicyDecision(
+                allowed=False,
+                decision=&#34;denied&#34;,
+                reason=cls_reason,
+                tier=tier,
+                os_family=fam,
+            )
+
+        if self.config.legacy_trust_effective:
+            warnings = tuple(_explain_command_warnings(cmd, tier, True))
+            return PolicyDecision(
+                allowed=True,
+                decision=&#34;allowed&#34;,
+                reason=&#34;Allowed under legacy trust mode&#34;,
+                tier=tier,
+                os_family=fam,
+                warnings=warnings,
+            )
+
+        if tier == CommandTier.L0_READONLY:
+            warnings = tuple(_explain_command_warnings(cmd, tier, True))
+            return PolicyDecision(
+                allowed=True,
+                decision=&#34;allowed&#34;,
+                reason=cls_reason,
+                tier=tier,
+                os_family=fam,
+                warnings=warnings,
+            )
+
+        if tier == CommandTier.L1_CONFIGURE:
+            allowed = self.config.device_mode in (&#34;configure&#34;, &#34;full&#34;)
+            warnings = tuple(_explain_command_warnings(cmd, tier, allowed))
+            return PolicyDecision(
+                allowed=allowed,
+                decision=&#34;allowed&#34; if allowed else &#34;denied&#34;,
+                reason=(
+                    cls_reason
+                    if allowed
+                    else f&#34;Device mode &#39;{self.config.device_mode}&#39; denies L1_CONFIGURE commands&#34;
+                ),
+                tier=tier,
+                os_family=fam,
+                warnings=warnings,
+            )
+
+        # L2_DESTRUCTIVE or UNKNOWN_CMD
+        allowed = self.config.device_mode == &#34;full&#34; and self.config.allow_destructive
+        return PolicyDecision(
+            allowed=allowed,
+            decision=&#34;allowed&#34; if allowed else &#34;denied&#34;,
+            reason=(
+                cls_reason
+                if allowed
+                else f&#34;Device policy (device_mode=&#39;{self.config.device_mode}&#39;, allow_destructive={self.config.allow_destructive}) denies {tier.value}&#34;
+            ),
+            tier=tier,
+            os_family=fam,
+        )
+
+    def is_command_allowed(self, cmd: str, os_name: str = &#34;unknown&#34;) -&gt; bool:
+        &#34;&#34;&#34;Boolean compatibility helper for ConnpyMCPServer.is_safe_command.&#34;&#34;&#34;
+        return self.evaluate_command(cmd, os_name=os_name).allowed
+
+    def check_target_pattern_denylist(self, node_id: str) -&gt; str | None:
+        &#34;&#34;&#34;Return matching deny_target_patterns pattern if node_id is blocked, else None.&#34;&#34;&#34;
+        for pat in self._compiled_deny_targets:
+            if pat.search(node_id):
+                return pat.pattern
+        return None
+
+    def check_protocol_allowed(self, protocol: str) -&gt; tuple[bool, str]:
+        &#34;&#34;&#34;Validate target or hop protocol against denied_protocols and allowed_protocols.&#34;&#34;&#34;
+        proto = str(protocol or &#34;ssh&#34;).strip().lower() or &#34;ssh&#34;
+        if self.config.denied_protocols and proto in self.config.denied_protocols:
+            return False, f&#34;Protocol &#39;{proto}&#39; is denied by policy&#34;
+        if self.config.allowed_protocols and proto not in self.config.allowed_protocols:
+            return (
+                False,
+                f&#34;Protocol &#39;{proto}&#39; is not in allowed_protocols {list(self.config.allowed_protocols)}&#34;,
+            )
+        return True, &#34;&#34;
+
+    def check_write_folder_allowed(
+        self,
+        unique_id: str,
+        *,
+        is_folder: bool = False,
+        case_sensitive: bool = False,
+    ) -&gt; tuple[bool, str]:
+        &#34;&#34;&#34;Enforce deny_write_folders and allowed_write_folders on target location.&#34;&#34;&#34;
+        if not self.config.deny_write_folders and not self.config.allowed_write_folders:
+            return True, &#34;&#34;
+        if is_folder:
+            loc = unique_id.lstrip(&#34;@&#34;)
+        else:
+            loc = unique_id.partition(&#34;@&#34;)[2]
+
+        def _matches(loc_val: str, pat_raw: str) -&gt; bool:
+            pat = pat_raw.strip().lstrip(&#34;@&#34;)
+            lv = loc_val if case_sensitive else loc_val.lower()
+            pv = pat if case_sensitive else pat.lower()
+            if lv == &#34;&#34;:
+                return pv == &#34;&#34;
+            if pv == &#34;&#34;:
+                return False
+            if &#34;@&#34; in pv:
+                return lv == pv
+            return lv == pv or lv.startswith(pv + &#34;@&#34;) or lv.endswith(&#34;@&#34; + pv)
+
+        for denied in self.config.deny_write_folders:
+            if _matches(loc, denied):
+                return False, f&#34;Write target &#39;{unique_id}&#39; is blocked by deny_write_folders&#34;
+
+        if self.config.allowed_write_folders and not any(
+            _matches(loc, allow) for allow in self.config.allowed_write_folders
+        ):
+            return (
+                False,
+                f&#34;Write target &#39;{unique_id}&#39; is outside allowed_write_folders&#34;,
+            )
+        return True, &#34;&#34;</code></pre>
+</details>
+<div class="desc"><p>Startup-frozen 2-axis authoritative MCP policy evaluator.</p></div>
+<h3>Static methods</h3>
+<dl>
+<dt id="connpy.mcp_core.policy.PolicyEngine.from_sources"><code class="name flex">
+<span>def <span class="ident">from_sources</span></span>(<span>*,<br>config: Any = None,<br>trust: bool = False,<br>policy: <a title="connpy.mcp_core.policy.PolicyConfig" href="#connpy.mcp_core.policy.PolicyConfig">PolicyConfig</a> | dict[str, Any] | None = None) ‑> <a title="connpy.mcp_core.policy.PolicyEngine" href="#connpy.mcp_core.policy.PolicyEngine">PolicyEngine</a></span>
+</code></dt>
+<dd>
+<div class="desc"><p>Build a startup-frozen PolicyEngine from constructor, env, YAML, and defaults.</p></div>
+</dd>
+</dl>
+<h3>Methods</h3>
+<dl>
+<dt id="connpy.mcp_core.policy.PolicyEngine.check_protocol_allowed"><code class="name flex">
+<span>def <span class="ident">check_protocol_allowed</span></span>(<span>self, protocol: str) ‑> tuple[bool, str]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def check_protocol_allowed(self, protocol: str) -&gt; tuple[bool, str]:
+    &#34;&#34;&#34;Validate target or hop protocol against denied_protocols and allowed_protocols.&#34;&#34;&#34;
+    proto = str(protocol or &#34;ssh&#34;).strip().lower() or &#34;ssh&#34;
+    if self.config.denied_protocols and proto in self.config.denied_protocols:
+        return False, f&#34;Protocol &#39;{proto}&#39; is denied by policy&#34;
+    if self.config.allowed_protocols and proto not in self.config.allowed_protocols:
+        return (
+            False,
+            f&#34;Protocol &#39;{proto}&#39; is not in allowed_protocols {list(self.config.allowed_protocols)}&#34;,
+        )
+    return True, &#34;&#34;</code></pre>
+</details>
+<div class="desc"><p>Validate target or hop protocol against denied_protocols and allowed_protocols.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyEngine.check_target_pattern_denylist"><code class="name flex">
+<span>def <span class="ident">check_target_pattern_denylist</span></span>(<span>self, node_id: str) ‑> str | None</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def check_target_pattern_denylist(self, node_id: str) -&gt; str | None:
+    &#34;&#34;&#34;Return matching deny_target_patterns pattern if node_id is blocked, else None.&#34;&#34;&#34;
+    for pat in self._compiled_deny_targets:
+        if pat.search(node_id):
+            return pat.pattern
+    return None</code></pre>
+</details>
+<div class="desc"><p>Return matching deny_target_patterns pattern if node_id is blocked, else None.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyEngine.check_write_folder_allowed"><code class="name flex">
+<span>def <span class="ident">check_write_folder_allowed</span></span>(<span>self, unique_id: str, *, is_folder: bool = False, case_sensitive: bool = False) ‑> tuple[bool, str]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def check_write_folder_allowed(
+    self,
+    unique_id: str,
+    *,
+    is_folder: bool = False,
+    case_sensitive: bool = False,
+) -&gt; tuple[bool, str]:
+    &#34;&#34;&#34;Enforce deny_write_folders and allowed_write_folders on target location.&#34;&#34;&#34;
+    if not self.config.deny_write_folders and not self.config.allowed_write_folders:
+        return True, &#34;&#34;
+    if is_folder:
+        loc = unique_id.lstrip(&#34;@&#34;)
+    else:
+        loc = unique_id.partition(&#34;@&#34;)[2]
+
+    def _matches(loc_val: str, pat_raw: str) -&gt; bool:
+        pat = pat_raw.strip().lstrip(&#34;@&#34;)
+        lv = loc_val if case_sensitive else loc_val.lower()
+        pv = pat if case_sensitive else pat.lower()
+        if lv == &#34;&#34;:
+            return pv == &#34;&#34;
+        if pv == &#34;&#34;:
+            return False
+        if &#34;@&#34; in pv:
+            return lv == pv
+        return lv == pv or lv.startswith(pv + &#34;@&#34;) or lv.endswith(&#34;@&#34; + pv)
+
+    for denied in self.config.deny_write_folders:
+        if _matches(loc, denied):
+            return False, f&#34;Write target &#39;{unique_id}&#39; is blocked by deny_write_folders&#34;
+
+    if self.config.allowed_write_folders and not any(
+        _matches(loc, allow) for allow in self.config.allowed_write_folders
+    ):
+        return (
+            False,
+            f&#34;Write target &#39;{unique_id}&#39; is outside allowed_write_folders&#34;,
+        )
+    return True, &#34;&#34;</code></pre>
+</details>
+<div class="desc"><p>Enforce deny_write_folders and allowed_write_folders on target location.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyEngine.evaluate_command"><code class="name flex">
+<span>def <span class="ident">evaluate_command</span></span>(<span>self, cmd: str, os_name: str = 'unknown') ‑> <a title="connpy.mcp_core.policy.PolicyDecision" href="#connpy.mcp_core.policy.PolicyDecision">PolicyDecision</a></span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def evaluate_command(self, cmd: str, os_name: str = &#34;unknown&#34;) -&gt; PolicyDecision:
+    &#34;&#34;&#34;Classify cmd for os_name and enforce Axis B Device Plane matrix.&#34;&#34;&#34;
+    fam = resolve_os_family(os_name)
+    tier, cls_reason = classify_command(
+        cmd,
+        os_family=fam,
+        trusted_patterns=self._compiled_trusted,
+    )
+
+    if tier == CommandTier.BLOCKED_INJECTION:
+        if self.config.legacy_trust_effective:
+            return PolicyDecision(
+                allowed=True,
+                decision=&#34;allowed&#34;,
+                reason=&#34;Allowed under deprecated legacy trust mode&#34;,
+                tier=tier,
+                os_family=fam,
+            )
+        return PolicyDecision(
+            allowed=False,
+            decision=&#34;denied&#34;,
+            reason=cls_reason,
+            tier=tier,
+            os_family=fam,
+        )
+
+    if self.config.legacy_trust_effective:
+        warnings = tuple(_explain_command_warnings(cmd, tier, True))
+        return PolicyDecision(
+            allowed=True,
+            decision=&#34;allowed&#34;,
+            reason=&#34;Allowed under legacy trust mode&#34;,
+            tier=tier,
+            os_family=fam,
+            warnings=warnings,
+        )
+
+    if tier == CommandTier.L0_READONLY:
+        warnings = tuple(_explain_command_warnings(cmd, tier, True))
+        return PolicyDecision(
+            allowed=True,
+            decision=&#34;allowed&#34;,
+            reason=cls_reason,
+            tier=tier,
+            os_family=fam,
+            warnings=warnings,
+        )
+
+    if tier == CommandTier.L1_CONFIGURE:
+        allowed = self.config.device_mode in (&#34;configure&#34;, &#34;full&#34;)
+        warnings = tuple(_explain_command_warnings(cmd, tier, allowed))
+        return PolicyDecision(
+            allowed=allowed,
+            decision=&#34;allowed&#34; if allowed else &#34;denied&#34;,
+            reason=(
+                cls_reason
+                if allowed
+                else f&#34;Device mode &#39;{self.config.device_mode}&#39; denies L1_CONFIGURE commands&#34;
+            ),
+            tier=tier,
+            os_family=fam,
+            warnings=warnings,
+        )
+
+    # L2_DESTRUCTIVE or UNKNOWN_CMD
+    allowed = self.config.device_mode == &#34;full&#34; and self.config.allow_destructive
+    return PolicyDecision(
+        allowed=allowed,
+        decision=&#34;allowed&#34; if allowed else &#34;denied&#34;,
+        reason=(
+            cls_reason
+            if allowed
+            else f&#34;Device policy (device_mode=&#39;{self.config.device_mode}&#39;, allow_destructive={self.config.allow_destructive}) denies {tier.value}&#34;
+        ),
+        tier=tier,
+        os_family=fam,
+    )</code></pre>
+</details>
+<div class="desc"><p>Classify cmd for os_name and enforce Axis B Device Plane matrix.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyEngine.is_command_allowed"><code class="name flex">
+<span>def <span class="ident">is_command_allowed</span></span>(<span>self, cmd: str, os_name: str = 'unknown') ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def is_command_allowed(self, cmd: str, os_name: str = &#34;unknown&#34;) -&gt; bool:
+    &#34;&#34;&#34;Boolean compatibility helper for ConnpyMCPServer.is_safe_command.&#34;&#34;&#34;
+    return self.evaluate_command(cmd, os_name=os_name).allowed</code></pre>
+</details>
+<div class="desc"><p>Boolean compatibility helper for ConnpyMCPServer.is_safe_command.</p></div>
+</dd>
+</dl>
+</dd>
+</dl>
+</section>
+</article>
+<nav id="sidebar">
+<div class="toc">
+<ul></ul>
+</div>
+<ul id="index">
+<li><h3>Super-module</h3>
+<ul>
+<li><code><a title="connpy.mcp_core" href="index.html">connpy.mcp_core</a></code></li>
+</ul>
+</li>
+<li><h3><a href="#header-functions">Functions</a></h3>
+<ul class="">
+<li><code><a title="connpy.mcp_core.policy.check_profile_endpoint_binding" href="#connpy.mcp_core.policy.check_profile_endpoint_binding">check_profile_endpoint_binding</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.classify_command" href="#connpy.mcp_core.policy.classify_command">classify_command</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.extract_secret_profile_refs" href="#connpy.mcp_core.policy.extract_secret_profile_refs">extract_secret_profile_refs</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.has_stored_secrets" href="#connpy.mcp_core.policy.has_stored_secrets">has_stored_secrets</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.resolve_effective_os_from_raw" href="#connpy.mcp_core.policy.resolve_effective_os_from_raw">resolve_effective_os_from_raw</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.resolve_os_family" href="#connpy.mcp_core.policy.resolve_os_family">resolve_os_family</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.validate_and_normalize_node_payload" href="#connpy.mcp_core.policy.validate_and_normalize_node_payload">validate_and_normalize_node_payload</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.validate_mcp_node_fields" href="#connpy.mcp_core.policy.validate_mcp_node_fields">validate_mcp_node_fields</a></code></li>
+</ul>
+</li>
+<li><h3><a href="#header-classes">Classes</a></h3>
+<ul>
+<li>
+<h4><code><a title="connpy.mcp_core.policy.CommandTier" href="#connpy.mcp_core.policy.CommandTier">CommandTier</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.mcp_core.policy.CommandTier.BLOCKED_INJECTION" href="#connpy.mcp_core.policy.CommandTier.BLOCKED_INJECTION">BLOCKED_INJECTION</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.CommandTier.L0_READONLY" href="#connpy.mcp_core.policy.CommandTier.L0_READONLY">L0_READONLY</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.CommandTier.L1_CONFIGURE" href="#connpy.mcp_core.policy.CommandTier.L1_CONFIGURE">L1_CONFIGURE</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.CommandTier.L2_DESTRUCTIVE" href="#connpy.mcp_core.policy.CommandTier.L2_DESTRUCTIVE">L2_DESTRUCTIVE</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.CommandTier.UNKNOWN_CMD" href="#connpy.mcp_core.policy.CommandTier.UNKNOWN_CMD">UNKNOWN_CMD</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.mcp_core.policy.PolicyConfig" href="#connpy.mcp_core.policy.PolicyConfig">PolicyConfig</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.allow_clone_endpoint_override" href="#connpy.mcp_core.policy.PolicyConfig.allow_clone_endpoint_override">allow_clone_endpoint_override</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.allow_destructive" href="#connpy.mcp_core.policy.PolicyConfig.allow_destructive">allow_destructive</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.allow_folder_targets" href="#connpy.mcp_core.policy.PolicyConfig.allow_folder_targets">allow_folder_targets</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.allow_inventory_delete" href="#connpy.mcp_core.policy.PolicyConfig.allow_inventory_delete">allow_inventory_delete</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.allow_os_retag" href="#connpy.mcp_core.policy.PolicyConfig.allow_os_retag">allow_os_retag</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.allow_wildcards" href="#connpy.mcp_core.policy.PolicyConfig.allow_wildcards">allow_wildcards</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.allowed_protocols" href="#connpy.mcp_core.policy.PolicyConfig.allowed_protocols">allowed_protocols</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.allowed_write_folders" href="#connpy.mcp_core.policy.PolicyConfig.allowed_write_folders">allowed_write_folders</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.approval_mode" href="#connpy.mcp_core.policy.PolicyConfig.approval_mode">approval_mode</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.audit_fail_closed" href="#connpy.mcp_core.policy.PolicyConfig.audit_fail_closed">audit_fail_closed</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.audit_log_path" href="#connpy.mcp_core.policy.PolicyConfig.audit_log_path">audit_log_path</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.backup_dir" href="#connpy.mcp_core.policy.PolicyConfig.backup_dir">backup_dir</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.backup_keep" href="#connpy.mcp_core.policy.PolicyConfig.backup_keep">backup_keep</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.block_jumphosts" href="#connpy.mcp_core.policy.PolicyConfig.block_jumphosts">block_jumphosts</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.denied_protocols" href="#connpy.mcp_core.policy.PolicyConfig.denied_protocols">denied_protocols</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.deny_target_patterns" href="#connpy.mcp_core.policy.PolicyConfig.deny_target_patterns">deny_target_patterns</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.deny_write_folders" href="#connpy.mcp_core.policy.PolicyConfig.deny_write_folders">deny_write_folders</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.device_mode" href="#connpy.mcp_core.policy.PolicyConfig.device_mode">device_mode</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.from_sources" href="#connpy.mcp_core.policy.PolicyConfig.from_sources">from_sources</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.inventory_mode" href="#connpy.mcp_core.policy.PolicyConfig.inventory_mode">inventory_mode</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.legacy_trust_effective" href="#connpy.mcp_core.policy.PolicyConfig.legacy_trust_effective">legacy_trust_effective</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.max_pending_proposals" href="#connpy.mcp_core.policy.PolicyConfig.max_pending_proposals">max_pending_proposals</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.max_target_nodes" href="#connpy.mcp_core.policy.PolicyConfig.max_target_nodes">max_target_nodes</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.proposal_dir" href="#connpy.mcp_core.policy.PolicyConfig.proposal_dir">proposal_dir</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.proposal_key_file" href="#connpy.mcp_core.policy.PolicyConfig.proposal_key_file">proposal_key_file</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.proposal_ttl_seconds" href="#connpy.mcp_core.policy.PolicyConfig.proposal_ttl_seconds">proposal_ttl_seconds</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.reload_min_interval_ms" href="#connpy.mcp_core.policy.PolicyConfig.reload_min_interval_ms">reload_min_interval_ms</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.semantic_policy_dict" href="#connpy.mcp_core.policy.PolicyConfig.semantic_policy_dict">semantic_policy_dict</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.semantic_proposal_policy_hash" href="#connpy.mcp_core.policy.PolicyConfig.semantic_proposal_policy_hash">semantic_proposal_policy_hash</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.trust_requested" href="#connpy.mcp_core.policy.PolicyConfig.trust_requested">trust_requested</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.trusted_commands" href="#connpy.mcp_core.policy.PolicyConfig.trusted_commands">trusted_commands</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.mcp_core.policy.PolicyDecision" href="#connpy.mcp_core.policy.PolicyDecision">PolicyDecision</a></code></h4>
+<ul class="two-column">
+<li><code><a title="connpy.mcp_core.policy.PolicyDecision.allowed" href="#connpy.mcp_core.policy.PolicyDecision.allowed">allowed</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyDecision.decision" href="#connpy.mcp_core.policy.PolicyDecision.decision">decision</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyDecision.os_family" href="#connpy.mcp_core.policy.PolicyDecision.os_family">os_family</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyDecision.reason" href="#connpy.mcp_core.policy.PolicyDecision.reason">reason</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyDecision.tier" href="#connpy.mcp_core.policy.PolicyDecision.tier">tier</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyDecision.warnings" href="#connpy.mcp_core.policy.PolicyDecision.warnings">warnings</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.mcp_core.policy.PolicyEngine" href="#connpy.mcp_core.policy.PolicyEngine">PolicyEngine</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.mcp_core.policy.PolicyEngine.check_protocol_allowed" href="#connpy.mcp_core.policy.PolicyEngine.check_protocol_allowed">check_protocol_allowed</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyEngine.check_target_pattern_denylist" href="#connpy.mcp_core.policy.PolicyEngine.check_target_pattern_denylist">check_target_pattern_denylist</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyEngine.check_write_folder_allowed" href="#connpy.mcp_core.policy.PolicyEngine.check_write_folder_allowed">check_write_folder_allowed</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyEngine.evaluate_command" href="#connpy.mcp_core.policy.PolicyEngine.evaluate_command">evaluate_command</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyEngine.from_sources" href="#connpy.mcp_core.policy.PolicyEngine.from_sources">from_sources</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyEngine.is_command_allowed" href="#connpy.mcp_core.policy.PolicyEngine.is_command_allowed">is_command_allowed</a></code></li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</nav>
+</main>
+<footer id="footer">
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+</footer>
+</body>
+</html>

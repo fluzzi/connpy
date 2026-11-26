@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
@@ -151,7 +151,7 @@ def validate_proposal_id(proposal_id: Any) -> str:
 
 
 def _utc_iso_from_epoch(epoch: float) -> str:
-    return datetime.fromtimestamp(float(epoch), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.fromtimestamp(float(epoch), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _canonical_json_bytes(obj: Any) -> bytes:
@@ -464,7 +464,7 @@ def create_mandatory_backup(
             except (AttributeError, OSError):
                 os.chmod(abs_dir, 0o700)
 
-        ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         bak_name = f"config.yaml.bak.{ts}.{secrets.token_hex(3)}"
         part_name = f"{bak_name}.part.{secrets.token_hex(4)}"
         open_part_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -1675,7 +1675,7 @@ class ProposalStore:
                     with contextlib.suppress(FileNotFoundError, OSError):
                         os.unlink(f"{old_rec.proposal_id}.json", dir_fd=dir_fd)
 
-            created_dt = datetime.fromtimestamp(now_epoch, tz=UTC)
+            created_dt = datetime.fromtimestamp(now_epoch, tz=timezone.utc)
             created_at = created_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
             expires_epoch = now_epoch + float(self.ttl_seconds)
             expires_at = _utc_iso_from_epoch(expires_epoch)

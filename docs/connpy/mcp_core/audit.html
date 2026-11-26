@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
+<meta name="generator" content="pdoc3 0.11.5">
+<title>connpy.mcp_core.audit API documentation</title>
+<meta name="description" content="POSIX-safe, redacted JSONL audit logger with stderr K8s sink and 64 KiB valid-JSON cap.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/typography.min.css" integrity="sha512-Y1DYSb995BAfxobCkKepB1BqJJTPrOp3zPL74AWFugHHmmdcvO+C48WLrUOlhGMc0QG7AE3f7gmvvcrmX2fDoA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/default.min.css" crossorigin>
+<style>:root{--highlight-color:#fe9}.flex{display:flex !important}body{line-height:1.5em}#content{padding:20px}#sidebar{padding:1.5em;overflow:hidden}#sidebar > *:last-child{margin-bottom:2cm}.http-server-breadcrumbs{font-size:130%;margin:0 0 15px 0}#footer{font-size:.75em;padding:5px 30px;border-top:1px solid #ddd;text-align:right}#footer p{margin:0 0 0 1em;display:inline-block}#footer p:last-child{margin-right:30px}h1,h2,h3,h4,h5{font-weight:300}h1{font-size:2.5em;line-height:1.1em}h2{font-size:1.75em;margin:2em 0 .50em 0}h3{font-size:1.4em;margin:1.6em 0 .7em 0}h4{margin:0;font-size:105%}h1:target,h2:target,h3:target,h4:target,h5:target,h6:target{background:var(--highlight-color);padding:.2em 0}a{color:#058;text-decoration:none;transition:color .2s ease-in-out}a:visited{color:#503}a:hover{color:#b62}.title code{font-weight:bold}h2[id^="header-"]{margin-top:2em}.ident{color:#900;font-weight:bold}pre code{font-size:.8em;line-height:1.4em;padding:1em;display:block}code{background:#f3f3f3;font-family:"DejaVu Sans Mono",monospace;padding:1px 4px;overflow-wrap:break-word}h1 code{background:transparent}pre{border-top:1px solid #ccc;border-bottom:1px solid #ccc;margin:1em 0}#http-server-module-list{display:flex;flex-flow:column}#http-server-module-list div{display:flex}#http-server-module-list dt{min-width:10%}#http-server-module-list p{margin-top:0}.toc ul,#index{list-style-type:none;margin:0;padding:0}#index code{background:transparent}#index h3{border-bottom:1px solid #ddd}#index ul{padding:0}#index h4{margin-top:.6em;font-weight:bold}@media (min-width:200ex){#index .two-column{column-count:2}}@media (min-width:300ex){#index .two-column{column-count:3}}dl{margin-bottom:2em}dl dl:last-child{margin-bottom:4em}dd{margin:0 0 1em 3em}#header-classes + dl > dd{margin-bottom:3em}dd dd{margin-left:2em}dd p{margin:10px 0}.name{background:#eee;font-size:.85em;padding:5px 10px;display:inline-block;min-width:40%}.name:hover{background:#e0e0e0}dt:target .name{background:var(--highlight-color)}.name > span:first-child{white-space:nowrap}.name.class > span:nth-child(2){margin-left:.4em}.inherited{color:#999;border-left:5px solid #eee;padding-left:1em}.inheritance em{font-style:normal;font-weight:bold}.desc h2{font-weight:400;font-size:1.25em}.desc h3{font-size:1em}.desc dt code{background:inherit}.source > summary,.git-link-div{color:#666;text-align:right;font-weight:400;font-size:.8em;text-transform:uppercase}.source summary > *{white-space:nowrap;cursor:pointer}.git-link{color:inherit;margin-left:1em}.source pre{max-height:500px;overflow:auto;margin:0}.source pre code{font-size:12px;overflow:visible;min-width:max-content}.hlist{list-style:none}.hlist li{display:inline}.hlist li:after{content:',\2002'}.hlist li:last-child:after{content:none}.hlist .hlist{display:inline;padding-left:1em}img{max-width:100%}td{padding:0 .5em}.admonition{padding:.1em 1em;margin:1em 0}.admonition-title{font-weight:bold}.admonition.note,.admonition.info,.admonition.important{background:#aef}.admonition.todo,.admonition.versionadded,.admonition.tip,.admonition.hint{background:#dfd}.admonition.warning,.admonition.versionchanged,.admonition.deprecated{background:#fd4}.admonition.error,.admonition.danger,.admonition.caution{background:lightpink}</style>
+<style media="screen and (min-width: 700px)">@media screen and (min-width:700px){#sidebar{width:30%;height:100vh;overflow:auto;position:sticky;top:0}#content{width:70%;max-width:100ch;padding:3em 4em;border-left:1px solid #ddd}pre code{font-size:1em}.name{font-size:1em}main{display:flex;flex-direction:row-reverse;justify-content:flex-end}.toc ul ul,#index ul ul{padding-left:1em}.toc > ul > li{margin-top:.5em}}</style>
+<style media="print">@media print{#sidebar h1{page-break-before:always}.source{display:none}}@media print{*{background:transparent !important;color:#000 !important;box-shadow:none !important;text-shadow:none !important}a[href]:after{content:" (" attr(href) ")";font-size:90%}a[href][title]:after{content:none}abbr[title]:after{content:" (" attr(title) ")"}.ir a:after,a[href^="javascript:"]:after,a[href^="#"]:after{content:""}pre,blockquote{border:1px solid #999;page-break-inside:avoid}thead{display:table-header-group}tr,img{page-break-inside:avoid}img{max-width:100% !important}@page{margin:0.5cm}p,h2,h3{orphans:3;widows:3}h1,h2,h3,h4,h5,h6{page-break-after:avoid}}</style>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha512-D9gUyxqja7hBtkWpPWGt9wfbfaMGVt9gnyCvYa+jojwwPHLCzUm5i8rpk7vD7wNee9bA35eYIjobYPaQuKS1MQ==" crossorigin></script>
+<script>window.addEventListener('DOMContentLoaded', () => {
+hljs.configure({languages: ['bash', 'css', 'diff', 'graphql', 'ini', 'javascript', 'json', 'plaintext', 'python', 'python-repl', 'rust', 'shell', 'sql', 'typescript', 'xml', 'yaml']});
+hljs.highlightAll();
+/* Collapse source docstrings */
+setTimeout(() => {
+[...document.querySelectorAll('.hljs.language-python > .hljs-string')]
+.filter(el => el.innerHTML.length > 200 && ['"""', "'''"].includes(el.innerHTML.substring(0, 3)))
+.forEach(el => {
+let d = document.createElement('details');
+d.classList.add('hljs-string');
+d.innerHTML = '<summary>"""</summary>' + el.innerHTML.substring(3);
+el.replaceWith(d);
+});
+}, 100);
+})</script>
+</head>
+<body>
+<main>
+<article id="content">
+<header>
+<h1 class="title">Module <code>connpy.mcp_core.audit</code></h1>
+</header>
+<section id="section-intro">
+<p>POSIX-safe, redacted JSONL audit logger with stderr K8s sink and 64 KiB valid-JSON cap.</p>
+</section>
+<section>
+</section>
+<section>
+</section>
+<section>
+</section>
+<section>
+<h2 class="section-title" id="header-classes">Classes</h2>
+<dl>
+<dt id="connpy.mcp_core.audit.AuditLogger"><code class="flex name class">
+<span>class <span class="ident">AuditLogger</span></span>
+<span>(</span><span>*,<br>audit_log_path: str | None = None,<br>fail_closed: bool = False,<br>max_file_bytes: int = 10485760)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class AuditLogger:
+    &#34;&#34;&#34;Thread-safe JSONL audit trail supporting private POSIX dirs and K8s stderr sink.&#34;&#34;&#34;
+
+    def __init__(
+        self,
+        *,
+        audit_log_path: str | None = None,
+        fail_closed: bool = False,
+        max_file_bytes: int = MAX_AUDIT_FILE_BYTES,
+    ) -&gt; None:
+        self._lock = threading.Lock()
+        self.fail_closed = bool(fail_closed)
+        self.max_file_bytes = max(1024, int(max_file_bytes))
+        self.writable = False
+
+        raw = str(audit_log_path).strip() if audit_log_path is not None else &#34;&#34;
+        if raw.lower() == &#34;stderr&#34;:
+            self.is_stderr = True
+            self.path = &#34;stderr&#34;
+            self.writable = True
+        else:
+            self.is_stderr = False
+            if not raw:
+                default_dir = os.path.join(
+                    os.path.realpath(tempfile.gettempdir()),
+                    f&#34;connpy_mcp_audit_{os.getuid()}&#34;,
+                )
+                self.path = os.path.join(default_dir, &#34;audit.jsonl&#34;)
+            else:
+                self.path = os.path.abspath(raw)
+
+    @contextlib.contextmanager
+    def _open_verified_dir_fd(self):
+        target_dir = os.path.dirname(self.path)
+        _reject_symlink_ancestors(target_dir)
+        os.makedirs(target_dir, mode=0o700, exist_ok=True)
+        _reject_symlink_ancestors(target_dir)
+        open_flags = os.O_RDONLY | getattr(os, &#34;O_DIRECTORY&#34;, 0) | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+        dir_fd = os.open(target_dir, open_flags)
+        try:
+            _verify_and_secure_audit_dir_fd(dir_fd, target_dir)
+            yield dir_fd
+        finally:
+            os.close(dir_fd)
+
+    def _open_verified_leaf_fd(self, dir_fd: int, leaf_name: str) -&gt; int:
+        open_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+        )
+        fd = os.open(leaf_name, open_flags, 0o600, dir_fd=dir_fd)
+        fd_owned = True
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f&#34;Audit log leaf is not a regular file: {self.path}&#34;)
+            if st.st_uid != os.getuid():
+                raise OSError(
+                    f&#34;Refusing audit log file with unexpected uid {st.st_uid}: {self.path}&#34;
+                )
+            if (st.st_mode &amp; 0o077) != 0:
+                try:
+                    os.fchmod(fd, 0o600)
+                except (AttributeError, OSError):
+                    os.chmod(self.path, 0o600)
+            fd_owned = False
+            return fd
+        finally:
+            if fd_owned:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    def verify_writable(self) -&gt; bool:
+        &#34;&#34;&#34;Verify that the audit sink can be safely opened for appending.&#34;&#34;&#34;
+        if self.is_stderr:
+            self.writable = True
+            return True
+
+        with self._lock:
+            try:
+                leaf_name = os.path.basename(self.path)
+                if not leaf_name:
+                    raise OSError(f&#34;Invalid audit log file path: {self.path}&#34;)
+                with self._open_verified_dir_fd() as dir_fd:
+                    fd = self._open_verified_leaf_fd(dir_fd, leaf_name)
+                    os.close(fd)
+                self.writable = True
+                return True
+            except OSError:
+                self.writable = False
+                raise
+
+    def log(
+        self,
+        *,
+        event_type: str,
+        tool: str,
+        decision: str,
+        reason: str = &#34;&#34;,
+        policy_mode: str = &#34;native_2axis&#34;,
+        policy_hash: str = &#34;&#34;,
+        device_mode: str = &#34;readonly&#34;,
+        inventory_mode: str = &#34;readonly&#34;,
+        inventory_hash: str = &#34;&#34;,
+        revision: int = 0,
+        stale: bool = False,
+        targets: Iterable[str] = (),
+        commands: Iterable[str] = (),
+        status: str = &#34;success&#34;,
+        duration_ms: int = 0,
+        output_ids: Iterable[str] = (),
+        proposal_id: str | None = None,
+        known_secrets: Iterable[str] = (),
+    ) -&gt; None:
+        &#34;&#34;&#34;Scrub, cap to 64 KiB valid JSON, and append one JSONL audit event.&#34;&#34;&#34;
+        secrets_list = [s for s in known_secrets if isinstance(s, str) and s]
+        record: dict[str, Any] = {
+            &#34;ts&#34;: _utc_iso_ms(),
+            &#34;event_type&#34;: str(event_type),
+            &#34;tool&#34;: str(tool),
+            &#34;decision&#34;: str(decision),
+            &#34;reason&#34;: _scrub_value(str(reason or &#34;&#34;), known_secrets=secrets_list),
+            &#34;policy_mode&#34;: str(policy_mode),
+            &#34;policy_hash&#34;: str(policy_hash),
+            &#34;device_mode&#34;: str(device_mode),
+            &#34;inventory_mode&#34;: str(inventory_mode),
+            &#34;inventory_hash&#34;: str(inventory_hash),
+            &#34;revision&#34;: int(revision),
+            &#34;stale&#34;: bool(stale),
+            &#34;targets&#34;: _scrub_value(list(targets), known_secrets=secrets_list),
+            &#34;commands&#34;: _scrub_value(list(commands), known_secrets=secrets_list),
+            &#34;status&#34;: str(status),
+            &#34;duration_ms&#34;: max(0, int(duration_ms)),
+            &#34;output_ids&#34;: _scrub_value(list(output_ids), known_secrets=secrets_list),
+            &#34;proposal_id&#34;: _scrub_value(proposal_id, known_secrets=secrets_list)
+            if proposal_id is not None
+            else None,
+            &#34;record_truncated&#34;: False,
+        }
+        line_bytes = _encode_capped_record(record, MAX_AUDIT_RECORD_BYTES)
+
+        if self.is_stderr:
+            line_text = line_bytes.decode(&#34;utf-8&#34;, errors=&#34;replace&#34;)
+            with self._lock:
+                stream = printer.get_original_stderr()
+                buf = getattr(stream, &#34;buffer&#34;, None)
+                if buf is not None:
+                    buf.write(line_bytes)
+                    buf.flush()
+                else:
+                    stream.write(line_text)
+                    stream.flush()
+            self.writable = True
+            return
+
+        with self._lock:
+            leaf_name = os.path.basename(self.path)
+            try:
+                with self._open_verified_dir_fd() as dir_fd:
+                    try:
+                        cur_st = os.stat(leaf_name, dir_fd=dir_fd, follow_symlinks=False)
+                        if stat.S_ISLNK(cur_st.st_mode):
+                            raise OSError(f&#34;Refusing symlink audit log leaf: {self.path}&#34;)
+                        if cur_st.st_size &gt;= self.max_file_bytes:
+                            rot_name = f&#34;{leaf_name}.1&#34;
+                            with contextlib.suppress(FileNotFoundError):
+                                rot_st = os.stat(rot_name, dir_fd=dir_fd, follow_symlinks=False)
+                                if stat.S_ISLNK(rot_st.st_mode):
+                                    raise OSError(
+                                        f&#34;Refusing symlink audit rotation target: {rot_name}&#34;
+                                    )
+                            os.replace(
+                                leaf_name,
+                                rot_name,
+                                src_dir_fd=dir_fd,
+                                dst_dir_fd=dir_fd,
+                            )
+                    except FileNotFoundError:
+                        pass
+
+                    fd = self._open_verified_leaf_fd(dir_fd, leaf_name)
+                    with os.fdopen(fd, &#34;ab&#34;, closefd=True) as fp:
+                        fp.write(line_bytes)
+                        fp.flush()
+                self.writable = True
+            except OSError:
+                self.writable = False
+                raise</code></pre>
+</details>
+<div class="desc"><p>Thread-safe JSONL audit trail supporting private POSIX dirs and K8s stderr sink.</p></div>
+<h3>Methods</h3>
+<dl>
+<dt id="connpy.mcp_core.audit.AuditLogger.log"><code class="name flex">
+<span>def <span class="ident">log</span></span>(<span>self,<br>*,<br>event_type: str,<br>tool: str,<br>decision: str,<br>reason: str = '',<br>policy_mode: str = 'native_2axis',<br>policy_hash: str = '',<br>device_mode: str = 'readonly',<br>inventory_mode: str = 'readonly',<br>inventory_hash: str = '',<br>revision: int = 0,<br>stale: bool = False,<br>targets: Iterable[str] = (),<br>commands: Iterable[str] = (),<br>status: str = 'success',<br>duration_ms: int = 0,<br>output_ids: Iterable[str] = (),<br>proposal_id: str | None = None,<br>known_secrets: Iterable[str] = ()) ‑> None</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def log(
+    self,
+    *,
+    event_type: str,
+    tool: str,
+    decision: str,
+    reason: str = &#34;&#34;,
+    policy_mode: str = &#34;native_2axis&#34;,
+    policy_hash: str = &#34;&#34;,
+    device_mode: str = &#34;readonly&#34;,
+    inventory_mode: str = &#34;readonly&#34;,
+    inventory_hash: str = &#34;&#34;,
+    revision: int = 0,
+    stale: bool = False,
+    targets: Iterable[str] = (),
+    commands: Iterable[str] = (),
+    status: str = &#34;success&#34;,
+    duration_ms: int = 0,
+    output_ids: Iterable[str] = (),
+    proposal_id: str | None = None,
+    known_secrets: Iterable[str] = (),
+) -&gt; None:
+    &#34;&#34;&#34;Scrub, cap to 64 KiB valid JSON, and append one JSONL audit event.&#34;&#34;&#34;
+    secrets_list = [s for s in known_secrets if isinstance(s, str) and s]
+    record: dict[str, Any] = {
+        &#34;ts&#34;: _utc_iso_ms(),
+        &#34;event_type&#34;: str(event_type),
+        &#34;tool&#34;: str(tool),
+        &#34;decision&#34;: str(decision),
+        &#34;reason&#34;: _scrub_value(str(reason or &#34;&#34;), known_secrets=secrets_list),
+        &#34;policy_mode&#34;: str(policy_mode),
+        &#34;policy_hash&#34;: str(policy_hash),
+        &#34;device_mode&#34;: str(device_mode),
+        &#34;inventory_mode&#34;: str(inventory_mode),
+        &#34;inventory_hash&#34;: str(inventory_hash),
+        &#34;revision&#34;: int(revision),
+        &#34;stale&#34;: bool(stale),
+        &#34;targets&#34;: _scrub_value(list(targets), known_secrets=secrets_list),
+        &#34;commands&#34;: _scrub_value(list(commands), known_secrets=secrets_list),
+        &#34;status&#34;: str(status),
+        &#34;duration_ms&#34;: max(0, int(duration_ms)),
+        &#34;output_ids&#34;: _scrub_value(list(output_ids), known_secrets=secrets_list),
+        &#34;proposal_id&#34;: _scrub_value(proposal_id, known_secrets=secrets_list)
+        if proposal_id is not None
+        else None,
+        &#34;record_truncated&#34;: False,
+    }
+    line_bytes = _encode_capped_record(record, MAX_AUDIT_RECORD_BYTES)
+
+    if self.is_stderr:
+        line_text = line_bytes.decode(&#34;utf-8&#34;, errors=&#34;replace&#34;)
+        with self._lock:
+            stream = printer.get_original_stderr()
+            buf = getattr(stream, &#34;buffer&#34;, None)
+            if buf is not None:
+                buf.write(line_bytes)
+                buf.flush()
+            else:
+                stream.write(line_text)
+                stream.flush()
+        self.writable = True
+        return
+
+    with self._lock:
+        leaf_name = os.path.basename(self.path)
+        try:
+            with self._open_verified_dir_fd() as dir_fd:
+                try:
+                    cur_st = os.stat(leaf_name, dir_fd=dir_fd, follow_symlinks=False)
+                    if stat.S_ISLNK(cur_st.st_mode):
+                        raise OSError(f&#34;Refusing symlink audit log leaf: {self.path}&#34;)
+                    if cur_st.st_size &gt;= self.max_file_bytes:
+                        rot_name = f&#34;{leaf_name}.1&#34;
+                        with contextlib.suppress(FileNotFoundError):
+                            rot_st = os.stat(rot_name, dir_fd=dir_fd, follow_symlinks=False)
+                            if stat.S_ISLNK(rot_st.st_mode):
+                                raise OSError(
+                                    f&#34;Refusing symlink audit rotation target: {rot_name}&#34;
+                                )
+                        os.replace(
+                            leaf_name,
+                            rot_name,
+                            src_dir_fd=dir_fd,
+                            dst_dir_fd=dir_fd,
+                        )
+                except FileNotFoundError:
+                    pass
+
+                fd = self._open_verified_leaf_fd(dir_fd, leaf_name)
+                with os.fdopen(fd, &#34;ab&#34;, closefd=True) as fp:
+                    fp.write(line_bytes)
+                    fp.flush()
+            self.writable = True
+        except OSError:
+            self.writable = False
+            raise</code></pre>
+</details>
+<div class="desc"><p>Scrub, cap to 64 KiB valid JSON, and append one JSONL audit event.</p></div>
+</dd>
+<dt id="connpy.mcp_core.audit.AuditLogger.verify_writable"><code class="name flex">
+<span>def <span class="ident">verify_writable</span></span>(<span>self) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def verify_writable(self) -&gt; bool:
+    &#34;&#34;&#34;Verify that the audit sink can be safely opened for appending.&#34;&#34;&#34;
+    if self.is_stderr:
+        self.writable = True
+        return True
+
+    with self._lock:
+        try:
+            leaf_name = os.path.basename(self.path)
+            if not leaf_name:
+                raise OSError(f&#34;Invalid audit log file path: {self.path}&#34;)
+            with self._open_verified_dir_fd() as dir_fd:
+                fd = self._open_verified_leaf_fd(dir_fd, leaf_name)
+                os.close(fd)
+            self.writable = True
+            return True
+        except OSError:
+            self.writable = False
+            raise</code></pre>
+</details>
+<div class="desc"><p>Verify that the audit sink can be safely opened for appending.</p></div>
+</dd>
+</dl>
+</dd>
+</dl>
+</section>
+</article>
+<nav id="sidebar">
+<div class="toc">
+<ul></ul>
+</div>
+<ul id="index">
+<li><h3>Super-module</h3>
+<ul>
+<li><code><a title="connpy.mcp_core" href="index.html">connpy.mcp_core</a></code></li>
+</ul>
+</li>
+<li><h3><a href="#header-classes">Classes</a></h3>
+<ul>
+<li>
+<h4><code><a title="connpy.mcp_core.audit.AuditLogger" href="#connpy.mcp_core.audit.AuditLogger">AuditLogger</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.mcp_core.audit.AuditLogger.log" href="#connpy.mcp_core.audit.AuditLogger.log">log</a></code></li>
+<li><code><a title="connpy.mcp_core.audit.AuditLogger.verify_writable" href="#connpy.mcp_core.audit.AuditLogger.verify_writable">verify_writable</a></code></li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</nav>
+</main>
+<footer id="footer">
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+</footer>
+</body>
+</html>
