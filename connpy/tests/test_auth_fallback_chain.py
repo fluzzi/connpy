@@ -1314,7 +1314,25 @@ def test_mcp_masking_limits_sanitization_and_grpc_interact(tmp_path: Path) -> No
     assert masked[42] == "ok"
     assert masked["self"] == "***"
 
-    cfg = _make_config(tmp_path)
+    cfg = _make_config(
+        tmp_path,
+        {
+            "connections": {
+                "r1_ok": {
+                    "type": "connection",
+                    "host": "1.1.1.1",
+                    "protocol": "ssh",
+                    "port": "22",
+                    "user": "admin",
+                    "password": "",
+                    "options": "",
+                    "logs": "",
+                    "tags": "",
+                    "jumphost": "",
+                }
+            }
+        },
+    )
     svc_provider = ServiceProvider(cfg)
     mcp = ConnpyMCPServer(config=cfg, services=svc_provider, trust=True)
 
@@ -1328,7 +1346,7 @@ def test_mcp_masking_limits_sanitization_and_grpc_interact(tmp_path: Path) -> No
     res_add = mcp.add_node("r1", {"host": "1.1.1.1", "tags": too_deep})
     assert res_add["success"] is False
 
-    res_cmd_big = mcp.run_commands("r1", "a" * 9000)
+    res_cmd_big = mcp.run_commands("r1_ok", "a" * 9000)
     assert res_cmd_big["success"] is False
 
     # Sanitized error on unexpected exception during run_commands
@@ -1338,15 +1356,17 @@ def test_mcp_masking_limits_sanitization_and_grpc_interact(tmp_path: Path) -> No
         "run_commands",
         side_effect=RuntimeError(f"boom {secret_pw}"),
     ):
-        err_run = mcp.run_commands("r1", ["show ver"])
+        err_run = mcp.run_commands("r1_ok", ["show ver"])
     assert err_run["success"] is False
     assert secret_pw not in err_run["error"]
     assert "[AUTH_FAILED]" in err_run["error"]
 
     # fallback_used propagation in MCP test_commands
-    with patch.object(svc_provider.execution, "test_commands", return_value={"r1": {"ok": True}}):
-        svc_provider.execution.last_fallback_used = {"r1": True}
-        test_res = mcp.test_commands("r1", ["show ver"], ["ok"])
+    with patch.object(
+        svc_provider.execution, "test_commands", return_value={"r1_ok": {"ok": True}}
+    ):
+        svc_provider.execution.last_fallback_used = {"r1_ok": True}
+        test_res = mcp.test_commands("r1_ok", ["show ver"], ["ok"])
     assert test_res["success"] is True
     assert test_res["fallback_used"] is True
 

@@ -682,12 +682,17 @@ class TestPhase2PolicyPrecedenceAndCLI:
             handler.configure_mcp(SimpleNamespace(mcp=["serve", "--bogus-flag"]))
         assert exc_info.value.code == 2
 
-        with pytest.raises(SystemExit) as help_exc:
+        help_buf = io.StringIO()
+        with (
+            patch("connpy.printer.get_original_stderr", return_value=help_buf),
+            pytest.raises(SystemExit) as help_exc,
+        ):
             _parse_serve_cli_args(["--help"])
         assert help_exc.value.code == 0
+        assert "--audit-fail-closed" in help_buf.getvalue()
 
         # Completion tree includes new flags and enums
-        tree = _build_tree(["r1"], [], [], [], str(tmp_path))
+        tree = _build_tree(["r1"], [], [], {}, str(tmp_path))
         serve_map = tree["ai"]["--mcp"]["serve"]
         assert "--inventory-mode" in serve_map
         assert "approval" in serve_map["--inventory-mode"]
