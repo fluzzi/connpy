@@ -3516,7 +3516,6 @@ class ConnpyMCPServer:
             return {
                 "valid": False,
                 "decision": "error",
-                "requires_elicitation": False,
                 "error": "PolicyEngine is unavailable",
             }
 
