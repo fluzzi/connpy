@@ -32,15 +32,20 @@ from connpy.auth_utils import (
 from connpy.services.exceptions import (
     ConnpyError,
     InvalidConfigurationError,
+    NodeAlreadyExistsError,
     NodeNotFoundError,
+    ReservedNameError,
 )
 
 from . import policy as _policy_mod
 from .audit import AuditLogger, _reject_symlink_ancestors
 from .models import is_sensitive_key
 from .policy import (
+    ALLOWED_MCP_NODE_FIELDS,
     PolicyEngine,
+    ProtocolResolutionError,
     extract_secret_profile_refs,
+    resolve_effective_protocol_from_raw,
     validate_and_normalize_node_payload,
     validate_mcp_node_fields,
 )
@@ -587,14 +592,26 @@ def build_simulated_proposal_diff(
         if unique_id != target:
             raise ProposalValidationError("Proposal target mismatch in add_node mutation")
         is_folder = bool(encrypted_mutation.get("is_folder", False))
-        node_data = deepcopy(encrypted_mutation.get("data") or {})
-        sim_svc.validate_parent_folder(unique_id, is_folder=is_folder)
+        raw_data = encrypted_mutation.get("data")
+        if raw_data is not None and not isinstance(raw_data, dict):
+            raise ProposalValidationError("Proposal add_node 'data' must be a dict")
+        node_data = deepcopy(raw_data) if raw_data is not None else {}
         if is_folder:
-            if unique_id in tmp_cfg._getallfolders_unlocked():
+            if node_data:
+                raise ProposalValidationError(
+                    "Folder creation (is_folder=True) does not accept node fields."
+                )
+            sim_svc.validate_parent_folder(unique_id, is_folder=True)
+            if sim_svc._id_exists(unique_id, tmp_cfg._getallfolders_unlocked(), tmp_cfg):
                 raise ValueError(f"Folder '{unique_id}' already exists.")
             uniques = tmp_cfg._explode_unique_unlocked(unique_id)
             if not uniques:
                 raise ValueError(f"Invalid folder name '{unique_id}'.")
+            if "subfolder" in uniques:
+                actual_folder, _ = sim_svc._resolve_target_container(
+                    tmp_cfg, uniques["folder"]
+                )
+                uniques = {**uniques, "folder": actual_folder}
             tmp_cfg._folder_add_unlocked(**uniques)
             after_raw = {"type": "folder"}
         else:
@@ -602,22 +619,34 @@ def build_simulated_proposal_diff(
             validate_mcp_node_fields(node_data)
             sim_svc._validate_node_name(unique_id)
             sim_svc._validate_node_payload(node_data)
-            if unique_id in tmp_cfg._getallnodes_unlocked():
+            sim_svc.validate_parent_folder(unique_id, is_folder=False)
+            if sim_svc._id_exists(unique_id, tmp_cfg._getallnodes_unlocked(), tmp_cfg):
                 raise ValueError(f"Node '{unique_id}' already exists.")
-            uniques = tmp_cfg._explode_unique_unlocked(unique_id)
-            if not uniques or not uniques.get("id"):
-                raise ValueError(f"Invalid node name '{unique_id}'.")
-            payload = deepcopy(node_data)
-            if "id" not in payload:
-                payload["id"] = uniques["id"]
+            payload = sim_svc._prepare_add_node_payload(tmp_cfg, unique_id, node_data)
+            extra_keys = set(payload.keys()) - (
+                ALLOWED_MCP_NODE_FIELDS | {"id", "folder", "subfolder", "type"}
+            )
+            if extra_keys:
+                raise ProposalValidationError(
+                    f"Unsupported node field(s) in simulation payload: {sorted(extra_keys)}"
+                )
             tmp_cfg._connections_add_unlocked(**payload)
-            after_raw = tmp_cfg.getitem_unlocked(unique_id, extract=False)
+            if payload.get("subfolder"):
+                lookup_id = f"{payload['id']}@{payload['subfolder']}@{payload['folder']}"
+            elif payload.get("folder"):
+                lookup_id = f"{payload['id']}@{payload['folder']}"
+            else:
+                lookup_id = payload["id"]
+            after_raw = tmp_cfg.getitem_unlocked(lookup_id, extract=False)
 
     elif action == "update_node":
         unique_id = str(encrypted_mutation.get("unique_id", ""))
         if unique_id != target:
             raise ProposalValidationError("Proposal target mismatch in update_node mutation")
-        updates = deepcopy(encrypted_mutation.get("updates") or {})
+        raw_updates = encrypted_mutation.get("updates")
+        if raw_updates is not None and not isinstance(raw_updates, dict):
+            raise ProposalValidationError("Proposal update_node 'updates' must be a dict")
+        updates = deepcopy(raw_updates) if raw_updates is not None else {}
         updates = validate_and_normalize_node_payload(updates)
         validate_mcp_node_fields(updates, partial=True)
         sim_svc._ensure_in_active_context(unique_id, is_folder=False)
@@ -635,7 +664,10 @@ def build_simulated_proposal_diff(
         new_unique_id = str(encrypted_mutation.get("new_unique_id", ""))
         if new_unique_id != target:
             raise ProposalValidationError("Proposal target mismatch in clone_node mutation")
-        overrides = deepcopy(encrypted_mutation.get("overrides") or {})
+        raw_overrides = encrypted_mutation.get("overrides")
+        if raw_overrides is not None and not isinstance(raw_overrides, dict):
+            raise ProposalValidationError("Proposal clone_node 'overrides' must be a dict")
+        overrides = deepcopy(raw_overrides) if raw_overrides is not None else {}
         overrides = validate_and_normalize_node_payload(overrides)
         validate_mcp_node_fields(overrides, partial=True)
         copy_secrets = bool(encrypted_mutation.get("copy_secrets", True))
@@ -644,9 +676,10 @@ def build_simulated_proposal_diff(
         )
         sim_svc._validate_node_name(new_unique_id)
         sim_svc.validate_parent_folder(new_unique_id, is_folder=False)
-        if source_node not in tmp_cfg._getallnodes_unlocked():
+        all_nodes_sim = tmp_cfg._getallnodes_unlocked()
+        if source_node not in all_nodes_sim:
             raise NodeNotFoundError(f"Source node '{source_node}' not found.")
-        if new_unique_id in tmp_cfg._getallnodes_unlocked():
+        if sim_svc._id_exists(new_unique_id, all_nodes_sim, tmp_cfg):
             raise ValueError(f"Destination node '{new_unique_id}' already exists.")
         source_raw = tmp_cfg.getitem_unlocked(source_node, extract=False)
         if not isinstance(source_raw, dict):
@@ -674,14 +707,23 @@ def build_simulated_proposal_diff(
         new_uniques = tmp_cfg._explode_unique_unlocked(new_unique_id)
         if not new_uniques or not new_uniques.get("id"):
             raise InvalidConfigurationError(f"Invalid destination format '{new_unique_id}'.")
-        cloned["folder"] = new_uniques.get("folder", "")
-        cloned["subfolder"] = new_uniques.get("subfolder", "")
+        actual_folder, actual_subfolder = sim_svc._resolve_target_container(
+            tmp_cfg, new_uniques.get("folder", ""), new_uniques.get("subfolder", "")
+        )
+        cloned["folder"] = actual_folder
+        cloned["subfolder"] = actual_subfolder
         cloned["id"] = new_uniques["id"]
         cloned["type"] = "connection"
         filtered = {k: v for k, v in cloned.items() if k in sim_svc._CONNECTION_FIELDS}
         sim_svc._validate_node_payload(filtered)
         tmp_cfg._connections_add_unlocked(**filtered)
-        after_raw = tmp_cfg.getitem_unlocked(new_unique_id, extract=False)
+        if actual_subfolder:
+            lookup_id = f"{new_uniques['id']}@{actual_subfolder}@{actual_folder}"
+        elif actual_folder:
+            lookup_id = f"{new_uniques['id']}@{actual_folder}"
+        else:
+            lookup_id = new_uniques["id"]
+        after_raw = tmp_cfg.getitem_unlocked(lookup_id, extract=False)
 
     elif action == "delete_node":
         unique_id = str(encrypted_mutation.get("unique_id", ""))
@@ -1976,7 +2018,15 @@ def _verify_rsa_blobs_decryptable(mutation: dict[str, Any], action: str, private
 
 
 class ProposalExecutor:
-    """Offline POSIX-hardened executor for approving and rejecting signed proposals."""
+    """Offline POSIX-hardened executor for approving and rejecting signed proposals.
+
+    Policy semantics:
+        ``policy_engine=None`` is fail-open **only** when explicitly omitted by a caller
+        (for standalone unit tests). Whenever ``policy_engine`` is non-``None``
+        (including all CLI ``connpy ai --mcp proposals`` paths), ``approve_proposal``
+        enforces Axis A write-folder and protocol policy fail-closed strictly before
+        creating backups or mutating inventory.
+    """
 
     def __init__(
         self,
@@ -2061,7 +2111,14 @@ class ProposalExecutor:
         reason: str = "",
         decided_by: str | None = None,
     ) -> dict[str, Any]:
-        """Verify, backup, lock ledger/intent, CAS-apply, finalize, post-hook, and audit."""
+        """Verify, enforce Axis A policy (when policy_engine is non-None), backup, CAS-apply, and audit.
+
+        If ``self.policy_engine`` is ``None``, Axis A policy checks are skipped (only
+        valid when caller omits ``policy_engine``). When ``self.policy_engine`` is
+        non-``None``, write-folder and effective protocol checks run fail-closed
+        strictly before backup, ``applying`` status writes, or nonce consumption;
+        denials leave the proposal ``pending`` and raise ``ProposalValidationError``.
+        """
         if self.remote_mode:
             raise ProposalValidationError(
                 "Offline proposal approval requires local inventory mode"
@@ -2093,7 +2150,7 @@ class ProposalExecutor:
         policy_changed_since_proposal = False
         pending_error_to_raise: Exception | None = None
         pending_error_envelope: dict[str, Any] | None = None
-        audit_err_info: tuple[str, str, str] | None = None
+        audit_err_info: tuple[str, str, str, str] | None = None
 
         with self.store._store_lock() as dir_fd:
             record, ledger, hmac_key = self.store._load_and_verify_proposal_for_decision_locked(
@@ -2145,7 +2202,14 @@ class ProposalExecutor:
                     record.mutation,
                     enforce_context=record.enforce_context,
                 )
-            except (ValueError, TypeError, InvalidConfigurationError, NodeNotFoundError) as exc:
+            except (
+                ValueError,
+                TypeError,
+                InvalidConfigurationError,
+                NodeNotFoundError,
+                NodeAlreadyExistsError,
+                ReservedNameError,
+            ) as exc:
                 raise ProposalValidationError(sanitize_log_message(str(exc))) from exc
 
             if sim["diff"] != record.diff or sim["secret_fields_changed"] != list(
@@ -2163,161 +2227,217 @@ class ProposalExecutor:
                     record.mutation, record.action, working_cfg.privatekey
                 )
 
-            policy_changed_since_proposal = bool(
-                self.policy_engine is not None
-                and self.policy_engine.config.semantic_proposal_policy_hash()
-                != record.semantic_policy_hash
-            )
+            if self.policy_engine is not None:
+                is_folder_action = bool(
+                    record.mutation.get("is_folder", False)
+                ) and record.action in ("add_node", "delete_node")
+                cfg_dict = getattr(working_cfg, "config", None)
+                case_sens = (
+                    bool(cfg_dict.get("case", False)) if isinstance(cfg_dict, dict) else False
+                )
+                ok_wf, wf_err = self.policy_engine.check_write_folder_allowed(
+                    record.target,
+                    is_folder=is_folder_action,
+                    case_sensitive=case_sens,
+                )
+                if not ok_wf:
+                    safe_wf_err = sanitize_log_message(wf_err)
+                    audit_err_info = (safe_wf_err, cur_conf_hash, "denied", "denied")
+                    pending_error_to_raise = ProposalValidationError(safe_wf_err)
 
-            # Mandatory backup BEFORE touching proposal status or ledger
-            backup_path = create_mandatory_backup(
-                conf_path,
-                raw_bytes,
-                self.backup_dir,
-                self.backup_keep,
-            )
-
-            # Atomic Pre-Mutation Commit Intent: Step g1 (<id>.json -> applying), Step g2 (ledger)
-            now_epoch = float(self.store._now_fn())
-            decided_at = _utc_iso_from_epoch(now_epoch)
-            applying_rec = ProposalRecord(
-                **{
-                    **record.to_dict(),
-                    "status": ProposalStatus.APPLYING.value,
-                    "decided_at": decided_at,
-                    "decided_by": eff_decided_by,
-                    "decision_reason": eff_reason,
-                    "applied_inventory_hash": None,
-                    "backup_path": backup_path,
-                }
-            )
-            applying_rec.decision_digest = _compute_decision_digest(hmac_key, applying_rec)
-            applying_rec.effective_status = ProposalStatus.APPLYING.value
-
-            self.store._write_proposal_record_locked(dir_fd, applying_rec, exclusive=False)
-            self.store._write_ledger_locked(
-                dir_fd,
-                hmac_key,
-                ledger,
-                nonce=applying_rec.nonce,
-                proposal_id=applying_rec.proposal_id,
-                decided_at=decided_at,
-                expires_epoch=applying_rec.expires_epoch,
-                now_epoch=now_epoch,
-                exclusive=False,
-            )
-
-            # Step h: Execute CAS mutation under _store_lock -> working_cfg._mutation_lock
-            replace_succeeded = False
-            svc = NodeService(working_cfg, enforce_context=record.enforce_context)
-            cas_fp = fp_conf.as_cas_tuple()
-            try:
-                if record.action == "add_node":
-                    svc.add_node(
-                        record.target,
-                        record.mutation["data"],
-                        is_folder=bool(record.mutation.get("is_folder", False)),
-                        expected_fingerprint=cas_fp,
-                        _run_post_hooks=False,
+                if (
+                    pending_error_to_raise is None
+                    and record.action in ("add_node", "update_node", "clone_node")
+                    and not is_folder_action
+                ):
+                    after_obj = sim.get("after_obj") if isinstance(sim, dict) else None
+                    after_raw = (
+                        after_obj.get(record.target)
+                        if isinstance(after_obj, dict)
+                        else None
                     )
-                elif record.action == "update_node":
-                    svc.update_node(
-                        record.target,
-                        record.mutation["updates"],
-                        expected_fingerprint=cas_fp,
-                        _run_post_hooks=False,
-                    )
-                elif record.action == "clone_node":
-                    svc.clone_node(
-                        record.mutation["source_node"],
-                        record.mutation["new_unique_id"],
-                        overrides=record.mutation.get("overrides") or {},
-                        copy_secrets=bool(record.mutation.get("copy_secrets", True)),
-                        expected_fingerprint=cas_fp,
-                        _run_post_hooks=False,
-                    )
-                elif record.action == "delete_node":
-                    svc.delete_node(
-                        record.target,
-                        is_folder=bool(record.mutation.get("is_folder", False)),
-                        expected_fingerprint=cas_fp,
-                        _run_post_hooks=False,
-                    )
-                replace_succeeded = True
-            except Exception as exc:  # noqa: BLE001
-                cur_hash = "unknown"
-                with contextlib.suppress(Exception):
-                    disk_fp, _ = _read_trusted_file_bytes(conf_path)
-                    cur_hash = f"file:sha256:{disk_fp.sha256_hex}"
-
-                safe_err = sanitize_log_message(str(exc)) or type(exc).__name__
-                if cur_hash == record.before_inventory_hash:
-                    # Branch 1: Confirmed pre-replace failure -> applying -> failed
-                    failed_rec = ProposalRecord(
-                        **{
-                            **applying_rec.to_dict(),
-                            "status": ProposalStatus.FAILED.value,
-                            "decision_reason": f"{eff_reason} | failed: {safe_err}",
-                        }
-                    )
-                    failed_rec.decision_digest = _compute_decision_digest(hmac_key, failed_rec)
-                    with contextlib.suppress(OSError):
-                        self.store._write_proposal_record_locked(
-                            dir_fd, failed_rec, exclusive=False
+                    if not isinstance(after_raw, dict) or not after_raw:
+                        msg = (
+                            f"Policy verification failed closed: missing simulated post-mutation "
+                            f"node state for '{record.target}'"
                         )
-                    audit_err_info = (safe_err, cur_hash, "failed")
-                    if isinstance(exc, ConcurrentModificationError):
-                        pending_error_to_raise = ProposalStaleInventoryError(
-                            f"Concurrent modification detected applying proposal '{pid}': {safe_err}"
-                        )
+                        audit_err_info = (msg, cur_conf_hash, "denied", "denied")
+                        pending_error_to_raise = ProposalValidationError(msg)
                     else:
-                        pending_error_to_raise = ProposalError(
-                            f"Proposal '{pid}' failed before commit: {safe_err}"
-                        )
-                else:
-                    # Branch 2: Ambiguous post-replace error or concurrent write -> stay applying
-                    audit_err_info = (safe_err, cur_hash, "applying")
-                    pending_error_envelope = {
-                        "status": "error",
-                        "success": False,
-                        "committed": "unknown",
-                        "proposal_id": record.proposal_id,
-                        "proposal_status": ProposalStatus.APPLYING.value,
-                        "before_inventory_hash": record.before_inventory_hash,
-                        "inventory_hash": cur_hash,
-                        "backup_path": backup_path,
-                        "error": safe_err,
-                    }
+                        profiles_raw = getattr(working_cfg, "profiles", None)
+                        profiles_map = profiles_raw if isinstance(profiles_raw, dict) else {}
+                        try:
+                            eff_proto = resolve_effective_protocol_from_raw(
+                                after_raw, profiles_map
+                            )
+                            ok_proto, proto_err = self.policy_engine.check_protocol_allowed(
+                                eff_proto
+                            )
+                            if not ok_proto:
+                                safe_perr = sanitize_log_message(proto_err)
+                                audit_err_info = (safe_perr, cur_conf_hash, "denied", "denied")
+                                pending_error_to_raise = ProposalValidationError(safe_perr)
+                        except ProtocolResolutionError as exc:
+                            safe_perr = sanitize_log_message(str(exc))
+                            audit_err_info = (safe_perr, cur_conf_hash, "denied", "denied")
+                            pending_error_to_raise = ProposalValidationError(safe_perr)
 
-            # Step i: Post-Commit Finalization (applying -> approved)
-            if replace_succeeded:
-                with contextlib.suppress(Exception):
-                    new_fp, _ = _read_trusted_file_bytes(conf_path)
-                    applied_hash = f"file:sha256:{new_fp.sha256_hex}"
-                approved_rec = ProposalRecord(
+            if pending_error_to_raise is None:
+                policy_changed_since_proposal = bool(
+                    self.policy_engine is not None
+                    and self.policy_engine.config.semantic_proposal_policy_hash()
+                    != record.semantic_policy_hash
+                )
+
+                # Mandatory backup BEFORE touching proposal status or ledger
+                backup_path = create_mandatory_backup(
+                    conf_path,
+                    raw_bytes,
+                    self.backup_dir,
+                    self.backup_keep,
+                )
+
+                # Atomic Pre-Mutation Commit Intent: Step g1 (<id>.json -> applying), Step g2 (ledger)
+                now_epoch = float(self.store._now_fn())
+                decided_at = _utc_iso_from_epoch(now_epoch)
+                applying_rec = ProposalRecord(
                     **{
-                        **applying_rec.to_dict(),
-                        "status": ProposalStatus.APPROVED.value,
-                        "applied_inventory_hash": applied_hash,
+                        **record.to_dict(),
+                        "status": ProposalStatus.APPLYING.value,
+                        "decided_at": decided_at,
+                        "decided_by": eff_decided_by,
+                        "decision_reason": eff_reason,
+                        "applied_inventory_hash": None,
+                        "backup_path": backup_path,
                     }
                 )
-                approved_rec.decision_digest = _compute_decision_digest(hmac_key, approved_rec)
+                applying_rec.decision_digest = _compute_decision_digest(hmac_key, applying_rec)
+                applying_rec.effective_status = ProposalStatus.APPLYING.value
+
+                self.store._write_proposal_record_locked(dir_fd, applying_rec, exclusive=False)
+                self.store._write_ledger_locked(
+                    dir_fd,
+                    hmac_key,
+                    ledger,
+                    nonce=applying_rec.nonce,
+                    proposal_id=applying_rec.proposal_id,
+                    decided_at=decided_at,
+                    expires_epoch=applying_rec.expires_epoch,
+                    now_epoch=now_epoch,
+                    exclusive=False,
+                )
+
+                # Step h: Execute CAS mutation under _store_lock -> working_cfg._mutation_lock
+                replace_succeeded = False
+                svc = NodeService(working_cfg, enforce_context=record.enforce_context)
+                cas_fp = fp_conf.as_cas_tuple()
                 try:
-                    self.store._write_proposal_record_locked(dir_fd, approved_rec, exclusive=False)
-                except OSError as exc:
-                    safe_fin_err = sanitize_log_message(str(exc)) or "Finalization write failed"
-                    audit_err_info = (safe_fin_err, applied_hash, "applying")
-                    pending_error_envelope = {
-                        "status": "error",
-                        "success": False,
-                        "committed": True,
-                        "proposal_id": record.proposal_id,
-                        "proposal_status": ProposalStatus.APPLYING.value,
-                        "before_inventory_hash": record.before_inventory_hash,
-                        "inventory_hash": applied_hash,
-                        "backup_path": backup_path,
-                        "error": safe_fin_err,
-                    }
+                    if record.action == "add_node":
+                        svc.add_node(
+                            record.target,
+                            record.mutation["data"],
+                            is_folder=bool(record.mutation.get("is_folder", False)),
+                            expected_fingerprint=cas_fp,
+                            _run_post_hooks=False,
+                        )
+                    elif record.action == "update_node":
+                        svc.update_node(
+                            record.target,
+                            record.mutation["updates"],
+                            expected_fingerprint=cas_fp,
+                            _run_post_hooks=False,
+                        )
+                    elif record.action == "clone_node":
+                        svc.clone_node(
+                            record.mutation["source_node"],
+                            record.mutation["new_unique_id"],
+                            overrides=record.mutation.get("overrides") or {},
+                            copy_secrets=bool(record.mutation.get("copy_secrets", True)),
+                            expected_fingerprint=cas_fp,
+                            _run_post_hooks=False,
+                        )
+                    elif record.action == "delete_node":
+                        svc.delete_node(
+                            record.target,
+                            is_folder=bool(record.mutation.get("is_folder", False)),
+                            expected_fingerprint=cas_fp,
+                            _run_post_hooks=False,
+                        )
+                    replace_succeeded = True
+                except Exception as exc:  # noqa: BLE001
+                    cur_hash = "unknown"
+                    with contextlib.suppress(Exception):
+                        disk_fp, _ = _read_trusted_file_bytes(conf_path)
+                        cur_hash = f"file:sha256:{disk_fp.sha256_hex}"
+
+                    safe_err = sanitize_log_message(str(exc)) or type(exc).__name__
+                    if cur_hash == record.before_inventory_hash:
+                        # Branch 1: Confirmed pre-replace failure -> applying -> failed
+                        failed_rec = ProposalRecord(
+                            **{
+                                **applying_rec.to_dict(),
+                                "status": ProposalStatus.FAILED.value,
+                                "decision_reason": f"{eff_reason} | failed: {safe_err}",
+                            }
+                        )
+                        failed_rec.decision_digest = _compute_decision_digest(hmac_key, failed_rec)
+                        with contextlib.suppress(OSError):
+                            self.store._write_proposal_record_locked(
+                                dir_fd, failed_rec, exclusive=False
+                            )
+                        audit_err_info = (safe_err, cur_hash, "error", "error")
+                        if isinstance(exc, ConcurrentModificationError):
+                            pending_error_to_raise = ProposalStaleInventoryError(
+                                f"Concurrent modification detected applying proposal '{pid}': {safe_err}"
+                            )
+                        else:
+                            pending_error_to_raise = ProposalError(
+                                f"Proposal '{pid}' failed before commit: {safe_err}"
+                            )
+                    else:
+                        # Branch 2: Ambiguous post-replace error or concurrent write -> stay applying
+                        audit_err_info = (safe_err, cur_hash, "error", "error")
+                        pending_error_envelope = {
+                            "status": "error",
+                            "success": False,
+                            "committed": "unknown",
+                            "proposal_id": record.proposal_id,
+                            "proposal_status": ProposalStatus.APPLYING.value,
+                            "before_inventory_hash": record.before_inventory_hash,
+                            "inventory_hash": cur_hash,
+                            "backup_path": backup_path,
+                            "error": safe_err,
+                        }
+
+                # Step i: Post-Commit Finalization (applying -> approved)
+                if replace_succeeded:
+                    with contextlib.suppress(Exception):
+                        new_fp, _ = _read_trusted_file_bytes(conf_path)
+                        applied_hash = f"file:sha256:{new_fp.sha256_hex}"
+                    approved_rec = ProposalRecord(
+                        **{
+                            **applying_rec.to_dict(),
+                            "status": ProposalStatus.APPROVED.value,
+                            "applied_inventory_hash": applied_hash,
+                        }
+                    )
+                    approved_rec.decision_digest = _compute_decision_digest(hmac_key, approved_rec)
+                    try:
+                        self.store._write_proposal_record_locked(dir_fd, approved_rec, exclusive=False)
+                    except OSError as exc:
+                        safe_fin_err = sanitize_log_message(str(exc)) or "Finalization write failed"
+                        audit_err_info = (safe_fin_err, applied_hash, "error", "error")
+                        pending_error_envelope = {
+                            "status": "error",
+                            "success": False,
+                            "committed": True,
+                            "proposal_id": record.proposal_id,
+                            "proposal_status": ProposalStatus.APPLYING.value,
+                            "before_inventory_hash": record.before_inventory_hash,
+                            "inventory_hash": applied_hash,
+                            "backup_path": backup_path,
+                            "error": safe_fin_err,
+                        }
 
         # Strictly OUTSIDE _store_lock!
         assert record is not None
@@ -2326,11 +2446,11 @@ class ProposalExecutor:
                 self._safe_audit_nonfatal(
                     event_type="proposal_approve",
                     tool=record.action,
-                    decision="error",
+                    decision=audit_err_info[3],
                     reason=audit_err_info[0],
                     inventory_hash=audit_err_info[1],
                     targets=[record.target],
-                    status="error",
+                    status=audit_err_info[2],
                     proposal_id=record.proposal_id,
                     policy_hash=record.policy_hash,
                 )
@@ -2344,11 +2464,11 @@ class ProposalExecutor:
                 self._safe_audit_nonfatal(
                     event_type="proposal_approve",
                     tool=record.action,
-                    decision="error",
+                    decision=audit_err_info[3],
                     reason=audit_err_info[0],
                     inventory_hash=audit_err_info[1],
                     targets=[record.target],
-                    status="error",
+                    status=audit_err_info[2],
                     proposal_id=record.proposal_id,
                     policy_hash=record.policy_hash,
                 )

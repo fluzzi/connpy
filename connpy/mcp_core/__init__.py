@@ -19,6 +19,7 @@ from .models import (
 )
 from .output_cache import OutputCache
 from .policy import (
+    ALLOWED_MCP_NODE_FIELDS,
     ENDPOINT_IDENTITY_FIELDS,
     OS_ALIAS_MAP,
     OS_FAMILIES,
@@ -27,12 +28,14 @@ from .policy import (
     PolicyConfig,
     PolicyDecision,
     PolicyEngine,
+    ProtocolResolutionError,
     classify_command,
     extract_secret_profile_refs,
     has_stored_secrets,
     normalize_os_alias,
     normalize_os_raw,
     resolve_effective_os_from_raw,
+    resolve_effective_protocol_from_raw,
     resolve_os_family,
     validate_and_normalize_node_payload,
     validate_mcp_node_fields,
@@ -69,6 +72,7 @@ from .reloader import (
 )
 
 __all__ = [
+    "ALLOWED_MCP_NODE_FIELDS",
     "ENDPOINT_IDENTITY_FIELDS",
     "MAX_PLAYBOOK_YAML_BYTES",
     "MAX_PROPOSAL_DIFF_CHARS",
@@ -104,6 +108,7 @@ __all__ = [
     "ProposalStatus",
     "ProposalStore",
     "ProposalValidationError",
+    "ProtocolResolutionError",
     "SearchNodeItem",
     "SupportedOS",
     "build_node_execution_result",
@@ -122,6 +127,7 @@ __all__ = [
     "payload_has_plaintext_secrets",
     "redact_output",
     "resolve_effective_os_from_raw",
+    "resolve_effective_protocol_from_raw",
     "resolve_os_family",
     "validate_and_normalize_node_payload",
     "validate_mcp_node_fields",

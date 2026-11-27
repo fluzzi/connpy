@@ -45,6 +45,7 @@ from .mcp_core.policy import (
     CommandTier,
     PolicyConfig,
     PolicyEngine,
+    ProtocolResolutionError,
     _is_literal_secret_replacement,
     _norm_field_str,
     _normalize_os_raw_with_validity,
@@ -55,6 +56,7 @@ from .mcp_core.policy import (
     normalize_os_alias,
     normalize_os_raw,
     resolve_effective_os_from_raw,
+    resolve_effective_protocol_from_raw,
     resolve_os_family,
     validate_and_normalize_node_payload,
     validate_mcp_node_fields,
@@ -77,16 +79,31 @@ from .mcp_core.reloader import (
     InventorySnapshot,
     _read_trusted_file_bytes,
 )
-from .services.exceptions import InvalidConfigurationError, NodeNotFoundError
+from .services.exceptions import (
+    ConnpyError,
+    InvalidConfigurationError,
+    NodeAlreadyExistsError,
+    NodeNotFoundError,
+)
 from .services.node_service import NodeService, _merge_cloned_tags
 
 try:
+    from pydantic import ConfigDict, StrictInt, StrictStr
+except ImportError:  # pragma: no cover
+    ConfigDict = dict  # type: ignore[misc, assignment]
+    StrictInt = int  # type: ignore[misc, assignment]
+    StrictStr = str  # type: ignore[misc, assignment]
+
+try:
     from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
 except ImportError:
     try:
         from mcp.server.fastmcp import FastMCP as MCPServer
+        from mcp.server.fastmcp.exceptions import ToolError
     except ImportError:
         MCPServer = None
+        ToolError = None
 
 logger = logging.getLogger("connpy.mcp_server")
 
@@ -131,6 +148,17 @@ def _mutation_lock_for(cfg: Any):
 
 
 _create_mandatory_backup = create_mandatory_backup
+
+
+class _CrudPolicyDeniedError(PermissionError):
+    """Raised inside CRUD pre-checks or CoW mutators when Axis A policy denies a mutation."""
+
+    def __init__(
+        self, reason: str, targets: list[str] | tuple[str, ...] = ()
+    ) -> None:
+        super().__init__(reason)
+        self.reason = str(reason)
+        self.targets = list(targets)
 
 
 class ConnpyMCPServer:
@@ -307,6 +335,23 @@ class ConnpyMCPServer:
         if self.policy_engine.config.inventory_mode == "approval":
             self.server.tool()(self.list_proposals)
             self.server.tool()(self.get_proposal)
+
+        # Prevent Pydantic ValidationError from reflecting secret input values.
+        tool_mgr = getattr(self.server, "_tool_manager", None)
+        tools_map = getattr(tool_mgr, "_tools", None)
+        if isinstance(tools_map, dict):
+            for tool in tools_map.values():
+                fn_meta = getattr(tool, "fn_metadata", None)
+                arg_model = getattr(fn_meta, "arg_model", None)
+                if (
+                    arg_model is not None
+                    and hasattr(arg_model, "model_config")
+                    and hasattr(arg_model, "model_rebuild")
+                ):
+                    cfg_copy = dict(arg_model.model_config)
+                    cfg_copy["hide_input_in_errors"] = True
+                    arg_model.model_config = ConfigDict(**cfg_copy)
+                    arg_model.model_rebuild(force=True)
 
     # -------------------------------------------------------------------------
     # Snapshot Lifecycle, Lock-Free Fingerprinting & Health
@@ -3114,6 +3159,222 @@ class ConnpyMCPServer:
     ) -> dict[str, Any]:
         return encrypt_payload_plaintext_secrets(payload, cfg)
 
+    @staticmethod
+    def _merge_mcp_node_fields(
+        base_payload: dict[str, Any] | None,
+        *,
+        payload_label: str,
+        host: str | None = None,
+        port: StrictInt | StrictStr | None = None,
+        protocol: str | None = None,
+        user: str | None = None,
+        password: str | list[str] | None = None,
+        jumphost: str | None = None,
+        options: str | None = None,
+        logs: str | None = None,
+        tags: dict[str, Any] | str | None = None,
+        fallback: Any = None,
+    ) -> dict[str, Any]:
+        """Validate base payload dict type and merge non-None explicit MCP tool arguments."""
+        if base_payload is None:
+            merged: dict[str, Any] = {}
+        elif not isinstance(base_payload, dict):
+            raise TypeError(f"Node {payload_label} must be a dict")
+        else:
+            merged = deepcopy(base_payload)
+
+        flat_overrides: dict[str, Any] = {
+            "host": host,
+            "port": port,
+            "protocol": protocol,
+            "user": user,
+            "password": password,
+            "jumphost": jumphost,
+            "options": options,
+            "logs": logs,
+            "tags": tags,
+            "fallback": fallback,
+        }
+        for field_name, field_val in flat_overrides.items():
+            if field_val is not None:
+                merged[field_name] = deepcopy(field_val)
+        return merged
+
+    def _enforce_node_protocol_policy_raw(
+        self,
+        candidate_raw: dict[str, Any],
+        profiles: dict[str, Any],
+        *,
+        targets: list[str] | tuple[str, ...] = (),
+    ) -> None:
+        """Resolve effective node protocol fail-closed and enforce Axis A protocol rules."""
+        try:
+            eff_proto = resolve_effective_protocol_from_raw(candidate_raw, profiles)
+        except ProtocolResolutionError as exc:
+            raise _CrudPolicyDeniedError(
+                sanitize_log_message(str(exc)),
+                targets=targets,
+            ) from None
+        ok_proto, proto_err = self.policy_engine.check_protocol_allowed(eff_proto)
+        if not ok_proto:
+            raise _CrudPolicyDeniedError(proto_err, targets=targets)
+
+    def _evaluate_update_node_policies(
+        self,
+        *,
+        unique_id: str,
+        node_updates: dict[str, Any],
+        existing_raw: Any,
+        profiles: dict[str, Any],
+        pol: PolicyConfig,
+    ) -> tuple[bool, bool, str, str]:
+        """Evaluate protocol, credential-redirection, and OS-retag Axis A rules for update_node."""
+        candidate_raw = deepcopy(existing_raw) if isinstance(existing_raw, dict) else {}
+        candidate_raw.update(deepcopy(node_updates))
+        self._enforce_node_protocol_policy_raw(
+            candidate_raw, profiles, targets=[unique_id]
+        )
+
+        cred_redirect_detected = False
+        cred_reason = ""
+        if isinstance(existing_raw, dict):
+            has_sec = has_stored_secrets(existing_raw, profiles)
+            endpoint_changed = any(
+                k in node_updates
+                and _norm_field_str(node_updates[k]) != _norm_field_str(existing_raw.get(k, ""))
+                for k in ENDPOINT_IDENTITY_FIELDS
+            )
+            if has_sec and endpoint_changed and not _is_literal_secret_replacement(
+                node_updates, existing=existing_raw, profiles=profiles
+            ):
+                cred_redirect_detected = True
+                cred_reason = (
+                    "Credential redirection blocked: modifying endpoint/identity fields on a node "
+                    "with stored secrets requires re-supplying literal credentials or approval mode"
+                )
+
+            if not cred_redirect_detected and extract_secret_profile_refs(
+                node_updates, profiles
+            ):
+                ok_bind, bind_err = check_profile_endpoint_binding(
+                    candidate_raw, profiles
+                )
+                if not ok_bind:
+                    cred_redirect_detected = True
+                    cred_reason = bind_err
+
+        cred_warn = False
+        reason_ok = f"Updated node '{unique_id}'"
+        if cred_redirect_detected:
+            if pol.inventory_mode == "approval":
+                cred_warn = True
+            elif pol.legacy_trust_effective:
+                reason_ok = f"Updated node '{unique_id}' (legacy_trust_update_exemption=True)"
+            else:
+                raise _CrudPolicyDeniedError(cred_reason, targets=[unique_id])
+
+        os_retag_changed = False
+        os_retag_detail = ""
+        if isinstance(existing_raw, dict) and "tags" in node_updates:
+            resulting_os_node = deepcopy(existing_raw)
+            resulting_os_node["tags"] = deepcopy(node_updates["tags"])
+            os_retag_changed, before_fam, after_fam = self._detect_os_retag(
+                existing_raw, resulting_os_node, profiles
+            )
+            if os_retag_changed:
+                if pol.inventory_mode == "readwrite" and not pol.allow_os_retag:
+                    os_err = (
+                        f"Cross-plane OS retag blocked ({before_fam} -> {after_fam}): "
+                        "modifying tags.os across OS families requires allow_os_retag=True or approval mode"
+                    )
+                    raise _CrudPolicyDeniedError(os_err, targets=[unique_id])
+                os_retag_detail = (
+                    f"Cross-plane OS family change detected ({before_fam} -> {after_fam})"
+                )
+
+        return cred_warn, os_retag_changed, os_retag_detail, reason_ok
+
+    def _evaluate_clone_node_policies(
+        self,
+        *,
+        source_node: str,
+        new_unique_id: str,
+        source_raw: Any,
+        overrides: dict[str, Any],
+        profiles: dict[str, Any],
+        copy_secrets: bool,
+        pol: PolicyConfig,
+    ) -> tuple[bool, bool, bool, str, Any, Any]:
+        """Evaluate protocol, credential-redirection, and OS-retag Axis A rules for clone_node."""
+        candidate_proto_raw = deepcopy(source_raw) if isinstance(source_raw, dict) else {}
+        if overrides.get("protocol") not in ("", None):
+            candidate_proto_raw["protocol"] = overrides["protocol"]
+        self._enforce_node_protocol_policy_raw(
+            candidate_proto_raw, profiles, targets=[source_node, new_unique_id]
+        )
+
+        had_secrets = has_stored_secrets(source_raw, profiles)
+        endpoint_changed = any(
+            k in overrides
+            and _norm_field_str(overrides[k]) != _norm_field_str(source_raw.get(k, ""))
+            for k in ENDPOINT_IDENTITY_FIELDS
+        )
+
+        cred_warn = False
+        if had_secrets and endpoint_changed and copy_secrets:
+            if pol.inventory_mode == "approval":
+                cred_warn = True
+            elif not pol.allow_clone_endpoint_override:
+                msg = (
+                    "Credential redirection blocked: cloning stored secrets to a different "
+                    "host/port/protocol/jumphost/user requires approval mode, "
+                    "copy_secrets=False, or allow_clone_endpoint_override=True"
+                )
+                raise _CrudPolicyDeniedError(
+                    msg, targets=[source_node, new_unique_id]
+                )
+
+        override_tags = overrides.get("tags") if "tags" in overrides else None
+        orig_tags = source_raw.get("tags") if isinstance(source_raw, dict) else None
+        os_retag_changed = False
+        os_retag_detail = ""
+        merged_tags: Any = None
+        if isinstance(source_raw, dict) and (
+            "tags" in source_raw or override_tags not in ("", None)
+        ):
+            merged_tags = _merge_cloned_tags(
+                orig_tags,
+                override_tags,
+                profiles,
+                copy_secrets=bool(copy_secrets),
+            )
+            candidate_raw = deepcopy(source_raw)
+            candidate_raw["tags"] = merged_tags
+            os_retag_changed, before_fam, after_fam = self._detect_os_retag(
+                source_raw, candidate_raw, profiles
+            )
+            if os_retag_changed:
+                if pol.inventory_mode == "readwrite" and not pol.allow_os_retag:
+                    os_err = (
+                        f"Cross-plane OS retag blocked on clone ({before_fam} -> {after_fam}): "
+                        "modifying tags.os across OS families requires allow_os_retag=True or approval mode"
+                    )
+                    raise _CrudPolicyDeniedError(
+                        os_err, targets=[source_node, new_unique_id]
+                    )
+                os_retag_detail = (
+                    f"Cross-plane OS family change detected ({before_fam} -> {after_fam})"
+                )
+
+        return (
+            had_secrets,
+            cred_warn,
+            os_retag_changed,
+            os_retag_detail,
+            orig_tags,
+            merged_tags,
+        )
+
     def _build_approval_proposal(
         self,
         *,
@@ -3319,6 +3580,9 @@ class ConnpyMCPServer:
 
         # In-memory / mocked config fallback (non-file-backed)
         if not self.reloader._is_file_backed(snap):
+            denied_exc: _CrudPolicyDeniedError | None = None
+            new_snap = snap
+            out_meta: dict[str, Any] = {}
             try:
                 with _mutation_lock_for(snap.config):
                     out_meta = mutator_fn(snap.config, is_cow=False)
@@ -3336,7 +3600,18 @@ class ConnpyMCPServer:
                     last_reload_error=None,
                 )
                 new_snap = self.reloader.publish_in_memory_snapshot(new_snap)
-            except (ValueError, TypeError, SanitizedAuthError, InvalidConfigurationError, OSError) as exc:
+            except _CrudPolicyDeniedError as exc:
+                denied_exc = exc
+            except (
+                ValueError,
+                TypeError,
+                SanitizedAuthError,
+                NodeNotFoundError,
+                NodeAlreadyExistsError,
+                InvalidConfigurationError,
+                ConnpyError,
+                OSError,
+            ) as exc:
                 return self._crud_envelope(
                     status="error",
                     snap=snap,
@@ -3347,6 +3622,23 @@ class ConnpyMCPServer:
                     status="error",
                     snap=snap,
                     extra={"error": self._format_crud_error(exc, known_secrets=known_secrets)},
+                )
+
+            if denied_exc is not None:
+                self._safe_audit_nonfatal(
+                    event_type="inventory",
+                    tool=tool_name,
+                    decision="denied",
+                    reason=denied_exc.reason,
+                    snap=snap,
+                    targets=denied_exc.targets or [target],
+                    status="denied",
+                    known_secrets=known_secrets,
+                )
+                return self._crud_envelope(
+                    status="denied",
+                    snap=snap,
+                    extra={"error": denied_exc.reason},
                 )
 
             try:
@@ -3388,7 +3680,9 @@ class ConnpyMCPServer:
 
         working_cfg = None
         new_snap = snap
-        out_meta: dict[str, Any] = {}
+        out_meta = {}
+        denied_exc = None
+        err_envelope: dict[str, Any] | None = None
         try:
             if os.path.islink(conf_path):
                 raise OSError(f"Refusing symlink config file in readwrite mode: {conf_path}")
@@ -3419,8 +3713,10 @@ class ConnpyMCPServer:
                 conf_path=conf_path,
                 prev_snap=self.reloader.current_snapshot,
             )
+        except _CrudPolicyDeniedError as exc:
+            denied_exc = exc
         except ConcurrentModificationError as exc:
-            return self._crud_envelope(
+            err_envelope = self._crud_envelope(
                 status="error",
                 snap=snap,
                 extra={"error": self._format_crud_error(exc, known_secrets=known_secrets)},
@@ -3431,21 +3727,43 @@ class ConnpyMCPServer:
             ValueError,
             TypeError,
             SanitizedAuthError,
+            NodeNotFoundError,
+            NodeAlreadyExistsError,
             InvalidConfigurationError,
+            ConnpyError,
         ) as exc:
-            return self._crud_envelope(
+            err_envelope = self._crud_envelope(
                 status="error",
                 snap=snap,
                 extra={"error": self._format_crud_error(exc, known_secrets=known_secrets)},
             )
         except Exception as exc:  # noqa: BLE001
-            return self._crud_envelope(
+            err_envelope = self._crud_envelope(
                 status="error",
                 snap=snap,
                 extra={"error": self._format_crud_error(exc, known_secrets=known_secrets)},
             )
         finally:
             self.reloader._lock.release()
+
+        if denied_exc is not None:
+            self._safe_audit_nonfatal(
+                event_type="inventory",
+                tool=tool_name,
+                decision="denied",
+                reason=denied_exc.reason,
+                snap=snap,
+                targets=denied_exc.targets or [target],
+                status="denied",
+                known_secrets=known_secrets,
+            )
+            return self._crud_envelope(
+                status="denied",
+                snap=snap,
+                extra={"error": denied_exc.reason},
+            )
+        if err_envelope is not None:
+            return err_envelope
 
         # Run @MethodHook post-hooks strictly OUTSIDE reloader._lock!
         if working_cfg is not None:
@@ -3482,8 +3800,21 @@ class ConnpyMCPServer:
         )
 
     def add_node(
-        self, unique_id: str, data: dict | None = None, is_folder: bool = False, **kwargs
-    ) -> dict:
+        self,
+        unique_id: str,
+        data: dict[str, Any] | None = None,
+        is_folder: bool = False,
+        host: str | None = None,
+        port: StrictInt | StrictStr | None = None,
+        protocol: str | None = None,
+        user: str | None = None,
+        password: str | list[str] | None = None,
+        jumphost: str | None = None,
+        options: str | None = None,
+        logs: str | None = None,
+        tags: dict[str, Any] | str | None = None,
+        fallback: Any = None,
+    ) -> dict[str, Any]:
         """Add a new node or folder to the inventory under Axis A policy."""
         snap = self._ensure_fresh_inventory()
         pol = self.policy_engine.config
@@ -3511,11 +3842,30 @@ class ConnpyMCPServer:
                 extra={"error": "Inventory mutations and proposals require local inventory mode"},
             )
 
-        node_data = (data or {}).copy()
-        node_data.update(kwargs)
-
         try:
+            node_data = self._merge_mcp_node_fields(
+                data,
+                payload_label="data",
+                host=host,
+                port=port,
+                protocol=protocol,
+                user=user,
+                password=password,
+                jumphost=jumphost,
+                options=options,
+                logs=logs,
+                tags=tags,
+                fallback=fallback,
+            )
             node_data = self._validate_and_normalize_node_payload(node_data)
+            if is_folder and node_data:
+                return self._crud_envelope(
+                    status="error",
+                    snap=snap,
+                    extra={
+                        "error": "Folder creation (is_folder=True) does not accept node fields."
+                    },
+                )
             if not is_folder:
                 validate_mcp_node_fields(node_data)
         except (ValueError, TypeError, SanitizedAuthError) as exc:
@@ -3540,16 +3890,39 @@ class ConnpyMCPServer:
             )
             return self._crud_envelope(status="denied", snap=snap, extra={"error": wf_err})
 
-        profiles_map = getattr(snap.config, "profiles", None)
-        profiles = profiles_map if isinstance(profiles_map, dict) else {}
+        with _mutation_lock_for(snap.config):
+            profiles_raw = getattr(snap.config, "profiles", None)
+            profiles = deepcopy(profiles_raw) if isinstance(profiles_raw, dict) else {}
+
         cred_warn = False
         if not is_folder:
+            try:
+                self._enforce_node_protocol_policy_raw(
+                    node_data, profiles, targets=[unique_id]
+                )
+            except _CrudPolicyDeniedError as exc:
+                self._safe_audit_nonfatal(
+                    event_type="inventory",
+                    tool="add_node",
+                    decision="denied",
+                    reason=exc.reason,
+                    snap=snap,
+                    targets=exc.targets,
+                    status="denied",
+                )
+                return self._crud_envelope(
+                    status="denied", snap=snap, extra={"error": exc.reason}
+                )
+
             ok_bind, bind_err = check_profile_endpoint_binding(node_data, profiles)
             if not ok_bind:
                 if pol.inventory_mode == "approval":
                     cred_warn = True
                 else:
-                    msg = "Credential redirection blocked: binding @profile secrets to an arbitrary endpoint requires approval mode"
+                    msg = (
+                        "Credential redirection blocked: binding @profile secrets to an arbitrary "
+                        "endpoint requires approval mode"
+                    )
                     self._safe_audit_nonfatal(
                         event_type="inventory",
                         tool="add_node",
@@ -3585,21 +3958,52 @@ class ConnpyMCPServer:
             raw_bytes: bytes | None = None,
             conf_path: str | None = None,
         ) -> dict[str, Any]:
-            prepared = (
-                self._encrypt_payload_plaintext_secrets(node_data, cfg)
-                if not is_folder
-                else node_data
+            live_cfg_dict = getattr(cfg, "config", None)
+            live_case = (
+                bool(live_cfg_dict.get("case", False))
+                if isinstance(live_cfg_dict, dict)
+                else False
             )
+            ok_wf_live, wf_err_live = self.policy_engine.check_write_folder_allowed(
+                unique_id, is_folder=is_folder, case_sensitive=live_case
+            )
+            if not ok_wf_live:
+                raise _CrudPolicyDeniedError(wf_err_live, targets=[unique_id])
+
             svc = NodeService(cfg, enforce_context=enforce_ctx)
-            # Run validation & existence checks BEFORE creating backup!
+            # Run policy, secret, validation & structural checks strictly BEFORE backup!
             if not is_folder:
+                live_prof_raw = getattr(cfg, "profiles", None)
+                live_profiles = live_prof_raw if isinstance(live_prof_raw, dict) else {}
+                self._enforce_node_protocol_policy_raw(
+                    node_data, live_profiles, targets=[unique_id]
+                )
+                ok_bind_live, bind_err_live = check_profile_endpoint_binding(
+                    node_data, live_profiles
+                )
+                if not ok_bind_live:
+                    msg_live = (
+                        bind_err_live
+                        or "Credential redirection blocked: binding @profile secrets to an arbitrary endpoint requires approval mode"
+                    )
+                    raise _CrudPolicyDeniedError(msg_live, targets=[unique_id])
+                prepared = self._encrypt_payload_plaintext_secrets(node_data, cfg)
                 svc._validate_node_name(unique_id)
                 svc._validate_node_payload(prepared)
-            svc.validate_parent_folder(unique_id, is_folder=is_folder)
-            if is_folder and unique_id in cfg._getallfolders_unlocked():
-                raise ValueError(f"Folder '{unique_id}' already exists.")
-            if not is_folder and unique_id in cfg._getallnodes_unlocked():
-                raise ValueError(f"Node '{unique_id}' already exists.")
+                svc.validate_parent_folder(unique_id, is_folder=False)
+                if svc._id_exists(unique_id, cfg._getallnodes_unlocked(), cfg):
+                    raise NodeAlreadyExistsError(f"Node '{unique_id}' already exists.")
+                svc._prepare_add_node_payload(cfg, unique_id, prepared)
+            else:
+                prepared = node_data
+                svc.validate_parent_folder(unique_id, is_folder=True)
+                if svc._id_exists(unique_id, cfg._getallfolders_unlocked(), cfg):
+                    raise NodeAlreadyExistsError(f"Folder '{unique_id}' already exists.")
+                uniques = cfg._explode_unique_unlocked(unique_id)
+                if not uniques:
+                    raise InvalidConfigurationError(f"Invalid folder name '{unique_id}'.")
+                if "subfolder" in uniques:
+                    svc._resolve_target_container(cfg, uniques["folder"])
 
             if is_cow and raw_bytes is not None and conf_path is not None:
                 _create_mandatory_backup(
@@ -3627,7 +4031,21 @@ class ConnpyMCPServer:
             mutator_fn=_mutator,
         )
 
-    def update_node(self, unique_id: str, updates: dict | None = None, **kwargs) -> dict:
+    def update_node(
+        self,
+        unique_id: str,
+        updates: dict[str, Any] | None = None,
+        host: str | None = None,
+        port: StrictInt | StrictStr | None = None,
+        protocol: str | None = None,
+        user: str | None = None,
+        password: str | list[str] | None = None,
+        jumphost: str | None = None,
+        options: str | None = None,
+        logs: str | None = None,
+        tags: dict[str, Any] | str | None = None,
+        fallback: Any = None,
+    ) -> dict[str, Any]:
         """Update an existing node configuration under Axis A policy."""
         snap = self._ensure_fresh_inventory()
         pol = self.policy_engine.config
@@ -3655,10 +4073,21 @@ class ConnpyMCPServer:
                 extra={"error": "Inventory mutations and proposals require local inventory mode"},
             )
 
-        node_updates = (updates or {}).copy()
-        node_updates.update(kwargs)
-
         try:
+            node_updates = self._merge_mcp_node_fields(
+                updates,
+                payload_label="updates",
+                host=host,
+                port=port,
+                protocol=protocol,
+                user=user,
+                password=password,
+                jumphost=jumphost,
+                options=options,
+                logs=logs,
+                tags=tags,
+                fallback=fallback,
+            )
             node_updates = self._validate_and_normalize_node_payload(node_updates)
             validate_mcp_node_fields(node_updates, partial=True)
         except (ValueError, TypeError, SanitizedAuthError) as exc:
@@ -3703,81 +4132,29 @@ class ConnpyMCPServer:
             profiles_raw = getattr(snap.config, "profiles", None)
             profiles = deepcopy(profiles_raw) if isinstance(profiles_raw, dict) else {}
 
-        # Check Credential Redirection (with narrowed legacy_trust_effective exemption on update_node only)
-        cred_redirect_detected = False
-        cred_reason = ""
-        if isinstance(existing_raw, dict):
-            has_sec = has_stored_secrets(existing_raw, profiles)
-            endpoint_changed = any(
-                k in node_updates
-                and _norm_field_str(node_updates[k]) != _norm_field_str(existing_raw.get(k, ""))
-                for k in ENDPOINT_IDENTITY_FIELDS
+        try:
+            cred_warn, os_retag_changed, os_retag_detail, reason_ok = (
+                self._evaluate_update_node_policies(
+                    unique_id=unique_id,
+                    node_updates=node_updates,
+                    existing_raw=existing_raw,
+                    profiles=profiles,
+                    pol=pol,
+                )
             )
-            if has_sec and endpoint_changed and not _is_literal_secret_replacement(
-                node_updates, existing=existing_raw, profiles=profiles
-            ):
-                cred_redirect_detected = True
-                cred_reason = "Credential redirection blocked: modifying endpoint/identity fields on a node with stored secrets requires re-supplying literal credentials or approval mode"
-
-            if not cred_redirect_detected and extract_secret_profile_refs(node_updates, profiles):
-                resulting = deepcopy(existing_raw)
-                resulting.update(node_updates)
-                ok_bind, bind_err = check_profile_endpoint_binding(resulting, profiles)
-                if not ok_bind:
-                    cred_redirect_detected = True
-                    cred_reason = bind_err
-
-        cred_warn = False
-        reason_ok = f"Updated node '{unique_id}'"
-        if cred_redirect_detected:
-            if pol.inventory_mode == "approval":
-                cred_warn = True
-            elif pol.legacy_trust_effective:
-                reason_ok = f"Updated node '{unique_id}' (legacy_trust_update_exemption=True)"
-            else:
-                self._safe_audit_nonfatal(
-                    event_type="inventory",
-                    tool="update_node",
-                    decision="denied",
-                    reason=cred_reason,
-                    snap=snap,
-                    targets=[unique_id],
-                    status="denied",
-                )
-                return self._crud_envelope(
-                    status="denied", snap=snap, extra={"error": cred_reason}
-                )
-
-        # Hardening #4: Cross-plane OS retag guard (even under trust=True in readwrite)
-        os_retag_changed = False
-        os_retag_detail = ""
-        if isinstance(existing_raw, dict) and "tags" in node_updates:
-            resulting_os_node = deepcopy(existing_raw)
-            resulting_os_node["tags"] = deepcopy(node_updates["tags"])
-            os_retag_changed, before_fam, after_fam = self._detect_os_retag(
-                existing_raw, resulting_os_node, profiles
+        except _CrudPolicyDeniedError as exc:
+            self._safe_audit_nonfatal(
+                event_type="inventory",
+                tool="update_node",
+                decision="denied",
+                reason=exc.reason,
+                snap=snap,
+                targets=exc.targets,
+                status="denied",
             )
-            if os_retag_changed:
-                if pol.inventory_mode == "readwrite" and not pol.allow_os_retag:
-                    os_err = (
-                        f"Cross-plane OS retag blocked ({before_fam} -> {after_fam}): "
-                        "modifying tags.os across OS families requires allow_os_retag=True or approval mode"
-                    )
-                    self._safe_audit_nonfatal(
-                        event_type="inventory",
-                        tool="update_node",
-                        decision="denied",
-                        reason=os_err,
-                        snap=snap,
-                        targets=[unique_id],
-                        status="denied",
-                    )
-                    return self._crud_envelope(
-                        status="denied", snap=snap, extra={"error": os_err}
-                    )
-                os_retag_detail = (
-                    f"Cross-plane OS family change detected ({before_fam} -> {after_fam})"
-                )
+            return self._crud_envelope(
+                status="denied", snap=snap, extra={"error": exc.reason}
+            )
 
         if pol.inventory_mode == "approval":
             return self._build_approval_proposal(
@@ -3801,11 +4178,38 @@ class ConnpyMCPServer:
             raw_bytes: bytes | None = None,
             conf_path: str | None = None,
         ) -> dict[str, Any]:
-            prepared = self._encrypt_payload_plaintext_secrets(node_updates, cfg)
+            live_cfg_dict = getattr(cfg, "config", None)
+            live_case = (
+                bool(live_cfg_dict.get("case", False))
+                if isinstance(live_cfg_dict, dict)
+                else False
+            )
+            ok_wf_live, wf_err_live = self.policy_engine.check_write_folder_allowed(
+                unique_id, is_folder=False, case_sensitive=live_case
+            )
+            if not ok_wf_live:
+                raise _CrudPolicyDeniedError(wf_err_live, targets=[unique_id])
+
             svc = NodeService(cfg, enforce_context=enforce_ctx)
             svc._ensure_in_active_context(unique_id, is_folder=False)
             if unique_id not in cfg._getallnodes_unlocked():
-                raise ValueError(f"Node '{unique_id}' not found.")
+                raise NodeNotFoundError(f"Node '{unique_id}' not found.")
+
+            live_existing = cfg.getitem_unlocked(unique_id, extract=False)
+            live_prof_raw = getattr(cfg, "profiles", None)
+            live_profiles = live_prof_raw if isinstance(live_prof_raw, dict) else {}
+            self._evaluate_update_node_policies(
+                unique_id=unique_id,
+                node_updates=node_updates,
+                existing_raw=live_existing,
+                profiles=live_profiles,
+                pol=pol,
+            )
+
+            prepared = self._encrypt_payload_plaintext_secrets(node_updates, cfg)
+            live_uniques = cfg._explode_unique_unlocked(unique_id)
+            svc._build_update_payload(unique_id, prepared, live_existing, live_uniques)
+
             if is_cow and raw_bytes is not None and conf_path is not None:
                 _create_mandatory_backup(
                     conf_path,
@@ -3843,7 +4247,7 @@ class ConnpyMCPServer:
         tags: dict[str, Any] | str | None = None,
         copy_secrets: bool = True,
     ) -> dict[str, Any]:
-        """Secret-blind clone of an existing node under Axis A credential-redirection rules."""
+        """Secret-blind clone of an existing node under Axis A credential-redirection & protocol rules."""
         snap = self._ensure_fresh_inventory()
         pol = self.policy_engine.config
         if pol.inventory_mode == "readonly":
@@ -3909,6 +4313,33 @@ class ConnpyMCPServer:
             )
             return self._crud_envelope(status="denied", snap=snap, extra={"error": wf_err})
 
+        # Step A: Check explicit non-empty protocol override BEFORE checking source_node existence.
+        if overrides.get("protocol") not in ("", None):
+            with _mutation_lock_for(snap.config):
+                step_a_prof_raw = getattr(snap.config, "profiles", None)
+                step_a_profiles = (
+                    deepcopy(step_a_prof_raw) if isinstance(step_a_prof_raw, dict) else {}
+                )
+            try:
+                self._enforce_node_protocol_policy_raw(
+                    {"protocol": overrides["protocol"]},
+                    step_a_profiles,
+                    targets=[source_node, new_unique_id],
+                )
+            except _CrudPolicyDeniedError as exc:
+                self._safe_audit_nonfatal(
+                    event_type="inventory",
+                    tool="clone_node",
+                    decision="denied",
+                    reason=exc.reason,
+                    snap=snap,
+                    targets=exc.targets,
+                    status="denied",
+                )
+                return self._crud_envelope(
+                    status="denied", snap=snap, extra={"error": exc.reason}
+                )
+
         with _mutation_lock_for(snap.config):
             all_nodes = (
                 snap.config._getallnodes_unlocked()
@@ -3921,7 +4352,11 @@ class ConnpyMCPServer:
                     snap=snap,
                     extra={"error": f"Source node '{source_node}' not found."},
                 )
-            if new_unique_id in all_nodes:
+            if (
+                new_unique_id in all_nodes
+                if case_sens
+                else any(str(n).lower() == new_unique_id.lower() for n in all_nodes)
+            ):
                 return self._crud_envelope(
                     status="error",
                     snap=snap,
@@ -3935,76 +4370,43 @@ class ConnpyMCPServer:
             profiles_raw = getattr(snap.config, "profiles", None)
             profiles = deepcopy(profiles_raw) if isinstance(profiles_raw, dict) else {}
 
-        had_secrets = has_stored_secrets(source_raw, profiles)
-        endpoint_changed = any(
-            k in overrides
-            and _norm_field_str(overrides[k]) != _norm_field_str(source_raw.get(k, ""))
-            for k in ENDPOINT_IDENTITY_FIELDS
-        )
-
-        cred_warn = False
-        if had_secrets and endpoint_changed and copy_secrets:
-            if pol.inventory_mode == "approval":
-                cred_warn = True
-            elif not pol.allow_clone_endpoint_override:
-                msg = "Credential redirection blocked: cloning stored secrets to a different host/port/protocol/jumphost/user requires approval mode, copy_secrets=False, or allow_clone_endpoint_override=True"
-                self._safe_audit_nonfatal(
-                    event_type="inventory",
-                    tool="clone_node",
-                    decision="denied",
-                    reason=msg,
-                    snap=snap,
-                    targets=[source_node, new_unique_id],
-                    status="denied",
-                )
-                return self._crud_envelope(status="denied", snap=snap, extra={"error": msg})
-
-        # Hardening #3 & #4: @profile-safe merged tags + cross-plane OS retag guard
-        override_tags = overrides.get("tags") if "tags" in overrides else None
-        orig_tags = source_raw.get("tags") if isinstance(source_raw, dict) else None
-        os_retag_changed = False
-        os_retag_detail = ""
-        merged_tags: Any = None
-        if isinstance(source_raw, dict) and ("tags" in source_raw or override_tags not in ("", None)):
-            try:
-                merged_tags = _merge_cloned_tags(
-                    orig_tags,
-                    override_tags,
-                    profiles,
-                    copy_secrets=bool(copy_secrets),
-                )
-            except (ValueError, TypeError, InvalidConfigurationError) as exc:
-                return self._crud_envelope(
-                    status="error",
-                    snap=snap,
-                    extra={"error": self._format_crud_error(exc)},
-                )
-            candidate_raw = deepcopy(source_raw)
-            candidate_raw["tags"] = merged_tags
-            os_retag_changed, before_fam, after_fam = self._detect_os_retag(
-                source_raw, candidate_raw, profiles
+        # Step B: Effective cloned protocol BEFORE credential-redirection and OS-retag checks.
+        try:
+            (
+                had_secrets,
+                cred_warn,
+                os_retag_changed,
+                os_retag_detail,
+                orig_tags,
+                merged_tags,
+            ) = self._evaluate_clone_node_policies(
+                source_node=source_node,
+                new_unique_id=new_unique_id,
+                source_raw=source_raw,
+                overrides=overrides,
+                profiles=profiles,
+                copy_secrets=bool(copy_secrets),
+                pol=pol,
             )
-            if os_retag_changed:
-                if pol.inventory_mode == "readwrite" and not pol.allow_os_retag:
-                    os_err = (
-                        f"Cross-plane OS retag blocked on clone ({before_fam} -> {after_fam}): "
-                        "modifying tags.os across OS families requires allow_os_retag=True or approval mode"
-                    )
-                    self._safe_audit_nonfatal(
-                        event_type="inventory",
-                        tool="clone_node",
-                        decision="denied",
-                        reason=os_err,
-                        snap=snap,
-                        targets=[source_node, new_unique_id],
-                        status="denied",
-                    )
-                    return self._crud_envelope(
-                        status="denied", snap=snap, extra={"error": os_err}
-                    )
-                os_retag_detail = (
-                    f"Cross-plane OS family change detected ({before_fam} -> {after_fam})"
-                )
+        except _CrudPolicyDeniedError as exc:
+            self._safe_audit_nonfatal(
+                event_type="inventory",
+                tool="clone_node",
+                decision="denied",
+                reason=exc.reason,
+                snap=snap,
+                targets=exc.targets,
+                status="denied",
+            )
+            return self._crud_envelope(
+                status="denied", snap=snap, extra={"error": exc.reason}
+            )
+        except (ValueError, TypeError, InvalidConfigurationError) as exc:
+            return self._crud_envelope(
+                status="error",
+                snap=snap,
+                extra={"error": self._format_crud_error(exc)},
+            )
 
         if pol.inventory_mode == "approval":
             if not copy_secrets:
@@ -4045,16 +4447,58 @@ class ConnpyMCPServer:
             raw_bytes: bytes | None = None,
             conf_path: str | None = None,
         ) -> dict[str, Any]:
+            live_cfg_dict = getattr(cfg, "config", None)
+            live_case = (
+                bool(live_cfg_dict.get("case", False))
+                if isinstance(live_cfg_dict, dict)
+                else False
+            )
+            ok_wf_live, wf_err_live = self.policy_engine.check_write_folder_allowed(
+                new_unique_id, is_folder=False, case_sensitive=live_case
+            )
+            if not ok_wf_live:
+                raise _CrudPolicyDeniedError(
+                    wf_err_live, targets=[source_node, new_unique_id]
+                )
+
             svc = NodeService(cfg, enforce_context=enforce_ctx)
             svc._ensure_in_active_context(
                 source_node, is_folder=False, not_found_msg=f"Source node '{source_node}' not found."
             )
             svc._validate_node_name(new_unique_id)
             svc.validate_parent_folder(new_unique_id, is_folder=False)
-            if source_node not in cfg._getallnodes_unlocked():
-                raise ValueError(f"Source node '{source_node}' not found.")
-            if new_unique_id in cfg._getallnodes_unlocked():
-                raise ValueError(f"Destination node '{new_unique_id}' already exists.")
+            live_all_nodes = cfg._getallnodes_unlocked()
+            if source_node not in live_all_nodes:
+                raise NodeNotFoundError(f"Source node '{source_node}' not found.")
+            if svc._id_exists(new_unique_id, live_all_nodes, cfg):
+                raise NodeAlreadyExistsError(
+                    f"Destination node '{new_unique_id}' already exists."
+                )
+
+            live_source_raw = cfg.getitem_unlocked(source_node, extract=False)
+            live_prof_raw = getattr(cfg, "profiles", None)
+            live_profiles = live_prof_raw if isinstance(live_prof_raw, dict) else {}
+            self._evaluate_clone_node_policies(
+                source_node=source_node,
+                new_unique_id=new_unique_id,
+                source_raw=live_source_raw,
+                overrides=overrides,
+                profiles=live_profiles,
+                copy_secrets=bool(copy_secrets),
+                pol=pol,
+            )
+
+            live_new_uniques = cfg._explode_unique_unlocked(new_unique_id)
+            if not live_new_uniques or not live_new_uniques.get("id"):
+                raise InvalidConfigurationError(
+                    f"Invalid destination format '{new_unique_id}'."
+                )
+            svc._resolve_target_container(
+                cfg,
+                live_new_uniques.get("folder", ""),
+                live_new_uniques.get("subfolder", ""),
+            )
+
             if is_cow and raw_bytes is not None and conf_path is not None:
                 _create_mandatory_backup(
                     conf_path,
@@ -4161,6 +4605,17 @@ class ConnpyMCPServer:
             raw_bytes: bytes | None = None,
             conf_path: str | None = None,
         ) -> dict[str, Any]:
+            live_cfg_dict = getattr(cfg, "config", None)
+            live_case = (
+                bool(live_cfg_dict.get("case", False))
+                if isinstance(live_cfg_dict, dict)
+                else False
+            )
+            ok_wf_live, wf_err_live = self.policy_engine.check_write_folder_allowed(
+                unique_id, is_folder=is_folder, case_sensitive=live_case
+            )
+            if not ok_wf_live:
+                raise _CrudPolicyDeniedError(wf_err_live, targets=[unique_id])
             svc = NodeService(cfg, enforce_context=enforce_ctx)
             svc._ensure_in_active_context(unique_id, is_folder=is_folder)
             if is_folder and unique_id not in cfg._getallfolders_unlocked():
@@ -4197,11 +4652,50 @@ class ConnpyMCPServer:
     # Server Execution and Async Helper
     # -------------------------------------------------------------------------
 
+    @staticmethod
+    def _collect_arg_secret_strings(arguments: dict[str, Any] | None) -> set[str]:
+        """Collect sensitive leaf strings from raw tool arguments for error redaction."""
+        if not isinstance(arguments, dict):
+            return set()
+        out: set[str] = set()
+
+        def _walk(val: Any, *, sensitive: bool) -> None:
+            if isinstance(val, dict):
+                for k, v in val.items():
+                    ks = str(k).strip().lower()
+                    _walk(
+                        v,
+                        sensitive=sensitive
+                        or ks in ("password", "fallback", "_fallback")
+                        or is_sensitive_key(str(k)),
+                    )
+            elif isinstance(val, (list, tuple)):
+                for item in val:
+                    _walk(item, sensitive=sensitive)
+            elif sensitive and isinstance(val, str) and len(val) >= 4:
+                out.add(val)
+
+        _walk(arguments, sensitive=False)
+        return out
+
     async def call_tool(self, name: str, arguments: dict | None = None) -> Any:
         """Call an MCP tool asynchronously via the underlying MCP server."""
         if not self.server:
             raise RuntimeError("MCP SDK is not initialized.")
-        return await self.server.call_tool(name, arguments or {})
+        try:
+            return await self.server.call_tool(name, arguments or {})
+        except Exception as exc:
+            if ToolError is not None and isinstance(exc, ToolError):
+                arg_secrets = self._collect_arg_secret_strings(arguments)
+                raw_msg = str(exc)
+                scrubbed = self._CRUD_KV_SECRET_RE.sub(self._scrub_crud_kv_match, raw_msg)
+                scrubbed = self._CRUD_RSA_BLOB_RE.sub("[REDACTED_RSA_BLOB]", scrubbed)
+                scrubbed, _ = redact_output(
+                    scrubbed, known_secrets=arg_secrets, enabled=True
+                )
+                if scrubbed != raw_msg:
+                    raise ToolError(scrubbed) from None
+            raise
 
     def run(self, transport: str = "stdio", host: str = "127.0.0.1", port: int = 8000, **kwargs):
         """Run the MCP server using stdio, sse, or streamable-http transport."""
@@ -4229,11 +4723,14 @@ class ConnpyMCPServer:
                 effective_transport = (
                     "streamable-http" if transport in ("streamable-http", "http") else "sse"
                 )
-                if hasattr(self.server, "settings"):
-                    if hasattr(self.server.settings, "host"):
-                        self.server.settings.host = host
-                    if hasattr(self.server.settings, "port"):
-                        self.server.settings.port = port
+                settings = getattr(self.server, "settings", None)
+                if settings is not None:
+                    for attr, val in (("host", host), ("port", port)):
+                        if hasattr(settings, attr):
+                            setattr(settings, attr, val)
+                        else:
+                            with contextlib.suppress(AttributeError, ValueError, TypeError):
+                                object.__setattr__(settings, attr, val)
                 try:
                     return self.server.run(
                         transport=effective_transport, host=host, port=port, **kwargs

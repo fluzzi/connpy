@@ -76,6 +76,21 @@ SAFE_PIPE_FILTERS: tuple[str, ...] = (
 
 ENDPOINT_IDENTITY_FIELDS: tuple[str, ...] = ("host", "port", "protocol", "jumphost", "user")
 
+# Synchronized invariant with NodeService._CONNECTION_FIELDS:
+# NodeService._CONNECTION_FIELDS - {"id", "folder", "subfolder", "type"} == ALLOWED_MCP_NODE_FIELDS.
+ALLOWED_MCP_NODE_FIELDS: frozenset[str] = frozenset({
+    "host",
+    "port",
+    "protocol",
+    "user",
+    "password",
+    "jumphost",
+    "options",
+    "logs",
+    "tags",
+    "fallback",
+})
+
 _VALID_INVENTORY_MODES: frozenset[str] = frozenset({"readonly", "approval", "readwrite"})
 _VALID_DEVICE_MODES: frozenset[str] = frozenset({"readonly", "configure", "full"})
 _VALID_PROTOCOLS: frozenset[str] = frozenset({"ssh", "telnet", "kubectl", "docker", "ssm", "mosh"})
@@ -1552,6 +1567,17 @@ def validate_and_normalize_node_payload(
                 _check_no_ctrl_or_bidi(entry["user"], "fallback.user")
         normalized["fallback"] = norm_fb
 
+    if (
+        "protocol" in normalized
+        and normalized["protocol"] not in ("", None)
+        and isinstance(normalized["protocol"], str)
+    ):
+        stripped_proto = normalized["protocol"].strip()
+        if not stripped_proto:
+            normalized["protocol"] = ""
+        elif not stripped_proto.startswith("@"):
+            normalized["protocol"] = stripped_proto.lower()
+
     pw = normalized.get("password")
     if is_compose_expression(pw):
         validate_compose_syntax(pw)
@@ -1560,6 +1586,54 @@ def validate_and_normalize_node_payload(
             if is_compose_expression(item):
                 validate_compose_syntax(item)
     return normalized
+
+
+class ProtocolResolutionError(ValueError):
+    """Raised when resolving a node's effective protocol fails closed (invalid, missing, or cyclic)."""
+
+
+def resolve_effective_protocol_from_raw(
+    node_raw: dict[str, Any] | Any,
+    profiles: dict[str, Any] | Any,
+) -> str:
+    """Resolve effective lowercase protocol from a raw node dict and @profile chain fail-closed."""
+    if not isinstance(node_raw, dict):
+        raise ProtocolResolutionError(
+            "Invalid node payload for protocol resolution: expected dict"
+        )
+    prof_map = profiles if isinstance(profiles, dict) else {}
+    cur = node_raw.get("protocol")
+    visited: set[str] = set()
+    depth = 0
+    while isinstance(cur, str) and cur.startswith("@"):
+        if not _PROFILE_REF_RE.fullmatch(cur):
+            raise ProtocolResolutionError(f"Invalid protocol profile reference '{cur}'")
+        pname = cur[1:]
+        if depth >= MAX_PROFILE_DEPTH or pname in visited:
+            raise ProtocolResolutionError(
+                f"Circular or overly deep protocol profile reference involving '{pname}'"
+            )
+        visited.add(pname)
+        prof = prof_map.get(pname)
+        if not isinstance(prof, dict):
+            raise ProtocolResolutionError(
+                f"Referenced protocol profile '{cur}' not found"
+            )
+        cur = prof.get("protocol")
+        depth += 1
+
+    if cur in ("", None):
+        return "ssh"
+    if not isinstance(cur, str):
+        raise ProtocolResolutionError("Invalid protocol: expected string")
+    proto = cur.strip().lower()
+    if not proto:
+        return "ssh"
+    if proto not in _VALID_PROTOCOLS:
+        raise ProtocolResolutionError(
+            f"Invalid protocol '{cur}': allowed values are {sorted(_VALID_PROTOCOLS)}"
+        )
+    return proto
 
 
 def resolve_effective_os_from_raw(
@@ -1595,6 +1669,20 @@ def validate_mcp_node_fields(payload: dict[str, Any], *, partial: bool = False) 
     del partial  # Reserved for caller clarity; validation inspects all present keys.
     if not isinstance(payload, dict):
         raise TypeError("Node payload must be a dict")
+    non_str_keys = [repr(k) for k in payload if not isinstance(k, str)]
+    if non_str_keys:
+        raise ValueError(f"Invalid node field key(s): {', '.join(non_str_keys)}")
+    unknown_keys = sorted(k for k in payload if k not in ALLOWED_MCP_NODE_FIELDS)
+    if unknown_keys:
+        raise ValueError(f"Unsupported node field(s): {', '.join(unknown_keys)}")
+
+    if "password" in payload and payload["password"] not in ("", None):
+        pw = payload["password"]
+        if isinstance(pw, list):
+            if not all(isinstance(item, str) for item in pw):
+                raise ValueError("Invalid password: list elements must be strings")
+        elif not isinstance(pw, str):
+            raise ValueError("Invalid password: expected string or list of strings")
 
     if "host" in payload and payload["host"] not in ("", None):
         host = payload["host"]
@@ -2119,11 +2207,19 @@ class PolicyConfig:
     allow_os_retag: bool = False
 
     def semantic_policy_dict(self) -> dict[str, Any]:
-        """Return persistent inventory/write-guard policy rules for server/CLI parity."""
+        """Return persistent inventory/write-guard policy rules for server/CLI parity.
+
+        Note: pre-upgrade pending proposals without protocol fields in their stored
+        `semantic_policy_hash` will surface advisory `policy_changed_since_proposal=True`
+        on CLI `show`/`approve`; this flag is warning-only and does not block approval,
+        while `ProposalExecutor` still enforces active protocol and write-folder rules.
+        """
         return {
             "allow_inventory_delete": bool(self.allow_inventory_delete),
             "allow_clone_endpoint_override": bool(self.allow_clone_endpoint_override),
             "allow_os_retag": bool(self.allow_os_retag),
+            "allowed_protocols": list(self.allowed_protocols),
+            "denied_protocols": list(self.denied_protocols),
             "allowed_write_folders": list(self.allowed_write_folders),
             "deny_write_folders": list(self.deny_write_folders),
             "approval_mode": str(self.approval_mode),

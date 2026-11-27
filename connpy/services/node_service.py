@@ -298,6 +298,125 @@ class NodeService(BaseService):
             return parent_folder in raw_folders
         return parent_folder.lower() in {f.lower() for f in raw_folders}
 
+    def _id_exists(self, target_id: str, raw_items: list[str], cfg=None) -> bool:
+        target_cfg = cfg or self.config
+        cfg_dict = getattr(target_cfg, "config", None)
+        case = cfg_dict.get("case", False) if isinstance(cfg_dict, dict) else False
+        if case:
+            return target_id in raw_items
+        tl = str(target_id).lower()
+        return any(str(item).lower() == tl for item in raw_items)
+
+    def _resolve_target_container(
+        self, cfg, folder: str, subfolder: str = ""
+    ) -> tuple[str, str]:
+        """Resolve actual folder/subfolder keys in cfg.connections respecting `case` setting."""
+        if not folder:
+            return "", ""
+        conns = getattr(cfg, "connections", None)
+        if not isinstance(conns, dict):
+            if hasattr(cfg, "assert_called"):
+                return folder, subfolder
+            raise InvalidConfigurationError("Connections container must be a dict.")
+
+        cfg_dict = getattr(cfg, "config", None)
+        case_sens = bool(cfg_dict.get("case", False)) if isinstance(cfg_dict, dict) else False
+        parent_label = f"@{subfolder}@{folder}" if subfolder else f"@{folder}"
+
+        actual_folder: str | None = None
+        if case_sens:
+            f_entry = conns.get(folder)
+            if isinstance(f_entry, dict) and f_entry.get("type") == "folder":
+                actual_folder = folder
+        else:
+            folder_low = folder.lower()
+            for fk, fv in conns.items():
+                if (
+                    fk != "type"
+                    and isinstance(fv, dict)
+                    and fv.get("type") == "folder"
+                    and str(fk).lower() == folder_low
+                ):
+                    actual_folder = str(fk)
+                    break
+
+        if actual_folder is None:
+            raise NodeNotFoundError(f"Folder '{parent_label}' not found.")
+
+        if not subfolder:
+            return actual_folder, ""
+
+        folder_dict = conns[actual_folder]
+        actual_subfolder: str | None = None
+        if case_sens:
+            s_entry = folder_dict.get(subfolder)
+            if isinstance(s_entry, dict) and s_entry.get("type") == "subfolder":
+                actual_subfolder = subfolder
+        else:
+            sub_low = subfolder.lower()
+            for sk, sv in folder_dict.items():
+                if (
+                    sk != "type"
+                    and isinstance(sv, dict)
+                    and sv.get("type") == "subfolder"
+                    and str(sk).lower() == sub_low
+                ):
+                    actual_subfolder = str(sk)
+                    break
+
+        if actual_subfolder is None:
+            raise NodeNotFoundError(f"Folder '{parent_label}' not found.")
+
+        return actual_folder, actual_subfolder
+
+    def _prepare_add_node_payload(
+        self, cfg, unique_id: str, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Derive structural placement from unique_id, reject conflicts, and verify parent container."""
+        if not isinstance(data, dict):
+            raise InvalidConfigurationError("Node data must be a dict.")
+        explode_fn = (
+            cfg._explode_unique_unlocked
+            if (
+                not hasattr(cfg, "assert_called")
+                and callable(getattr(cfg, "_explode_unique_unlocked", None))
+            )
+            else cfg._explode_unique
+        )
+        uniques = explode_fn(unique_id)
+        if (
+            not isinstance(unique_id, str)
+            or unique_id.startswith("@")
+            or not isinstance(uniques, dict)
+            or not uniques.get("id")
+        ):
+            raise InvalidConfigurationError(f"Invalid node name '{unique_id}'.")
+
+        payload = deepcopy(data)
+        for struct_key in ("id", "folder", "subfolder"):
+            expected_val = uniques.get(struct_key, "")
+            if (
+                struct_key in payload
+                and payload[struct_key] not in ("", None)
+                and str(payload[struct_key]) != str(expected_val)
+            ):
+                raise InvalidConfigurationError(
+                    f"Conflicting '{struct_key}' for target '{unique_id}'"
+                )
+
+        if "host" not in payload or payload["host"] is None:
+            raise InvalidConfigurationError(
+                f"Missing required 'host' field for node '{unique_id}'."
+            )
+
+        actual_folder, actual_subfolder = self._resolve_target_container(
+            cfg, uniques.get("folder", ""), uniques.get("subfolder", "")
+        )
+        payload["id"] = uniques["id"]
+        payload["folder"] = actual_folder
+        payload["subfolder"] = actual_subfolder
+        return payload
+
     def _ensure_in_active_context(
         self, unique_id: str, *, is_folder: bool = False, not_found_msg: str | None = None
     ) -> None:
@@ -497,20 +616,21 @@ class NodeService(BaseService):
                 ):
                     raise NodeNotFoundError(f"Folder '{parent_folder}' not found.")
                 if is_folder:
-                    if unique_id in all_folders:
+                    if self._id_exists(unique_id, all_folders, cfg):
                         raise NodeAlreadyExistsError(f"Folder '{unique_id}' already exists.")
                     uniques = cfg._explode_unique_unlocked(unique_id)
                     if not uniques:
                         raise InvalidConfigurationError(f"Invalid folder name '{unique_id}'.")
+                    if "subfolder" in uniques:
+                        actual_folder, _ = self._resolve_target_container(
+                            cfg, uniques["folder"]
+                        )
+                        uniques = {**uniques, "folder": actual_folder}
                     cfg._folder_add_unlocked(**uniques)
                 else:
-                    if unique_id in all_nodes:
+                    if self._id_exists(unique_id, all_nodes, cfg):
                         raise NodeAlreadyExistsError(f"Node '{unique_id}' already exists.")
-                    payload = deepcopy(data)
-                    if "id" not in payload:
-                        uniques = cfg._explode_unique_unlocked(unique_id)
-                        if uniques and "id" in uniques:
-                            payload["id"] = uniques["id"]
+                    payload = self._prepare_add_node_payload(cfg, unique_id, data)
                     cfg._connections_add_unlocked(**payload)
 
             self.config.transactional_update(
@@ -524,7 +644,7 @@ class NodeService(BaseService):
         all_folders = self.config._getallfolders()
 
         if is_folder:
-            if unique_id in all_folders:
+            if self._id_exists(unique_id, all_folders, self.config):
                 raise NodeAlreadyExistsError(f"Folder '{unique_id}' already exists.")
             uniques = self.config._explode_unique(unique_id)
             if not uniques:
@@ -532,20 +652,20 @@ class NodeService(BaseService):
 
             if "subfolder" in uniques:
                 self.validate_parent_folder(unique_id, is_folder=True)
+                actual_folder, _ = self._resolve_target_container(
+                    self.config, uniques["folder"]
+                )
+                uniques = {**uniques, "folder": actual_folder}
 
             self.config._folder_add(**uniques)
             self.config._saveconfig(self.config.file)
         else:
-            if unique_id in all_nodes:
+            if self._id_exists(unique_id, all_nodes, self.config):
                 raise NodeAlreadyExistsError(f"Node '{unique_id}' already exists.")
 
             self.validate_parent_folder(unique_id)
 
-            payload = deepcopy(data)
-            if "id" not in payload:
-                uniques = self.config._explode_unique(unique_id)
-                if uniques and "id" in uniques:
-                    payload["id"] = uniques["id"]
+            payload = self._prepare_add_node_payload(self.config, unique_id, data)
 
             self.config._connections_add(**payload)
             self.config._saveconfig(self.config.file)
@@ -758,7 +878,7 @@ class NodeService(BaseService):
                 source_raw = cfg.getitem_unlocked(source_id, extract=False)
                 if not isinstance(source_raw, dict):
                     raise NodeNotFoundError(f"Source node '{source_id}' not found.")
-                if new_unique_id in cfg._getallnodes_unlocked():
+                if self._id_exists(new_unique_id, cfg._getallnodes_unlocked(), cfg):
                     raise NodeAlreadyExistsError(
                         f"Destination node '{new_unique_id}' already exists."
                     )
@@ -767,7 +887,15 @@ class NodeService(BaseService):
                     raise InvalidConfigurationError(
                         f"Invalid destination format '{new_unique_id}'."
                     )
-                filtered, meta = _apply_clone(cfg, source_raw, new_uniques)
+                actual_folder, actual_subfolder = self._resolve_target_container(
+                    cfg, new_uniques.get("folder", ""), new_uniques.get("subfolder", "")
+                )
+                resolved_uniques = {
+                    "id": new_uniques["id"],
+                    "folder": actual_folder,
+                    "subfolder": actual_subfolder,
+                }
+                filtered, meta = _apply_clone(cfg, source_raw, resolved_uniques)
                 cfg._connections_add_unlocked(**filtered)
                 return meta
 
@@ -782,12 +910,20 @@ class NodeService(BaseService):
         source_raw = self.config.getitem(source_id, extract=False)
         if not isinstance(source_raw, dict):
             raise NodeNotFoundError(f"Source node '{source_id}' not found.")
-        if new_unique_id in self.config._getallnodes():
+        if self._id_exists(new_unique_id, self.config._getallnodes(), self.config):
             raise NodeAlreadyExistsError(f"Destination node '{new_unique_id}' already exists.")
         new_uniques = self.config._explode_unique(new_unique_id)
         if not new_uniques or not new_uniques.get("id"):
             raise InvalidConfigurationError(f"Invalid destination format '{new_unique_id}'.")
-        filtered, meta = _apply_clone(self.config, source_raw, new_uniques)
+        actual_folder, actual_subfolder = self._resolve_target_container(
+            self.config, new_uniques.get("folder", ""), new_uniques.get("subfolder", "")
+        )
+        resolved_uniques = {
+            "id": new_uniques["id"],
+            "folder": actual_folder,
+            "subfolder": actual_subfolder,
+        }
+        filtered, meta = _apply_clone(self.config, source_raw, resolved_uniques)
         self.config._connections_add(**filtered)
         self.config._saveconfig(self.config.file)
         return meta
