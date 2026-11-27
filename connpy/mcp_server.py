@@ -6240,7 +6240,7 @@ class ConnpyMCPServer:
             is_unmocked_sdk_ctx = (
                 Context is not Any
                 and isinstance(ctx, Context)
-                and "elicit" not in vars(ctx)
+                and "elicit" not in getattr(ctx, "__dict__", ())
                 and type(ctx).elicit is _ORIG_SDK_CONTEXT_ELICIT
             )
             if is_unmocked_sdk_ctx and session is not None:
