@@ -241,7 +241,7 @@ def _get_requested_schema(params: Any) -> dict:
 
 
 async def _async_elicit_accept(_context, _params):
-    return mcp_types.ElicitResult(action="accept", content={"confirm": True})
+    return mcp_types.ElicitResult(action="accept", content={"reason": ""})
 
 
 async def _async_elicit_cancel(_context, _params):
@@ -498,7 +498,7 @@ class TestConfigPrecedenceValidationCliAndCompletion:
 
         async def _cb(context, params):
             called.append(params.message)
-            return mcp_types.ElicitResult(action="accept", content={"confirm": True})
+            return mcp_types.ElicitResult(action="accept", content={"reason": ""})
 
         async def _check_rw(session: ClientSession):
             r_add = _parse_tool_json(
@@ -660,8 +660,7 @@ class TestToolSchemaRegistrationAndSdkFallbacks:
             from mcp.server.elicitation import render_elicitation_schema
 
             elicit_schema = render_elicitation_schema(_ProposalElicitationForm)
-            assert set(elicit_schema["properties"].keys()) == {"confirm", "reason"}
-            assert elicit_schema["properties"]["confirm"]["type"] == "boolean"
+            assert set(elicit_schema["properties"].keys()) == {"reason"}
             assert elicit_schema["properties"]["reason"]["type"] == "string"
             assert elicit_schema["properties"]["reason"]["maxLength"] == 500
 
@@ -911,7 +910,7 @@ class TestRealWireHybridElicitationMatrix:
 
         async def _cb(context, params):
             prompts.append(params.message)
-            return mcp_types.ElicitResult(action="accept", content={"confirm": True})
+            return mcp_types.ElicitResult(action="accept", content={"reason": ""})
 
         srv_cli, conf_cli, *_ = _make_server(
             tmp_path,
@@ -981,10 +980,11 @@ class TestRealWireHybridElicitationMatrix:
         async def _accept_cb(context, params):
             prompts.append(params.message)
             req_schema = _get_requested_schema(params)
-            assert req_schema["properties"]["confirm"]["type"] == "boolean"
+            assert set(req_schema["properties"].keys()) == {"reason"}
+            assert req_schema["properties"]["reason"]["type"] == "string"
             return mcp_types.ElicitResult(
                 action="accept",
-                content={"confirm": True, "reason": "Verified ticket CHG-101"},
+                content={"reason": "Verified ticket CHG-101"},
             )
 
         async def _exercise_all(session: ClientSession):
@@ -1038,7 +1038,7 @@ class TestRealWireHybridElicitationMatrix:
         assert len(approved_events) == 4
         assert all(r.get("decided_by") == "mcp-elicitation" for r in approved_events)
 
-    def test_hybrid_decline_confirm_false_and_cancel_real_wire(
+    def test_hybrid_decline_and_cancel_real_wire(
         self, tmp_path, shared_osk_pem
     ):
         srv, conf_path, _, _, _, audit_path = _make_server(
@@ -1054,7 +1054,7 @@ class TestRealWireHybridElicitationMatrix:
                 action="decline", content=None
             ),
             mcp_types.ElicitResult(
-                action="accept", content={"confirm": False, "reason": "Operator declined"}
+                action="decline", content={"reason": "Operator declined"}
             ),
             mcp_types.ElicitResult(action="cancel"),
         ]
@@ -1066,15 +1066,15 @@ class TestRealWireHybridElicitationMatrix:
             r_decl = _parse_tool_json(
                 await session.call_tool("update_node", {"unique_id": "r1", "port": 2201})
             )
-            r_false = _parse_tool_json(
+            r_decl_reason = _parse_tool_json(
                 await session.call_tool("update_node", {"unique_id": "r1", "port": 2202})
             )
             r_cancel = _parse_tool_json(
                 await session.call_tool("update_node", {"unique_id": "r1", "port": 2203})
             )
-            return r_decl, r_false, r_cancel
+            return r_decl, r_decl_reason, r_cancel
 
-        r_decl, r_false, r_cancel = asyncio.run(
+        r_decl, r_decl_reason, r_cancel = asyncio.run(
             _with_wire_session(srv, _run, elicitation_callback=_cb)
         )
         assert _sha256_file_tag(conf_path) == before_hash
@@ -1084,11 +1084,11 @@ class TestRealWireHybridElicitationMatrix:
         assert r_decl["proposal_status"] == "rejected"
         assert r_decl["decided_by"] == "mcp-elicitation"
 
-        assert r_false["status"] == "rejected"
-        assert r_false["committed"] is False
-        assert r_false["proposal_status"] == "rejected"
-        assert r_false["decided_by"] == "mcp-elicitation"
-        assert r_false["decision_reason"] == "Operator declined"
+        assert r_decl_reason["status"] == "rejected"
+        assert r_decl_reason["committed"] is False
+        assert r_decl_reason["proposal_status"] == "rejected"
+        assert r_decl_reason["decided_by"] == "mcp-elicitation"
+        assert r_decl_reason["decision_reason"] == "Operator declined"
 
         assert r_cancel["status"] == "approval_required"
         assert r_cancel["committed"] is False
@@ -1122,11 +1122,11 @@ class TestRealWireHybridElicitationMatrix:
                 )
             if k == "long_reason":
                 return mcp_types.ElicitResult(
-                    action="accept", content={"confirm": True, "reason": "x" * 501}
+                    action="accept", content={"reason": "x" * 501}
                 )
-            if k == "nonbool_confirm":
+            if k == "non_str_reason":
                 return mcp_types.ElicitResult(
-                    action="accept", content={"confirm": "not_a_bool"}
+                    action="accept", content={"reason": 123}
                 )
             if k == "error_data":
                 return mcp_types.ErrorData(code=-32603, message="transport disconnected")
@@ -1134,14 +1134,14 @@ class TestRealWireHybridElicitationMatrix:
                 try:
                     await asyncio.sleep(0.15)
                     return mcp_types.ElicitResult(
-                        action="accept", content={"confirm": True, "reason": "too late"}
+                        action="accept", content={"reason": "too late"}
                     )
                 finally:
                     late_finished.set()
             return mcp_types.ElicitResult(action="cancel")
 
         # 1. Schema validation errors + wire ErrorData -> pending fallback
-        for idx, k in enumerate(("extra_field", "long_reason", "nonbool_confirm", "error_data")):
+        for idx, k in enumerate(("extra_field", "long_reason", "non_str_reason", "error_data")):
             mode["kind"] = k
 
             async def _call_one(session: ClientSession, p=2300 + idx):
@@ -1230,11 +1230,16 @@ class TestRealWireHybridElicitationMatrix:
             )
         )
         for bad_elicit in (
-            SimpleNamespace(action="accept", data=SimpleNamespace(confirm=1, reason="")),
-            SimpleNamespace(action="accept", data=SimpleNamespace(confirm="true", reason="")),
-            SimpleNamespace(action="accept", data=SimpleNamespace(confirm=None, reason="")),
-            SimpleNamespace(action="accept", data=SimpleNamespace(reason="no confirm field")),
-            SimpleNamespace(action="unknown_action", data=SimpleNamespace(confirm=True)),
+            SimpleNamespace(action="accept", data={"confirm": True, "reason": ""}),
+            SimpleNamespace(action="accept", data=SimpleNamespace(reason="plain object")),
+            SimpleNamespace(action="accept", data={"reason": 123}),
+            SimpleNamespace(action="accept", data={"reason": True}),
+            SimpleNamespace(action="accept", data={"reason": "x" * 501}),
+            SimpleNamespace(action="accept", data=None),
+            SimpleNamespace(
+                action="unknown_action",
+                data=_ProposalElicitationForm(reason="go"),
+            ),
         ):
             staged = srv.update_node("r1", {"port": 2400 + len(_read_audit_records(audit_path))})
 
@@ -1312,7 +1317,6 @@ class TestSecurityConcurrencyAndCounterexamples:
             return mcp_types.ElicitResult(
                 action="accept",
                 content={
-                    "confirm": True,
                     "reason": "reason with password=ReasonSecretLeak_4455",
                 },
             )
@@ -1397,7 +1401,7 @@ class TestSecurityConcurrencyAndCounterexamples:
             prompts.append(params.message)
             return mcp_types.ElicitResult(
                 action="accept",
-                content={"confirm": True, "reason": "ok\x1b[31m\u202e\nnext"},
+                content={"reason": "ok\x1b[31m\u202e\nnext"},
             )
 
         async def _run(session: ClientSession):
@@ -1452,7 +1456,7 @@ class TestSecurityConcurrencyAndCounterexamples:
         async def _should_not_run(**_kwargs):
             nonlocal elicit_calls
             elicit_calls += 1
-            return mcp_types.ElicitResult(action="accept", content={"confirm": True})
+            return mcp_types.ElicitResult(action="accept", content={"reason": ""})
 
         ctx_mock = SimpleNamespace(
             session=SimpleNamespace(
@@ -1507,7 +1511,7 @@ class TestSecurityConcurrencyAndCounterexamples:
                 srv.proposal_store.hmac_key, ProposalRecord.from_dict(doc)
             )
             pfile.write_text(json.dumps(doc), encoding="utf-8")
-            return SimpleNamespace(action="accept", data=SimpleNamespace(confirm=True, reason="ok"))
+            return SimpleNamespace(action="accept", data=_ProposalElicitationForm(reason="ok"))
 
         ctx_tamper = SimpleNamespace(session=ctx_mock.session, elicit=_tamper_mid_elicit)
         res_tamper = asyncio.run(
@@ -1550,7 +1554,7 @@ class TestSecurityConcurrencyAndCounterexamples:
 
         async def _cb(context, params):
             elicits.append(params.message)
-            return mcp_types.ElicitResult(action="accept", content={"confirm": True})
+            return mcp_types.ElicitResult(action="accept", content={"reason": ""})
 
         async def _run(session: ClientSession):
             d1 = _parse_tool_json(
@@ -1626,7 +1630,7 @@ class TestSecurityConcurrencyAndCounterexamples:
                 elicit=lambda **_kw: asyncio.sleep(
                     0,
                     result=SimpleNamespace(
-                        action="accept", data=SimpleNamespace(confirm=True, reason="go")
+                        action="accept", data=_ProposalElicitationForm(reason="go")
                     ),
                 ),
             )
@@ -1743,7 +1747,7 @@ class TestSecurityConcurrencyAndCounterexamples:
             elicit=lambda **_kw: asyncio.sleep(
                 0,
                 result=SimpleNamespace(
-                    action="accept", data=SimpleNamespace(confirm=True, reason="go")
+                    action="accept", data=_ProposalElicitationForm(reason="go")
                 ),
             ),
         )
@@ -1848,7 +1852,7 @@ class TestSecurityConcurrencyAndCounterexamples:
                     srv_conc_count += 1
                 await asyncio.sleep(0.02)
                 return mcp_types.ElicitResult(
-                    action="accept", content={"confirm": True, "reason": "conc"}
+                    action="accept", content={"reason": "conc"}
                 )
         else:
             _cb = None
@@ -1985,7 +1989,7 @@ class TestSecurityConcurrencyAndCounterexamples:
                 nonlocal second_called
                 second_called = True
                 return SimpleNamespace(
-                    action="accept", data=SimpleNamespace(confirm=True, reason="after")
+                    action="accept", data=_ProposalElicitationForm(reason="after")
                 )
 
             t1 = asyncio.create_task(
@@ -2187,7 +2191,7 @@ class TestSecurityConcurrencyAndCounterexamples:
             nonlocal prop_clock
             prop_clock = rec_exp.expires_epoch + 10.0
             return SimpleNamespace(
-                action="accept", data=SimpleNamespace(confirm=True, reason="expired")
+                action="accept", data=_ProposalElicitationForm(reason="expired")
             )
 
         with (
@@ -2289,7 +2293,7 @@ class TestSecurityConcurrencyAndCounterexamples:
             elicit=lambda **_kw: asyncio.sleep(
                 0,
                 result=SimpleNamespace(
-                    action="accept", data=SimpleNamespace(confirm=True, reason="go")
+                    action="accept", data=_ProposalElicitationForm(reason="go")
                 ),
             ),
         )

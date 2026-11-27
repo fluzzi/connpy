@@ -278,6 +278,10 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
         "--max-pending-proposals": {"*": serve_dict},
         "--allow-os-retag": serve_dict,
         "--no-allow-os-retag": serve_dict,
+        "--elicit-write-folders": {
+            "__extra__": _folders,
+            "*": serve_dict,
+        },
         "--help": None,
         "-h": None,
     })

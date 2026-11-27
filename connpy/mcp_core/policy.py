@@ -2206,6 +2206,7 @@ class PolicyConfig:
     proposal_ttl_seconds: int = 900
     max_pending_proposals: int = 256
     allow_os_retag: bool = False
+    elicit_write_folders: tuple[str, ...] = ()
 
     def semantic_policy_dict(self) -> dict[str, Any]:
         """Return persistent inventory/write-guard policy rules for server/CLI parity.
@@ -2330,6 +2331,7 @@ class PolicyConfig:
                 "denied_protocols": (),
                 "allowed_write_folders": (),
                 "deny_write_folders": (),
+                "elicit_write_folders": (),
                 "deny_target_patterns": (),
                 "reload_min_interval_ms": 0,
                 "audit_log_path": None,
@@ -2358,6 +2360,7 @@ class PolicyConfig:
                 "denied_protocols": ("kubectl", "docker", "ssm", "mosh"),
                 "allowed_write_folders": (),
                 "deny_write_folders": (),
+                "elicit_write_folders": (),
                 "deny_target_patterns": (),
                 "reload_min_interval_ms": 0,
                 "audit_log_path": None,
@@ -2386,6 +2389,7 @@ class PolicyConfig:
             "denied_protocols": "CONNPY_MCP_DENIED_PROTOCOLS",
             "allowed_write_folders": "CONNPY_MCP_ALLOWED_WRITE_FOLDERS",
             "deny_write_folders": "CONNPY_MCP_DENY_WRITE_FOLDERS",
+            "elicit_write_folders": "CONNPY_MCP_ELICIT_WRITE_FOLDERS",
             "deny_target_patterns": "CONNPY_MCP_DENY_TARGET_PATTERNS",
             "reload_min_interval_ms": "CONNPY_MCP_RELOAD_MIN_INTERVAL_MS",
             "audit_log_path": "CONNPY_MCP_AUDIT_LOG",
@@ -2502,6 +2506,9 @@ class PolicyConfig:
         deny_write_folders = _parse_str_tuple_strict(
             _pick("deny_write_folders"), "deny_write_folders"
         )
+        elicit_write_folders = _parse_str_tuple_strict(
+            _pick("elicit_write_folders"), "elicit_write_folders"
+        )
         deny_target_patterns = _validate_regex_tuple(
             _pick("deny_target_patterns"), "deny_target_patterns"
         )
@@ -2584,6 +2591,7 @@ class PolicyConfig:
             proposal_ttl_seconds=proposal_ttl_seconds,
             max_pending_proposals=max_pending_proposals,
             allow_os_retag=allow_os_retag,
+            elicit_write_folders=elicit_write_folders,
         )
 
 
@@ -2610,6 +2618,12 @@ class PolicyEngine:
         ):
             raise InvalidConfigurationError(
                 f"Invalid approval_mode {config.approval_mode!r}: expected one of 'cli-signed' or 'hybrid'"
+            )
+        if not isinstance(config.elicit_write_folders, (tuple, list)) or any(
+            not isinstance(p, str) for p in config.elicit_write_folders
+        ):
+            raise InvalidConfigurationError(
+                "Invalid elicit_write_folders: sequence elements must be strings"
             )
         self.config = config
         self._compiled_deny_targets: tuple[re.Pattern[str], ...] = tuple(
@@ -2749,6 +2763,25 @@ class PolicyEngine:
             )
         return True, ""
 
+    @staticmethod
+    def _match_write_folder_pattern(
+        loc_val: str,
+        pat_raw: str,
+        *,
+        case_sensitive: bool = False,
+    ) -> bool:
+        """Return True iff target folder location matches pattern."""
+        pat = pat_raw.strip().lstrip("@")
+        lv = loc_val if case_sensitive else loc_val.lower()
+        pv = pat if case_sensitive else pat.lower()
+        if lv == "":
+            return pv == ""
+        if pv == "":
+            return False
+        if "@" in pv:
+            return lv == pv
+        return lv == pv or lv.startswith(pv + "@") or lv.endswith("@" + pv)
+
     def check_write_folder_allowed(
         self,
         unique_id: str,
@@ -2756,35 +2789,66 @@ class PolicyEngine:
         is_folder: bool = False,
         case_sensitive: bool = False,
     ) -> tuple[bool, str]:
-        """Enforce deny_write_folders and allowed_write_folders on target location."""
+        """Enforce Axis A deny_write_folders and allowed_write_folders on target location."""
         if not self.config.deny_write_folders and not self.config.allowed_write_folders:
             return True, ""
-        if is_folder:
-            loc = unique_id.lstrip("@")
-        else:
-            loc = unique_id.partition("@")[2]
-
-        def _matches(loc_val: str, pat_raw: str) -> bool:
-            pat = pat_raw.strip().lstrip("@")
-            lv = loc_val if case_sensitive else loc_val.lower()
-            pv = pat if case_sensitive else pat.lower()
-            if lv == "":
-                return pv == ""
-            if pv == "":
-                return False
-            if "@" in pv:
-                return lv == pv
-            return lv == pv or lv.startswith(pv + "@") or lv.endswith("@" + pv)
+        loc = unique_id.lstrip("@") if is_folder else unique_id.partition("@")[2]
 
         for denied in self.config.deny_write_folders:
-            if _matches(loc, denied):
+            if self._match_write_folder_pattern(loc, denied, case_sensitive=case_sensitive):
                 return False, f"Write target '{unique_id}' is blocked by deny_write_folders"
 
         if self.config.allowed_write_folders and not any(
-            _matches(loc, allow) for allow in self.config.allowed_write_folders
+            self._match_write_folder_pattern(loc, allow, case_sensitive=case_sensitive)
+            for allow in self.config.allowed_write_folders
         ):
             return (
                 False,
                 f"Write target '{unique_id}' is outside allowed_write_folders",
             )
         return True, ""
+
+    def evaluate_device_write_folder(
+        self,
+        unique_id: str,
+        *,
+        is_folder: bool = False,
+        case_sensitive: bool = False,
+    ) -> tuple[str, str]:
+        """Evaluate Axis B device write-folder policy with strict precedence.
+
+        Precedence: deny_write_folders > elicit_write_folders > allowed_write_folders > default deny (RO).
+        Returns (decision, reason) where decision is 'allowed', 'elicit_required', or 'denied'.
+        """
+        if (
+            not self.config.deny_write_folders
+            and not self.config.elicit_write_folders
+            and not self.config.allowed_write_folders
+        ):
+            return "allowed", ""
+
+        loc = unique_id.lstrip("@") if is_folder else unique_id.partition("@")[2]
+
+        for denied in self.config.deny_write_folders:
+            if self._match_write_folder_pattern(loc, denied, case_sensitive=case_sensitive):
+                return "denied", f"Write target '{unique_id}' is blocked by deny_write_folders"
+
+        for elicit_pat in self.config.elicit_write_folders:
+            if self._match_write_folder_pattern(loc, elicit_pat, case_sensitive=case_sensitive):
+                return (
+                    "elicit_required",
+                    f"Write target '{unique_id}' requires MCP elicitation approval (elicit_write_folders)",
+                )
+
+        if any(
+            self._match_write_folder_pattern(loc, allow, case_sensitive=case_sensitive)
+            for allow in self.config.allowed_write_folders
+        ):
+            return "allowed", ""
+
+        if self.config.allowed_write_folders or self.config.elicit_write_folders:
+            return (
+                "denied",
+                f"Write target '{unique_id}' is outside allowed_write_folders / elicit_write_folders (default read-only)",
+            )
+        return "allowed", ""

@@ -50,9 +50,9 @@ class _ServeArgumentParser(argparse.ArgumentParser):
                 "Approval transport when inventory_mode='approval': 'cli-signed' (default) "
                 "enforces out-of-band offline CLI approval; 'hybrid' enables MCP client "
                 "Form Mode elicitation trusting the connected MCP client session UI with "
-                "automatic fail-closed fallback to 'cli-signed' (accepts confirmations "
-                "from the connected client session rather than guaranteeing out-of-band "
-                "human separation)."
+                "automatic fail-closed fallback to 'cli-signed' (Accept approves even with "
+                "empty schema defaults {} or {'reason': ''}; Decline, including closing "
+                "dialogs on some clients, permanently rejects; Cancel or fallback leaves pending)."
             ),
         )
         self.add_argument(
@@ -126,6 +126,16 @@ class _ServeArgumentParser(argparse.ArgumentParser):
             default=None,
             dest="allow_os_retag",
         )
+        self.add_argument(
+            "--elicit-write-folders",
+            default=None,
+            dest="elicit_write_folders",
+            help=(
+                "Comma-separated inventory folder patterns requiring interactive MCP "
+                "Form Mode elicitation approval for non-readonly device commands "
+                "(precedence: deny_write_folders > elicit_write_folders > allowed_write_folders > readonly)."
+            ),
+        )
 
     def error(self, message: str) -> None:
         raise ValueError(message)
@@ -152,6 +162,7 @@ _SERVE_VALUE_FLAGS = frozenset({
     "--proposal-key-file",
     "--proposal-ttl",
     "--max-pending-proposals",
+    "--elicit-write-folders",
 })
 
 
@@ -251,6 +262,7 @@ def _parse_serve_cli_args(raw_tokens: list[str], *, base_trust: bool = False):
         "proposal_ttl_seconds",
         "max_pending_proposals",
         "allow_os_retag",
+        "elicit_write_folders",
     ):
         val = getattr(ns, key)
         if val is not None:
