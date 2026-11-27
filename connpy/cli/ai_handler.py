@@ -42,6 +42,20 @@ class _ServeArgumentParser(argparse.ArgumentParser):
             dest="inventory_mode",
         )
         self.add_argument(
+            "--approval-mode",
+            choices=["cli-signed", "hybrid"],
+            default=None,
+            dest="approval_mode",
+            help=(
+                "Approval transport when inventory_mode='approval': 'cli-signed' (default) "
+                "enforces out-of-band offline CLI approval; 'hybrid' enables MCP client "
+                "Form Mode elicitation trusting the connected MCP client session UI with "
+                "automatic fail-closed fallback to 'cli-signed' (accepts confirmations "
+                "from the connected client session rather than guaranteeing out-of-band "
+                "human separation)."
+            ),
+        )
+        self.add_argument(
             "--allow-inventory-delete",
             action=argparse.BooleanOptionalAction,
             default=None,
@@ -128,6 +142,7 @@ _SERVE_VALUE_FLAGS = frozenset({
     "-h",
     "--host",
     "--inventory-mode",
+    "--approval-mode",
     "--backup-dir",
     "--backup-keep",
     "--device-mode",
@@ -220,6 +235,7 @@ def _parse_serve_cli_args(raw_tokens: list[str], *, base_trust: bool = False):
 
     for key in (
         "inventory_mode",
+        "approval_mode",
         "allow_inventory_delete",
         "backup_dir",
         "backup_keep",

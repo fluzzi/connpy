@@ -93,6 +93,7 @@ ALLOWED_MCP_NODE_FIELDS: frozenset[str] = frozenset({
 
 _VALID_INVENTORY_MODES: frozenset[str] = frozenset({"readonly", "approval", "readwrite"})
 _VALID_DEVICE_MODES: frozenset[str] = frozenset({"readonly", "configure", "full"})
+_VALID_APPROVAL_MODES: tuple[str, ...] = ("cli-signed", "hybrid")
 _VALID_PROTOCOLS: frozenset[str] = frozenset({"ssh", "telnet", "kubectl", "docker", "ssm", "mosh"})
 _OS_RAW_ALLOWED_RE = re.compile(r"\A[A-Za-z0-9 ._-]+\Z", re.ASCII)
 _OS_ALIAS_TOKEN_RE = re.compile(r"\A[a-z0-9][a-z0-9 ._-]{0,63}\Z", re.ASCII)
@@ -2209,10 +2210,14 @@ class PolicyConfig:
     def semantic_policy_dict(self) -> dict[str, Any]:
         """Return persistent inventory/write-guard policy rules for server/CLI parity.
 
-        Note: pre-upgrade pending proposals without protocol fields in their stored
-        `semantic_policy_hash` will surface advisory `policy_changed_since_proposal=True`
-        on CLI `show`/`approve`; this flag is warning-only and does not block approval,
-        while `ProposalExecutor` still enforces active protocol and write-folder rules.
+        Note: ``approval_mode`` configures the proposal delivery/approval transport
+        channel rather than persistent inventory/write-guard rules, so it is excluded
+        here (while ``PolicyEngine.policy_hash`` still hashes full ``asdict(config)``).
+        Pre-upgrade pending proposals without protocol fields or carrying legacy
+        ``approval_mode`` in their stored ``semantic_policy_hash`` will surface
+        advisory ``policy_changed_since_proposal=True`` on CLI ``show``/``approve``;
+        this flag is warning-only and does not block approval, while
+        ``ProposalExecutor`` still enforces active protocol and write-folder rules.
         """
         return {
             "allow_inventory_delete": bool(self.allow_inventory_delete),
@@ -2222,7 +2227,6 @@ class PolicyConfig:
             "denied_protocols": list(self.denied_protocols),
             "allowed_write_folders": list(self.allowed_write_folders),
             "deny_write_folders": list(self.deny_write_folders),
-            "approval_mode": str(self.approval_mode),
         }
 
     def semantic_proposal_policy_hash(self) -> str:
@@ -2417,12 +2421,12 @@ class PolicyConfig:
         raw_approval_mode = _pick("approval_mode")
         if not isinstance(raw_approval_mode, str):
             raise InvalidConfigurationError(
-                f"Invalid approval_mode: expected 'cli-signed', got {raw_approval_mode!r}"
+                f"Invalid approval_mode {raw_approval_mode!r}: expected one of 'cli-signed' or 'hybrid'"
             )
         approval_mode = raw_approval_mode.strip().lower()
-        if approval_mode != "cli-signed":
+        if approval_mode not in _VALID_APPROVAL_MODES:
             raise InvalidConfigurationError(
-                f"Invalid approval_mode {raw_approval_mode!r}: only 'cli-signed' is permitted in Phase 3"
+                f"Invalid approval_mode {raw_approval_mode!r}: expected one of 'cli-signed' or 'hybrid'"
             )
 
         raw_proposal_dir = _pick("proposal_dir")
@@ -2600,9 +2604,12 @@ class PolicyEngine:
     """Startup-frozen 2-axis authoritative MCP policy evaluator."""
 
     def __init__(self, config: PolicyConfig) -> None:
-        if config.approval_mode != "cli-signed":
+        if (
+            not isinstance(config.approval_mode, str)
+            or config.approval_mode not in _VALID_APPROVAL_MODES
+        ):
             raise InvalidConfigurationError(
-                f"Invalid approval_mode {config.approval_mode!r}: only 'cli-signed' is permitted in Phase 3"
+                f"Invalid approval_mode {config.approval_mode!r}: expected one of 'cli-signed' or 'hybrid'"
             )
         self.config = config
         self._compiled_deny_targets: tuple[re.Pattern[str], ...] = tuple(

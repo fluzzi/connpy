@@ -236,6 +236,10 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
             "approval": serve_dict,
             "readwrite": serve_dict,
         },
+        "--approval-mode": {
+            "cli-signed": serve_dict,
+            "hybrid": serve_dict,
+        },
         "--allow-inventory-delete": serve_dict,
         "--no-allow-inventory-delete": serve_dict,
         "--backup-dir": {"__extra__": lambda w: get_cwd(w, "--backup-dir", True), "*": serve_dict},

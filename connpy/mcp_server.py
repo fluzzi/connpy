@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import ast
+import asyncio
 import contextlib
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -10,6 +13,7 @@ import re
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Iterable, Sequence
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -62,7 +66,9 @@ from .mcp_core.policy import (
     validate_mcp_node_fields,
 )
 from .mcp_core.proposals import (
+    MAX_PROPOSAL_DIFF_CHARS,
     ProposalError,
+    ProposalExecutor,
     ProposalStore,
     build_simulated_proposal_diff,
     compute_mutation_fingerprint,
@@ -71,7 +77,13 @@ from .mcp_core.proposals import (
     encrypt_payload_plaintext_secrets_with_key_bytes,
     payload_has_plaintext_secrets,
 )
-from .mcp_core.redactor import collect_node_known_secrets, redact_output
+from .mcp_core.redactor import (
+    _REDACTED_MARKER_RE,
+    _collect_fallback_spec,
+    _collect_password_spec,
+    collect_node_known_secrets,
+    redact_output,
+)
 from .mcp_core.reloader import (
     HostBusyError,
     HostExecutionLocker,
@@ -88,34 +100,113 @@ from .services.exceptions import (
 from .services.node_service import NodeService, _merge_cloned_tags
 
 try:
-    from pydantic import ConfigDict, StrictInt, StrictStr
+    from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 except ImportError:  # pragma: no cover
+    BaseModel = object  # type: ignore[misc, assignment]
     ConfigDict = dict  # type: ignore[misc, assignment]
     StrictInt = int  # type: ignore[misc, assignment]
     StrictStr = str  # type: ignore[misc, assignment]
 
+    def Field(default: Any = None, **_kwargs: Any) -> Any:  # type: ignore[no-redef]
+        return default
+
 try:
-    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver import Context, MCPServer
     from mcp.server.mcpserver.exceptions import ToolError
 except ImportError:
     try:
+        from mcp.server.fastmcp import Context
         from mcp.server.fastmcp import FastMCP as MCPServer
         from mcp.server.fastmcp.exceptions import ToolError
     except ImportError:
         MCPServer = None
         ToolError = None
+        Context = Any
 
 logger = logging.getLogger("connpy.mcp_server")
 
 _WILDCARD_META_CHARS = frozenset("*?[]()|+{}^$\\")
 MAX_VALIDATE_EVALUATIONS_PER_TASK = 50
 MAX_VALIDATE_EVALUATIONS_GLOBAL = 5000
+MAX_ELICITATION_MESSAGE_CHARS: int = 36_864
+_ELICIT_TTL_MARGIN_SECONDS: float = 2.0
+_ELICITATION_SAFE_ERROR_KEYS: tuple[str, ...] = (
+    "committed",
+    "proposal_id",
+    "proposal_status",
+    "action",
+    "target",
+    "before_inventory_hash",
+    "applied_inventory_hash",
+    "inventory_hash",
+    "backup_path",
+    "policy_changed_since_proposal",
+    "rejection_recorded",
+    "reload_warning",
+)
+_WYSIWYS_CTRL_BIDI_SET: frozenset[int] = frozenset({
+    0x7F,
+    0x061C,
+    0x200E,
+    0x200F,
+    0x2028,
+    0x2029,
+    *range(0x20),
+    *range(0x80, 0xA0),
+    *range(0x202A, 0x202F),
+    *range(0x2066, 0x206A),
+})
 _VALIDATE_AUDIT_MAX_TARGETS = 50
 _VALIDATE_AUDIT_MAX_COMMANDS = 50
 _VALIDATE_AUDIT_MAX_ITEM_CHARS = 256
 _VALIDATE_AUDIT_MAX_COMMANDS_TOTAL_CHARS = 8192
 _VALIDATE_AUDIT_MAX_REASON_CHARS = 512
 _ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9:/])/(?:[^\s'\"`<>()\[\]{},;:]+)")
+
+
+def _sanitize_wysiwys_text(text: Any, *, single_line: bool = False) -> str:
+    """Strip/escape C0, DEL, C1, and BiDi controls in WYSIWYS elicitation text."""
+    raw = "" if text is None else str(text)
+    out: list[str] = []
+    for ch in raw:
+        code = ord(ch)
+        if code == 0x0A:
+            out.append("\\n" if single_line else "\n")
+        elif code == 0x0D:
+            out.append("\\r")
+        elif code == 0x09:
+            out.append("\\t" if single_line else "\t")
+        elif code == 0x1B:
+            out.append("\\x1b")
+        elif code in _WYSIWYS_CTRL_BIDI_SET:
+            if code <= 0xFF:
+                out.append(f"\\x{code:02x}")
+            else:
+                out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+class _ProposalElicitationForm(BaseModel):
+    """Strict primitive MCP Elicitation Form schema for proposal confirmation."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    confirm: bool = Field(
+        default=False,
+        title="Confirm Inventory Change",
+        description=(
+            "Set to true to approve and apply the staged inventory change, "
+            "or false to reject it."
+        ),
+    )
+    reason: str = Field(
+        default="",
+        max_length=500,
+        title="Decision Reason",
+        description="Optional operator reason for approving or rejecting this proposal.",
+    )
 
 
 class _NoAliasSafeLoader(yaml.SafeLoader):
@@ -164,6 +255,8 @@ class _CrudPolicyDeniedError(PermissionError):
 class ConnpyMCPServer:
     """Native Model Context Protocol (MCP) Server for connpy."""
 
+    MAX_CONCURRENT_ELICITATIONS: ClassVar[int] = 1
+
     SAFE_COMMANDS: ClassVar[list[str]] = [
         r"^show\s+",
         r"^ls\s*",
@@ -202,6 +295,12 @@ class ConnpyMCPServer:
 
         self._inv_hash_lock = threading.Lock()
         self._inv_hash_cache: tuple[tuple[int, int, int], str] | None = None
+        self._elicit_sem_lock = threading.Lock()
+        self._elicit_semaphores: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Semaphore
+        ] = weakref.WeakKeyDictionary()
+        self._background_tasks_lock = threading.Lock()
+        self._background_tasks: set[asyncio.Task[Any]] = set()
         self._fallback_proposal_hmac_key = os.urandom(32)
         self.proposal_store: ProposalStore | None = None
         self.host_locker = HostExecutionLocker()
@@ -289,6 +388,23 @@ class ConnpyMCPServer:
                 if self.policy_engine.config.audit_fail_closed:
                     raise
 
+        # Step 4b: Trust-model startup logging for approval_mode='hybrid'
+        pol_cfg = self.policy_engine.config
+        if pol_cfg.inventory_mode == "approval" and pol_cfg.approval_mode == "hybrid":
+            logger.warning(
+                "Interactive approval_mode='hybrid' active: approvals trust elicitation "
+                "responses from the connected MCP client session UI (degrading strict "
+                "out-of-band human separation if the client auto-responds without a user "
+                "prompt); clients lacking Form Mode elicitation fall back fail-closed to "
+                "'cli-signed'."
+            )
+        elif pol_cfg.approval_mode == "hybrid":
+            logger.info(
+                "approval_mode='hybrid' configured with inventory_mode=%r; interactive "
+                "elicitation has no effect outside inventory_mode='approval'.",
+                pol_cfg.inventory_mode,
+            )
+
         # Initialize MCP Server
         if MCPServer is not None:
             self.server = MCPServer("connpy")
@@ -302,17 +418,529 @@ class ConnpyMCPServer:
             return self.proposal_store.hmac_key
         return self._fallback_proposal_hmac_key
 
+    @staticmethod
+    def _tool_schema_exposes_ctx(tool_obj: Any) -> bool:
+        """Return True if a registered FastMCP tool leaks `ctx` into its schema or model."""
+        for attr_name in ("parameters", "inputSchema", "input_schema"):
+            schema = getattr(tool_obj, attr_name, None)
+            if isinstance(schema, dict):
+                props = schema.get("properties")
+                reqs = schema.get("required")
+                if (isinstance(props, dict) and "ctx" in props) or (
+                    isinstance(reqs, (list, tuple, set)) and "ctx" in reqs
+                ):
+                    return True
+        fn_meta = getattr(tool_obj, "fn_metadata", None)
+        arg_model = getattr(fn_meta, "arg_model", None)
+        model_fields = getattr(arg_model, "model_fields", None)
+        return isinstance(model_fields, dict) and "ctx" in model_fields
+
     def _register_tools(self):
         """Register MCP tools according to the startup-frozen 2-axis policy."""
         if not self.server:
             return
+
+        def _register_ctx_tool(
+            tool_name: str,
+            with_ctx_fn: Any,
+            without_ctx_fn: Any,
+        ) -> None:
+            with_ctx_fn.__name__ = tool_name
+            without_ctx_fn.__name__ = tool_name
+            if Context is Any:
+                self.server.tool()(without_ctx_fn)
+                return
+            self.server.tool()(with_ctx_fn)
+            tool_mgr = getattr(self.server, "_tool_manager", None)
+            tools_map = getattr(tool_mgr, "_tools", None)
+            if (
+                isinstance(tools_map, dict)
+                and tool_name in tools_map
+                and self._tool_schema_exposes_ctx(tools_map[tool_name])
+            ):
+                if hasattr(self.server, "remove_tool"):
+                    with contextlib.suppress(Exception):
+                        self.server.remove_tool(tool_name)
+                tools_map.pop(tool_name, None)
+                self.server.tool()(without_ctx_fn)
+
+        async def _exec_get_active_context(ctx: Any = None) -> dict:
+            result = await asyncio.to_thread(self.get_active_context)
+            if isinstance(result, dict):
+                result["client_supports_elicitation"] = self._client_supports_elicitation(ctx)
+            return result
+
+        async def _ctx_get_active_context(ctx: Context | None = None) -> dict:
+            """Get active context name, matching regex patterns, reload state, and policy info."""
+            return await _exec_get_active_context(ctx=ctx)
+
+        async def _noctx_get_active_context() -> dict:
+            """Get active context name, matching regex patterns, reload state, and policy info."""
+            return await _exec_get_active_context(ctx=None)
+
+        async def _exec_add_node(
+            unique_id: str,
+            data: dict[str, Any] | None = None,
+            is_folder: bool = False,
+            host: str | None = None,
+            port: StrictInt | StrictStr | None = None,
+            protocol: str | None = None,
+            user: str | None = None,
+            password: str | list[str] | None = None,
+            jumphost: str | None = None,
+            options: str | None = None,
+            logs: str | None = None,
+            tags: dict[str, Any] | str | None = None,
+            fallback: Any = None,
+            ctx: Any = None,
+        ) -> dict[str, Any]:
+            staged = await asyncio.to_thread(
+                self.add_node,
+                unique_id,
+                data=data,
+                is_folder=is_folder,
+                host=host,
+                port=port,
+                protocol=protocol,
+                user=user,
+                password=password,
+                jumphost=jumphost,
+                options=options,
+                logs=logs,
+                tags=tags,
+                fallback=fallback,
+            )
+            if not (
+                isinstance(staged, dict)
+                and staged.get("status") == "approval_required"
+                and self.policy_engine.config.inventory_mode == "approval"
+                and self.policy_engine.config.approval_mode == "hybrid"
+            ):
+                return staged
+            raw_args = {
+                "unique_id": unique_id,
+                "data": data,
+                "is_folder": is_folder,
+                "host": host,
+                "port": port,
+                "protocol": protocol,
+                "user": user,
+                "password": password,
+                "jumphost": jumphost,
+                "options": options,
+                "logs": logs,
+                "tags": tags,
+                "fallback": fallback,
+            }
+            merged_payload: dict[str, Any] = {}
+            with contextlib.suppress(Exception):
+                merged_payload = self._merge_mcp_node_fields(
+                    data,
+                    payload_label="data",
+                    host=host,
+                    port=port,
+                    protocol=protocol,
+                    user=user,
+                    password=password,
+                    jumphost=jumphost,
+                    options=options,
+                    logs=logs,
+                    tags=tags,
+                    fallback=fallback,
+                )
+                merged_payload = self._validate_and_normalize_node_payload(merged_payload)
+            return await self._maybe_resolve_hybrid_elicitation(
+                ctx=ctx,
+                tool_name="add_node",
+                staged_response=staged,
+                target=unique_id,
+                payload=merged_payload,
+                is_folder=is_folder,
+                raw_args=raw_args,
+            )
+
+        async def _ctx_add_node(
+            unique_id: str,
+            data: dict[str, Any] | None = None,
+            is_folder: bool = False,
+            host: str | None = None,
+            port: StrictInt | StrictStr | None = None,
+            protocol: str | None = None,
+            user: str | None = None,
+            password: str | list[str] | None = None,
+            jumphost: str | None = None,
+            options: str | None = None,
+            logs: str | None = None,
+            tags: dict[str, Any] | str | None = None,
+            fallback: Any = None,
+            ctx: Context | None = None,
+        ) -> dict[str, Any]:
+            """Add a new node or folder to the inventory under Axis A policy."""
+            return await _exec_add_node(
+                unique_id,
+                data=data,
+                is_folder=is_folder,
+                host=host,
+                port=port,
+                protocol=protocol,
+                user=user,
+                password=password,
+                jumphost=jumphost,
+                options=options,
+                logs=logs,
+                tags=tags,
+                fallback=fallback,
+                ctx=ctx,
+            )
+
+        async def _noctx_add_node(
+            unique_id: str,
+            data: dict[str, Any] | None = None,
+            is_folder: bool = False,
+            host: str | None = None,
+            port: StrictInt | StrictStr | None = None,
+            protocol: str | None = None,
+            user: str | None = None,
+            password: str | list[str] | None = None,
+            jumphost: str | None = None,
+            options: str | None = None,
+            logs: str | None = None,
+            tags: dict[str, Any] | str | None = None,
+            fallback: Any = None,
+        ) -> dict[str, Any]:
+            """Add a new node or folder to the inventory under Axis A policy."""
+            return await _exec_add_node(
+                unique_id,
+                data=data,
+                is_folder=is_folder,
+                host=host,
+                port=port,
+                protocol=protocol,
+                user=user,
+                password=password,
+                jumphost=jumphost,
+                options=options,
+                logs=logs,
+                tags=tags,
+                fallback=fallback,
+                ctx=None,
+            )
+
+        async def _exec_update_node(
+            unique_id: str,
+            updates: dict[str, Any] | None = None,
+            host: str | None = None,
+            port: StrictInt | StrictStr | None = None,
+            protocol: str | None = None,
+            user: str | None = None,
+            password: str | list[str] | None = None,
+            jumphost: str | None = None,
+            options: str | None = None,
+            logs: str | None = None,
+            tags: dict[str, Any] | str | None = None,
+            fallback: Any = None,
+            ctx: Any = None,
+        ) -> dict[str, Any]:
+            staged = await asyncio.to_thread(
+                self.update_node,
+                unique_id,
+                updates=updates,
+                host=host,
+                port=port,
+                protocol=protocol,
+                user=user,
+                password=password,
+                jumphost=jumphost,
+                options=options,
+                logs=logs,
+                tags=tags,
+                fallback=fallback,
+            )
+            if not (
+                isinstance(staged, dict)
+                and staged.get("status") == "approval_required"
+                and self.policy_engine.config.inventory_mode == "approval"
+                and self.policy_engine.config.approval_mode == "hybrid"
+            ):
+                return staged
+            raw_args = {
+                "unique_id": unique_id,
+                "updates": updates,
+                "host": host,
+                "port": port,
+                "protocol": protocol,
+                "user": user,
+                "password": password,
+                "jumphost": jumphost,
+                "options": options,
+                "logs": logs,
+                "tags": tags,
+                "fallback": fallback,
+            }
+            merged_updates: dict[str, Any] = {}
+            with contextlib.suppress(Exception):
+                merged_updates = self._merge_mcp_node_fields(
+                    updates,
+                    payload_label="updates",
+                    host=host,
+                    port=port,
+                    protocol=protocol,
+                    user=user,
+                    password=password,
+                    jumphost=jumphost,
+                    options=options,
+                    logs=logs,
+                    tags=tags,
+                    fallback=fallback,
+                )
+                merged_updates = self._validate_and_normalize_node_payload(merged_updates)
+            return await self._maybe_resolve_hybrid_elicitation(
+                ctx=ctx,
+                tool_name="update_node",
+                staged_response=staged,
+                target=unique_id,
+                payload=merged_updates,
+                raw_args=raw_args,
+            )
+
+        async def _ctx_update_node(
+            unique_id: str,
+            updates: dict[str, Any] | None = None,
+            host: str | None = None,
+            port: StrictInt | StrictStr | None = None,
+            protocol: str | None = None,
+            user: str | None = None,
+            password: str | list[str] | None = None,
+            jumphost: str | None = None,
+            options: str | None = None,
+            logs: str | None = None,
+            tags: dict[str, Any] | str | None = None,
+            fallback: Any = None,
+            ctx: Context | None = None,
+        ) -> dict[str, Any]:
+            """Update an existing node configuration under Axis A policy."""
+            return await _exec_update_node(
+                unique_id,
+                updates=updates,
+                host=host,
+                port=port,
+                protocol=protocol,
+                user=user,
+                password=password,
+                jumphost=jumphost,
+                options=options,
+                logs=logs,
+                tags=tags,
+                fallback=fallback,
+                ctx=ctx,
+            )
+
+        async def _noctx_update_node(
+            unique_id: str,
+            updates: dict[str, Any] | None = None,
+            host: str | None = None,
+            port: StrictInt | StrictStr | None = None,
+            protocol: str | None = None,
+            user: str | None = None,
+            password: str | list[str] | None = None,
+            jumphost: str | None = None,
+            options: str | None = None,
+            logs: str | None = None,
+            tags: dict[str, Any] | str | None = None,
+            fallback: Any = None,
+        ) -> dict[str, Any]:
+            """Update an existing node configuration under Axis A policy."""
+            return await _exec_update_node(
+                unique_id,
+                updates=updates,
+                host=host,
+                port=port,
+                protocol=protocol,
+                user=user,
+                password=password,
+                jumphost=jumphost,
+                options=options,
+                logs=logs,
+                tags=tags,
+                fallback=fallback,
+                ctx=None,
+            )
+
+        async def _exec_clone_node(
+            source_node: str,
+            new_unique_id: str,
+            host: str = "",
+            port: str = "",
+            protocol: str = "",
+            jumphost: str = "",
+            options: str = "",
+            logs: str = "",
+            tags: dict[str, Any] | str | None = None,
+            copy_secrets: bool = True,
+            ctx: Any = None,
+        ) -> dict[str, Any]:
+            staged = await asyncio.to_thread(
+                self.clone_node,
+                source_node,
+                new_unique_id,
+                host=host,
+                port=port,
+                protocol=protocol,
+                jumphost=jumphost,
+                options=options,
+                logs=logs,
+                tags=tags,
+                copy_secrets=copy_secrets,
+            )
+            if not (
+                isinstance(staged, dict)
+                and staged.get("status") == "approval_required"
+                and self.policy_engine.config.inventory_mode == "approval"
+                and self.policy_engine.config.approval_mode == "hybrid"
+            ):
+                return staged
+            raw_overrides: dict[str, Any] = {}
+            for k, v in (
+                ("host", host),
+                ("port", port),
+                ("protocol", protocol),
+                ("jumphost", jumphost),
+                ("options", options),
+                ("logs", logs),
+            ):
+                if v not in ("", None):
+                    raw_overrides[k] = v
+            if tags not in ("", None):
+                raw_overrides["tags"] = tags
+            with contextlib.suppress(Exception):
+                raw_overrides = self._validate_and_normalize_node_payload(raw_overrides)
+            return await self._maybe_resolve_hybrid_elicitation(
+                ctx=ctx,
+                tool_name="clone_node",
+                staged_response=staged,
+                target=new_unique_id,
+                payload=raw_overrides,
+                source_node=source_node,
+                raw_args={
+                    "source_node": source_node,
+                    "new_unique_id": new_unique_id,
+                    "host": host,
+                    "port": port,
+                    "protocol": protocol,
+                    "jumphost": jumphost,
+                    "options": options,
+                    "logs": logs,
+                    "tags": tags,
+                    "copy_secrets": copy_secrets,
+                },
+            )
+
+        async def _ctx_clone_node(
+            source_node: str,
+            new_unique_id: str,
+            host: str = "",
+            port: str = "",
+            protocol: str = "",
+            jumphost: str = "",
+            options: str = "",
+            logs: str = "",
+            tags: dict[str, Any] | str | None = None,
+            copy_secrets: bool = True,
+            ctx: Context | None = None,
+        ) -> dict[str, Any]:
+            """Secret-blind clone of an existing node under Axis A credential-redirection & protocol rules."""
+            return await _exec_clone_node(
+                source_node,
+                new_unique_id,
+                host=host,
+                port=port,
+                protocol=protocol,
+                jumphost=jumphost,
+                options=options,
+                logs=logs,
+                tags=tags,
+                copy_secrets=copy_secrets,
+                ctx=ctx,
+            )
+
+        async def _noctx_clone_node(
+            source_node: str,
+            new_unique_id: str,
+            host: str = "",
+            port: str = "",
+            protocol: str = "",
+            jumphost: str = "",
+            options: str = "",
+            logs: str = "",
+            tags: dict[str, Any] | str | None = None,
+            copy_secrets: bool = True,
+        ) -> dict[str, Any]:
+            """Secret-blind clone of an existing node under Axis A credential-redirection & protocol rules."""
+            return await _exec_clone_node(
+                source_node,
+                new_unique_id,
+                host=host,
+                port=port,
+                protocol=protocol,
+                jumphost=jumphost,
+                options=options,
+                logs=logs,
+                tags=tags,
+                copy_secrets=copy_secrets,
+                ctx=None,
+            )
+
+        async def _exec_delete_node(
+            unique_id: str,
+            is_folder: bool = False,
+            ctx: Any = None,
+        ) -> dict:
+            staged = await asyncio.to_thread(
+                self.delete_node,
+                unique_id,
+                is_folder=is_folder,
+            )
+            if not (
+                isinstance(staged, dict)
+                and staged.get("status") == "approval_required"
+                and self.policy_engine.config.inventory_mode == "approval"
+                and self.policy_engine.config.approval_mode == "hybrid"
+            ):
+                return staged
+            return await self._maybe_resolve_hybrid_elicitation(
+                ctx=ctx,
+                tool_name="delete_node",
+                staged_response=staged,
+                target=unique_id,
+                is_folder=is_folder,
+                raw_args={"unique_id": unique_id, "is_folder": is_folder},
+            )
+
+        async def _ctx_delete_node(
+            unique_id: str,
+            is_folder: bool = False,
+            ctx: Context | None = None,
+        ) -> dict:
+            """Delete a node or folder from the inventory under Axis A policy."""
+            return await _exec_delete_node(unique_id, is_folder=is_folder, ctx=ctx)
+
+        async def _noctx_delete_node(
+            unique_id: str,
+            is_folder: bool = False,
+        ) -> dict:
+            """Delete a node or folder from the inventory under Axis A policy."""
+            return await _exec_delete_node(unique_id, is_folder=is_folder, ctx=None)
 
         # Level 1 Tools (Read-Only)
         self.server.tool()(self.list_nodes)
         self.server.tool()(self.list_folders)
         self.server.tool()(self.get_node_info)
         self.server.tool()(self.list_profiles)
-        self.server.tool()(self.get_active_context)
+        _register_ctx_tool(
+            "get_active_context",
+            _ctx_get_active_context,
+            _noctx_get_active_context,
+        )
         self.server.tool()(self.search_nodes)
         self.server.tool()(self.reload_inventory)
         self.server.tool()(self.explain_policy)
@@ -327,11 +955,11 @@ class ConnpyMCPServer:
 
         # Level 3 Tools (CRUD - Conditionally registered per inventory_mode; NEVER register approve/reject)
         if self.policy_engine.config.inventory_mode in ("readwrite", "approval"):
-            self.server.tool()(self.add_node)
-            self.server.tool()(self.update_node)
-            self.server.tool()(self.clone_node)
+            _register_ctx_tool("add_node", _ctx_add_node, _noctx_add_node)
+            _register_ctx_tool("update_node", _ctx_update_node, _noctx_update_node)
+            _register_ctx_tool("clone_node", _ctx_clone_node, _noctx_clone_node)
             if self.policy_engine.config.allow_inventory_delete:
-                self.server.tool()(self.delete_node)
+                _register_ctx_tool("delete_node", _ctx_delete_node, _noctx_delete_node)
         if self.policy_engine.config.inventory_mode == "approval":
             self.server.tool()(self.list_proposals)
             self.server.tool()(self.get_proposal)
@@ -592,33 +1220,77 @@ class ConnpyMCPServer:
         duration_ms: int = 0,
         output_ids: list[str] | tuple[str, ...] = (),
         proposal_id: str | None = None,
-        known_secrets: set[str] | tuple[str, ...] = (),
+        decided_by: str | None = None,
+        known_secrets: Iterable[str] = (),
     ) -> None:
         cur = snap if snap is not None else self.reloader.current_snapshot
-        self.audit_logger.log(
-            event_type=event_type,
-            tool=tool,
-            decision=decision,
-            reason=reason,
-            policy_mode="native_2axis",
-            policy_hash=self.policy_engine.policy_hash,
-            device_mode=self.policy_engine.config.device_mode,
-            inventory_mode=self.policy_engine.config.inventory_mode,
-            inventory_hash=cur.inventory_hash,
-            revision=cur.revision,
-            stale=cur.stale,
-            targets=targets,
-            commands=commands,
-            status=status,
-            duration_ms=duration_ms,
-            output_ids=output_ids,
-            proposal_id=proposal_id,
-            known_secrets=known_secrets,
-        )
+        log_kwargs: dict[str, Any] = {
+            "event_type": event_type,
+            "tool": tool,
+            "decision": decision,
+            "reason": reason,
+            "policy_mode": "native_2axis",
+            "policy_hash": self.policy_engine.policy_hash,
+            "device_mode": self.policy_engine.config.device_mode,
+            "inventory_mode": self.policy_engine.config.inventory_mode,
+            "inventory_hash": cur.inventory_hash,
+            "revision": cur.revision,
+            "stale": cur.stale,
+            "targets": targets,
+            "commands": commands,
+            "status": status,
+            "duration_ms": duration_ms,
+            "output_ids": output_ids,
+            "proposal_id": proposal_id,
+            "known_secrets": known_secrets,
+        }
+        if decided_by is not None:
+            log_kwargs["decided_by"] = decided_by
+        self.audit_logger.log(**log_kwargs)
 
     def _safe_audit_nonfatal(self, **kwargs: Any) -> None:
         with contextlib.suppress(OSError):
             self._emit_audit(**kwargs)
+
+    def _emit_fallback_audit_nonfatal(
+        self,
+        *,
+        tool: str,
+        target: str,
+        proposal_id: str | None,
+        reason: str,
+        known_secrets: Iterable[str] = (),
+    ) -> None:
+        """Emit a fail-safe non-decision audit record when hybrid elicitation falls back."""
+        secrets_tuple = tuple(known_secrets)
+        clean_reason = sanitize_log_message(
+            self._format_crud_error(reason, known_secrets=secrets_tuple),
+            secrets=secrets_tuple,
+        )
+        try:
+            self._emit_audit(
+                event_type="elicitation_fallback",
+                tool=tool,
+                decision="approval_required",
+                reason=clean_reason,
+                snap=self.reloader.current_snapshot,
+                targets=[target] if target else (),
+                status="approval_required",
+                proposal_id=proposal_id,
+                decided_by=None,
+                known_secrets=secrets_tuple,
+            )
+        except Exception as exc:  # noqa: BLE001
+            san_exc = self._format_crud_error(exc, known_secrets=secrets_tuple)
+            logger.warning(
+                "Non-fatal audit failure during elicitation fallback (%s): %s",
+                tool,
+                san_exc,
+            )
+            with contextlib.suppress(Exception):
+                printer.warning(
+                    f"Audit log unavailable during elicitation fallback: {san_exc}"
+                )
 
     def _safe_context_name(self, snap: InventorySnapshot | None = None) -> str:
         svcs = snap.services if snap is not None else self.services
@@ -1640,6 +2312,7 @@ class ConnpyMCPServer:
             "device_mode": self.policy_engine.config.device_mode,
             "inventory_mode": self.policy_engine.config.inventory_mode,
             "approval_mode": self.policy_engine.config.approval_mode,
+            "client_supports_elicitation": False,
             "proposal_store_available": self.proposal_store is not None,
             "allow_inventory_delete": self.policy_engine.config.allow_inventory_delete,
             "allow_destructive": self.policy_engine.config.allow_destructive,
@@ -3375,6 +4048,965 @@ class ConnpyMCPServer:
             merged_tags,
         )
 
+    def _collect_proposal_known_secrets(
+        self,
+        snap: InventorySnapshot,
+        *,
+        action: str,
+        target: str,
+        payload: dict[str, Any] | None = None,
+        is_folder: bool = False,
+        source_node: str = "",
+        raw_args: dict[str, Any] | None = None,
+    ) -> set[str]:
+        """Collect known secret strings (`len >= 4`) from args, @profiles, and target/descendant nodes."""
+        secrets_out: set[str] = set()
+        if raw_args:
+            secrets_out.update(self._collect_arg_secret_strings(raw_args))
+        if isinstance(payload, dict):
+            secrets_out.update(self._collect_arg_secret_strings(payload))
+
+        if (
+            not self.output_config.redact_secrets
+            or snap.config is None
+            or (
+                snap.services is not None
+                and getattr(snap.services, "mode", "local") == "remote"
+            )
+        ):
+            return {s for s in secrets_out if isinstance(s, str) and len(s) >= 4}
+
+        with _mutation_lock_for(snap.config):
+            target_nodes: list[str] = []
+            if (
+                action in ("update_node", "delete_node")
+                and not is_folder
+                and isinstance(target, str)
+                and target
+            ):
+                target_nodes.append(target)
+            elif action == "clone_node" and isinstance(source_node, str) and source_node:
+                target_nodes.append(source_node)
+            elif action == "delete_node" and is_folder and isinstance(target, str) and target:
+                with contextlib.suppress(Exception):
+                    if callable(
+                        getattr(snap.config, "_explode_unique_unlocked", None)
+                    ) and callable(getattr(snap.config, "_getallnodes_unlocked", None)):
+                        uniques = snap.config._explode_unique_unlocked(target)
+                        t_folder = (
+                            str(uniques.get("folder") or "")
+                            if isinstance(uniques, dict)
+                            else ""
+                        )
+                        t_sub = (
+                            str(uniques.get("subfolder") or "")
+                            if isinstance(uniques, dict)
+                            else ""
+                        )
+                        cfg_dict = getattr(snap.config, "config", None)
+                        case_sens = (
+                            bool(cfg_dict.get("case", False))
+                            if isinstance(cfg_dict, dict)
+                            else False
+                        )
+                        t_folder_cmp = t_folder if case_sens else t_folder.lower()
+                        t_sub_cmp = t_sub if case_sens else t_sub.lower()
+                        if t_folder:
+                            for nid in snap.config._getallnodes_unlocked():
+                                nu = snap.config._explode_unique_unlocked(nid)
+                                if not isinstance(nu, dict):
+                                    continue
+                                n_folder = str(nu.get("folder") or "")
+                                n_sub = str(nu.get("subfolder") or "")
+                                n_folder_cmp = (
+                                    n_folder if case_sens else n_folder.lower()
+                                )
+                                n_sub_cmp = n_sub if case_sens else n_sub.lower()
+                                if n_folder_cmp != t_folder_cmp:
+                                    continue
+                                if t_sub and n_sub_cmp != t_sub_cmp:
+                                    continue
+                                target_nodes.append(str(nid))
+
+            for nid in target_nodes:
+                secrets_out.update(collect_node_known_secrets(nid, snap.config))
+
+            if isinstance(payload, dict) and payload:
+                profiles_raw = getattr(snap.config, "profiles", None)
+                profiles_map = profiles_raw if isinstance(profiles_raw, dict) else {}
+                priv_key: Any = None
+                cipher: Any = None
+                decrypt_fn = None
+                try:
+                    with contextlib.suppress(Exception):
+                        from Crypto.Cipher import PKCS1_OAEP
+                        from Crypto.PublicKey import RSA
+
+                        priv_key = getattr(snap.config, "_privatekey_obj", None)
+                        if priv_key is None:
+                            key_path = getattr(snap.config, "key", None)
+                            if (
+                                isinstance(key_path, str)
+                                and key_path
+                                and os.path.exists(key_path)
+                            ):
+                                with open(key_path, encoding="utf-8") as kf:
+                                    priv_key = RSA.import_key(kf.read())
+                        if priv_key is not None:
+                            cipher = PKCS1_OAEP.new(priv_key)
+
+                            def _decrypt_blob(blob_str: str) -> str:
+                                raw_bytes = ast.literal_eval(blob_str)
+                                return cipher.decrypt(raw_bytes).decode("utf-8")
+
+                            decrypt_fn = _decrypt_blob
+
+                    _collect_password_spec(
+                        payload.get("password"), profiles_map, decrypt_fn, secrets_out
+                    )
+                    _collect_fallback_spec(
+                        payload.get("fallback"), profiles_map, decrypt_fn, secrets_out
+                    )
+                    tags_val = payload.get("tags")
+                    if isinstance(tags_val, dict):
+                        _collect_fallback_spec(
+                            tags_val.get("fallback"),
+                            profiles_map,
+                            decrypt_fn,
+                            secrets_out,
+                        )
+                        _collect_fallback_spec(
+                            tags_val.get("_fallback"),
+                            profiles_map,
+                            decrypt_fn,
+                            secrets_out,
+                        )
+                    user_val = payload.get("user")
+                    if (
+                        isinstance(user_val, str)
+                        and user_val.startswith("@")
+                        and user_val[1:] in profiles_map
+                    ):
+                        user_prof = profiles_map.get(user_val[1:])
+                        if isinstance(user_prof, dict):
+                            _collect_password_spec(
+                                user_prof.get("password"),
+                                profiles_map,
+                                decrypt_fn,
+                                secrets_out,
+                                visited=frozenset({user_val[1:]}),
+                                depth=1,
+                            )
+                            _collect_fallback_spec(
+                                user_prof.get("fallback"),
+                                profiles_map,
+                                decrypt_fn,
+                                secrets_out,
+                                visited=frozenset({user_val[1:]}),
+                                depth=1,
+                            )
+                    for ref_name in extract_secret_profile_refs(payload, profiles_map):
+                        prof_dict = profiles_map.get(ref_name)
+                        if isinstance(prof_dict, dict):
+                            _collect_password_spec(
+                                prof_dict.get("password"),
+                                profiles_map,
+                                decrypt_fn,
+                                secrets_out,
+                                visited=frozenset({ref_name}),
+                                depth=1,
+                            )
+                            _collect_fallback_spec(
+                                prof_dict.get("fallback"),
+                                profiles_map,
+                                decrypt_fn,
+                                secrets_out,
+                                visited=frozenset({ref_name}),
+                                depth=1,
+                            )
+                finally:
+                    decrypt_fn = None
+                    cipher = None
+                    priv_key = None
+
+        return {s for s in secrets_out if isinstance(s, str) and len(s) >= 4}
+
+    def _client_supports_elicitation(self, ctx: Any) -> bool:
+        """Fail-closed detection of active MCP client Form Mode elicitation support."""
+        if ctx is None:
+            return False
+        try:
+            session = getattr(ctx, "session", None)
+        except (AttributeError, ValueError, LookupError, TypeError):
+            return False
+        if session is None:
+            return False
+
+        try:
+            if getattr(session, "can_send_request", True) is False:
+                return False
+
+            client_params = getattr(session, "client_params", None)
+            if client_params is not None:
+                caps = getattr(client_params, "capabilities", None)
+                if caps is None:
+                    return False
+                elicit_cap = (
+                    caps.get("elicitation")
+                    if isinstance(caps, dict)
+                    else getattr(caps, "elicitation", None)
+                )
+                if elicit_cap is None or elicit_cap is False:
+                    return False
+                if isinstance(elicit_cap, dict):
+                    form_cap = elicit_cap.get("form")
+                    url_cap = elicit_cap.get("url")
+                else:
+                    form_cap = getattr(elicit_cap, "form", None)
+                    url_cap = getattr(elicit_cap, "url", None)
+                if form_cap is not None and form_cap is not False:
+                    return True
+                return url_cap is None or url_cap is False
+
+            checker = getattr(session, "check_client_capability", None)
+            if callable(checker):
+                import mcp.types as _mcp_types
+
+                caps_cls = getattr(_mcp_types, "ClientCapabilities", None)
+                elicit_cls = getattr(_mcp_types, "ElicitationCapability", None)
+                form_cls = getattr(_mcp_types, "FormElicitationCapability", None)
+                if caps_cls is None or elicit_cls is None:
+                    return False
+                if form_cls is not None:
+                    return bool(checker(caps_cls(elicitation=elicit_cls(form=form_cls()))))
+                return bool(checker(caps_cls(elicitation=elicit_cls())))
+        except Exception:  # noqa: BLE001
+            return False
+        return False
+
+    def _sanitize_operator_reason(
+        self,
+        raw_reason: Any,
+        *,
+        default: str,
+        known_secrets: Iterable[str] = (),
+    ) -> str:
+        """Sanitize operator-supplied elicitation reason to single line <= 500 chars."""
+        if not isinstance(raw_reason, str):
+            return default
+        trimmed = raw_reason.strip()[:500]
+        if not trimmed:
+            return default
+        single = _sanitize_wysiwys_text(trimmed, single_line=True)
+        scrubbed = self._format_crud_error(single, known_secrets=known_secrets).strip()
+        if len(scrubbed) > 500:
+            scrubbed = scrubbed[:500].rstrip()
+        return scrubbed or default
+
+    def _build_elicitation_message(
+        self,
+        staged: dict[str, Any],
+        *,
+        known_secrets: Iterable[str] = (),
+    ) -> str | None:
+        """Build bounded WYSIWYS approval prompt; return None (fail-closed) on overflow or leak."""
+        diff_text = str(staged.get("diff") or "")
+        if len(diff_text) > MAX_PROPOSAL_DIFF_CHARS:
+            return None
+
+        proposal_id = _sanitize_wysiwys_text(staged.get("proposal_id", ""), single_line=True)
+        action = _sanitize_wysiwys_text(staged.get("action", ""), single_line=True)
+        target = _sanitize_wysiwys_text(staged.get("target", ""), single_line=True)
+        before_hash = _sanitize_wysiwys_text(
+            staged.get("inventory_hash", ""), single_line=True
+        )
+        expires_at = _sanitize_wysiwys_text(staged.get("expires_at", ""), single_line=True)
+        secret_fields = [
+            _sanitize_wysiwys_text(f, single_line=True)
+            for f in (staged.get("secret_fields_changed") or [])
+            if f
+        ]
+        warnings = [
+            _sanitize_wysiwys_text(w, single_line=True)
+            for w in (staged.get("warnings") or [])
+            if w
+        ]
+        sanitized_diff = _sanitize_wysiwys_text(diff_text, single_line=False)
+
+        lines = [
+            "Inventory Change Approval Request",
+            f"Proposal ID: {proposal_id}",
+            f"Action: {action}",
+            f"Target: {target}",
+            f"Inventory Hash: {before_hash}",
+            f"Expires At: {expires_at}",
+        ]
+        if secret_fields:
+            lines.append(f"Secret Fields Changed: {', '.join(secret_fields)}")
+        if warnings:
+            lines.append("Warnings:")
+            for w in warnings:
+                lines.append(f"  - {w}")
+        lines.append("Diff:")
+        lines.append(sanitized_diff)
+        raw_message = "\n".join(lines)
+
+        secrets_list = [s for s in known_secrets if isinstance(s, str) and len(s) >= 4]
+        scrubbed = self._CRUD_KV_SECRET_RE.sub(self._scrub_crud_kv_match, raw_message)
+        scrubbed = self._CRUD_RSA_BLOB_RE.sub("[REDACTED_RSA_BLOB]", scrubbed)
+        scrubbed, _ = redact_output(scrubbed, known_secrets=secrets_list, enabled=True)
+
+        # Defense-in-depth verbatim check; 1-3 char secrets bypass substring matching
+        # to avoid false positives, while YAML password/fallback fields are masked with '***'.
+        for sec in secrets_list:
+            if _REDACTED_MARKER_RE.match(sec):
+                continue
+            if sec in scrubbed:
+                return None
+
+        if len(scrubbed) > MAX_ELICITATION_MESSAGE_CHARS:
+            return None
+        return scrubbed
+
+    def _get_elicit_semaphore(self) -> asyncio.Semaphore:
+        """Return per-server per-running-loop bounded elicitation semaphore."""
+        loop = asyncio.get_running_loop()
+        with self._elicit_sem_lock:
+            sem = self._elicit_semaphores.get(loop)
+            if sem is None:
+                sem = asyncio.Semaphore(self.MAX_CONCURRENT_ELICITATIONS)
+                self._elicit_semaphores[loop] = sem
+            return sem
+
+    def _make_proposal_executor(
+        self, snap: InventorySnapshot, *, decided_by: str
+    ) -> ProposalExecutor:
+        """Construct a ProposalExecutor pinned to snap config, anchor, and server policy/audit."""
+        cfg = snap.config
+        raw_conf = getattr(cfg, "file", None) if cfg is not None else None
+        conf_path = (
+            os.path.abspath(raw_conf)
+            if isinstance(raw_conf, str) and raw_conf
+            else ""
+        )
+        raw_key = getattr(cfg, "key", None) if cfg is not None else None
+        key_path = os.path.abspath(raw_key) if isinstance(raw_key, str) and raw_key else None
+        shared_cfg = getattr(cfg, "_shared_config", None) if cfg is not None else None
+        raw_anchor = (
+            (getattr(cfg, "anchor_path", None) if cfg is not None else None)
+            or getattr(self.reloader, "_anchor_dir", None)
+        )
+        anchor_path = (
+            os.path.abspath(raw_anchor)
+            if isinstance(raw_anchor, str) and raw_anchor
+            else None
+        )
+        remote_mode = (
+            snap.services is not None
+            and getattr(snap.services, "mode", "local") == "remote"
+        )
+        assert self.proposal_store is not None
+        return ProposalExecutor(
+            self.proposal_store,
+            config_path=conf_path,
+            key_path=key_path,
+            shared_config=shared_cfg,
+            anchor_path=anchor_path,
+            backup_dir=self.policy_engine.config.backup_dir,
+            backup_keep=self.policy_engine.config.backup_keep,
+            policy_engine=self.policy_engine,
+            audit_logger=self.audit_logger,
+            remote_mode=remote_mode,
+            decided_by=decided_by,
+        )
+
+    @staticmethod
+    def _probe_disk_inventory_hash(conf_path: str | None) -> str | None:
+        """Probe current on-disk config SHA-256 without raising on read/symlink errors."""
+        if not isinstance(conf_path, str) or not conf_path:
+            return None
+        try:
+            fp, _ = _read_trusted_file_bytes(conf_path)
+            return f"file:sha256:{fp.sha256_hex}"
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def _spawn_shielded_task(
+        self,
+        coro: Any,
+        *,
+        tool: str,
+        target: str,
+        proposal_id: str,
+        known_secrets: Iterable[str] = (),
+    ) -> dict[str, Any]:
+        """Run decision commit/reject in a tracked shielded Task so client cancel cannot abort midway."""
+        secrets_tuple = tuple(known_secrets)
+        task = asyncio.create_task(coro)
+        with self._background_tasks_lock:
+            self._background_tasks.add(task)
+
+        def _on_done(t: asyncio.Task[Any]) -> None:
+            with self._background_tasks_lock:
+                self._background_tasks.discard(t)
+            if t.cancelled():
+                return
+            exc = t.exception()
+            if exc is not None:
+                with contextlib.suppress(Exception):
+                    san_err = self._format_crud_error(exc, known_secrets=secrets_tuple)
+                    logger.warning(
+                        "Shielded elicitation task failed (%s, proposal=%s): %s",
+                        tool,
+                        proposal_id,
+                        san_err,
+                    )
+                    self._safe_audit_nonfatal(
+                        event_type="inventory",
+                        tool=tool,
+                        decision="error",
+                        reason=san_err,
+                        snap=self.reloader.current_snapshot,
+                        targets=[target] if target else (),
+                        status="error",
+                        proposal_id=proposal_id,
+                        decided_by="mcp-elicitation",
+                        known_secrets=secrets_tuple,
+                    )
+
+        task.add_done_callback(_on_done)
+        return await asyncio.shield(task)
+
+    async def _maybe_resolve_hybrid_elicitation(
+        self,
+        *,
+        ctx: Any,
+        tool_name: str,
+        staged_response: dict[str, Any],
+        target: str,
+        payload: dict[str, Any] | None = None,
+        is_folder: bool = False,
+        source_node: str = "",
+        raw_args: dict[str, Any] | None = None,
+        known_secrets: Iterable[str] = (),
+    ) -> dict[str, Any]:
+        """Optionally prompt connected MCP client via Form Mode elicitation, falling back fail-closed."""
+        pol = self.policy_engine.config
+        proposal_id = staged_response.get("proposal_id") if isinstance(staged_response, dict) else None
+        if (
+            pol.inventory_mode != "approval"
+            or pol.approval_mode != "hybrid"
+            or not isinstance(staged_response, dict)
+            or staged_response.get("status") != "approval_required"
+            or not isinstance(proposal_id, str)
+            or not proposal_id
+            or self.proposal_store is None
+        ):
+            return staged_response
+
+        if not self._client_supports_elicitation(ctx):
+            return staged_response
+
+        cur_snap = self.reloader.current_snapshot
+        eff_secrets = set(known_secrets)
+        eff_secrets.update(
+            self._collect_proposal_known_secrets(
+                cur_snap,
+                action=tool_name,
+                target=target,
+                payload=payload,
+                is_folder=is_folder,
+                source_node=source_node,
+                raw_args=raw_args,
+            )
+        )
+
+        # Step 3: Authoritative record load, WYSIWYS digest check, and TTL check before slot acquire
+        try:
+            rec = await asyncio.to_thread(self.proposal_store.get_proposal, proposal_id)
+        except (ProposalError, OSError) as exc:
+            self._emit_fallback_audit_nonfatal(
+                tool=tool_name,
+                target=target,
+                proposal_id=proposal_id,
+                reason=f"Failed to verify proposal before elicitation: {exc}",
+                known_secrets=eff_secrets,
+            )
+            return staged_response
+
+        staged_digest = staged_response.get("proposal_digest")
+        if (
+            not isinstance(staged_digest, str)
+            or not staged_digest.strip()
+            or not isinstance(rec.proposal_digest, str)
+            or not rec.proposal_digest.strip()
+            or not hmac.compare_digest(rec.proposal_digest, staged_digest)
+        ):
+            self._emit_fallback_audit_nonfatal(
+                tool=tool_name,
+                target=target,
+                proposal_id=proposal_id,
+                reason="Missing or mismatched proposal_digest before elicitation; falling back to cli-signed",
+                known_secrets=eff_secrets,
+            )
+            return staged_response
+
+        remaining_ttl = float(rec.expires_epoch) - time.time()
+        if remaining_ttl <= 0.1:
+            self._emit_fallback_audit_nonfatal(
+                tool=tool_name,
+                target=target,
+                proposal_id=proposal_id,
+                reason="Proposal TTL exhausted before elicitation; falling back to cli-signed",
+                known_secrets=eff_secrets,
+            )
+            return staged_response
+
+        margin = _ELICIT_TTL_MARGIN_SECONDS if remaining_ttl > 3.0 else 0.0
+        elicit_timeout = max(
+            0.05,
+            min(float(pol.proposal_ttl_seconds), remaining_ttl - margin),
+        )
+
+        # Step 4: Build sanitized WYSIWYS prompt strictly before acquiring elicitation slot
+        message = self._build_elicitation_message(
+            staged_response, known_secrets=eff_secrets
+        )
+        if message is None:
+            self._emit_fallback_audit_nonfatal(
+                tool=tool_name,
+                target=target,
+                proposal_id=proposal_id,
+                reason="Elicitation WYSIWYS message guard fallback to cli-signed",
+                known_secrets=eff_secrets,
+            )
+            return staged_response
+
+        # Step 5: Acquire per-loop concurrency slot around ctx.elicit(...) only
+        sem = self._get_elicit_semaphore()
+        if sem.locked():
+            self._emit_fallback_audit_nonfatal(
+                tool=tool_name,
+                target=target,
+                proposal_id=proposal_id,
+                reason="Concurrent elicitation limit reached; falling back to cli-signed",
+                known_secrets=eff_secrets,
+            )
+            return staged_response
+
+        await sem.acquire()
+        try:
+            elicit_res = await asyncio.wait_for(
+                ctx.elicit(message=message, schema=_ProposalElicitationForm),
+                timeout=elicit_timeout,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._emit_fallback_audit_nonfatal(
+                tool=tool_name,
+                target=target,
+                proposal_id=proposal_id,
+                reason=(
+                    f"Elicitation timed out or failed ({type(exc).__name__}: {exc}); "
+                    "falling back to cli-signed"
+                ),
+                known_secrets=eff_secrets,
+            )
+            return staged_response
+        finally:
+            sem.release()
+
+        # Step 6: Mutually exclusive decision handling (slot already released)
+        elicit_action = getattr(elicit_res, "action", None)
+        elicit_data = getattr(elicit_res, "data", None)
+        if isinstance(elicit_data, dict):
+            confirm_val = elicit_data.get("confirm", None)
+            raw_reason = elicit_data.get("reason", None)
+        else:
+            confirm_val = getattr(elicit_data, "confirm", None)
+            raw_reason = getattr(elicit_data, "reason", None)
+
+        staged_before_hash = staged_response.get("inventory_hash") or rec.before_inventory_hash
+
+        # Case A: Accept & confirm is strictly True
+        if elicit_action == "accept" and confirm_val is True:
+            clean_reason = self._sanitize_operator_reason(
+                raw_reason,
+                default="Approved via MCP elicitation",
+                known_secrets=eff_secrets,
+            )
+
+            async def _commit_and_converge() -> dict[str, Any]:
+                snap_live = self.reloader.current_snapshot
+                cfg_live = snap_live.config
+                conf_path = (
+                    os.path.abspath(cfg_live.file)
+                    if cfg_live is not None
+                    and isinstance(getattr(cfg_live, "file", None), str)
+                    and cfg_live.file
+                    else ""
+                )
+                if not conf_path:
+                    return self._crud_envelope(
+                        status="error",
+                        snap=snap_live,
+                        extra={
+                            "committed": False,
+                            "proposal_id": proposal_id,
+                            "action": tool_name,
+                            "target": target,
+                            "decided_by": "mcp-elicitation",
+                            "error_type": "ProposalValidationError",
+                            "error": "No file-backed inventory config available for proposal commit.",
+                        },
+                    )
+                executor = self._make_proposal_executor(
+                    snap_live, decided_by="mcp-elicitation"
+                )
+                committed: bool | str = False
+                exec_res: dict[str, Any] | None = None
+                caught_exc: Exception | None = None
+                reload_warning: str | None = None
+                try:
+                    exec_res = await asyncio.to_thread(
+                        executor.approve_proposal,
+                        proposal_id,
+                        reason=clean_reason,
+                        decided_by="mcp-elicitation",
+                        expected_proposal_digest=staged_digest,
+                    )
+                    if isinstance(exec_res, dict) and exec_res.get("status") == "success":
+                        committed = True
+                    elif isinstance(exec_res, dict):
+                        raw_committed = exec_res.get("committed", False)
+                        committed = (
+                            raw_committed
+                            if raw_committed in (True, False, "unknown")
+                            else "unknown"
+                        )
+                    else:
+                        committed = "unknown"
+                except Exception as exc:  # noqa: BLE001
+                    caught_exc = exc
+                    disk_hash = self._probe_disk_inventory_hash(conf_path)
+                    if (
+                        disk_hash is not None
+                        and isinstance(staged_before_hash, str)
+                        and staged_before_hash
+                        and hmac.compare_digest(disk_hash, staged_before_hash)
+                    ):
+                        committed = False
+                    else:
+                        committed = "unknown"
+                finally:
+                    if committed is not False:
+                        try:
+                            await asyncio.to_thread(
+                                self.reloader.reload_inventory, force=True
+                            )
+                        except Exception as r_exc:  # noqa: BLE001
+                            reload_warning = self._format_crud_error(
+                                r_exc, known_secrets=eff_secrets
+                            )
+                            logger.warning(
+                                "Post-commit inventory reload failed after hybrid approval (%s): %s",
+                                proposal_id,
+                                reload_warning,
+                            )
+
+                post_snap = self.reloader.current_snapshot
+                if (
+                    caught_exc is None
+                    and isinstance(exec_res, dict)
+                    and exec_res.get("status") == "success"
+                ):
+                    ok_extra: dict[str, Any] = {
+                        "committed": True,
+                        "proposal_id": exec_res.get("proposal_id", proposal_id),
+                        "proposal_status": exec_res.get("proposal_status", "approved"),
+                        "action": exec_res.get("action", tool_name),
+                        "target": exec_res.get("target", target),
+                        "before_inventory_hash": exec_res.get(
+                            "before_inventory_hash", staged_before_hash
+                        ),
+                        "applied_inventory_hash": exec_res.get(
+                            "applied_inventory_hash", post_snap.inventory_hash
+                        ),
+                        "backup_path": exec_res.get("backup_path"),
+                        "decided_at": exec_res.get("decided_at"),
+                        "decided_by": "mcp-elicitation",
+                        "decision_reason": self._format_crud_error(
+                            str(exec_res.get("decision_reason") or clean_reason),
+                            known_secrets=eff_secrets,
+                        ),
+                        "policy_changed_since_proposal": bool(
+                            exec_res.get("policy_changed_since_proposal", False)
+                        ),
+                        "warnings": [
+                            self._format_crud_error(str(w), known_secrets=eff_secrets)
+                            for w in (staged_response.get("warnings") or ())
+                        ],
+                        "secret_fields_changed": list(
+                            staged_response.get("secret_fields_changed") or ()
+                        ),
+                    }
+                    if reload_warning:
+                        ok_extra["reload_warning"] = reload_warning
+                    return self._crud_envelope(
+                        status="success", snap=post_snap, extra=ok_extra
+                    )
+
+                if caught_exc is None and isinstance(exec_res, dict):
+                    err_extra: dict[str, Any] = {}
+                    for k in _ELICITATION_SAFE_ERROR_KEYS:
+                        if k in exec_res and exec_res[k] is not None:
+                            err_extra[k] = exec_res[k]
+                    err_extra["committed"] = committed
+                    err_extra.setdefault("proposal_id", proposal_id)
+                    err_extra.setdefault("action", tool_name)
+                    err_extra.setdefault("target", target)
+                    err_extra["decided_by"] = "mcp-elicitation"
+                    err_extra["error_type"] = str(
+                        exec_res.get("error_type")
+                        or (
+                            "AuditLogError"
+                            if "audit_error" in exec_res
+                            else "ProposalExecutionError"
+                        )
+                    )
+                    err_extra["error"] = self._format_crud_error(
+                        str(exec_res.get("error") or "Proposal approval failed."),
+                        known_secrets=eff_secrets,
+                    )
+                    if exec_res.get("audit_error") is not None:
+                        err_extra["audit_error"] = self._format_crud_error(
+                            str(exec_res["audit_error"]),
+                            known_secrets=eff_secrets,
+                        )
+                    if reload_warning:
+                        err_extra["reload_warning"] = reload_warning
+                    elif "reload_warning" in err_extra:
+                        err_extra["reload_warning"] = self._format_crud_error(
+                            str(err_extra["reload_warning"]),
+                            known_secrets=eff_secrets,
+                        )
+                    return self._crud_envelope(
+                        status="error", snap=post_snap, extra=err_extra
+                    )
+
+                assert caught_exc is not None
+                err_msg = self._format_crud_error(caught_exc, known_secrets=eff_secrets)
+                exc_extra: dict[str, Any] = {
+                    "committed": committed,
+                    "proposal_id": proposal_id,
+                    "action": tool_name,
+                    "target": target,
+                    "decided_by": "mcp-elicitation",
+                    "error_type": type(caught_exc).__name__,
+                    "error": err_msg,
+                }
+                if isinstance(staged_before_hash, str) and staged_before_hash:
+                    exc_extra["before_inventory_hash"] = staged_before_hash
+                if committed is not False and post_snap.inventory_hash:
+                    exc_extra["inventory_hash"] = post_snap.inventory_hash
+                if reload_warning:
+                    exc_extra["reload_warning"] = reload_warning
+                if not isinstance(caught_exc, ProposalError):
+                    self._safe_audit_nonfatal(
+                        event_type="proposal_approve",
+                        tool=tool_name,
+                        decision="error",
+                        reason=err_msg,
+                        snap=post_snap,
+                        targets=[target],
+                        status="error",
+                        proposal_id=proposal_id,
+                        decided_by="mcp-elicitation",
+                        known_secrets=eff_secrets,
+                    )
+                return self._crud_envelope(
+                    status="error", snap=post_snap, extra=exc_extra
+                )
+
+            return await self._spawn_shielded_task(
+                _commit_and_converge(),
+                tool=tool_name,
+                target=target,
+                proposal_id=proposal_id,
+                known_secrets=eff_secrets,
+            )
+
+        # Case B: Decline or explicit confirm=False on accept
+        if elicit_action == "decline" or (
+            elicit_action == "accept" and confirm_val is False
+        ):
+            clean_reason = self._sanitize_operator_reason(
+                raw_reason,
+                default="Rejected via MCP elicitation",
+                known_secrets=eff_secrets,
+            )
+
+            async def _reject_and_converge() -> dict[str, Any]:
+                snap_live = self.reloader.current_snapshot
+                cfg_live = snap_live.config
+                conf_path = (
+                    os.path.abspath(cfg_live.file)
+                    if cfg_live is not None
+                    and isinstance(getattr(cfg_live, "file", None), str)
+                    and cfg_live.file
+                    else ""
+                )
+                if not conf_path:
+                    return self._crud_envelope(
+                        status="error",
+                        snap=snap_live,
+                        extra={
+                            "committed": False,
+                            "rejection_recorded": False,
+                            "proposal_id": proposal_id,
+                            "action": tool_name,
+                            "target": target,
+                            "decided_by": "mcp-elicitation",
+                            "error_type": "ProposalValidationError",
+                            "error": "No file-backed inventory config available for proposal rejection.",
+                        },
+                    )
+                executor = self._make_proposal_executor(
+                    snap_live, decided_by="mcp-elicitation"
+                )
+                try:
+                    exec_res = await asyncio.to_thread(
+                        executor.reject_proposal,
+                        proposal_id,
+                        reason=clean_reason,
+                        decided_by="mcp-elicitation",
+                    )
+                except (ProposalError, OSError) as exc:
+                    return self._crud_envelope(
+                        status="error",
+                        snap=self.reloader.current_snapshot,
+                        extra={
+                            "committed": False,
+                            "rejection_recorded": False,
+                            "proposal_id": proposal_id,
+                            "action": tool_name,
+                            "target": target,
+                            "decided_by": "mcp-elicitation",
+                            "error_type": type(exc).__name__,
+                            "error": self._format_crud_error(
+                                exc, known_secrets=eff_secrets
+                            ),
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    err_msg = self._format_crud_error(exc, known_secrets=eff_secrets)
+                    cur_snap = self.reloader.current_snapshot
+                    self._safe_audit_nonfatal(
+                        event_type="proposal_reject",
+                        tool=tool_name,
+                        decision="error",
+                        reason=err_msg,
+                        snap=cur_snap,
+                        targets=[target],
+                        status="error",
+                        proposal_id=proposal_id,
+                        decided_by="mcp-elicitation",
+                        known_secrets=eff_secrets,
+                    )
+                    return self._crud_envelope(
+                        status="error",
+                        snap=cur_snap,
+                        extra={
+                            "committed": False,
+                            "rejection_recorded": "unknown",
+                            "proposal_id": proposal_id,
+                            "action": tool_name,
+                            "target": target,
+                            "decided_by": "mcp-elicitation",
+                            "error_type": type(exc).__name__,
+                            "error": err_msg,
+                        },
+                    )
+
+                cur_snap = self.reloader.current_snapshot
+                if isinstance(exec_res, dict) and exec_res.get("status") == "success":
+                    return self._crud_envelope(
+                        status="rejected",
+                        snap=cur_snap,
+                        extra={
+                            "committed": False,
+                            "proposal_id": exec_res.get("proposal_id", proposal_id),
+                            "proposal_status": exec_res.get(
+                                "proposal_status", "rejected"
+                            ),
+                            "action": exec_res.get("action", tool_name),
+                            "target": exec_res.get("target", target),
+                            "decided_at": exec_res.get("decided_at"),
+                            "decided_by": "mcp-elicitation",
+                            "decision_reason": self._format_crud_error(
+                                str(exec_res.get("decision_reason") or clean_reason),
+                                known_secrets=eff_secrets,
+                            ),
+                        },
+                    )
+
+                err_extra: dict[str, Any] = {}
+                if isinstance(exec_res, dict):
+                    for k in _ELICITATION_SAFE_ERROR_KEYS:
+                        if k in exec_res and exec_res[k] is not None:
+                            err_extra[k] = exec_res[k]
+                err_extra["committed"] = False
+                rec_ok = (
+                    isinstance(exec_res, dict)
+                    and exec_res.get("proposal_status") == "rejected"
+                )
+                err_extra["rejection_recorded"] = True if rec_ok else "unknown"
+                err_extra.setdefault("proposal_id", proposal_id)
+                err_extra.setdefault("action", tool_name)
+                err_extra.setdefault("target", target)
+                err_extra["decided_by"] = "mcp-elicitation"
+                err_extra["error_type"] = (
+                    str(exec_res.get("error_type"))
+                    if isinstance(exec_res, dict) and exec_res.get("error_type")
+                    else (
+                        "AuditLogError"
+                        if isinstance(exec_res, dict) and "audit_error" in exec_res
+                        else "ProposalRejectionError"
+                    )
+                )
+                err_extra["error"] = self._format_crud_error(
+                    str(exec_res.get("error"))
+                    if isinstance(exec_res, dict) and exec_res.get("error")
+                    else "Proposal rejection failed.",
+                    known_secrets=eff_secrets,
+                )
+                if isinstance(exec_res, dict) and exec_res.get("audit_error") is not None:
+                    err_extra["audit_error"] = self._format_crud_error(
+                        str(exec_res["audit_error"]),
+                        known_secrets=eff_secrets,
+                    )
+                return self._crud_envelope(status="error", snap=cur_snap, extra=err_extra)
+
+            return await self._spawn_shielded_task(
+                _reject_and_converge(),
+                tool=tool_name,
+                target=target,
+                proposal_id=proposal_id,
+                known_secrets=eff_secrets,
+            )
+
+        # Case C: Fail-closed pending fallback (cancel, unknown action, missing/non-bool confirm)
+        self._emit_fallback_audit_nonfatal(
+            tool=tool_name,
+            target=target,
+            proposal_id=proposal_id,
+            reason=(
+                f"Elicitation unresolved (action={elicit_action!r}, "
+                f"confirm_type={type(confirm_val).__name__}); left pending for cli-signed"
+            ),
+            known_secrets=eff_secrets,
+        )
+        return staged_response
+
     def _build_approval_proposal(
         self,
         *,
@@ -3508,6 +5140,7 @@ class ConnpyMCPServer:
 
         eff_status = rec.effective_status or rec.status
         extra: dict[str, Any] = {
+            "committed": False,
             "proposal_id": rec.proposal_id,
             "proposal_digest": rec.proposal_digest,
             "proposal_status": eff_status,
@@ -3945,6 +5578,13 @@ class ConnpyMCPServer:
                     "data": node_data,
                 },
                 credential_redirection_warning=cred_warn,
+                known_secrets=self._collect_proposal_known_secrets(
+                    snap,
+                    action="add_node",
+                    target=unique_id,
+                    payload=node_data,
+                    is_folder=is_folder,
+                ),
             )
 
         # readwrite mode
@@ -4029,6 +5669,13 @@ class ConnpyMCPServer:
             target=unique_id,
             reason_ok=f"Added {'folder' if is_folder else 'node'} '{unique_id}'",
             mutator_fn=_mutator,
+            known_secrets=self._collect_proposal_known_secrets(
+                snap,
+                action="add_node",
+                target=unique_id,
+                payload=node_data,
+                is_folder=is_folder,
+            ),
         )
 
     def update_node(
@@ -4165,7 +5812,12 @@ class ConnpyMCPServer:
                 credential_redirection_warning=cred_warn,
                 os_family_change_warning=os_retag_changed,
                 os_family_change_detail=os_retag_detail,
-                known_secrets=self._collect_targets_known_secrets(snap, [unique_id]),
+                known_secrets=self._collect_proposal_known_secrets(
+                    snap,
+                    action="update_node",
+                    target=unique_id,
+                    payload=node_updates,
+                ),
             )
 
         enforce_ctx = getattr(snap.services, "enforce_context", True)
@@ -4231,7 +5883,12 @@ class ConnpyMCPServer:
             target=unique_id,
             reason_ok=reason_ok,
             mutator_fn=_mutator,
-            known_secrets=self._collect_targets_known_secrets(snap, [unique_id]),
+            known_secrets=self._collect_proposal_known_secrets(
+                snap,
+                action="update_node",
+                target=unique_id,
+                payload=node_updates,
+            ),
         )
 
     def clone_node(
@@ -4434,7 +6091,13 @@ class ConnpyMCPServer:
                 os_family_change_warning=os_retag_changed,
                 os_family_change_detail=os_retag_detail,
                 extra_fields=clone_meta,
-                known_secrets=self._collect_targets_known_secrets(snap, [source_node]),
+                known_secrets=self._collect_proposal_known_secrets(
+                    snap,
+                    action="clone_node",
+                    target=new_unique_id,
+                    payload=overrides,
+                    source_node=source_node,
+                ),
             )
 
         enforce_ctx = getattr(snap.services, "enforce_context", True)
@@ -4525,7 +6188,13 @@ class ConnpyMCPServer:
             target=new_unique_id,
             reason_ok=f"Cloned '{source_node}' to '{new_unique_id}' (copy_secrets={bool(copy_secrets)})",
             mutator_fn=_mutator,
-            known_secrets=self._collect_targets_known_secrets(snap, [source_node]),
+            known_secrets=self._collect_proposal_known_secrets(
+                snap,
+                action="clone_node",
+                target=new_unique_id,
+                payload=overrides,
+                source_node=source_node,
+            ),
         )
 
     def delete_node(self, unique_id: str, is_folder: bool = False) -> dict:
@@ -4592,7 +6261,12 @@ class ConnpyMCPServer:
                 action="delete_node",
                 target=unique_id,
                 raw_canonical_mutation={"unique_id": unique_id, "is_folder": is_folder},
-                known_secrets=self._collect_targets_known_secrets(snap, [unique_id]),
+                known_secrets=self._collect_proposal_known_secrets(
+                    snap,
+                    action="delete_node",
+                    target=unique_id,
+                    is_folder=is_folder,
+                ),
             )
 
         enforce_ctx = getattr(snap.services, "enforce_context", True)
@@ -4645,7 +6319,12 @@ class ConnpyMCPServer:
             target=unique_id,
             reason_ok=f"Deleted {'folder' if is_folder else 'node'} '{unique_id}'",
             mutator_fn=_mutator,
-            known_secrets=self._collect_targets_known_secrets(snap, [unique_id]),
+            known_secrets=self._collect_proposal_known_secrets(
+                snap,
+                action="delete_node",
+                target=unique_id,
+                is_folder=is_folder,
+            ),
         )
 
     # -------------------------------------------------------------------------

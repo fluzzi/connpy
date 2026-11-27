@@ -276,6 +276,7 @@ class AuditLogger:
         duration_ms: int = 0,
         output_ids: Iterable[str] = (),
         proposal_id: str | None = None,
+        decided_by: str | None = None,
         known_secrets: Iterable[str] = (),
     ) -> None:
         """Scrub, cap to 64 KiB valid JSON, and append one JSONL audit event."""
@@ -300,6 +301,9 @@ class AuditLogger:
             "output_ids": _scrub_value(list(output_ids), known_secrets=secrets_list),
             "proposal_id": _scrub_value(proposal_id, known_secrets=secrets_list)
             if proposal_id is not None
+            else None,
+            "decided_by": _scrub_value(decided_by, known_secrets=secrets_list)
+            if decided_by is not None
             else None,
             "record_truncated": False,
         }

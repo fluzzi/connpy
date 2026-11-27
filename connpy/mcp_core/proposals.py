@@ -2072,6 +2072,7 @@ class ProposalExecutor:
         status: str,
         proposal_id: str,
         policy_hash: str,
+        decided_by: str | None = None,
     ) -> None:
         if self.audit_logger is None:
             return
@@ -2083,22 +2084,25 @@ class ProposalExecutor:
         eff_policy_hash = (
             self.policy_engine.policy_hash if self.policy_engine is not None else policy_hash
         )
-        self.audit_logger.log(
-            event_type=event_type,
-            tool=tool,
-            decision=decision,
-            reason=reason,
-            policy_mode="native_2axis",
-            policy_hash=eff_policy_hash,
-            device_mode=dev_mode,
-            inventory_mode="approval",
-            inventory_hash=inventory_hash,
-            revision=0,
-            stale=False,
-            targets=targets,
-            status=status,
-            proposal_id=proposal_id,
-        )
+        log_kwargs: dict[str, Any] = {
+            "event_type": event_type,
+            "tool": tool,
+            "decision": decision,
+            "reason": reason,
+            "policy_mode": "native_2axis",
+            "policy_hash": eff_policy_hash,
+            "device_mode": dev_mode,
+            "inventory_mode": "approval",
+            "inventory_hash": inventory_hash,
+            "revision": 0,
+            "stale": False,
+            "targets": targets,
+            "status": status,
+            "proposal_id": proposal_id,
+        }
+        if decided_by is not None:
+            log_kwargs["decided_by"] = decided_by
+        self.audit_logger.log(**log_kwargs)
 
     def _safe_audit_nonfatal(self, **kwargs: Any) -> None:
         with contextlib.suppress(OSError):
@@ -2110,6 +2114,7 @@ class ProposalExecutor:
         *,
         reason: str = "",
         decided_by: str | None = None,
+        expected_proposal_digest: str | None = None,
     ) -> dict[str, Any]:
         """Verify, enforce Axis A policy (when policy_engine is non-None), backup, CAS-apply, and audit.
 
@@ -2156,6 +2161,14 @@ class ProposalExecutor:
             record, ledger, hmac_key = self.store._load_and_verify_proposal_for_decision_locked(
                 dir_fd, pid
             )
+            if expected_proposal_digest is not None and (
+                not isinstance(expected_proposal_digest, str)
+                or not expected_proposal_digest.strip()
+                or not hmac.compare_digest(record.proposal_digest, expected_proposal_digest)
+            ):
+                raise ProposalIntegrityError(
+                    "Proposal digest does not match staged WYSIWYS digest"
+                )
 
             # Single-read trusted config.yaml + strict before_inventory_hash check
             fp_conf, raw_bytes = _read_trusted_file_bytes(conf_path)
@@ -2453,6 +2466,7 @@ class ProposalExecutor:
                     status=audit_err_info[2],
                     proposal_id=record.proposal_id,
                     policy_hash=record.policy_hash,
+                    decided_by=eff_decided_by,
                 )
             raise pending_error_to_raise
 
@@ -2471,6 +2485,7 @@ class ProposalExecutor:
                     status=audit_err_info[2],
                     proposal_id=record.proposal_id,
                     policy_hash=record.policy_hash,
+                    decided_by=eff_decided_by,
                 )
             return pending_error_envelope
 
@@ -2489,6 +2504,7 @@ class ProposalExecutor:
                 status="success",
                 proposal_id=record.proposal_id,
                 policy_hash=record.policy_hash,
+                decided_by=eff_decided_by,
             )
         except OSError as exc:
             if self.audit_logger is not None and self.audit_logger.fail_closed:
@@ -2552,6 +2568,7 @@ class ProposalExecutor:
                 status="success",
                 proposal_id=rec.proposal_id,
                 policy_hash=rec.policy_hash,
+                decided_by=rec.decided_by,
             )
         except OSError as exc:
             if self.audit_logger is not None and self.audit_logger.fail_closed:
