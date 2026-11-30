@@ -43,6 +43,12 @@ def handle_errors(func):
 
             raise ConnpyError(simplified)
     return wrapper
+
+
+_BULK_ADDED_COUNT_META_KEY = "x-connpy-bulk-added-count"
+_BULK_ADDED_COUNT_RE = re.compile(r"^[0-9]{1,10}$", re.ASCII)
+
+
 class NodeStub:
     def __init__(self, channel, remote_host, config=None):
         self.stub = connpy_pb2_grpc.NodeServiceStub(channel)
@@ -574,15 +580,49 @@ class NodeStub:
         self.stub.move_node(req)
         self._trigger_local_cache_sync()
 
+    @staticmethod
+    def _extract_bulk_add_count(call) -> int | None:
+        with suppress(Exception):
+            trailing = call.trailing_metadata()
+            if not trailing:
+                return None
+            parsed_values: list[int] = []
+            for key, val in trailing:
+                if not isinstance(key, str) or key.lower() != _BULK_ADDED_COUNT_META_KEY:
+                    continue
+                if isinstance(val, bytes):
+                    val_str = val.decode("ascii")
+                elif isinstance(val, str):
+                    val_str = val
+                else:
+                    return None
+                if not _BULK_ADDED_COUNT_RE.fullmatch(val_str):
+                    return None
+                parsed_values.append(int(val_str))
+            if not parsed_values or len(set(parsed_values)) != 1:
+                return None
+            return parsed_values[0]
+        return None
+
     @handle_errors
-    def bulk_add(self, ids, hosts, common_data):
+    def bulk_add(self, ids, hosts, common_data) -> int | None:
         ctx_svc = self._get_context_service()
         if ctx_svc is not None:
             for uid in ids:
                 ctx_svc.validate_in_active_context(uid, is_folder=False)
         req = connpy_pb2.BulkRequest(ids=ids, hosts=hosts, common_data=to_struct(common_data))
-        self.stub.bulk_add(req)
-        self._trigger_local_cache_sync()
+        bulk_rpc = self.stub.bulk_add
+        count: int | None = None
+        if isinstance(bulk_rpc, grpc.UnaryUnaryMultiCallable):
+            res = bulk_rpc.with_call(req)
+            if isinstance(res, tuple) and len(res) == 2:
+                _, call = res
+                count = self._extract_bulk_add_count(call)
+        else:
+            bulk_rpc(req)
+        with suppress(Exception):
+            self._trigger_local_cache_sync()
+        return count
 
     @handle_errors
     def set_reserved_names(self, names):

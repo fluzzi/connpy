@@ -86,10 +86,13 @@ class ImportExportHandler:
 
         try:
             count = self.app.services.nodes.bulk_add(ids, hosts, newnodes)
-            if count > 0:
-                printer.success(f"Successfully added {count} nodes.")
+            if isinstance(count, int) and not isinstance(count, bool):
+                if count > 0:
+                    printer.success(f"Successfully added {count} nodes.")
+                else:
+                    printer.info("0 nodes added")
             else:
-                printer.info("0 nodes added")
+                printer.success("Bulk add completed.")
         except ConnpyError as e:
             printer.error(str(e))
             sys.exit(1)

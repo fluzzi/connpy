@@ -4,6 +4,7 @@ import functools
 import json
 import os
 from concurrent import futures
+from contextlib import suppress
 
 import grpc
 from google.protobuf.empty_pb2 import Empty
@@ -28,6 +29,7 @@ from . import connpy_pb2, connpy_pb2_grpc, remote_plugin_pb2, remote_plugin_pb2_
 from .utils import from_struct, from_value, to_struct, to_value
 
 _current_user = contextvars.ContextVar("current_user", default=None)
+_BULK_ADDED_COUNT_META_KEY = "x-connpy-bulk-added-count"
 
 def handle_errors(func):
     import inspect
@@ -670,8 +672,18 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
 
     @handle_errors
     def bulk_add(self, request, context):
-        self.service.bulk_add(list(request.ids), list(request.hosts), from_struct(request.common_data))
-        self.service.generate_cache()
+        added = self.service.bulk_add(
+            list(request.ids),
+            list(request.hosts),
+            from_struct(request.common_data),
+        )
+        if type(added) is int and added >= 0:
+            with suppress(Exception):
+                context.set_trailing_metadata(
+                    ((_BULK_ADDED_COUNT_META_KEY, str(added)),)
+                )
+        with suppress(Exception):
+            self.service.generate_cache()
         return Empty()
 
     @handle_errors
