@@ -136,6 +136,19 @@ class _ServeArgumentParser(argparse.ArgumentParser):
                 "(precedence: deny_write_folders > elicit_write_folders > allowed_write_folders > readonly)."
             ),
         )
+        self.add_argument(
+            "--elicit-timeout",
+            type=int,
+            default=None,
+            dest="elicit_timeout_seconds",
+            help=(
+                "Axis B device-execution MCP Form Mode elicitation wait timeout in seconds "
+                "(1..86400, default: 3600; 0 waits indefinitely until client response or "
+                "disconnect — note that up to MAX_GLOBAL_CONCURRENT_ELICITATIONS stalled "
+                "sessions can exhaust global capacity; Axis A proposals remain governed "
+                "exclusively by --proposal-ttl)."
+            ),
+        )
 
     def error(self, message: str) -> None:
         raise ValueError(message)
@@ -163,6 +176,7 @@ _SERVE_VALUE_FLAGS = frozenset({
     "--proposal-ttl",
     "--max-pending-proposals",
     "--elicit-write-folders",
+    "--elicit-timeout",
 })
 
 
@@ -263,6 +277,7 @@ def _parse_serve_cli_args(raw_tokens: list[str], *, base_trust: bool = False):
         "max_pending_proposals",
         "allow_os_retag",
         "elicit_write_folders",
+        "elicit_timeout_seconds",
     ):
         val = getattr(ns, key)
         if val is not None:

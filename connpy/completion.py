@@ -282,6 +282,7 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
             "__extra__": _folders,
             "*": serve_dict,
         },
+        "--elicit-timeout": {"*": serve_dict},
         "--help": None,
         "-h": None,
     })

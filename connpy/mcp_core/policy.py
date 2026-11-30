@@ -2207,6 +2207,7 @@ class PolicyConfig:
     max_pending_proposals: int = 256
     allow_os_retag: bool = False
     elicit_write_folders: tuple[str, ...] = ()
+    elicit_timeout_seconds: int = 3600
 
     def semantic_policy_dict(self) -> dict[str, Any]:
         """Return persistent inventory/write-guard policy rules for server/CLI parity.
@@ -2290,6 +2291,8 @@ class PolicyConfig:
                 tier1["trust_requested"] = tier1.pop("trust")
             if "proposal_ttl" in tier1 and "proposal_ttl_seconds" not in tier1:
                 tier1["proposal_ttl_seconds"] = tier1.pop("proposal_ttl")
+            if "elicit_timeout" in tier1 and "elicit_timeout_seconds" not in tier1:
+                tier1["elicit_timeout_seconds"] = tier1.pop("elicit_timeout")
         elif policy is not None:
             raise InvalidConfigurationError("Invalid policy argument: expected PolicyConfig or dict")
 
@@ -2298,6 +2301,8 @@ class PolicyConfig:
             yaml_norm["audit_log_path"] = yaml_norm.pop("audit_log")
         if "proposal_ttl" in yaml_norm and "proposal_ttl_seconds" not in yaml_norm:
             yaml_norm["proposal_ttl_seconds"] = yaml_norm.pop("proposal_ttl")
+        if "elicit_timeout" in yaml_norm and "elicit_timeout_seconds" not in yaml_norm:
+            yaml_norm["elicit_timeout_seconds"] = yaml_norm.pop("elicit_timeout")
 
         # Determine trust_requested (Tier 1 > Env > arg)
         if "trust_requested" in tier1 and tier1["trust_requested"] is not None:
@@ -2332,6 +2337,7 @@ class PolicyConfig:
                 "allowed_write_folders": (),
                 "deny_write_folders": (),
                 "elicit_write_folders": (),
+                "elicit_timeout_seconds": 3600,
                 "deny_target_patterns": (),
                 "reload_min_interval_ms": 0,
                 "audit_log_path": None,
@@ -2361,6 +2367,7 @@ class PolicyConfig:
                 "allowed_write_folders": (),
                 "deny_write_folders": (),
                 "elicit_write_folders": (),
+                "elicit_timeout_seconds": 3600,
                 "deny_target_patterns": (),
                 "reload_min_interval_ms": 0,
                 "audit_log_path": None,
@@ -2390,6 +2397,7 @@ class PolicyConfig:
             "allowed_write_folders": "CONNPY_MCP_ALLOWED_WRITE_FOLDERS",
             "deny_write_folders": "CONNPY_MCP_DENY_WRITE_FOLDERS",
             "elicit_write_folders": "CONNPY_MCP_ELICIT_WRITE_FOLDERS",
+            "elicit_timeout_seconds": "CONNPY_MCP_ELICIT_TIMEOUT",
             "deny_target_patterns": "CONNPY_MCP_DENY_TARGET_PATTERNS",
             "reload_min_interval_ms": "CONNPY_MCP_RELOAD_MIN_INTERVAL_MS",
             "audit_log_path": "CONNPY_MCP_AUDIT_LOG",
@@ -2509,6 +2517,9 @@ class PolicyConfig:
         elicit_write_folders = _parse_str_tuple_strict(
             _pick("elicit_write_folders"), "elicit_write_folders"
         )
+        elicit_timeout_seconds = _parse_int_range_strict(
+            _pick("elicit_timeout_seconds"), "elicit_timeout_seconds", 0, 86400
+        )
         deny_target_patterns = _validate_regex_tuple(
             _pick("deny_target_patterns"), "deny_target_patterns"
         )
@@ -2592,6 +2603,7 @@ class PolicyConfig:
             max_pending_proposals=max_pending_proposals,
             allow_os_retag=allow_os_retag,
             elicit_write_folders=elicit_write_folders,
+            elicit_timeout_seconds=elicit_timeout_seconds,
         )
 
 
@@ -2624,6 +2636,14 @@ class PolicyEngine:
         ):
             raise InvalidConfigurationError(
                 "Invalid elicit_write_folders: sequence elements must be strings"
+            )
+        if (
+            isinstance(config.elicit_timeout_seconds, bool)
+            or not isinstance(config.elicit_timeout_seconds, int)
+            or not (0 <= config.elicit_timeout_seconds <= 86400)
+        ):
+            raise InvalidConfigurationError(
+                f"Invalid elicit_timeout_seconds {config.elicit_timeout_seconds!r}: expected integer in [0, 86400]"
             )
         self.config = config
         self._compiled_deny_targets: tuple[re.Pattern[str], ...] = tuple(

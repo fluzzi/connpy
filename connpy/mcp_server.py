@@ -158,8 +158,25 @@ MAX_ELICITATION_MESSAGE_CHARS: int = 36_864
 _ELICIT_TTL_MARGIN_SECONDS: float = 2.0
 _MAX_PROGRESS_TOKEN_CHARS: int = 512
 _MAX_JSON_SAFE_INT: int = (1 << 53) - 1
-_DEVICE_ELICITATION_TIMEOUT_SECONDS: float = 120.0
 _FINGERPRINT_HMAC_KEY: bytes = os.urandom(32)
+_AXIS_B_TOOL_LABELS: dict[str, str] = {
+    "run_commands": "RUN_COMMANDS",
+    "test_commands": "TEST_COMMANDS",
+    "run_playbook": "RUN_PLAYBOOK",
+}
+_AXIS_A_ACTION_LABELS: dict[str, str] = {
+    "add_node": "ADD_NODE",
+    "update_node": "UPDATE_NODE",
+    "clone_node": "CLONE_NODE",
+    "delete_node": "DELETE_NODE",
+}
+_AXIS_A_DELIM_TRANS: dict[int, str] = str.maketrans({
+    "\u2502": "\\u2502",
+    "\u2022": "\\u2022",
+    "]": "\\u005d",
+    "|": "\\u007c",
+    ";": "\\u003b",
+})
 _CONFIGFILE_CLS: type = configfile.cls if isinstance(configfile, ClassHook) else configfile
 _TIER_SEVERITY: dict[str, int] = {
     CommandTier.L0_READONLY.value: 0,
@@ -286,6 +303,7 @@ class ConnpyMCPServer:
     """Native Model Context Protocol (MCP) Server for connpy."""
 
     MAX_CONCURRENT_ELICITATIONS: ClassVar[int] = 1
+    MAX_GLOBAL_CONCURRENT_ELICITATIONS: ClassVar[int] = 8
 
     SAFE_COMMANDS: ClassVar[list[str]] = [
         r"^show\s+",
@@ -325,9 +343,15 @@ class ConnpyMCPServer:
 
         self._inv_hash_lock = threading.Lock()
         self._inv_hash_cache: tuple[tuple[int, int, int], str] | None = None
-        self._elicit_sem_lock = threading.Lock()
+        self._elicit_sem_lock = threading.RLock()
         self._elicit_semaphores: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, asyncio.Semaphore
+        ] = weakref.WeakKeyDictionary()
+        self._elicit_global_semaphores: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Semaphore
+        ] = weakref.WeakKeyDictionary()
+        self._elicit_session_semaphores: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[int, tuple[weakref.ref[Any], asyncio.Semaphore]]
         ] = weakref.WeakKeyDictionary()
         self._background_tasks_lock = threading.Lock()
         self._background_tasks: set[asyncio.Task[Any]] = set()
@@ -454,6 +478,21 @@ class ConnpyMCPServer:
                     "approval_mode='cli-signed'.",
                     pol_cfg.inventory_mode,
                 )
+
+        if pol_cfg.elicit_timeout_seconds == 0:
+            logger.warning(
+                "elicit_timeout_seconds=0 disables server-side wait timeout ONLY for Axis B "
+                "device-execution elicitation (Axis A proposals remain governed exclusively by "
+                "proposal_ttl_seconds=%d); unbounded waits rely on MCP client/transport "
+                "disconnect (CancelledError) to free stalled requests, and up to "
+                "MAX_GLOBAL_CONCURRENT_ELICITATIONS (%d) stalled sessions can exhaust global "
+                "interactive capacity; callers with ctx=None or non-weakref-able sessions "
+                "share the per-loop fallback semaphore (MAX_CONCURRENT_ELICITATIONS=%d), so "
+                "one parked fallback call blocks subsequent fallback calls.",
+                pol_cfg.proposal_ttl_seconds,
+                self.MAX_GLOBAL_CONCURRENT_ELICITATIONS,
+                self.MAX_CONCURRENT_ELICITATIONS,
+            )
 
         # Initialize MCP Server
         if MCPServer is not None:
@@ -2586,6 +2625,7 @@ class ConnpyMCPServer:
             "allow_inventory_delete": self.policy_engine.config.allow_inventory_delete,
             "allow_destructive": self.policy_engine.config.allow_destructive,
             "elicit_write_folders": list(self.policy_engine.config.elicit_write_folders),
+            "elicit_timeout_seconds": self.policy_engine.config.elicit_timeout_seconds,
         }
         if not snap.services or not hasattr(snap.services, "context"):
             return {
@@ -4224,10 +4264,18 @@ class ConnpyMCPServer:
             case_sens = bool(cfg_dict.get("case", False)) if isinstance(cfg_dict, dict) else False
             priv_obj = getattr(cfg, "_privatekey_obj", None) if cfg is not None else None
             priv_mod = getattr(priv_obj, "n", None) if priv_obj is not None else None
+            if priv_obj is None and cfg is not None:
+                key_path = getattr(cfg, "key", None)
+                if isinstance(key_path, str) and key_path and os.path.exists(key_path):
+                    with contextlib.suppress(Exception):
+                        from Crypto.PublicKey import RSA
+
+                        _, osk_bytes = _read_trusted_file_bytes(key_path)
+                        priv_mod = getattr(RSA.import_key(osk_bytes), "n", None)
             cfg_bindings = {
                 "defaultdir": getattr(cfg, "defaultdir", "") if cfg is not None else "",
                 "key": getattr(cfg, "key", "") if cfg is not None else "",
-                "privkey_present": priv_obj is not None,
+                "privkey_present": (priv_obj is not None) or (priv_mod is not None),
                 "privkey_mod_hmac": self._hmac_digest(str(priv_mod)) if priv_mod is not None else None,
                 "case": case_sens,
                 "config_section": self._hmac_sanitize_tree(cfg_dict)
@@ -4387,6 +4435,23 @@ class ConnpyMCPServer:
         }
         return detail, {s for s in known_secrets if isinstance(s, str) and len(s) >= 4}
 
+    def _scrub_elicitation_text(self, text: str, *, secrets_list: Sequence[str]) -> str:
+        """Apply KV regex, RSA blob, and redactor scrubbing to elicitation prompt text."""
+        scrubbed = self._CRUD_KV_SECRET_RE.sub(self._scrub_crud_kv_match, text)
+        scrubbed = self._CRUD_RSA_BLOB_RE.sub("[REDACTED_RSA_BLOB]", scrubbed)
+        scrubbed, _ = redact_output(scrubbed, known_secrets=secrets_list, enabled=True)
+        return scrubbed
+
+    @staticmethod
+    def _has_verbatim_secret(text: str, secrets_list: Sequence[str]) -> bool:
+        """Return True if any non-marker secret of length >= 4 appears verbatim in text."""
+        for sec in secrets_list:
+            if _REDACTED_MARKER_RE.match(sec):
+                continue
+            if sec in text:
+                return True
+        return False
+
     def _build_device_elicitation_message(
         self,
         *,
@@ -4395,7 +4460,7 @@ class ConnpyMCPServer:
         task_entries: list[dict[str, Any]],
         known_secrets: Iterable[str] = (),
     ) -> str | None:
-        """Build hardened full-batch WYSIWYS device prompt; return None (fail-closed) on ctrl/BiDi/leak/cap."""
+        """Build dual-readable full-batch WYSIWYS device prompt; fail closed on ctrl/BiDi/leak/cap."""
         check_values: list[Any] = [tool_name, snap.inventory_hash, self.policy_engine.config.device_mode]
         for entry in task_entries:
             check_values.append(entry.get("task_name"))
@@ -4419,56 +4484,59 @@ class ConnpyMCPServer:
             if self._has_wysiwys_ctrl_or_bidi(val):
                 return None
 
+        tool_label = _AXIS_B_TOOL_LABELS.get(str(tool_name or ""), "EXECUTION")
         lines: list[str] = [
-            "Device Execution Approval Request",
-            f"Tool: {tool_name!r}",
-            f"Inventory Hash: {snap.inventory_hash!r}",
-            f"Device Mode: {self.policy_engine.config.device_mode!r}",
+            f"[CONNPY DEVICE EXECUTION APPROVAL \u2014 {tool_label}]",
             (
-                "WARNING — Decision: Accept to APPROVE and execute ALL listed tasks/commands across "
-                "ALL listed targets below; Decline (or closing/dismissing this dialog on some clients) "
-                "DENIES execution; Cancel fails closed (DENIED, zero SSH)."
+                f"Tool: {tool_name!r} | "
+                f"Device Mode: {self.policy_engine.config.device_mode!r} | "
+                f"Inventory Hash: {snap.inventory_hash!r}"
             ),
         ]
         for idx, entry in enumerate(task_entries):
             t_name = str(entry.get("task_name") or tool_name)
             t_act = str(entry.get("action") or "run")
-            lines.append(f"Task[{idx}] name={t_name!r} action={t_act!r}:")
-            lines.append("  Targets:")
-            for td in entry.get("target_details") or ():
+            target_details = list(entry.get("target_details") or ())
+            cmd_list = list(entry.get("commands") or ())
+            exp_list = list(entry.get("expected") or ())
+
+            lines.append(f"[TASK {idx}] name={t_name!r} | action={t_act!r}")
+            lines.append(f"[TARGETS ({len(target_details)})]")
+            for td in target_details:
                 l2_note = " [L2_DESTRUCTIVE WARNING]" if td.get("has_l2") else ""
                 lines.append(
-                    "    - "
-                    f"node={str(td.get('node', ''))!r} "
-                    f"scope={str(td.get('scope_tag', ''))!r} "
-                    f"max_tier={str(td.get('max_tier', ''))!r}{l2_note} "
-                    f"host={str(td.get('host', ''))!r} "
-                    f"port={str(td.get('port', ''))!r} "
-                    f"protocol={str(td.get('protocol', ''))!r} "
-                    f"user={str(td.get('user', ''))!r} "
-                    f"jumphost={str(td.get('jumphost', ''))!r} "
-                    f"os={str(td.get('os', ''))!r}"
+                    "  \u2022 "
+                    f"node={str(td.get('node', ''))!r} | "
+                    f"scope={str(td.get('scope_tag', ''))!r} | "
+                    f"max_tier={str(td.get('max_tier', ''))!r}{l2_note} | "
+                    f"host={str(td.get('host', ''))!r} | "
+                    f"port={str(td.get('port', ''))!r} | "
+                    f"protocol={str(td.get('protocol', ''))!r} | "
+                    f"user={str(td.get('user', ''))!r} | "
+                    f"jumphost={str(td.get('jumphost', ''))!r} | "
+                    f"os={str(td.get('os', ''))!r};"
                 )
-            lines.append("  Commands:")
-            for cmd in entry.get("commands") or ():
-                lines.append(f"    - {str(cmd)!r}")
-            exp_list = entry.get("expected") or ()
+            lines.append(f"[COMMANDS ({len(cmd_list)})]")
+            for c_idx, cmd in enumerate(cmd_list):
+                lines.append(f"  \u2022 [{c_idx}] {str(cmd)!r};")
             if exp_list:
-                lines.append("  Expected Patterns:")
-                for exp in exp_list:
-                    lines.append(f"    - {str(exp)!r}")
+                lines.append(f"[EXPECTED PATTERNS ({len(exp_list)})]")
+                for e_idx, exp in enumerate(exp_list):
+                    lines.append(f"  \u2022 [{e_idx}] {str(exp)!r};")
+
+        lines.extend([
+            "[ACTIONS]",
+            "  \u2022 Accept: APPROVE & execute each listed task's commands on its listed targets above.",
+            "  \u2022 Decline: DENY execution (closing/dismissing this dialog also declines on some clients).",
+            "  \u2022 Cancel: Fail closed (DENIED, zero SSH).",
+        ])
 
         raw_message = "\n".join(lines)
         secrets_list = [s for s in known_secrets if isinstance(s, str) and len(s) >= 4]
-        scrubbed = self._CRUD_KV_SECRET_RE.sub(self._scrub_crud_kv_match, raw_message)
-        scrubbed = self._CRUD_RSA_BLOB_RE.sub("[REDACTED_RSA_BLOB]", scrubbed)
-        scrubbed, _ = redact_output(scrubbed, known_secrets=secrets_list, enabled=True)
+        scrubbed = self._scrub_elicitation_text(raw_message, secrets_list=secrets_list)
 
-        for sec in secrets_list:
-            if _REDACTED_MARKER_RE.match(sec):
-                continue
-            if sec in scrubbed:
-                return None
+        if self._has_verbatim_secret(scrubbed, secrets_list):
+            return None
 
         if len(scrubbed) > MAX_ELICITATION_MESSAGE_CHARS:
             return None
@@ -5201,12 +5269,12 @@ class ConnpyMCPServer:
                 extra={"error": wys_err},
             )
 
-        # Elicit Phase: Zero await calls between sem.locked() and await sem.acquire()
-        sem = self._get_elicit_semaphore()
-        if sem.locked():
+        # Elicit Phase: Non-blocking per-session + global slot acquisition
+        slots = await self._acquire_elicit_slots(ctx)
+        if slots is None:
             busy_err = (
-                "Elicitation busy: another interactive elicitation is already in progress; "
-                "retry after it completes"
+                "Elicitation busy: another interactive elicitation is already in progress "
+                "or global elicitation capacity is exhausted; retry after it completes"
             )
             self._safe_audit_nonfatal(
                 event_type=audit_event_type,
@@ -5226,16 +5294,24 @@ class ConnpyMCPServer:
                 extra={"elicitation_busy": True, "error": busy_err},
             )
 
-        await sem.acquire()
+        sess_sem, global_sem = slots
+        eff_timeout = self.policy_engine.config.elicit_timeout_seconds
         try:
-            elicit_res = await asyncio.wait_for(
-                self._send_form_elicitation(
+            if eff_timeout == 0:
+                elicit_res = await self._send_form_elicitation(
                     ctx=ctx,
                     message=message,
                     schema=_ProposalElicitationForm,
-                ),
-                timeout=_DEVICE_ELICITATION_TIMEOUT_SECONDS,
-            )
+                )
+            else:
+                elicit_res = await asyncio.wait_for(
+                    self._send_form_elicitation(
+                        ctx=ctx,
+                        message=message,
+                        schema=_ProposalElicitationForm,
+                    ),
+                    timeout=float(eff_timeout),
+                )
         except Exception as exc:  # noqa: BLE001
             fail_err = (
                 f"Device elicitation timed out or failed ({type(exc).__name__}); execution denied"
@@ -5258,7 +5334,8 @@ class ConnpyMCPServer:
                 extra={"elicitation_approved": False, "error": fail_err},
             )
         finally:
-            sem.release()
+            global_sem.release()
+            sess_sem.release()
 
         # Post-Elicit Decision Handling (slot already released)
         elicit_action = getattr(elicit_res, "action", None)
@@ -6333,19 +6410,35 @@ class ConnpyMCPServer:
 
         return self._normalize_elicit_result(raw_res, schema)
 
+    @staticmethod
+    def _neutralize_wysiwys_delimiters(text: str) -> str:
+        """Escape WYSIWYS structural delimiters in Axis A unquoted fields.
+
+        Literal backslashes are intentionally not doubled to preserve
+        single-escape parity with existing SPEC-11 control/BiDi assertions.
+        Consequently, literal ``\\u005d`` renders identically to an escaped ``]``
+        (non-injective), while closing ``]``, ``•``, ``│``, ``|``, and ``;``
+        cannot forge ``[SECTION]``, ``•``, ``│``, `` | ``, or ``;`` boundaries
+        across multiline or collapsed views.
+        """
+        return text.translate(_AXIS_A_DELIM_TRANS)
+
     def _build_elicitation_message(
         self,
         staged: dict[str, Any],
         *,
         known_secrets: Iterable[str] = (),
     ) -> str | None:
-        """Build bounded WYSIWYS approval prompt; return None (fail-closed) on overflow or leak."""
+        """Build bounded dual-readable WYSIWYS approval prompt; return None (fail-closed) on overflow or leak."""
         diff_text = str(staged.get("diff") or "")
         if len(diff_text) > MAX_PROPOSAL_DIFF_CHARS:
             return None
 
+        raw_action = str(staged.get("action") or "")
+        action_label = _AXIS_A_ACTION_LABELS.get(raw_action, "PROPOSAL")
+
         proposal_id = _sanitize_wysiwys_text(staged.get("proposal_id", ""), single_line=True)
-        action = _sanitize_wysiwys_text(staged.get("action", ""), single_line=True)
+        action = _sanitize_wysiwys_text(raw_action, single_line=True)
         target = _sanitize_wysiwys_text(staged.get("target", ""), single_line=True)
         before_hash = _sanitize_wysiwys_text(
             staged.get("inventory_hash", ""), single_line=True
@@ -6363,55 +6456,187 @@ class ConnpyMCPServer:
         ]
         sanitized_diff = _sanitize_wysiwys_text(diff_text, single_line=False)
 
-        lines = [
-            "Inventory Change Approval Request",
-            f"Proposal ID: {proposal_id}",
-            f"Action: {action}",
-            f"Target: {target}",
-            f"Inventory Hash: {before_hash}",
-            f"Expires At: {expires_at}",
-        ]
-        if secret_fields:
-            lines.append(f"Secret Fields Changed: {', '.join(secret_fields)}")
-        if warnings:
-            lines.append("Warnings:")
-            for w in warnings:
-                lines.append(f"  - {w}")
-        lines.append(
-            "WARNING — Decision: Accept to APPROVE and apply this change; Decline (or "
-            "closing/dismissing this dialog on some clients) PERMANENTLY REJECTS it; "
-            "Cancel to leave it pending for offline CLI approval."
-        )
-        lines.append("Diff:")
-        lines.append(sanitized_diff)
-        raw_message = "\n".join(lines)
-
         secrets_list = [s for s in known_secrets if isinstance(s, str) and len(s) >= 4]
-        scrubbed = self._CRUD_KV_SECRET_RE.sub(self._scrub_crud_kv_match, raw_message)
-        scrubbed = self._CRUD_RSA_BLOB_RE.sub("[REDACTED_RSA_BLOB]", scrubbed)
-        scrubbed, _ = redact_output(scrubbed, known_secrets=secrets_list, enabled=True)
 
-        # Defense-in-depth verbatim check; 1-3 char secrets bypass substring matching
-        # to avoid false positives, while YAML password/fallback fields are masked with '***'.
+        def _assemble(
+            *,
+            p_id: str,
+            act: str,
+            tgt: str,
+            b_hash: str,
+            exp: str,
+            s_fields: list[str],
+            warns: list[str],
+            diff_str: str,
+        ) -> str:
+            lines = [
+                f"[CONNPY INVENTORY CHANGE APPROVAL \u2014 {action_label}]",
+                f"Proposal ID: {p_id} | Action: {act} | Target: {tgt}",
+                f"Inventory Hash: {b_hash} | Expires At: {exp}",
+            ]
+            if s_fields:
+                lines.append(f"[SECRET FIELDS CHANGED] {', '.join(s_fields)}")
+            if warns:
+                lines.append("[WARNINGS]")
+                for w in warns:
+                    lines.append(f"  - {w};")
+            lines.append("[DIFF]")
+            diff_lines = diff_str.splitlines()
+            if diff_lines:
+                for dline in diff_lines:
+                    lines.append(f"  \u2502 {dline}")
+            else:
+                lines.append("  \u2502 (empty)")
+            lines.extend([
+                "[ACTIONS]",
+                "  \u2022 Accept: APPROVE & apply this inventory change.",
+                "  \u2022 Decline: PERMANENTLY REJECT this proposal (closing/dismissing also declines on some clients).",
+                "  \u2022 Cancel: Leave proposal PENDING for offline CLI approval.",
+            ])
+            return "\n".join(lines)
+
+        # Pre-escape secret scrub & verbatim leak check
+        proposal_id = self._scrub_elicitation_text(proposal_id, secrets_list=secrets_list)
+        action = self._scrub_elicitation_text(action, secrets_list=secrets_list)
+        target = self._scrub_elicitation_text(target, secrets_list=secrets_list)
+        before_hash = self._scrub_elicitation_text(before_hash, secrets_list=secrets_list)
+        expires_at = self._scrub_elicitation_text(expires_at, secrets_list=secrets_list)
+        secret_fields = [
+            self._scrub_elicitation_text(f, secrets_list=secrets_list) for f in secret_fields
+        ]
+        warnings = [
+            self._scrub_elicitation_text(w, secrets_list=secrets_list) for w in warnings
+        ]
+        sanitized_diff = self._scrub_elicitation_text(
+            sanitized_diff, secrets_list=secrets_list
+        )
+
+        pre_escape_msg = self._scrub_elicitation_text(
+            _assemble(
+                p_id=proposal_id,
+                act=action,
+                tgt=target,
+                b_hash=before_hash,
+                exp=expires_at,
+                s_fields=secret_fields,
+                warns=warnings,
+                diff_str=sanitized_diff,
+            ),
+            secrets_list=secrets_list,
+        )
+        if self._has_verbatim_secret(pre_escape_msg, secrets_list):
+            return None
+
+        # Neutralize structural delimiters on sanitized dynamic fields
+        neu = self._neutralize_wysiwys_delimiters
+        final_msg = _assemble(
+            p_id=neu(proposal_id),
+            act=neu(action),
+            tgt=neu(target),
+            b_hash=neu(before_hash),
+            exp=neu(expires_at),
+            s_fields=[neu(f) for f in secret_fields],
+            warns=[neu(w) for w in warnings],
+            diff_str=neu(sanitized_diff),
+        )
+
+        # Post-escape scrub, leak check (raw and delimiter-escaped), and size cap
+        final_msg, _ = redact_output(final_msg, known_secrets=secrets_list, enabled=True)
         for sec in secrets_list:
             if _REDACTED_MARKER_RE.match(sec):
                 continue
-            if sec in scrubbed:
+            if sec in final_msg or neu(sec) in final_msg:
                 return None
 
-        if len(scrubbed) > MAX_ELICITATION_MESSAGE_CHARS:
+        if len(final_msg) > MAX_ELICITATION_MESSAGE_CHARS:
             return None
-        return scrubbed
+        return final_msg
 
-    def _get_elicit_semaphore(self) -> asyncio.Semaphore:
-        """Return per-server per-running-loop bounded elicitation semaphore."""
+    @staticmethod
+    def _extract_session_from_ctx(ctx: Any) -> Any:
+        """Safely resolve the MCP session from ctx.request_context.session or ctx.session."""
+        if ctx is None:
+            return None
+        session: Any = None
+        with contextlib.suppress(AttributeError, ValueError, LookupError, TypeError):
+            req_ctx = getattr(ctx, "request_context", None)
+            if req_ctx is not None:
+                session = getattr(req_ctx, "session", None)
+        if session is None:
+            with contextlib.suppress(AttributeError, ValueError, LookupError, TypeError):
+                session = getattr(ctx, "session", None)
+        return session
+
+    def _get_elicit_semaphore(self, ctx: Any = None) -> asyncio.Semaphore:
+        """Return per-session (or per-loop fallback) bounded elicitation semaphore."""
         loop = asyncio.get_running_loop()
+        session = self._extract_session_from_ctx(ctx)
         with self._elicit_sem_lock:
+            if session is not None:
+                sid = id(session)
+                sess_map = self._elicit_session_semaphores.get(loop)
+                if sess_map is None:
+                    sess_map = {}
+                    self._elicit_session_semaphores[loop] = sess_map
+                existing = sess_map.get(sid)
+                if existing is not None and existing[0]() is session:
+                    return existing[1]
+
+                def _cleanup(
+                    dead_ref: weakref.ref[Any],
+                    _m: dict[int, tuple[weakref.ref[Any], asyncio.Semaphore]] = sess_map,
+                    _sid: int = sid,
+                    _lk: threading.RLock = self._elicit_sem_lock,
+                ) -> None:
+                    with _lk:
+                        cur = _m.get(_sid)
+                        if cur is not None and cur[0] is dead_ref:
+                            _m.pop(_sid, None)
+
+                try:
+                    ref: weakref.ref[Any] | None = weakref.ref(session, _cleanup)
+                except TypeError:
+                    ref = None
+                if ref is not None:
+                    sem = asyncio.Semaphore(self.MAX_CONCURRENT_ELICITATIONS)
+                    sess_map[sid] = (ref, sem)
+                    return sem
+
             sem = self._elicit_semaphores.get(loop)
             if sem is None:
                 sem = asyncio.Semaphore(self.MAX_CONCURRENT_ELICITATIONS)
                 self._elicit_semaphores[loop] = sem
             return sem
+
+    def _get_global_elicit_semaphore(self) -> asyncio.Semaphore:
+        """Return per-server per-running-loop global bounded elicitation semaphore."""
+        loop = asyncio.get_running_loop()
+        with self._elicit_sem_lock:
+            sem = self._elicit_global_semaphores.get(loop)
+            if sem is None:
+                sem = asyncio.Semaphore(self.MAX_GLOBAL_CONCURRENT_ELICITATIONS)
+                self._elicit_global_semaphores[loop] = sem
+            return sem
+
+    async def _acquire_elicit_slots(
+        self, ctx: Any
+    ) -> tuple[asyncio.Semaphore, asyncio.Semaphore] | None:
+        """Non-blockingly acquire both per-session and global elicitation slots, or return None."""
+        sess_sem = self._get_elicit_semaphore(ctx)
+        global_sem = self._get_global_elicit_semaphore()
+        if sess_sem.locked() or global_sem.locked():
+            return None
+        await sess_sem.acquire()
+        try:
+            # Defense-in-depth if global_sem becomes locked between acquires (or in tests).
+            if global_sem.locked():
+                sess_sem.release()
+                return None
+            await global_sem.acquire()
+        except BaseException:
+            sess_sem.release()
+            raise
+        return sess_sem, global_sem
 
     def _make_proposal_executor(
         self, snap: InventorySnapshot, *, decided_by: str
@@ -6618,9 +6843,9 @@ class ConnpyMCPServer:
             )
             return staged_response
 
-        # Step 5: Acquire per-loop concurrency slot around Form Mode elicitation only
-        sem = self._get_elicit_semaphore()
-        if sem.locked():
+        # Step 5: Acquire per-session and global concurrency slots around Form Mode elicitation only
+        slots = await self._acquire_elicit_slots(ctx)
+        if slots is None:
             self._emit_fallback_audit_nonfatal(
                 tool=tool_name,
                 target=target,
@@ -6630,7 +6855,7 @@ class ConnpyMCPServer:
             )
             return staged_response
 
-        await sem.acquire()
+        sess_sem, global_sem = slots
         try:
             elicit_res = await asyncio.wait_for(
                 self._send_form_elicitation(
@@ -6653,7 +6878,8 @@ class ConnpyMCPServer:
             )
             return staged_response
         finally:
-            sem.release()
+            global_sem.release()
+            sess_sem.release()
 
         # Step 6: Mutually exclusive tri-state decision handling (slot already released)
         elicit_action = getattr(elicit_res, "action", None)
