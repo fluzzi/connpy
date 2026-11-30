@@ -252,11 +252,17 @@ class AIService(BaseService):
 
     async def aask_copilot(self, terminal_buffer, user_question, node_info=None, chunk_callback=None):
         """Ask the AI copilot for terminal assistance asynchronously."""
-        from connpy.ai import ai, run_ai_async
         import asyncio
+
+        from connpy.ai import ai, run_ai_async
+
         agent = ai(self.config)
         future = run_ai_async(agent.aask_copilot(terminal_buffer, user_question, node_info, chunk_callback=chunk_callback))
-        return await asyncio.wrap_future(future)
+        try:
+            return await asyncio.wrap_future(future)
+        except asyncio.CancelledError:
+            future.cancel()
+            raise
 
 
     def list_sessions(self, limit=None):

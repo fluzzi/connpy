@@ -44,7 +44,8 @@ class ShellHandler:
         elif shell_config.get("logging"):
             n.logs = shell_config.get("log_path", os.path.expanduser("~/.config/conn/shell_logs/session.log"))
 
-        n.interact(debug=getattr(args, 'debug', False))
+        ai_service = getattr(getattr(self.app, "services", None), "ai", None)
+        n.interact(debug=getattr(args, 'debug', False), ai_service=ai_service)
 
     def _build_local_identity(self, shell_config):
         return {

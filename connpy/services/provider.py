@@ -30,6 +30,7 @@ class ServiceProvider:
         self._sync = None
         self._users = None
         self._ai = None
+        self._raw_channel = None
         self.set_enforce_context(self.enforce_context)
 
         if mode == "local":
@@ -102,9 +103,10 @@ class ServiceProvider:
                     return f.read().strip()
             return None
 
-        channel = grpc.insecure_channel(self.remote_host)
+        raw_channel = grpc.insecure_channel(self.remote_host)
+        self._raw_channel = raw_channel
         interceptor = AuthClientInterceptor(get_token)
-        channel = grpc.intercept_channel(channel, interceptor)
+        channel = grpc.intercept_channel(raw_channel, interceptor)
         
         # Surgical fix: Keep ConfigService local for mode/theme management, 
         # but delegate encryption to the server stub.
@@ -202,3 +204,10 @@ class ServiceProvider:
     @ai.setter
     def ai(self, value):
         self._ai = value
+
+    def close(self) -> None:
+        """Close any underlying gRPC channel held by this provider."""
+        if self._raw_channel is not None:
+            with suppress(Exception):
+                self._raw_channel.close()
+            self._raw_channel = None

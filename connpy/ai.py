@@ -1387,11 +1387,13 @@ class ai:
         vendor_reference = ""
         if os_info and os_info != "unknown":
             try:
-                os_filename = os_info.lower().replace(" ", "_")
-                ref_path = os.path.join(self.config.defaultdir, "ai_references", f"{os_filename}.md")
-                if os.path.exists(ref_path):
-                    with open(ref_path, "r") as f:
-                        vendor_reference = f.read().strip()
+                os_filename = str(os_info).lower().replace(" ", "_")
+                if re.fullmatch(r"[a-z0-9._-]+", os_filename) and ".." not in os_filename:
+                    ref_dir = os.path.realpath(os.path.join(self.config.defaultdir, "ai_references"))
+                    ref_path = os.path.realpath(os.path.join(ref_dir, f"{os_filename}.md"))
+                    if os.path.commonpath([ref_dir, ref_path]) == ref_dir and os.path.isfile(ref_path):
+                        with open(ref_path, "r") as f:
+                            vendor_reference = f.read().strip()
             except Exception:
                 pass
         

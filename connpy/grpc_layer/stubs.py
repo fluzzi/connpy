@@ -1,13 +1,16 @@
+import asyncio
+import json
 import queue
 import re
 import threading
+from contextlib import suppress
 from functools import wraps
 
 import grpc
 from google.protobuf.empty_pb2 import Empty
 
 from .. import printer
-from ..auth_utils import MAX_REMOTE_FILTER_NODES
+from ..auth_utils import MAX_REMOTE_FILTER_NODES, sanitize_log_message
 from ..hooks import MethodHook
 from ..services.exceptions import ConnpyError, NodeNotFoundError
 from ..utils import log_cleaner
@@ -1199,6 +1202,184 @@ class AIStub:
     @handle_errors
     def load_session_data(self, session_id):
         return from_struct(self.stub.load_session_data(connpy_pb2.StringRequest(value=session_id)).data)
+
+    @staticmethod
+    def _build_copilot_request(terminal_buffer, user_question, node_info=None) -> connpy_pb2.CopilotRequest:
+        if node_info is None:
+            node_info_json = ""
+        elif isinstance(node_info, dict):
+            clean_info = {
+                k: v
+                for k, v in node_info.items()
+                if k not in ("context_blocks", "full_buffer")
+            }
+            node_info_json = json.dumps(clean_info, default=str)
+        else:
+            node_info_json = json.dumps(node_info, default=str)
+        return connpy_pb2.CopilotRequest(
+            terminal_buffer=str(terminal_buffer or ""),
+            user_question=str(user_question or ""),
+            node_info_json=node_info_json,
+        )
+
+    @staticmethod
+    def _normalize_copilot_result(raw: dict | None) -> dict:
+        d = raw if isinstance(raw, dict) else {}
+        return {
+            "commands": list(d.get("commands") or []),
+            "guide": str(d.get("guide") or ""),
+            "notes": str(d.get("notes") or ""),
+            "risk_level": str(d.get("risk_level") or "low"),
+            "error": d.get("error") or None,
+        }
+
+    @staticmethod
+    def _copilot_error_result(msg: str) -> dict:
+        return {
+            "commands": [],
+            "guide": "",
+            "notes": "",
+            "risk_level": "low",
+            "error": msg,
+        }
+
+    def _normalize_unary_copilot_response(self, resp) -> dict:
+        return self._normalize_copilot_result({
+            "commands": list(getattr(resp, "commands", []) or []),
+            "guide": getattr(resp, "guide", ""),
+            "notes": getattr(resp, "notes", ""),
+            "risk_level": getattr(resp, "risk_level", "low"),
+            "error": getattr(resp, "error", "") or None,
+        })
+
+    def _format_copilot_rpc_error(self, exc: grpc.RpcError) -> str:
+        code = exc.code() if callable(getattr(exc, "code", None)) else None
+        raw_detail = exc.details() if callable(getattr(exc, "details", None)) else None
+        detail = sanitize_log_message(raw_detail or str(exc))
+        if code == grpc.StatusCode.UNAUTHENTICATED:
+            return f"Remote AI authentication failed (run 'conn login'): {detail}"
+        if (
+            code == grpc.StatusCode.UNAVAILABLE
+            or "failed to connect to all addresses" in detail.lower()
+        ):
+            return f"Failed to connect to remote host at {self.remote_host} (Connection refused)"
+        if code == grpc.StatusCode.DEADLINE_EXCEEDED:
+            return f"Request to {self.remote_host} timed out"
+        return detail
+
+    def ask_copilot(self, terminal_buffer, user_question, node_info=None, chunk_callback=None) -> dict:
+        req = self._build_copilot_request(terminal_buffer, user_question, node_info=node_info)
+        chunks_received = False
+        try:
+            for resp in self.stub.ask_copilot_stream(req):
+                if resp.text_chunk:
+                    chunks_received = True
+                    if chunk_callback:
+                        chunk_callback(resp.text_chunk)
+                if resp.is_final:
+                    return self._normalize_copilot_result(from_struct(resp.full_result))
+            return self._copilot_error_result("Remote AI stream ended unexpectedly")
+        except grpc.RpcError as exc:
+            code = exc.code() if callable(getattr(exc, "code", None)) else None
+            if code == grpc.StatusCode.UNIMPLEMENTED and not chunks_received:
+                try:
+                    unary_resp = self.stub.ask_copilot(req)
+                    return self._normalize_unary_copilot_response(unary_resp)
+                except grpc.RpcError as unary_exc:
+                    return self._copilot_error_result(self._format_copilot_rpc_error(unary_exc))
+                except Exception as unary_exc:  # noqa: BLE001
+                    return self._copilot_error_result(sanitize_log_message(str(unary_exc)))
+            return self._copilot_error_result(self._format_copilot_rpc_error(exc))
+        except Exception as exc:  # noqa: BLE001
+            return self._copilot_error_result(sanitize_log_message(str(exc)))
+
+    async def aask_copilot(self, terminal_buffer, user_question, node_info=None, chunk_callback=None) -> dict:
+        req = self._build_copilot_request(terminal_buffer, user_question, node_info=node_info)
+        loop = asyncio.get_running_loop()
+        event_queue: asyncio.Queue = asyncio.Queue()
+        call_lock = threading.Lock()
+        state: dict[str, object] = {"cancelled": False, "call": None}
+
+        def _put(item):
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(event_queue.put_nowait, item)
+
+        def _reader():
+            chunks_received = False
+            saw_final = False
+            try:
+                with call_lock:
+                    if state["cancelled"]:
+                        return
+                    rpc_call = self.stub.ask_copilot_stream(req)
+                    state["call"] = rpc_call
+                    if state["cancelled"]:
+                        with suppress(Exception):
+                            rpc_call.cancel()
+                        return
+                for resp in rpc_call:
+                    if state["cancelled"]:
+                        break
+                    if resp.text_chunk:
+                        chunks_received = True
+                        _put(("chunk", resp.text_chunk))
+                    if resp.is_final:
+                        saw_final = True
+                        _put(("final", self._normalize_copilot_result(from_struct(resp.full_result))))
+                        break
+            except grpc.RpcError as exc:
+                code = exc.code() if callable(getattr(exc, "code", None)) else None
+                if (
+                    code == grpc.StatusCode.UNIMPLEMENTED
+                    and not chunks_received
+                    and not state["cancelled"]
+                ):
+                    try:
+                        with call_lock:
+                            if state["cancelled"]:
+                                return
+                        unary_resp = self.stub.ask_copilot(req)
+                        if not state["cancelled"]:
+                            saw_final = True
+                            _put(("final", self._normalize_unary_copilot_response(unary_resp)))
+                    except grpc.RpcError as unary_exc:
+                        if not state["cancelled"]:
+                            _put(("error", self._format_copilot_rpc_error(unary_exc)))
+                    except Exception as unary_exc:  # noqa: BLE001
+                        if not state["cancelled"]:
+                            _put(("error", sanitize_log_message(str(unary_exc))))
+                elif not state["cancelled"]:
+                    _put(("error", self._format_copilot_rpc_error(exc)))
+            except Exception as exc:  # noqa: BLE001
+                if not state["cancelled"]:
+                    _put(("error", sanitize_log_message(str(exc))))
+            else:
+                if not saw_final and not state["cancelled"]:
+                    _put(("error", "Remote AI stream ended unexpectedly"))
+            finally:
+                _put(("eof", None))
+
+        threading.Thread(target=_reader, daemon=True).start()
+
+        try:
+            while True:
+                kind, payload = await event_queue.get()
+                if kind == "chunk":
+                    if chunk_callback:
+                        chunk_callback(payload)
+                elif kind == "final":
+                    return payload
+                elif kind == "error":
+                    return self._copilot_error_result(payload)
+                elif kind == "eof":
+                    return self._copilot_error_result("Remote AI stream ended unexpectedly")
+        finally:
+            with call_lock:
+                state["cancelled"] = True
+                active_call = state["call"]
+            if active_call is not None and hasattr(active_call, "cancel"):
+                with suppress(Exception):
+                    active_call.cancel()
 
 class SystemStub:
     def __init__(self, channel, remote_host):

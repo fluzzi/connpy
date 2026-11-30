@@ -529,6 +529,11 @@ class CopilotInterface:
                         await asyncio.sleep(0.05)
                     result = await ai_task
                 except asyncio.CancelledError:
+                    from contextlib import suppress
+
+                    ai_task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await ai_task
                     status_spinner.stop()
                     _finalize_mission("user_cancelled")
                     return "cancel", None, None
@@ -541,7 +546,7 @@ class CopilotInterface:
                     self.console.print(Rule(style=persona_color))
                 
                 if not result or result.get("error"):
-                    if first_chunk and result and result.get("error"):
+                    if result and result.get("error"):
                         self.console.print(f"[red]Error: {result['error']}[/red]")
                     _finalize_mission("user_cancelled")
                     return "cancel", None, None

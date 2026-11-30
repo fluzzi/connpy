@@ -1789,13 +1789,14 @@ class node:
             await asyncio.sleep(0.8)
 
     @MethodHook
-    def interact(self, debug=False, logger=None):
+    def interact(self, debug=False, logger=None, ai_service=None):
         '''
         Asynchronous interactive session using Smart Tunnel architecture.
         Allows multiplexing I/O and handling SIGWINCH events locally without blocking.
         '''
         connect = self._connect(debug=debug, logger=logger)
         if connect is True:
+            owned_providers: list = []
             try:
                 self._setup_interact_environment(debug=debug, logger=logger, async_mode=True)
                 
@@ -1808,10 +1809,16 @@ class node:
                         _LOGGER.debug("Failed resizing child window: %s", exc)
                 
                 # Build local copilot handler
-                copilot_handler = self._build_local_copilot_handler()
+                copilot_handler = self._build_local_copilot_handler(
+                    ai_service=ai_service,
+                    _owned_providers=owned_providers,
+                )
                 
                 asyncio.run(self._async_interact_loop(local_stream, resize_callback, copilot_handler=copilot_handler))
             finally:
+                for prov in owned_providers:
+                    with suppress(Exception):
+                        prov.close()
                 self._teardown_interact_environment()
         else:
             if logger:
@@ -1820,18 +1827,23 @@ class node:
                 printer.error(f"Connection failed: {connect!s}")
             sys.exit(1)
 
-    def _build_local_copilot_handler(self):
+    def _build_local_copilot_handler(self, ai_service=None, _owned_providers=None):
         """Build copilot handler for local CLI sessions using rich for rendering."""
         config = getattr(self, 'config', None) if hasattr(self, 'config') else None
-        return self._copilot_handler(config)
+        return self._copilot_handler(
+            config,
+            ai_service=ai_service,
+            _owned_providers=_owned_providers,
+        )
 
-    def _copilot_handler(self, config):
+    def _copilot_handler(self, config, ai_service=None, _owned_providers=None):
         """Unified copilot handler for local session."""
+        resolved_ai_service = ai_service
 
         async def handler(buffer, node_info, stream, child_fd, cmd_byte_positions=None):
+            nonlocal resolved_ai_service
             try:
                 from .cli.terminal_ui import CopilotInterface
-                from .services.ai_service import AIService
 
                 interface = CopilotInterface(
                     config, 
@@ -1842,16 +1854,53 @@ class node:
                 stream.copilot_history = interface.history
                 stream.copilot_state = interface.session_state
                 interface.session_state['banner_shown'] = False
-                
-                ai_service = AIService(config)
-                
-                async def on_ai_call(active_buffer, question, chunk_callback, merged_node_info):
-                    return await ai_service.aask_copilot(
-                        active_buffer,
-                        question,
-                        node_info=merged_node_info,
-                        chunk_callback=chunk_callback
-                    )
+
+                init_error = None
+                if resolved_ai_service is None:
+                    cfg_dict = getattr(config, "config", None) if config else None
+                    is_api_server = len(sys.argv) > 1 and sys.argv[1] == "api"
+                    if (
+                        not is_api_server
+                        and isinstance(cfg_dict, dict)
+                        and cfg_dict.get("service_mode") == "remote"
+                        and isinstance(cfg_dict.get("remote_host"), str)
+                        and cfg_dict.get("remote_host").strip()
+                    ):
+                        try:
+                            from .services.provider import ServiceProvider
+
+                            prov = ServiceProvider(
+                                config,
+                                mode="remote",
+                                remote_host=cfg_dict["remote_host"].strip(),
+                            )
+                            if _owned_providers is not None:
+                                _owned_providers.append(prov)
+                            resolved_ai_service = prov.ai
+                        except Exception as exc:  # noqa: BLE001
+                            init_error = str(exc)
+                    else:
+                        from .services.ai_service import AIService
+
+                        resolved_ai_service = AIService(config)
+
+                if init_error is not None:
+                    async def on_ai_call(active_buffer, question, chunk_callback, merged_node_info):
+                        return {
+                            "commands": [],
+                            "guide": "",
+                            "notes": "",
+                            "risk_level": "low",
+                            "error": init_error,
+                        }
+                else:
+                    async def on_ai_call(active_buffer, question, chunk_callback, merged_node_info):
+                        return await resolved_ai_service.aask_copilot(
+                            active_buffer,
+                            question,
+                            node_info=merged_node_info,
+                            chunk_callback=chunk_callback
+                        )
                 # Get raw bytes from BytesIO
                 raw_bytes = self.mylog.getvalue()
                 

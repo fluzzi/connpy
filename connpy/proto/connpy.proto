@@ -65,6 +65,7 @@ service AIService {
     rpc ask (stream AskRequest) returns (stream AIResponse) {}
     rpc confirm (StringRequest) returns (BoolResponse) {}
     rpc ask_copilot (CopilotRequest) returns (CopilotResponse) {}
+    rpc ask_copilot_stream (CopilotRequest) returns (stream AIResponse) {}
     rpc list_sessions (google.protobuf.Empty) returns (ValueResponse) {}
     rpc delete_session (StringRequest) returns (google.protobuf.Empty) {}
     rpc configure_provider (ProviderRequest) returns (google.protobuf.Empty) {}
@@ -289,6 +290,7 @@ message CopilotResponse {
     string guide = 2;
     string risk_level = 3;
     string error = 4;
+    string notes = 5;
 }
 
 message MCPRequest {

@@ -18,6 +18,7 @@ from ..auth_utils import (
     MAX_JSON_INPUT_DEPTH,
     SanitizedAuthError,
     sanitize_exception,
+    sanitize_log_message,
     validate_auth_budget_tags,
     validate_fallback_entries,
     validate_json_depth_and_size,
@@ -1341,21 +1342,129 @@ class AIServicer(connpy_pb2_grpc.AIServiceServicer):
         res = self.service.confirm(request.value)
         return connpy_pb2.BoolResponse(value=res)
 
+    def _parse_copilot_node_info(self, raw_json: str, context) -> dict:
+        if not raw_json:
+            return {}
+        try:
+            parsed = validate_json_depth_and_size(
+                raw_json,
+                max_bytes=262_144,
+                max_depth=8,
+            )
+            if not isinstance(parsed, dict):
+                raise TypeError("node_info_json must be a JSON object")
+        except (ValueError, TypeError, SanitizedAuthError) as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            return {}
+        return {
+            k: v
+            for k, v in parsed.items()
+            if k not in ("context_blocks", "full_buffer")
+        }
+
     @handle_errors
     def ask_copilot(self, request, context):
-        import json
-        node_info = json.loads(request.node_info_json) if request.node_info_json else None
-        result = self.service.ask_copilot(
-            request.terminal_buffer,
-            request.user_question,
-            node_info
+        node_info = self._parse_copilot_node_info(request.node_info_json, context)
+        result = (
+            self.service.ask_copilot(
+                request.terminal_buffer,
+                request.user_question,
+                node_info,
+            )
+            or {}
         )
         return connpy_pb2.CopilotResponse(
-            commands=result.get("commands", []),
-            guide=result.get("guide", ""),
-            risk_level=result.get("risk_level", "low"),
-            error=result.get("error") or ""
+            commands=list(result.get("commands") or []),
+            guide=str(result.get("guide") or ""),
+            notes=str(result.get("notes") or ""),
+            risk_level=str(result.get("risk_level") or "low"),
+            error=str(result.get("error") or ""),
         )
+
+    @handle_errors
+    def ask_copilot_stream(self, request, context):
+        import queue
+        import threading
+
+        from ..ai import run_ai_async
+
+        service = self.service
+        node_info = self._parse_copilot_node_info(request.node_info_json, context)
+
+        chunk_queue: queue.Queue = queue.Queue()
+        cancelled = threading.Event()
+
+        def on_chunk(text):
+            if text and not cancelled.is_set():
+                chunk_queue.put(("text", text))
+
+        future = run_ai_async(
+            service.aask_copilot(
+                request.terminal_buffer,
+                request.user_question,
+                node_info,
+                chunk_callback=on_chunk,
+            )
+        )
+
+        def _on_done(fut):
+            if cancelled.is_set() or fut.cancelled():
+                chunk_queue.put((None, None))
+                return
+            try:
+                res = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                chunk_queue.put((
+                    "final",
+                    {
+                        "commands": [],
+                        "guide": "",
+                        "notes": "",
+                        "risk_level": "low",
+                        "error": sanitize_log_message(str(exc)),
+                    },
+                ))
+                chunk_queue.put((None, None))
+                return
+            if res is None:
+                chunk_queue.put((None, None))
+                return
+            normalized = {
+                "commands": list(res.get("commands") or []),
+                "guide": str(res.get("guide") or ""),
+                "notes": str(res.get("notes") or ""),
+                "risk_level": str(res.get("risk_level") or "low"),
+                "error": res.get("error") or None,
+            }
+            chunk_queue.put(("final", normalized))
+            chunk_queue.put((None, None))
+
+        future.add_done_callback(_on_done)
+
+        def _on_cancel():
+            cancelled.set()
+            future.cancel()
+            chunk_queue.put((None, None))
+
+        context.add_callback(_on_cancel)
+
+        try:
+            while True:
+                try:
+                    msg_type, val = chunk_queue.get(timeout=0.5)
+                except queue.Empty:
+                    if not context.is_active():
+                        break
+                    continue
+                if msg_type is None and val is None:
+                    break
+                if msg_type == "text":
+                    yield connpy_pb2.AIResponse(text_chunk=val, is_final=False)
+                elif msg_type == "final":
+                    yield connpy_pb2.AIResponse(is_final=True, full_result=to_struct(val))
+        finally:
+            cancelled.set()
+            future.cancel()
 
     @handle_errors
     def list_sessions(self, request, context):
