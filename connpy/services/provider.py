@@ -95,12 +95,14 @@ class ServiceProvider:
 
         def get_token():
             env_token = os.environ.get("CONNPY_TOKEN")
-            if env_token:
-                return env_token
+            if env_token is not None and env_token.strip():
+                return env_token.strip()
             token_path = os.path.join(self.config.defaultdir, ".token")
             if os.path.exists(token_path):
-                with suppress(OSError, UnicodeDecodeError), open(token_path) as f:
-                    return f.read().strip()
+                with suppress(OSError, UnicodeDecodeError), open(token_path, encoding="utf-8") as f:
+                    file_token = f.read().strip()
+                    if file_token:
+                        return file_token
             return None
 
         raw_channel = grpc.insecure_channel(self.remote_host)

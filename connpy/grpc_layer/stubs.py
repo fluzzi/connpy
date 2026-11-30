@@ -25,7 +25,11 @@ def handle_errors(func):
             return func(*args, **kwargs)
         except grpc.RpcError as e:
             # Re-raise gRPC errors as native ConnpyError to keep CLI handlers agnostic
-            details = e.details()
+            raw_details = None
+            if hasattr(e, "details") and callable(e.details):
+                with suppress(Exception):
+                    raw_details = e.details()
+            details = raw_details if raw_details else str(e)
 
             # Identify the host if available on the instance
             instance = args[0] if args else None
@@ -41,7 +45,13 @@ def handle_errors(func):
             else:
                 simplified = details
 
-            raise ConnpyError(simplified)
+            err = ConnpyError(simplified)
+            grpc_code = None
+            if hasattr(e, "code") and callable(e.code):
+                with suppress(Exception):
+                    grpc_code = e.code()
+            err.grpc_code = grpc_code
+            raise err from None
     return wrapper
 
 
@@ -1532,8 +1542,11 @@ class AuthStub:
         }
 
     @handle_errors
-    def list_api_tokens(self):
-        resp = self.stub.list_api_tokens(Empty())
+    def list_api_tokens(self, timeout=None):
+        if timeout is not None:
+            resp = self.stub.list_api_tokens(Empty(), timeout=timeout)
+        else:
+            resp = self.stub.list_api_tokens(Empty())
         return [
             {
                 "token_id": t.token_id,
