@@ -432,7 +432,7 @@ class RunHandler:
                         })
                         sys.exit(2)
 
-                    if action == "run":
+                    if action in ("run", "configure"):
                         raw_results = self.app.services.execution.run_commands(
                             nodes_filter=resolved_nodes,
                             commands=commands,
@@ -666,7 +666,7 @@ class RunHandler:
         results = {}
         try:
             header_printed = False
-            if action == "run":
+            if action in ("run", "configure"):
                 # If stdout is true, we stream results as they arrive
                 def _on_run_complete(unique, node_output, node_status):
                     nonlocal header_printed

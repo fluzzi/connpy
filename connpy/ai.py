@@ -1680,7 +1680,7 @@ Connpy YAML Playbook Canonical Schema:
 ---
 tasks:
 - name: "Task Description"
-  action: 'run' # Can be 'run' or 'test'. Mandatory.
+  action: 'run' # Can be 'run', 'test', or 'configure'. Mandatory.
   nodes: # List of nodes filter or regular expressions to work on. Mandatory. Can be a string or array of strings. Supports regex (e.g. 'router.*@office' to match all routers in the 'office' folder).
   - 'router1@office'
   - 'router.*@office' # Regex filters are fully supported to match multiple nodes dynamically.
@@ -1842,8 +1842,8 @@ class PlaybookBuilderAgent:
                         return {"valid": False, "error": f"Task '{name}' (index {idx}) 'nodes' list contains a non-string value at index {n_idx}: {node_item}"}
 
             action = task["action"]
-            if action not in ["run", "test"]:
-                return {"valid": False, "error": f"Task '{name}' (index {idx}) has invalid action '{action}'. Choices are: 'run', 'test'."}
+            if action not in ["run", "test", "configure"]:
+                return {"valid": False, "error": f"Task '{name}' (index {idx}) has invalid action '{action}'. Choices are: 'run', 'test', 'configure'."}
 
             if action == "test" and "expected" not in task:
                 return {"valid": False, "error": f"Task '{name}' (index {idx}) has action 'test' but is missing the mandatory 'expected' key."}

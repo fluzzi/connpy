@@ -1900,6 +1900,7 @@ class ConnpyMCPServer:
         snap: InventorySnapshot,
         raw_nodes: str | list[str],
         commands: list[str],
+        action: str = "run",
     ) -> tuple[str, list[str], str, dict[str, dict[str, Any]], str | None]:
         """Resolve targets from snap, validate Axis B guards, and return pinned filter.
 
@@ -1909,7 +1910,9 @@ class ConnpyMCPServer:
             decision_status in {"allowed", "denied", "error"}
         """
         decision_status, resolved, pinned, node_meta_map, err_msg, _ = (
-            self._resolve_and_authorize_targets_detailed(snap, raw_nodes, commands)
+            self._resolve_and_authorize_targets_detailed(
+                snap, raw_nodes, commands, action=action
+            )
         )
         if decision_status == "elicit_required":
             return "denied", resolved, "", node_meta_map, err_msg
@@ -1920,6 +1923,7 @@ class ConnpyMCPServer:
         snap: InventorySnapshot,
         raw_nodes: str | list[str],
         commands: list[str],
+        action: str = "run",
     ) -> tuple[str, list[str], str, dict[str, dict[str, Any]], str | None, frozenset[str]]:
         """Resolve targets from snap, validate Axis B guards, and surface per-target elicit status.
 
@@ -2104,18 +2108,29 @@ class ConnpyMCPServer:
         secrets_cache: dict[str, set[str]] = {}
         elicit_targets: set[str] = set()
         elicit_reasons: list[str] = []
+        cmds_seq = commands if isinstance(commands, (list, tuple)) else [commands]
         for nid in resolved:
             meta = node_meta_map[nid]
             os_name = self._resolve_meta_os_name(meta, snap)
-            for cmd in commands:
-                decision = self.policy_engine.evaluate_command(cmd, os_name=os_name)
-                if not decision.allowed:
+            decisions = self.policy_engine.evaluate_commands(commands, os_name=os_name)
+            for cmd, decision in zip(cmds_seq, decisions, strict=True):
+                eff_allowed = decision.allowed
+                eff_reason = decision.reason
+                if (
+                    eff_allowed
+                    and action == "configure"
+                    and not pol.legacy_trust_effective
+                    and pol.device_mode not in ("configure", "full")
+                ):
+                    eff_allowed = False
+                    eff_reason = f"Device mode '{pol.device_mode}' denies action='configure'"
+                if not eff_allowed:
                     sec_map = self._collect_node_secrets_map(snap, [nid], secrets_cache)
                     nsec = sec_map.get(nid, set())
                     redact_on = bool(self.output_config.redact_secrets)
-                    red_cmd, _ = redact_output(cmd, known_secrets=nsec, enabled=redact_on)
+                    red_cmd, _ = redact_output(str(cmd), known_secrets=nsec, enabled=redact_on)
                     red_reason, _ = redact_output(
-                        decision.reason, known_secrets=nsec, enabled=redact_on
+                        eff_reason, known_secrets=nsec, enabled=redact_on
                     )
                     return (
                         "denied",
@@ -2125,7 +2140,7 @@ class ConnpyMCPServer:
                         f"Permission denied on target '{nid}' ({decision.os_family}): command {red_cmd!r} blocked ({red_reason})",
                         frozenset(),
                     )
-                if decision.tier in (
+                if (action == "configure" and not pol.legacy_trust_effective) or decision.tier in (
                     CommandTier.L1_CONFIGURE,
                     CommandTier.L2_DESTRUCTIVE,
                     CommandTier.UNKNOWN_CMD,
@@ -2212,6 +2227,95 @@ class ConnpyMCPServer:
                     cache[nid] = collect_node_known_secrets(nid, snap.config)
         return cache
 
+    def _evaluate_commands_for_node(
+        self,
+        *,
+        nid: str,
+        commands: Sequence[str],
+        actual_os: str,
+        os_override: str = "",
+        known_secrets: Iterable[str] = (),
+        case_sensitive: bool = False,
+        target_decision_status: str = "allowed",
+        target_err_msg: str | None = None,
+        action: str = "run",
+    ) -> list[dict[str, Any]]:
+        """Evaluate a sequence of commands on a resolved node and return redacted structured metadata."""
+        pol = self.policy_engine.config
+        actual_normalized_os = normalize_os_alias(actual_os)
+        actual_os_family = resolve_os_family(actual_os)
+        eff_os = os_override or actual_os
+        cmds_seq = commands if isinstance(commands, (list, tuple)) else [commands]
+        decisions = self.policy_engine.evaluate_commands(commands, os_name=eff_os)
+        redact_on = bool(self.output_config.redact_secrets)
+        out: list[dict[str, Any]] = []
+
+        for cmd, dec in zip(cmds_seq, decisions, strict=True):
+            cmd_allowed = dec.allowed
+            reason = dec.reason
+            write_folder_ok = True
+            requires_elicitation = False
+            decision_str = "allowed" if cmd_allowed else "denied"
+            if (
+                cmd_allowed
+                and action == "configure"
+                and not pol.legacy_trust_effective
+                and pol.device_mode not in ("configure", "full")
+            ):
+                cmd_allowed = False
+                requires_elicitation = False
+                decision_str = "denied"
+                reason = f"Device mode '{pol.device_mode}' denies action='configure'"
+            if cmd_allowed and (
+                (action == "configure" and not pol.legacy_trust_effective)
+                or dec.tier
+                in (
+                    CommandTier.L1_CONFIGURE,
+                    CommandTier.L2_DESTRUCTIVE,
+                    CommandTier.UNKNOWN_CMD,
+                    CommandTier.BLOCKED_INJECTION,
+                )
+            ):
+                wf_status, wf_err = self.policy_engine.evaluate_device_write_folder(
+                    nid, is_folder=False, case_sensitive=case_sensitive
+                )
+                if wf_status == "denied":
+                    write_folder_ok = False
+                    cmd_allowed = False
+                    requires_elicitation = False
+                    decision_str = "denied"
+                    reason = wf_err
+                elif wf_status == "elicit_required":
+                    write_folder_ok = False
+                    cmd_allowed = False
+                    requires_elicitation = True
+                    decision_str = "elicit_required"
+                    reason = wf_err
+            if target_decision_status != "allowed" and (cmd_allowed or requires_elicitation):
+                cmd_allowed = False
+                requires_elicitation = False
+                decision_str = "denied"
+                reason = target_err_msg or reason
+            red_cmd, _ = redact_output(str(cmd), known_secrets=known_secrets, enabled=redact_on)
+            red_reason, _ = redact_output(reason, known_secrets=known_secrets, enabled=redact_on)
+            out.append({
+                "node": nid,
+                "normalized_os": dec.normalized_os,
+                "actual_normalized_os": actual_normalized_os,
+                "os_family": dec.os_family,
+                "actual_os_family": actual_os_family,
+                "os_override_used": bool(os_override),
+                "command": red_cmd,
+                "tier": dec.tier.value if dec.tier else None,
+                "allowed": cmd_allowed,
+                "decision": decision_str,
+                "requires_elicitation": requires_elicitation,
+                "reason": red_reason,
+                "warnings": list(dec.warnings) if cmd_allowed else [],
+                "write_folder_ok": write_folder_ok,
+            })
+        return out
+
     def _evaluate_command_for_node(
         self,
         *,
@@ -2225,60 +2329,17 @@ class ConnpyMCPServer:
         target_err_msg: str | None = None,
     ) -> dict[str, Any]:
         """Evaluate a single command on a resolved node and return redacted structured metadata."""
-        actual_normalized_os = normalize_os_alias(actual_os)
-        actual_os_family = resolve_os_family(actual_os)
-        eff_os = os_override or actual_os
-        dec = self.policy_engine.evaluate_command(cmd, os_name=eff_os)
-        cmd_allowed = dec.allowed
-        reason = dec.reason
-        write_folder_ok = True
-        requires_elicitation = False
-        decision_str = "allowed" if cmd_allowed else "denied"
-        if cmd_allowed and dec.tier in (
-            CommandTier.L1_CONFIGURE,
-            CommandTier.L2_DESTRUCTIVE,
-            CommandTier.UNKNOWN_CMD,
-            CommandTier.BLOCKED_INJECTION,
-        ):
-            wf_status, wf_err = self.policy_engine.evaluate_device_write_folder(
-                nid, is_folder=False, case_sensitive=case_sensitive
-            )
-            if wf_status == "denied":
-                write_folder_ok = False
-                cmd_allowed = False
-                requires_elicitation = False
-                decision_str = "denied"
-                reason = wf_err
-            elif wf_status == "elicit_required":
-                write_folder_ok = False
-                cmd_allowed = False
-                requires_elicitation = True
-                decision_str = "elicit_required"
-                reason = wf_err
-        if target_decision_status != "allowed" and (cmd_allowed or requires_elicitation):
-            cmd_allowed = False
-            requires_elicitation = False
-            decision_str = "denied"
-            reason = target_err_msg or reason
-        redact_on = bool(self.output_config.redact_secrets)
-        red_cmd, _ = redact_output(cmd, known_secrets=known_secrets, enabled=redact_on)
-        red_reason, _ = redact_output(reason, known_secrets=known_secrets, enabled=redact_on)
-        return {
-            "node": nid,
-            "normalized_os": dec.normalized_os,
-            "actual_normalized_os": actual_normalized_os,
-            "os_family": dec.os_family,
-            "actual_os_family": actual_os_family,
-            "os_override_used": bool(os_override),
-            "command": red_cmd,
-            "tier": dec.tier.value if dec.tier else None,
-            "allowed": cmd_allowed,
-            "decision": decision_str,
-            "requires_elicitation": requires_elicitation,
-            "reason": red_reason,
-            "warnings": list(dec.warnings) if cmd_allowed else [],
-            "write_folder_ok": write_folder_ok,
-        }
+        return self._evaluate_commands_for_node(
+            nid=nid,
+            commands=[cmd],
+            actual_os=actual_os,
+            os_override=os_override,
+            known_secrets=known_secrets,
+            case_sensitive=case_sensitive,
+            target_decision_status=target_decision_status,
+            target_err_msg=target_err_msg,
+            action="run",
+        )[0]
 
     @staticmethod
     def _detect_os_retag(
@@ -2882,17 +2943,18 @@ class ConnpyMCPServer:
             meta = node_meta_map.get(nid, {})
             nsec = node_secrets_map.get(nid, set())
             actual_os = self._resolve_meta_os_name(meta, snap)
-            for cmd in parsed_commands:
-                ev = self._evaluate_command_for_node(
-                    nid=nid,
-                    cmd=cmd,
-                    actual_os=actual_os,
-                    os_override=os_name,
-                    known_secrets=nsec,
-                    case_sensitive=case_sens,
-                    target_decision_status=decision_status,
-                    target_err_msg=err_msg,
-                )
+            evs = self._evaluate_commands_for_node(
+                nid=nid,
+                commands=parsed_commands,
+                actual_os=actual_os,
+                os_override=os_name,
+                known_secrets=nsec,
+                case_sensitive=case_sens,
+                target_decision_status=decision_status,
+                target_err_msg=err_msg,
+                action="run",
+            )
+            for ev in evs:
                 evaluations.append(
                     {
                         "node": ev["node"],
@@ -3408,11 +3470,11 @@ class ConnpyMCPServer:
                 norm_nodes = nodes
 
             action = task["action"]
-            if action not in ["run", "test"]:
+            if action not in ["run", "test", "configure"]:
                 return (
                     False,
                     [],
-                    f"Task '{name}' (index {idx}) invalid action '{action}'. Choices: 'run', 'test'.",
+                    f"Task '{name}' (index {idx}) invalid action '{action}'. Choices: 'run', 'test', 'configure'.",
                 )
 
             if action == "test" and "expected" not in task:
@@ -3578,7 +3640,9 @@ class ConnpyMCPServer:
 
             for task in normalized_tasks:
                 decision_status, resolved, _, node_meta_map, err_msg = (
-                    self._resolve_and_authorize_targets(snap, task["nodes"], [])
+                    self._resolve_and_authorize_targets(
+                        snap, task["nodes"], [], action=task["action"]
+                    )
                 )
                 prepared_step4a.append((task, decision_status, resolved, node_meta_map, err_msg))
                 all_commands.extend(task["commands"])
@@ -3700,17 +3764,18 @@ class ConnpyMCPServer:
                     meta = node_meta_map.get(nid, {})
                     nsec = node_secrets_cache.get(nid, set())
                     actual_os = self._resolve_meta_os_name(meta, snap)
-                    for cmd in task["commands"]:
-                        ev = self._evaluate_command_for_node(
-                            nid=nid,
-                            cmd=cmd,
-                            actual_os=actual_os,
-                            os_override="",
-                            known_secrets=nsec,
-                            case_sensitive=case_sens,
-                            target_decision_status="allowed",
-                            target_err_msg=None,
-                        )
+                    evs = self._evaluate_commands_for_node(
+                        nid=nid,
+                        commands=task["commands"],
+                        actual_os=actual_os,
+                        os_override="",
+                        known_secrets=nsec,
+                        case_sensitive=case_sens,
+                        target_decision_status="allowed",
+                        target_err_msg=None,
+                        action=t_action,
+                    )
+                    for ev in evs:
                         total_cmd_evals += 1
                         if len(evals_shown) < MAX_VALIDATE_EVALUATIONS_PER_TASK:
                             evals_shown.append(ev)
@@ -3878,7 +3943,7 @@ class ConnpyMCPServer:
                     extra=deadline_extra,
                 )
             try:
-                if action == "run":
+                if action in ("run", "configure"):
                     task_status, task_node_results, task_fb_used, task_secs = (
                         self._execute_run_locked(
                             snap=snap,
@@ -4093,7 +4158,9 @@ class ConnpyMCPServer:
             expected_list = task["expected"]
 
             decision_status, resolved, pinned_filter, node_meta_map, err_msg = (
-                self._resolve_and_authorize_targets(snap, nodes, commands)
+                self._resolve_and_authorize_targets(
+                    snap, nodes, commands, action=action
+                )
             )
             if decision_status != "allowed":
                 self._safe_audit_nonfatal(
@@ -4140,6 +4207,19 @@ class ConnpyMCPServer:
             return False
         return any(ord(ch) in _WYSIWYS_CTRL_BIDI_SET for ch in str(text))
 
+    _SNAP1_BINDING_FIELDS: ClassVar[tuple[str, ...]] = (
+        "task_name",
+        "action",
+        "raw_nodes",
+        "task_decision_status",
+        "resolved",
+        "scope_tags",
+        "commands",
+        "expected",
+        "tiers",
+        "fingerprints",
+    )
+
     @staticmethod
     def _hmac_digest(val: Any) -> str:
         """Return ephemeral keyed HMAC-SHA256 digest (internal anti-TOCTOU use only)."""
@@ -4147,6 +4227,11 @@ class ConnpyMCPServer:
             "utf-8", errors="replace"
         )
         return hmac.new(_FINGERPRINT_HMAC_KEY, encoded, hashlib.sha256).hexdigest()
+
+    def _compute_snap1_binding_hmac(self, binding: Mapping[str, Any]) -> str:
+        """Compute keyed HMAC-SHA256 digest covering all 10 snap1 binding fields."""
+        payload = {k: binding.get(k) for k in self._SNAP1_BINDING_FIELDS}
+        return self._hmac_digest(payload)
 
     @classmethod
     def _hmac_sanitize_tree(cls, val: Any) -> Any:
@@ -4411,8 +4496,7 @@ class ConnpyMCPServer:
         max_sev = -1
         max_tier_val = CommandTier.L0_READONLY.value
         has_l2 = False
-        for cmd in cmds:
-            dec = self.policy_engine.evaluate_command(cmd, os_name=eff_os)
+        for dec in self.policy_engine.evaluate_commands(cmds, os_name=eff_os):
             t_val = dec.tier.value if dec.tier else CommandTier.UNKNOWN_CMD.value
             if dec.tier == CommandTier.L2_DESTRUCTIVE:
                 has_l2 = True
@@ -4753,12 +4837,51 @@ class ConnpyMCPServer:
                 prepared_playbook_tasks: list[tuple[str, str, str, list[str], list[str]]] = []
                 single_pinned = ""
                 toctou_err: str | None = None
+                if not snap1_bindings:
+                    toctou_err = "Anti-TOCTOU check failed: missing snap1 bindings"
                 for binding in snap1_bindings:
-                    cmds_list = list(binding["commands"])
-                    exp_list = list(binding["expected"])
+                    if not isinstance(binding, dict):
+                        toctou_err = "Anti-TOCTOU check failed: malformed snap1 binding"
+                        break
+                    stored_hmac = binding.get("binding_hmac")
+                    raw_tiers = binding.get("tiers")
+                    # Backward compatibility for pre-SPEC-17 direct unit callers passing legacy dict tiers without binding_hmac
+                    is_legacy_dict_tiers = (
+                        "binding_hmac" not in binding
+                        and binding.get("action") in ("run", "test")
+                        and isinstance(raw_tiers, dict)
+                        and bool(raw_tiers)
+                        and all(isinstance(v, dict) for v in raw_tiers.values())
+                    )
+                    if not is_legacy_dict_tiers:
+                        if not isinstance(stored_hmac, str) or not stored_hmac:
+                            toctou_err = "Anti-TOCTOU check failed: missing binding_hmac"
+                            break
+                        expected_hmac = self._compute_snap1_binding_hmac(binding)
+                        if not hmac.compare_digest(expected_hmac, stored_hmac):
+                            toctou_err = (
+                                "Anti-TOCTOU check failed: binding_hmac verification failed"
+                            )
+                            break
+
+                    raw_cmds = binding.get("commands")
+                    raw_exp = binding.get("expected")
+                    raw_res_bound = binding.get("resolved")
+                    if (
+                        not isinstance(raw_cmds, (list, tuple))
+                        or not isinstance(raw_exp, (list, tuple))
+                        or not isinstance(raw_res_bound, (list, tuple))
+                    ):
+                        toctou_err = "Anti-TOCTOU check failed: malformed binding sequences"
+                        break
+                    cmds_list = list(raw_cmds)
+                    exp_list = list(raw_exp)
                     dec2, res2, pinned2, meta2, err2, elicit2 = (
                         self._resolve_and_authorize_targets_detailed(
-                            verified_snap, binding["raw_nodes"], cmds_list
+                            verified_snap,
+                            binding["raw_nodes"],
+                            cmds_list,
+                            action=str(binding["action"]),
                         )
                     )
                     if dec2 != binding["task_decision_status"]:
@@ -4768,7 +4891,7 @@ class ConnpyMCPServer:
                             + (f" ({err2})" if err2 else "")
                         )
                         break
-                    if tuple(res2) != binding["resolved"]:
+                    if tuple(res2) != tuple(raw_res_bound):
                         toctou_err = "Anti-TOCTOU check failed: resolved target set changed after approval"
                         break
                     scope2 = {
@@ -4778,18 +4901,18 @@ class ConnpyMCPServer:
                     if scope2 != binding["scope_tags"]:
                         toctou_err = "Anti-TOCTOU check failed: target folder authorization scope changed"
                         break
-                    tier2: dict[str, dict[str, str]] = {}
+                    tier2: dict[str, list[list[str]]] = {}
+                    tier2_legacy: dict[str, dict[str, str]] = {}
                     fp_mismatch = False
                     for nid in res2:
                         eff_os2 = self._resolve_meta_os_name(meta2[nid], verified_snap)
-                        tier2[nid] = {
-                            c: (
-                                d.tier.value
-                                if (d := self.policy_engine.evaluate_command(c, os_name=eff_os2)).tier
-                                else CommandTier.UNKNOWN_CMD.value
-                            )
-                            for c in cmds_list
-                        }
+                        decs2 = self.policy_engine.evaluate_commands(cmds_list, os_name=eff_os2)
+                        tier2[nid] = [
+                            [c, d.tier.value if d.tier else CommandTier.UNKNOWN_CMD.value]
+                            for c, d in zip(cmds_list, decs2, strict=True)
+                        ]
+                        if is_legacy_dict_tiers:
+                            tier2_legacy[nid] = {c: t for c, t in tier2[nid]}
                         fp2 = self._compute_target_exec_fingerprint(verified_snap, nid, meta2[nid])
                         if not hmac.compare_digest(fp2, binding["fingerprints"][nid]):
                             fp_mismatch = True
@@ -4797,7 +4920,8 @@ class ConnpyMCPServer:
                     if fp_mismatch:
                         toctou_err = "Anti-TOCTOU check failed: target endpoint, credentials, or options changed after approval"
                         break
-                    if tier2 != binding["tiers"]:
+                    expected_tiers: Any = tier2_legacy if is_legacy_dict_tiers else tier2
+                    if expected_tiers != raw_tiers:
                         toctou_err = "Anti-TOCTOU check failed: command classification tier changed after approval"
                         break
 
@@ -5021,7 +5145,10 @@ class ConnpyMCPServer:
             for task in raw_tasks:
                 dec_st, res, pinned, meta_map, err_msg, elicit_targets = (
                     self._resolve_and_authorize_targets_detailed(
-                        snap1, task["nodes"], task["commands"]
+                        snap1,
+                        task["nodes"],
+                        task["commands"],
+                        action=task["action"],
                     )
                 )
                 evaluated.append((task, dec_st, res, pinned, meta_map, err_msg, elicit_targets))
@@ -5195,27 +5322,24 @@ class ConnpyMCPServer:
                     nid: ("[REQUIRES ELICITATION]" if nid in elicit_targets else "[DIRECT ALLOW]")
                     for nid in res
                 }
-                tiers: dict[str, dict[str, str]] = {}
+                tiers: dict[str, list[list[str]]] = {}
                 fps: dict[str, str] = {}
                 target_details: list[dict[str, Any]] = []
                 for nid in res:
                     meta = meta_map[nid]
                     eff_os = self._resolve_meta_os_name(meta, snap1)
-                    tiers[nid] = {
-                        c: (
-                            d.tier.value
-                            if (d := self.policy_engine.evaluate_command(c, os_name=eff_os)).tier
-                            else CommandTier.UNKNOWN_CMD.value
-                        )
-                        for c in cmds_list
-                    }
+                    decs = self.policy_engine.evaluate_commands(cmds_list, os_name=eff_os)
+                    tiers[nid] = [
+                        [c, d.tier.value if d.tier else CommandTier.UNKNOWN_CMD.value]
+                        for c, d in zip(cmds_list, decs, strict=True)
+                    ]
                     fps[nid] = self._compute_target_exec_fingerprint(snap1, nid, meta)
                     td, node_secs = self._extract_device_prompt_details(
                         snap1, nid, meta, cmds_list, scope_tag=scope_tags[nid]
                     )
                     target_details.append(td)
                     known_secs.update(node_secs)
-                bindings.append({
+                binding_payload: dict[str, Any] = {
                     "task_name": task["name"],
                     "action": task["action"],
                     "raw_nodes": task["nodes"],
@@ -5226,7 +5350,10 @@ class ConnpyMCPServer:
                     "expected": tuple(exp_list),
                     "tiers": tiers,
                     "fingerprints": fps,
-                })
+                }
+                binding = dict(binding_payload)
+                binding["binding_hmac"] = self._compute_snap1_binding_hmac(binding_payload)
+                bindings.append(binding)
                 prompt_entries.append({
                     "task_name": task["name"],
                     "action": task["action"],

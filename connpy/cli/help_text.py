@@ -156,7 +156,7 @@ alias c="connpy"
 tasks:
 - name: "Config"
 
-  action: 'run' #Action can be test or run. Mandatory
+  action: 'run' #Action can be test, run, or configure. Mandatory
 
   nodes: #List of nodes to work on. Mandatory
   - 'router1@office' #You can add specific nodes
@@ -187,7 +187,7 @@ tasks:
     vrouterN@aws:
       id: 5
   
-  output: /home/user/logs #Type of output, if null you only get Connection and test result. Choices are: null,stdout,/path/to/folder. Folder path works on both 'run' and 'test' actions.
+  output: /home/user/logs #Type of output, if null you only get Connection and test result. Choices are: null,stdout,/path/to/folder. Folder path works on 'run', 'configure', and 'test' actions.
   
   options:
     prompt: r'>$|#$|\$$|>.$|#.$|\$.$' #Optional prompt to check on your devices, default should work on most devices.

@@ -10,7 +10,7 @@ import posixpath
 import re
 import shlex
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from enum import Enum
@@ -255,12 +255,146 @@ _NOS_L2_EXACT_VERBS: frozenset[str] = frozenset({
     "relo",
     "reloa",
     "reload",
+    "era",
+    "eras",
+    "erase",
+    "form",
+    "forma",
+    "format",
+    "zero",
+    "zeroi",
+    "zeroiz",
+    "zeroize",
+    "powero",
+    "powerof",
     "poweroff",
     "halt",
-    "erase",
-    "format",
-    "zeroize",
+    "fact",
     "factory-reset",
+})
+
+_STATEFUL_CONFIG_OS_FAMILIES: frozenset[str] = frozenset({
+    "nos_cisco",
+    "nos_arista",
+    "nos_6wind",
+    "nos_junos",
+})
+
+_NOS_ESCAPE_DIRECT_VERBS: frozenset[str] = frozenset({
+    "run",
+    "bash",
+    "sh",
+    "ksh",
+    "zsh",
+    "dash",
+    "tclsh",
+    "guestshell",
+    "python",
+    "python2",
+    "python3",
+    "admin",
+    "install",
+    "upgrade",
+    "fpd",
+    "switchover",
+    "boot",
+})
+
+_NOS_CONFIG_ENTRY_SEQUENCES: dict[str, frozenset[tuple[str, ...]]] = {
+    "nos_cisco": frozenset({
+        ("conf",),
+        ("conf", "t"),
+        ("conf", "term"),
+        ("conf", "terminal"),
+        ("conf", "excl"),
+        ("conf", "exclusive"),
+        ("conf", "priv"),
+        ("conf", "private"),
+        ("configure",),
+        ("configure", "t"),
+        ("configure", "term"),
+        ("configure", "terminal"),
+        ("configure", "excl"),
+        ("configure", "exclusive"),
+        ("configure", "priv"),
+        ("configure", "private"),
+    }),
+    "nos_arista": frozenset({
+        ("conf",),
+        ("conf", "t"),
+        ("conf", "term"),
+        ("conf", "terminal"),
+        ("conf", "excl"),
+        ("conf", "exclusive"),
+        ("conf", "priv"),
+        ("conf", "private"),
+        ("configure",),
+        ("configure", "t"),
+        ("configure", "term"),
+        ("configure", "terminal"),
+        ("configure", "excl"),
+        ("configure", "exclusive"),
+        ("configure", "priv"),
+        ("configure", "private"),
+    }),
+    "nos_6wind": frozenset({
+        ("edit", "running"),
+        ("configure",),
+    }),
+    "nos_junos": frozenset({
+        ("configure",),
+        ("configure", "private"),
+        ("configure", "exclusive"),
+        ("edit",),
+    }),
+}
+
+_NOS_CONFIG_EXEC_DENYLIST: frozenset[str] = frozenset({
+    "cl",
+    "cle",
+    "clea",
+    "clear",
+    "ping",
+    "ping6",
+    "traceroute",
+    "trace",
+    "tracepath",
+    "mtr",
+    "debug",
+    "undebug",
+    "terminal",
+    "monitor",
+    "send",
+    "attach",
+    "connect",
+    "disconnect",
+    "resume",
+    "systat",
+    "where",
+    "who",
+    "lock",
+    "setup",
+    "show",
+    "display",
+    "exec",
+    "disable",
+    "logout",
+    "more",
+    "dir",
+    "cd",
+    "pwd",
+    "mkdir",
+    "rmdir",
+    "squeeze",
+    "fsck",
+    "verify",
+})
+
+_NOS_CONFIG_EXIT_SINGLETONS: frozenset[tuple[str, ...]] = frozenset({
+    ("ex",),
+    ("exi",),
+    ("exit",),
+    ("quit",),
 })
 
 _LINUX_L2_DIRECT_VERBS: frozenset[str] = frozenset({
@@ -527,7 +661,34 @@ def _tokenize_head(head: str, fam: str) -> list[str] | None:
         return head.split()
 
 
-def _check_nos_l2(toks_low: list[str]) -> bool:
+def _check_nos_escape_or_l2(toks_low: list[str]) -> bool:
+    """Detect shell/admin escapes and destructive hw/process/redundancy/crypto subcommands."""
+    if not toks_low:
+        return False
+    b0 = toks_low[0].rsplit("/", 1)[-1]
+    if b0 in _NOS_ESCAPE_DIRECT_VERBS:
+        return True
+    if b0 == "hw-module" and any(
+        t in {"reload", "reset", "shutdown", "shut", "power", "off", "stop"}
+        for t in toks_low[1:]
+    ):
+        return True
+    if b0 == "process" and any(
+        t in {"shutdown", "shut", "restart", "crash", "kill", "abort"}
+        for t in toks_low[1:]
+    ):
+        return True
+    if b0 == "redundancy" and any(
+        t.startswith(("switch", "force-", "reload", "reset", "shut"))
+        for t in toks_low[1:]
+    ):
+        return True
+    return b0 == "crypto" and "zeroize" in toks_low[1:]
+
+
+def _check_nos_l2(toks_low: list[str], *, fam: str = "unknown") -> bool:
+    if not toks_low:
+        return False
     t0 = toks_low[0]
     if t0 in _NOS_L2_EXACT_VERBS or t0.startswith(("reb", "shut")):
         return True
@@ -548,7 +709,21 @@ def _check_nos_l2(toks_low: list[str]) -> bool:
         return True
     if t0 == "file" and len(toks_low) >= 2 and toks_low[1] == "delete":
         return True
-    return bool(t0.startswith("del") and any(t in ("/force", "/recursive") for t in toks_low[1:]))
+    if t0.startswith("del") and any(t in ("/force", "/recursive") for t in toks_low[1:]):
+        return True
+    if t0.startswith("conf") and any(
+        t.startswith(("repl", "roll", "net", "mem")) for t in toks_low[1:]
+    ):
+        return True
+    if t0 == "commit" and any(t.startswith("repl") for t in toks_low[1:]):
+        return True
+    if t0 == "load" and any(
+        t.startswith("overr") or t == "factory-default" for t in toks_low[1:]
+    ):
+        return True
+    if fam in ("nos_cisco", "nos_arista") and t0 in {"del", "dele", "delet", "delete"}:
+        return True
+    return _check_nos_escape_or_l2(toks_low)
 
 
 def _find_kubectl_subcmd(toks_low: list[str]) -> str | None:
@@ -1269,13 +1444,13 @@ def classify_command(
 
     # Stage 3b: L2_DESTRUCTIVE (before L1, L0, and trusted_patterns)
     if fam.startswith("nos_"):
-        if _check_nos_l2(toks_low):
+        if _check_nos_l2(toks_low, fam=fam):
             return (CommandTier.L2_DESTRUCTIVE, f"Destructive NOS command for os_family={fam}")
     elif fam == "linux":
         if _check_linux_l2(toks_low):
             return (CommandTier.L2_DESTRUCTIVE, "Destructive Linux command")
     else:  # unknown: union of NOS + Linux
-        if _check_nos_l2(toks_low) or _check_linux_l2(toks_low):
+        if _check_nos_l2(toks_low, fam=fam) or _check_linux_l2(toks_low):
             return (CommandTier.L2_DESTRUCTIVE, "Destructive command on unknown OS")
 
     # Stage 3c: L1_CONFIGURE (before L0 and trusted_patterns)
@@ -1324,8 +1499,217 @@ def classify_command(
     return (CommandTier.UNKNOWN_CMD, f"Unclassified command for os_family={fam}")
 
 
+def _is_nested_config_entry(fam: str, toks_low: list[str]) -> bool:
+    t0 = toks_low[0]
+    if fam in ("nos_cisco", "nos_arista"):
+        return t0.startswith("conf")
+    if fam == "nos_6wind":
+        return t0 == "configure" or tuple(toks_low) == ("edit", "running")
+    if fam == "nos_junos":
+        return tuple(toks_low) == ("configure",)
+    return False
+
+
+def _is_config_exec_denylist_cmd(fam: str, toks_low: list[str]) -> bool:
+    t0 = toks_low[0]
+    if t0 in _NOS_CONFIG_EXEC_DENYLIST:
+        return True
+    if t0 in {"ssh", "telnet"}:
+        return not (len(toks_low) >= 2 and toks_low[1] in {"server", "timeout", "client", "vrf"})
+    if t0 == "archive":
+        return any(arg.startswith(("tar", "download", "upload")) for arg in toks_low[1:])
+    if t0 == "copy":
+        return tuple(toks_low) != ("copy", "running-config", "startup-config")
+    if t0 in {"write", "wr"}:
+        return tuple(toks_low) not in {("wr",), ("wr", "mem"), ("write", "memory")}
+    return _is_nested_config_entry(fam, toks_low)
+
+
+def _classify_inside_config_mode(
+    cmd: Any,
+    *,
+    fam: str,
+    trusted_patterns: Iterable[re.Pattern[str]],
+) -> tuple[CommandTier, str, bool]:
+    """Classify one command line while inside NOS configuration mode; returns (tier, reason, stay_in_config)."""
+    # Step 0: Type / ASCII / Empty
+    if not isinstance(cmd, str):
+        return (CommandTier.BLOCKED_INJECTION, "Non-string command blocked", True)
+    stripped = cmd.strip()
+    if not stripped or not cmd.isascii():
+        return (CommandTier.BLOCKED_INJECTION, "Empty or non-ASCII command blocked", True)
+
+    # Step 1: Stage 1 substring scan (runs before '!' comments)
+    if _CTRL_CHAR_RE.search(cmd) or any(tok in cmd for tok in _UNIVERSAL_INJECTION_TOKS):
+        return (
+            CommandTier.BLOCKED_INJECTION,
+            "Shell control or metacharacter injection blocked",
+            True,
+        )
+
+    # Step 2: 'do <cmd>' pass-through (before pipe check, preserves config mode)
+    low_stripped = stripped.lower()
+    if low_stripped == "do":
+        return (CommandTier.UNKNOWN_CMD, "Empty 'do' command inside configuration mode", True)
+    do_match = re.match(r"^do\s+(.+)$", stripped, re.IGNORECASE)
+    if do_match:
+        inner = do_match.group(1).strip()
+        if inner.lower() == "do" or re.match(r"^do\s+", inner, re.IGNORECASE):
+            return (
+                CommandTier.BLOCKED_INJECTION,
+                "Nested 'do' command blocked inside configuration mode",
+                True,
+            )
+        tier, reason = classify_command(
+            inner, os_family=fam, trusted_patterns=trusted_patterns
+        )
+        return (tier, reason, True)
+
+    # Step 3: Stage 2 pipe check inside config block lines
+    if "|" in stripped:
+        return (
+            CommandTier.BLOCKED_INJECTION,
+            "Pipes are disallowed on configuration block lines",
+            True,
+        )
+
+    # Step 4: Comment '!'
+    if stripped.startswith("!"):
+        return (CommandTier.L1_CONFIGURE, f"NOS configuration comment for os_family={fam}", True)
+
+    # Step 5: Tokenize
+    tokens = _tokenize_head(stripped, fam)
+    if not tokens or not tokens[0]:
+        return (CommandTier.BLOCKED_INJECTION, "Empty command", True)
+    toks_low = [t.lower() for t in tokens]
+    t0 = toks_low[0]
+
+    # Step 6: L2 / Escape hardening
+    if _check_nos_l2(toks_low, fam=fam):
+        return (CommandTier.L2_DESTRUCTIVE, f"Destructive NOS command for os_family={fam}", True)
+
+    # Step 7: Anti-desync EXEC-only & nested-entry denylist + commit handling
+    if _is_config_exec_denylist_cmd(fam, toks_low):
+        return (
+            CommandTier.UNKNOWN_CMD,
+            f"Disallowed EXEC or nested-entry command '{t0}' inside configuration mode for os_family={fam}",
+            True,
+        )
+    if t0 == "commit":
+        if len(tokens) > 8 or not all(
+            bool(re.fullmatch(r"[A-Za-z0-9._:/-]+", tok, re.ASCII)) for tok in tokens
+        ):
+            return (
+                CommandTier.UNKNOWN_CMD,
+                f"Malformed 'commit' arguments inside configuration mode for os_family={fam}",
+                True,
+            )
+        if "and-quit" in toks_low[1:]:
+            return (
+                CommandTier.L1_CONFIGURE,
+                f"NOS commit and-quit exited configuration mode for os_family={fam}",
+                False,
+            )
+        return (
+            CommandTier.L1_CONFIGURE,
+            f"NOS configuration commit for os_family={fam}",
+            True,
+        )
+
+    # Step 8: Normative exit transitions and 'root'
+    if tuple(toks_low) in _NOS_CONFIG_EXIT_SINGLETONS:
+        return (
+            CommandTier.L1_CONFIGURE,
+            f"Exited NOS configuration mode for os_family={fam}",
+            False,
+        )
+    if t0 in {"end", "abort"}:
+        if len(tokens) <= 4 and all(
+            not tok.startswith(("-", "+"))
+            and bool(re.fullmatch(r"[A-Za-z0-9._-]+", tok, re.ASCII))
+            for tok in tokens[1:]
+        ):
+            return (
+                CommandTier.L1_CONFIGURE,
+                f"Exited NOS configuration mode for os_family={fam}",
+                False,
+            )
+        return (
+            CommandTier.UNKNOWN_CMD,
+            f"Malformed '{t0}' arguments inside configuration mode for os_family={fam}",
+            True,
+        )
+    if tuple(toks_low) == ("root",):
+        return (
+            CommandTier.L1_CONFIGURE,
+            f"NOS configuration hierarchy root for os_family={fam}",
+            True,
+        )
+
+    # Step 9: Valid configuration-block statement
+    return (
+        CommandTier.L1_CONFIGURE,
+        f"NOS configuration block statement for os_family={fam}",
+        True,
+    )
+
+
+def classify_command_sequence(
+    commands: Sequence[str],
+    *,
+    os_family: str = "unknown",
+    trusted_patterns: Iterable[re.Pattern[str]] = (),
+) -> list[tuple[CommandTier, str]]:
+    """Classify a sequential list/tuple of commands with local per-call NOS config-mode state."""
+    if not isinstance(commands, (list, tuple)):
+        return [(CommandTier.BLOCKED_INJECTION, "Commands must be a list or tuple of strings")]
+    if not commands:
+        return []
+
+    fam = (
+        os_family
+        if os_family in (*OS_FAMILIES.keys(), "linux", "unknown")
+        else resolve_os_family(os_family)
+    )
+    trusted_tuple = tuple(trusted_patterns)
+    in_config_mode = False
+    entry_seqs = _NOS_CONFIG_ENTRY_SEQUENCES.get(fam, frozenset())
+    results: list[tuple[CommandTier, str]] = []
+
+    for cmd in commands:
+        if not in_config_mode:
+            if (
+                fam in _STATEFUL_CONFIG_OS_FAMILIES
+                and isinstance(cmd, str)
+                and cmd.strip()
+                and cmd.isascii()
+                and not _CTRL_CHAR_RE.search(cmd)
+                and not any(tok in cmd for tok in _UNIVERSAL_INJECTION_TOKS)
+                and "|" not in cmd
+            ):
+                tokens = _tokenize_head(cmd.strip(), fam)
+                if tokens and tuple(t.lower() for t in tokens) in entry_seqs:
+                    in_config_mode = True
+                    results.append((
+                        CommandTier.L1_CONFIGURE,
+                        f"Entered NOS configuration mode for os_family={fam}",
+                    ))
+                    continue
+            results.append(
+                classify_command(cmd, os_family=fam, trusted_patterns=trusted_tuple)
+            )
+            continue
+
+        tier, reason, in_config_mode = _classify_inside_config_mode(
+            cmd, fam=fam, trusted_patterns=trusted_tuple
+        )
+        results.append((tier, reason))
+
+    return results
+
+
 def _explain_command_warnings(cmd: str, tier: CommandTier, allowed: bool) -> list[str]:
-    if not allowed:
+    if not allowed or not isinstance(cmd, str):
         return []
     head = cmd.strip().split("|", 1)[0].strip()
     for _ in range(4):
@@ -2675,16 +3059,16 @@ class PolicyEngine:
         """Build a startup-frozen PolicyEngine from constructor, env, YAML, and defaults."""
         return cls(PolicyConfig.from_sources(config=config, trust=trust, policy=policy))
 
-    def evaluate_command(self, cmd: str, os_name: str = "unknown") -> PolicyDecision:
-        """Classify cmd for os_name and enforce Axis B Device Plane matrix."""
-        norm_os = normalize_os_alias(os_name)
-        fam = resolve_os_family(os_name)
-        tier, cls_reason = classify_command(
-            cmd,
-            os_family=fam,
-            trusted_patterns=self._compiled_trusted,
-        )
-
+    def _decision_for_tier(
+        self,
+        cmd: str,
+        *,
+        fam: str,
+        norm_os: str,
+        tier: CommandTier,
+        cls_reason: str,
+    ) -> PolicyDecision:
+        """Apply Axis B Device Plane matrix to a classified CommandTier."""
         if tier == CommandTier.BLOCKED_INJECTION:
             if self.config.legacy_trust_effective:
                 return PolicyDecision(
@@ -2759,6 +3143,56 @@ class PolicyEngine:
             os_family=fam,
             normalized_os=norm_os,
         )
+
+    def evaluate_command(self, cmd: str, os_name: str = "unknown") -> PolicyDecision:
+        """Classify cmd for os_name and enforce Axis B Device Plane matrix."""
+        norm_os = normalize_os_alias(os_name)
+        fam = resolve_os_family(os_name)
+        tier, cls_reason = classify_command(
+            cmd,
+            os_family=fam,
+            trusted_patterns=self._compiled_trusted,
+        )
+        return self._decision_for_tier(
+            cmd,
+            fam=fam,
+            norm_os=norm_os,
+            tier=tier,
+            cls_reason=cls_reason,
+        )
+
+    def evaluate_commands(
+        self, commands: Sequence[str], os_name: str = "unknown"
+    ) -> list[PolicyDecision]:
+        """Classify a sequence of commands for os_name and enforce Axis B Device Plane matrix."""
+        norm_os = normalize_os_alias(os_name)
+        fam = resolve_os_family(os_name)
+        if not isinstance(commands, (list, tuple)):
+            return [
+                PolicyDecision(
+                    allowed=False,
+                    decision="denied",
+                    reason="Commands must be a list or tuple of strings",
+                    tier=CommandTier.BLOCKED_INJECTION,
+                    os_family=fam,
+                    normalized_os=norm_os,
+                )
+            ]
+        classified = classify_command_sequence(
+            commands,
+            os_family=fam,
+            trusted_patterns=self._compiled_trusted,
+        )
+        return [
+            self._decision_for_tier(
+                cmd,
+                fam=fam,
+                norm_os=norm_os,
+                tier=tier,
+                cls_reason=cls_reason,
+            )
+            for cmd, (tier, cls_reason) in zip(commands, classified, strict=True)
+        ]
 
     def is_command_allowed(self, cmd: str, os_name: str = "unknown") -> bool:
         """Boolean compatibility helper for ConnpyMCPServer.is_safe_command."""
