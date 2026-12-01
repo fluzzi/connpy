@@ -1250,22 +1250,24 @@ class TestAntiToctouHmacAuditConcurrencyAndCancellation:
         meta1 = snap1.services.nodes.resolve_public_node_metadata("int1@int@dish")
         fp1 = srv._compute_target_exec_fingerprint(snap1, "int1@int@dish", meta1)
         state = {"consumed": False, "lock": threading.Lock()}
+        binding = {
+            "task_name": "run_commands",
+            "action": "run",
+            "raw_nodes": "int1@int@dish",
+            "task_decision_status": "elicit_required",
+            "resolved": ("int1@int@dish",),
+            "scope_tags": {"int1@int@dish": "[REQUIRES ELICITATION]"},
+            "commands": ("configure terminal",),
+            "expected": (),
+            "tiers": {"int1@int@dish": [["configure terminal", "L1_CONFIGURE"]]},
+            "fingerprints": {"int1@int@dish": fp1},
+        }
+        binding["binding_hmac"] = srv._compute_snap1_binding_hmac(binding)
         kw = {
             "tool_name": "run_commands",
             "audit_event_type": "exec",
             "snap1": snap1,
-            "snap1_bindings": [{
-                "task_name": "run_commands",
-                "action": "run",
-                "raw_nodes": "int1@int@dish",
-                "task_decision_status": "elicit_required",
-                "resolved": ("int1@int@dish",),
-                "scope_tags": {"int1@int@dish": "[REQUIRES ELICITATION]"},
-                "commands": ("configure terminal",),
-                "expected": (),
-                "tiers": {"int1@int@dish": {"configure terminal": "L1_CONFIGURE"}},
-                "fingerprints": {"int1@int@dish": fp1},
-            }],
+            "snap1_bindings": [binding],
             "snap1_host_keys": {("10.2.0.1", "22")},
             "all_resolved": ["int1@int@dish"],
             "all_commands": ["configure terminal"],

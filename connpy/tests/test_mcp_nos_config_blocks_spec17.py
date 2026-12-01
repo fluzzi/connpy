@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -942,3 +943,353 @@ class TestSpec17StatefulConfigBlocks:
         assert exc_info.value.code == 0
         assert captured_json[0]["status"] == "success"
         assert captured_json[0]["tasks"][0]["action"] == "configure"
+
+    def test_13_multi_token_exit_abbreviations_rollback_load_delete_and_param_l2(self) -> None:
+        # Multi-token exit & quit configuration-mode + invalid exit/end/root args
+        assert [
+            t
+            for t, _ in classify_command_sequence(
+                ["configure", "exit configuration-mode", 'start shell command "id"'],
+                os_family="nos_junos",
+            )
+        ] == [
+            CommandTier.L1_CONFIGURE,
+            CommandTier.L1_CONFIGURE,
+            CommandTier.L2_DESTRUCTIVE,
+        ]
+        assert [
+            t
+            for t, _ in classify_command_sequence(
+                ["configure", "quit configuration-mode", "multicast-routing"],
+                os_family="nos_junos",
+            )
+        ] == [
+            CommandTier.L1_CONFIGURE,
+            CommandTier.L1_CONFIGURE,
+            CommandTier.UNKNOWN_CMD,
+        ]
+        assert [
+            t
+            for t, _ in classify_command_sequence(
+                ["configure", "exit bogus", "multicast-routing"],
+                os_family="nos_junos",
+            )
+        ] == [
+            CommandTier.L1_CONFIGURE,
+            CommandTier.UNKNOWN_CMD,
+            CommandTier.UNKNOWN_CMD,
+        ]
+        assert [
+            t
+            for t, _ in classify_command_sequence(
+                ["configure terminal", "end --force", "multicast-routing"],
+                os_family="nos_cisco",
+            )
+        ] == [
+            CommandTier.L1_CONFIGURE,
+            CommandTier.UNKNOWN_CMD,
+            CommandTier.UNKNOWN_CMD,
+        ]
+        assert [
+            t
+            for t, _ in classify_command_sequence(
+                ["configure terminal", "root extra", "multicast-routing"],
+                os_family="nos_cisco",
+            )
+        ] == [
+            CommandTier.L1_CONFIGURE,
+            CommandTier.UNKNOWN_CMD,
+            CommandTier.UNKNOWN_CMD,
+        ]
+
+        # Multi-token shell escapes on 6WIND & Junos (outside and inside config mode)
+        for esc_cmd in ("cmd shell", "cmd sh", "cmd bash"):
+            assert classify_command(esc_cmd, os_family="nos_6wind")[0] == CommandTier.L2_DESTRUCTIVE
+            seq = classify_command_sequence(["edit running", esc_cmd], os_family="nos_6wind")
+            assert [t for t, _ in seq] == [CommandTier.L1_CONFIGURE, CommandTier.L2_DESTRUCTIVE]
+
+        for j_esc in ('start shell command "id"', "request system shell"):
+            assert classify_command(j_esc, os_family="nos_junos")[0] == CommandTier.L2_DESTRUCTIVE
+            seq = classify_command_sequence(["configure", j_esc], os_family="nos_junos")
+            assert [t for t, _ in seq] == [CommandTier.L1_CONFIGURE, CommandTier.L2_DESTRUCTIVE]
+
+        # Non-shell EXEC commands inside block -> UNKNOWN_CMD
+        non_shell_exec = [
+            "request chassis fpc",
+            "restart routing",
+            "file list /tmp",
+            "save /tmp/cfg",
+            "cmd status",
+            "start foo",
+        ]
+        seq_exec = classify_command_sequence(
+            ["configure", *non_shell_exec, "exit"],
+            os_family="nos_junos",
+        )
+        assert [t for t, _ in seq_exec] == (
+            [CommandTier.L1_CONFIGURE]
+            + [CommandTier.UNKNOWN_CMD] * len(non_shell_exec)
+            + [CommandTier.L1_CONFIGURE]
+        )
+
+        # Rollback, load replace/update, bare 1-token delete, parameterized L2, abbreviated commit replace
+        l2_cases = [
+            ("nos_junos", "rollback 1"),
+            ("nos_cisco", "rollback configuration last 1"),
+            ("nos_junos", "roll 1"),
+            ("nos_junos", "load replace /tmp/a"),
+            ("nos_junos", "load update /tmp/a"),
+            ("nos_junos", "delete"),
+            ("nos_6wind", "delete"),
+            ("nos_cisco", "delete"),
+            ("unknown", "delete"),
+            ("nos_cisco", "hw-module location 0/RP0/CPU0 reload"),
+            ("nos_cisco", "process restart bgp"),
+            ("nos_cisco", "crypto key zeroize rsa"),
+            ("nos_cisco", "comm repl"),
+            ("nos_cisco", "commi replace"),
+        ]
+        for fam, l2_cmd in l2_cases:
+            assert classify_command(l2_cmd, os_family=fam)[0] == CommandTier.L2_DESTRUCTIVE, (
+                fam,
+                l2_cmd,
+            )
+            if fam != "unknown":
+                entry = "edit running" if fam == "nos_6wind" else "configure"
+                seq = classify_command_sequence([entry, l2_cmd], os_family=fam)
+                assert seq[1][0] == CommandTier.L2_DESTRUCTIVE, (fam, l2_cmd, seq)
+
+        assert (
+            classify_command("delete interfaces ge-0/0/0", os_family="nos_junos")[0]
+            == CommandTier.L1_CONFIGURE
+        )
+
+        # Prefix anti-desync abbreviations inside block -> UNKNOWN_CMD + in_config_mode=False
+        for abbr in ("abo", "qui", "en", "ro", "comm", "commit and-q"):
+            seq_ab = classify_command_sequence(
+                ["configure terminal", abbr, "multicast-routing"],
+                os_family="nos_cisco",
+            )
+            assert [t for t, _ in seq_ab] == [
+                CommandTier.L1_CONFIGURE,
+                CommandTier.UNKNOWN_CMD,
+                CommandTier.UNKNOWN_CMD,
+            ], (abbr, seq_ab)
+
+        # Benign full keywords unaffected by prefix anti-desync
+        benign_seq = classify_command_sequence(
+            [
+                "configure terminal",
+                "enable",
+                "router pim",
+                "route-policy rp1",
+                "queue q1",
+                "absolute 10",
+                "community-set cs1",
+                "end",
+            ],
+            os_family="nos_cisco",
+        )
+        assert all(t == CommandTier.L1_CONFIGURE for t, _ in benign_seq)
+
+        # Interface shutdown inside block is L2_DESTRUCTIVE (no shutdown stays L1_CONFIGURE)
+        shut_seq = classify_command_sequence(
+            ["configure terminal", "interface Bundle-Ether100", "shutdown", "no shutdown", "end"],
+            os_family="nos_cisco",
+        )
+        assert [t for t, _ in shut_seq] == [
+            CommandTier.L1_CONFIGURE,
+            CommandTier.L1_CONFIGURE,
+            CommandTier.L2_DESTRUCTIVE,
+            CommandTier.L1_CONFIGURE,
+            CommandTier.L1_CONFIGURE,
+        ]
+
+    def test_14_unconditional_binding_hmac_enforcement_counterexamples(
+        self, tmp_path: Path, shared_osk_pem: bytes, monkeypatch
+    ) -> None:
+        srv, _, _ = _make_spec17_server(tmp_path, shared_osk_pem, name="t14_hmac")
+        recorded: list[dict[str, Any]] = []
+        _patch_leaf_ssh_connect(monkeypatch, recorded_nodes=recorded)
+
+        snap1 = srv.reloader.current_snapshot
+        meta1 = snap1.services.nodes.resolve_public_node_metadata("xr_int@int@dish")
+        fp1 = srv._compute_target_exec_fingerprint(snap1, "xr_int@int@dish", meta1)
+
+        def _call_verify(bindings: list[dict[str, Any]], cmds: list[str]) -> dict[str, Any]:
+            return srv._verify_and_execute_locked(
+                tool_name="run_playbook",
+                audit_event_type="playbook",
+                snap1=snap1,
+                snap1_bindings=bindings,
+                snap1_host_keys={("10.2.0.1", "22")},
+                all_resolved=["xr_int@int@dish"],
+                all_commands=cmds,
+                all_known_secrets=set(),
+                clean_reason="counterexample",
+                approval_state={"consumed": False, "lock": threading.Lock()},
+                parallel=True,
+                timeout=30,
+                t0=time.monotonic(),
+            )
+
+        # (a) Unsigned action="run" legacy dict tiers binding -> missing binding_hmac
+        legacy_dict_binding = {
+            "task_name": "run_commands",
+            "action": "run",
+            "raw_nodes": "xr_int@int@dish",
+            "task_decision_status": "elicit_required",
+            "resolved": ("xr_int@int@dish",),
+            "scope_tags": {"xr_int@int@dish": "[REQUIRES ELICITATION]"},
+            "commands": ("configure terminal",),
+            "expected": (),
+            "tiers": {"xr_int@int@dish": {"configure terminal": "L1_CONFIGURE"}},
+            "fingerprints": {"xr_int@int@dish": fp1},
+        }
+        res_a = _call_verify([legacy_dict_binding], ["configure terminal"])
+        assert res_a["status"] == "denied"
+        assert "missing binding_hmac" in res_a["error"]
+        assert recorded == []
+
+        # (b) Unsigned action="run" list[list[str]] binding -> missing binding_hmac
+        unsigned_list_binding = {
+            **legacy_dict_binding,
+            "tiers": {"xr_int@int@dish": [["configure terminal", "L1_CONFIGURE"]]},
+        }
+        res_b = _call_verify([unsigned_list_binding], ["configure terminal"])
+        assert res_b["status"] == "denied"
+        assert "missing binding_hmac" in res_b["error"]
+        assert recorded == []
+
+        # (c) Cross-payload binding_hmac swap -> binding_hmac verification failed
+        binding_other = {
+            "task_name": "other_task",
+            "action": "configure",
+            "raw_nodes": "xr_int@int@dish",
+            "task_decision_status": "elicit_required",
+            "resolved": ("xr_int@int@dish",),
+            "scope_tags": {"xr_int@int@dish": "[REQUIRES ELICITATION]"},
+            "commands": ("show version",),
+            "expected": (),
+            "tiers": {"xr_int@int@dish": [["show version", "L0_READONLY"]]},
+            "fingerprints": {"xr_int@int@dish": fp1},
+        }
+        swapped_binding = {
+            **unsigned_list_binding,
+            "binding_hmac": srv._compute_snap1_binding_hmac(binding_other),
+        }
+        res_c = _call_verify([swapped_binding], ["configure terminal"])
+        assert res_c["status"] == "denied"
+        assert "binding_hmac verification failed" in res_c["error"]
+        assert recorded == []
+
+        # (d) Empty snap1_bindings=[] -> missing snap1 bindings
+        res_d = _call_verify([], ["configure terminal"])
+        assert res_d["status"] == "denied"
+        assert "missing snap1 bindings" in res_d["error"]
+        assert recorded == []
+
+    def test_15_differential_generator_trusted_patterns_tuple_and_non_str_items(self) -> None:
+        eng = PolicyEngine(PolicyConfig(device_mode="configure", allow_destructive=False))
+
+        # Differential check when config mode is never entered
+        for os_name, cmds in (
+            (
+                "linux",
+                [
+                    "uname -a",
+                    "cat /etc/hosts",
+                    "show version",
+                    "ip link set eth0 up",
+                    "ping -c 1 1.1.1.1",
+                    "reboot",
+                    "bogus_cmd",
+                    "show version; id",
+                ],
+            ),
+            (
+                "unknown",
+                [
+                    "uname -a",
+                    "show version",
+                    "ip link set eth0 up",
+                    "reboot",
+                    "configure terminal",
+                    "multicast-routing",
+                    "bad;cmd",
+                ],
+            ),
+            (
+                "iosxr",
+                [
+                    "show version",
+                    "multicast-routing",
+                    "reload",
+                    "delete disk0:/a",
+                    "show version | include X",
+                    "bad;cmd",
+                ],
+            ),
+        ):
+            seq_decs = eng.evaluate_commands(cmds, os_name=os_name)
+            single_decs = [eng.evaluate_command(c, os_name=os_name) for c in cmds]
+            assert seq_decs == single_decs, os_name
+
+        # Generator trusted_patterns materializes once and applies to all commands 0..N-1
+        gen = (p for p in [re.compile(r"custom-diag \w+")])
+        gen_res = classify_command_sequence(
+            ["custom-diag bgp", "custom-diag ospf"],
+            os_family="nos_cisco",
+            trusted_patterns=gen,
+        )
+        assert [t for t, _ in gen_res] == [CommandTier.L0_READONLY, CommandTier.L0_READONLY]
+
+        gen_in_cfg = (p for p in [re.compile(r"custom-diag \w+")])
+        gen_cfg_res = classify_command_sequence(
+            ["configure terminal", "do custom-diag bgp", "do custom-diag ospf", "end"],
+            os_family="nos_cisco",
+            trusted_patterns=gen_in_cfg,
+        )
+        assert [t for t, _ in gen_cfg_res] == [
+            CommandTier.L1_CONFIGURE,
+            CommandTier.L0_READONLY,
+            CommandTier.L0_READONLY,
+            CommandTier.L1_CONFIGURE,
+        ]
+
+        # Tuple input matches list input
+        tup_res = classify_command_sequence(tuple(IOSXR_PIM_BLOCK), os_family="nos_cisco")
+        assert len(tup_res) == len(IOSXR_PIM_BLOCK)
+        assert all(t == CommandTier.L1_CONFIGURE for t, _ in tup_res)
+
+        # Non-str inside list (outside and inside config mode)
+        out_non_str = classify_command_sequence([123, "show version"], os_family="nos_cisco")  # type: ignore[list-item]
+        assert [t for t, _ in out_non_str] == [
+            CommandTier.BLOCKED_INJECTION,
+            CommandTier.L0_READONLY,
+        ]
+
+        in_non_str = classify_command_sequence(
+            ["configure terminal", None, 42, "interface Bundle-Ether100", "end"],  # type: ignore[list-item]
+            os_family="nos_cisco",
+        )
+        assert [t for t, _ in in_non_str] == [
+            CommandTier.L1_CONFIGURE,
+            CommandTier.BLOCKED_INJECTION,
+            CommandTier.BLOCKED_INJECTION,
+            CommandTier.L1_CONFIGURE,
+            CommandTier.L1_CONFIGURE,
+        ]
+
+        for legacy_flag in (False, True):
+            pol_eng = PolicyEngine(
+                PolicyConfig(
+                    device_mode="full",
+                    allow_destructive=True,
+                    trust_requested=legacy_flag,
+                    legacy_trust_effective=legacy_flag,
+                )
+            )
+            decs = pol_eng.evaluate_commands(["configure terminal", 123], os_name="iosxr")  # type: ignore[list-item]
+            assert decs[1].tier == CommandTier.BLOCKED_INJECTION
+            assert decs[1].allowed is legacy_flag

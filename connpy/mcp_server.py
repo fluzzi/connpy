@@ -4844,25 +4844,15 @@ class ConnpyMCPServer:
                         toctou_err = "Anti-TOCTOU check failed: malformed snap1 binding"
                         break
                     stored_hmac = binding.get("binding_hmac")
-                    raw_tiers = binding.get("tiers")
-                    # Backward compatibility for pre-SPEC-17 direct unit callers passing legacy dict tiers without binding_hmac
-                    is_legacy_dict_tiers = (
-                        "binding_hmac" not in binding
-                        and binding.get("action") in ("run", "test")
-                        and isinstance(raw_tiers, dict)
-                        and bool(raw_tiers)
-                        and all(isinstance(v, dict) for v in raw_tiers.values())
-                    )
-                    if not is_legacy_dict_tiers:
-                        if not isinstance(stored_hmac, str) or not stored_hmac:
-                            toctou_err = "Anti-TOCTOU check failed: missing binding_hmac"
-                            break
-                        expected_hmac = self._compute_snap1_binding_hmac(binding)
-                        if not hmac.compare_digest(expected_hmac, stored_hmac):
-                            toctou_err = (
-                                "Anti-TOCTOU check failed: binding_hmac verification failed"
-                            )
-                            break
+                    if not isinstance(stored_hmac, str) or not stored_hmac:
+                        toctou_err = "Anti-TOCTOU check failed: missing binding_hmac"
+                        break
+                    expected_hmac = self._compute_snap1_binding_hmac(binding)
+                    if not hmac.compare_digest(expected_hmac, stored_hmac):
+                        toctou_err = (
+                            "Anti-TOCTOU check failed: binding_hmac verification failed"
+                        )
+                        break
 
                     raw_cmds = binding.get("commands")
                     raw_exp = binding.get("expected")
@@ -4902,7 +4892,6 @@ class ConnpyMCPServer:
                         toctou_err = "Anti-TOCTOU check failed: target folder authorization scope changed"
                         break
                     tier2: dict[str, list[list[str]]] = {}
-                    tier2_legacy: dict[str, dict[str, str]] = {}
                     fp_mismatch = False
                     for nid in res2:
                         eff_os2 = self._resolve_meta_os_name(meta2[nid], verified_snap)
@@ -4911,8 +4900,6 @@ class ConnpyMCPServer:
                             [c, d.tier.value if d.tier else CommandTier.UNKNOWN_CMD.value]
                             for c, d in zip(cmds_list, decs2, strict=True)
                         ]
-                        if is_legacy_dict_tiers:
-                            tier2_legacy[nid] = {c: t for c, t in tier2[nid]}
                         fp2 = self._compute_target_exec_fingerprint(verified_snap, nid, meta2[nid])
                         if not hmac.compare_digest(fp2, binding["fingerprints"][nid]):
                             fp_mismatch = True
@@ -4920,8 +4907,7 @@ class ConnpyMCPServer:
                     if fp_mismatch:
                         toctou_err = "Anti-TOCTOU check failed: target endpoint, credentials, or options changed after approval"
                         break
-                    expected_tiers: Any = tier2_legacy if is_legacy_dict_tiers else tier2
-                    if expected_tiers != raw_tiers:
+                    if tier2 != binding.get("tiers"):
                         toctou_err = "Anti-TOCTOU check failed: command classification tier changed after approval"
                         break
 

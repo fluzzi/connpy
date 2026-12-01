@@ -388,13 +388,54 @@ _NOS_CONFIG_EXEC_DENYLIST: frozenset[str] = frozenset({
     "squeeze",
     "fsck",
     "verify",
+    "start",
+    "request",
+    "restart",
+    "file",
+    "save",
+    "cmd",
 })
 
-_NOS_CONFIG_EXIT_SINGLETONS: frozenset[tuple[str, ...]] = frozenset({
-    ("ex",),
-    ("exi",),
-    ("exit",),
-    ("quit",),
+_NOS_CONFIG_EXIT_SINGLETONS: frozenset[str] = frozenset({
+    "ex",
+    "exi",
+    "exit",
+    "quit",
+})
+
+_NOS_CONFIG_EXIT_PREFIX_ANTIDESYNC: frozenset[str] = frozenset({
+    "en",
+    "ab",
+    "abo",
+    "abor",
+    "qu",
+    "qui",
+    "ro",
+    "roo",
+})
+
+_NOS_COMMIT_PREFIXES: frozenset[str] = frozenset({
+    "co",
+    "com",
+    "comm",
+    "commi",
+})
+
+_NOS_ROLLBACK_EXACT: frozenset[str] = frozenset({
+    "roll",
+    "rollb",
+    "rollba",
+    "rollbac",
+    "rollback",
+})
+
+_NOS_SHELL_NAMES: frozenset[str] = frozenset({
+    "sh",
+    "shell",
+    "bash",
+    "csh",
+    "ksh",
+    "zsh",
 })
 
 _LINUX_L2_DIRECT_VERBS: frozenset[str] = frozenset({
@@ -668,6 +709,22 @@ def _check_nos_escape_or_l2(toks_low: list[str]) -> bool:
     b0 = toks_low[0].rsplit("/", 1)[-1]
     if b0 in _NOS_ESCAPE_DIRECT_VERBS:
         return True
+    if (
+        b0 == "start"
+        and len(toks_low) >= 2
+        and (toks_low[1].startswith("shell") or toks_low[1] in _NOS_SHELL_NAMES)
+    ):
+        return True
+    if b0.startswith("req") and any(
+        t.startswith("shell") or t in {"sh", "bash"} for t in toks_low[1:]
+    ):
+        return True
+    if (
+        b0 == "cmd"
+        and len(toks_low) >= 2
+        and toks_low[1].rsplit("/", 1)[-1] in (_NOS_SHELL_NAMES | {"python", "python2", "python3"})
+    ):
+        return True
     if b0 == "hw-module" and any(
         t in {"reload", "reset", "shutdown", "shut", "power", "off", "stop"}
         for t in toks_low[1:]
@@ -692,6 +749,8 @@ def _check_nos_l2(toks_low: list[str], *, fam: str = "unknown") -> bool:
     t0 = toks_low[0]
     if t0 in _NOS_L2_EXACT_VERBS or t0.startswith(("reb", "shut")):
         return True
+    if t0 in _NOS_ROLLBACK_EXACT or t0.startswith("rollb"):
+        return True
     if t0 in ("write", "wr") and len(toks_low) >= 2 and toks_low[1].startswith("er"):
         return True
     if (
@@ -715,13 +774,18 @@ def _check_nos_l2(toks_low: list[str], *, fam: str = "unknown") -> bool:
         t.startswith(("repl", "roll", "net", "mem")) for t in toks_low[1:]
     ):
         return True
-    if t0 == "commit" and any(t.startswith("repl") for t in toks_low[1:]):
-        return True
-    if t0 == "load" and any(
-        t.startswith("overr") or t == "factory-default" for t in toks_low[1:]
+    if t0 in (_NOS_COMMIT_PREFIXES | {"commit"}) and any(
+        t.startswith("repl") for t in toks_low[1:]
     ):
         return True
-    if fam in ("nos_cisco", "nos_arista") and t0 in {"del", "dele", "delet", "delete"}:
+    if t0 == "load" and any(
+        t.startswith(("overr", "repl", "upd")) or t == "factory-default"
+        for t in toks_low[1:]
+    ):
+        return True
+    if t0 in {"del", "dele", "delet", "delete"} and (
+        fam in ("nos_cisco", "nos_arista") or len(toks_low) == 1
+    ):
         return True
     return _check_nos_escape_or_l2(toks_low)
 
@@ -1595,14 +1659,24 @@ def _classify_inside_config_mode(
             f"Disallowed EXEC or nested-entry command '{t0}' inside configuration mode for os_family={fam}",
             True,
         )
+    if t0 in _NOS_COMMIT_PREFIXES:
+        return (
+            CommandTier.UNKNOWN_CMD,
+            f"Abbreviated commit verb '{t0}' disallowed inside configuration mode for os_family={fam}",
+            False,
+        )
     if t0 == "commit":
-        if len(tokens) > 8 or not all(
-            bool(re.fullmatch(r"[A-Za-z0-9._:/-]+", tok, re.ASCII)) for tok in tokens
+        if (
+            len(tokens) > 8
+            or not all(
+                bool(re.fullmatch(r"[A-Za-z0-9._:/-]+", tok, re.ASCII)) for tok in tokens
+            )
+            or any(t.startswith("and-q") and t != "and-quit" for t in toks_low[1:])
         ):
             return (
                 CommandTier.UNKNOWN_CMD,
                 f"Malformed 'commit' arguments inside configuration mode for os_family={fam}",
-                True,
+                False,
             )
         if "and-quit" in toks_low[1:]:
             return (
@@ -1616,11 +1690,23 @@ def _classify_inside_config_mode(
             True,
         )
 
-    # Step 8: Normative exit transitions and 'root'
-    if tuple(toks_low) in _NOS_CONFIG_EXIT_SINGLETONS:
+    # Step 8: Normative exit transitions, prefix anti-desync, and 'root'
+    if t0 in _NOS_CONFIG_EXIT_SINGLETONS:
+        if len(toks_low) == 1 or (len(toks_low) == 2 and toks_low[1] == "configuration-mode"):
+            return (
+                CommandTier.L1_CONFIGURE,
+                f"Exited NOS configuration mode for os_family={fam}",
+                False,
+            )
         return (
-            CommandTier.L1_CONFIGURE,
-            f"Exited NOS configuration mode for os_family={fam}",
+            CommandTier.UNKNOWN_CMD,
+            f"Unexpected arguments to '{t0}' inside configuration mode for os_family={fam}",
+            False,
+        )
+    if t0 in _NOS_CONFIG_EXIT_PREFIX_ANTIDESYNC:
+        return (
+            CommandTier.UNKNOWN_CMD,
+            f"Ambiguous exit/mode-prefix command '{t0}' disallowed inside configuration mode for os_family={fam}",
             False,
         )
     if t0 in {"end", "abort"}:
@@ -1637,13 +1723,19 @@ def _classify_inside_config_mode(
         return (
             CommandTier.UNKNOWN_CMD,
             f"Malformed '{t0}' arguments inside configuration mode for os_family={fam}",
-            True,
+            False,
         )
-    if tuple(toks_low) == ("root",):
+    if t0 == "root":
+        if len(toks_low) == 1:
+            return (
+                CommandTier.L1_CONFIGURE,
+                f"NOS configuration hierarchy root for os_family={fam}",
+                True,
+            )
         return (
-            CommandTier.L1_CONFIGURE,
-            f"NOS configuration hierarchy root for os_family={fam}",
-            True,
+            CommandTier.UNKNOWN_CMD,
+            f"Unexpected arguments to 'root' inside configuration mode for os_family={fam}",
+            False,
         )
 
     # Step 9: Valid configuration-block statement
