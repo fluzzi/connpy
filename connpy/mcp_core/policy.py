@@ -374,8 +374,7 @@ _NOS_CONFIG_EXEC_DENYLIST: frozenset[str] = frozenset({
     "who",
     "lock",
     "setup",
-    "show",
-    "display",
+    "sho",
     "exec",
     "disable",
     "logout",
@@ -679,6 +678,9 @@ def _is_int_in_range(raw: str, lo: int, hi: int) -> bool:
     return lo <= val <= hi
 
 
+_SHOW_OR_DISPLAY_HEAD_RE = re.compile(r"^(?:show|display)(?=\s|$)", re.IGNORECASE)
+
+
 def _is_show_or_display_head(text: str) -> bool:
     cur = text.strip()
     for _ in range(4):
@@ -690,7 +692,7 @@ def _is_show_or_display_head(text: str) -> bool:
             cur = rest
         else:
             break
-    return bool(re.match(r"^(?:show|display)(?=\s|$)", cur, re.IGNORECASE))
+    return bool(_SHOW_OR_DISPLAY_HEAD_RE.match(cur))
 
 
 def _tokenize_head(head: str, fam: str) -> list[str] | None:
@@ -1589,6 +1591,14 @@ def _is_config_exec_denylist_cmd(fam: str, toks_low: list[str]) -> bool:
     return _is_nested_config_entry(fam, toks_low)
 
 
+def _is_config_mode_readonly_show(head_part: str, fam: str) -> bool:
+    """Return True iff head_part is a read-only show/display command (or 6WIND VRF-prefixed show)."""
+    head = head_part.strip()
+    return bool(_SHOW_OR_DISPLAY_HEAD_RE.match(head)) or (
+        fam == "nos_6wind" and _is_show_or_display_head(head)
+    )
+
+
 def _classify_inside_config_mode(
     cmd: Any,
     *,
@@ -1626,6 +1636,14 @@ def _classify_inside_config_mode(
             )
         tier, reason = classify_command(
             inner, os_family=fam, trusted_patterns=trusted_patterns
+        )
+        return (tier, reason, True)
+
+    # Step 2b: Read-only 'show'/'display' pass-through (including safe pipes, preserves config mode)
+    head_part = stripped.split("|", 1)[0].strip()
+    if _is_config_mode_readonly_show(head_part, fam):
+        tier, reason = classify_command(
+            stripped, os_family=fam, trusted_patterns=trusted_patterns
         )
         return (tier, reason, True)
 
