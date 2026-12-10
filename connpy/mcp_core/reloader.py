@@ -629,6 +629,15 @@ class InventoryReloader:
                         cur_snap.config, "_publickey_obj", None
                     )
 
+            from connpy.auth_token_store import resolve_allow_insecure_legacy
+
+            prior_allow_insecure = bool(
+                getattr(cur_snap.services, "allow_insecure_legacy", False)
+                or resolve_allow_insecure_legacy(config=cur_snap.config)
+            )
+            if prior_allow_insecure and not hasattr(new_config, "assert_called"):
+                new_config._allow_insecure_legacy = True
+
             enforce_context = getattr(
                 cur_snap.services,
                 "enforce_context",
@@ -649,6 +658,7 @@ class InventoryReloader:
                 mode=svc_mode,
                 remote_host=remote_host,
                 enforce_context=enforce_context,
+                allow_insecure_legacy=prior_allow_insecure,
             )
             if cur_snap.services is not None and hasattr(cur_snap.services, "auth_tracker"):
                 new_services.auth_tracker = cur_snap.services.auth_tracker
@@ -960,7 +970,15 @@ class InventoryReloader:
                 fps = ()
                 inv_hash, inv_source = self._fallback_mem_hash(working_cfg)
 
+        from connpy.auth_token_store import resolve_allow_insecure_legacy
         from connpy.services.provider import ServiceProvider
+
+        prior_allow_insecure = bool(
+            getattr(prev_snap.services, "allow_insecure_legacy", False)
+            or resolve_allow_insecure_legacy(config=prev_snap.config)
+        )
+        if prior_allow_insecure and not hasattr(working_cfg, "assert_called"):
+            working_cfg._allow_insecure_legacy = True
 
         enforce_context = getattr(
             prev_snap.services,
@@ -972,6 +990,7 @@ class InventoryReloader:
             mode=getattr(prev_snap.services, "mode", "local"),
             remote_host=getattr(prev_snap.services, "remote_host", None),
             enforce_context=enforce_context,
+            allow_insecure_legacy=prior_allow_insecure,
         )
         if prev_snap.services is not None and hasattr(prev_snap.services, "auth_tracker"):
             new_services.auth_tracker = prev_snap.services.auth_tracker

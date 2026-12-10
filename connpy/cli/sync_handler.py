@@ -64,6 +64,9 @@ class SyncHandler:
                 "profiles": inventory.get("profiles", {})
             }
             
+        printer.warning(
+            "RSA Key (.osk): Excluded (local .osk preserved; Zero-Knowledge key sync arrives in SPEC-20)"
+        )
         if self.app.services.sync.compress_and_upload(remote_data):
             printer.success("Manual backup completed.")
 
@@ -89,14 +92,24 @@ class SyncHandler:
         # 2. Show detailed info
         printer.info("Restoration Details:")
         if restore_config:
-            print(f"    - Local Settings: Yes")
-            print(f"    - RSA Key (.osk): {'Yes' if info['has_key'] else 'No'}")
+            print("    - Local Settings: Yes (safe scalar/theme/context allowlist)")
+            print(
+                "    - RSA Key (.osk): Excluded (local .osk preserved; Zero-Knowledge key sync arrives in SPEC-20)"
+            )
+            if info.get("has_key"):
+                printer.warning(
+                    "Backup archive contains a legacy .osk key, which will be ignored (local .osk preserved; Zero-Knowledge key sync arrives in SPEC-20)."
+                )
         if restore_nodes:
             target = "REMOTE" if self.app.services.mode == "remote" else "LOCAL"
             print(f"    - Nodes: {info['nodes']}")
             print(f"    - Folders: {info['folders']}")
             print(f"    - Profiles: {info['profiles']}")
             print(f"    - Destination: {target}")
+            printer.warning(
+                "Encrypted node/profile passwords from another machine's backup cannot be "
+                "decrypted with a different local .osk until SPEC-20 (Zero-Knowledge key sync)."
+            )
         print("")
 
         questions = [inquirer.Confirm("confirm", message="Do you want to proceed with the restoration?", default=False)]

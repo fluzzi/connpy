@@ -194,46 +194,57 @@ class TestAuthClientInterceptor:
 
 
 class TestLoginHandlerStatus:
-    def test_status_no_token(self, app_instance):
+    def test_status_no_token(self, tmp_path, app_instance, monkeypatch):
+        from connpy.auth_token_store import TokenStore
+
+        monkeypatch.delenv("CONNPY_TOKEN", raising=False)
+        TokenStore.clear_ram_cache()
+        app_instance.config.defaultdir = str(tmp_path)
         handler = LoginHandler(app_instance)
-        
-        with patch("os.path.exists", return_value=False):
-            with patch("connpy.printer.warning") as mock_warning:
-                handler.show_status()
-                mock_warning.assert_called_once_with("No active session found. You can log in using 'connpy login'.")
 
-    def test_status_invalid_token(self, app_instance):
+        with patch("connpy.printer.warning") as mock_warning:
+            handler.show_status()
+            mock_warning.assert_called_once_with("No active session found. You can log in using 'connpy login'.")
+
+    def test_status_invalid_token(self, tmp_path, app_instance, monkeypatch):
+        from connpy.auth_token_store import TokenStore
+
+        monkeypatch.delenv("CONNPY_TOKEN", raising=False)
+        TokenStore.clear_ram_cache()
+        app_instance.config.defaultdir = str(tmp_path)
+        tok_path = tmp_path / ".token"
+        tok_path.write_text("invalid-token", encoding="utf-8")
+        os.chmod(str(tok_path), 0o600)
+
         handler = LoginHandler(app_instance)
-        
-        with patch("os.path.exists", return_value=True):
-            with patch("builtins.open", mock_open(read_data="invalid-token")):
-                with patch("connpy.printer.error") as mock_error:
-                    handler.show_status()
-                    mock_error.assert_called_once_with("Invalid local session token format.")
+        with patch("connpy.printer.error") as mock_error:
+            handler.show_status()
+            mock_error.assert_called_once_with("Invalid local session token format.")
 
-    def test_status_valid_token(self, app_instance):
+    def test_status_valid_token(self, tmp_path, app_instance, monkeypatch):
+        import base64
+        import json
+
+        from connpy.auth_token_store import TokenStore
+
+        monkeypatch.delenv("CONNPY_TOKEN", raising=False)
+        TokenStore.clear_ram_cache()
+        app_instance.config.defaultdir = str(tmp_path)
+        hdr = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=")
+        body = (
+            base64.urlsafe_b64encode(json.dumps({"sub": "testuser", "exp": 4102444800}).encode())
+            .decode()
+            .rstrip("=")
+        )
+        token = f"{hdr}.{body}.signature"
+        tok_path = tmp_path / ".token"
+        tok_path.write_text(token, encoding="utf-8")
+        os.chmod(str(tok_path), 0o600)
+
         handler = LoginHandler(app_instance)
-        
-        # Mock token payload: {"sub": "testuser", "exp": 1780007003}
-        # Part 1 (header): eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9
-        # Part 2 (payload): eyJzdWIiOiJ0ZXN0dXNlciIsImV4cCI6MTc4MDAwNzAwM30
-        # Part 3 (sig): signature
-        token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0dXNlciIsImV4cCI6MTc4MDAwNzAwM30.signature"
-        
-        with patch("os.path.exists", return_value=True):
-            with patch("builtins.open", mock_open(read_data=token)):
-                with patch("connpy.printer.success") as mock_success:
-                    with patch("connpy.printer.info") as mock_info:
-                        # Patch time so exp is in the future
-                        with patch("datetime.datetime") as mock_dt:
-                            mock_dt.now.return_value.timestamp.return_value = 1780000000
-                            # Mock fromtimestamp for expiration display
-                            mock_dt.fromtimestamp.return_value.strftime.return_value = "2026-05-28 19:23:23 UTC"
-                            
-                            handler.show_status()
-                            mock_success.assert_called_once_with("Logged in as 'testuser'")
-
-
-def mock_open(*args, **kwargs):
-    from unittest.mock import mock_open as unittest_mock_open
-    return unittest_mock_open(*args, **kwargs)
+        with (
+            patch("connpy.printer.success") as mock_success,
+            patch("connpy.printer.info"),
+        ):
+            handler.show_status()
+            mock_success.assert_called_once_with("Logged in as 'testuser'")

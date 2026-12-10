@@ -12,9 +12,11 @@ from connpy.completion import load_txt_cache, get_cwd
 class TestLoadTxtCache:
     def test_load_existing_cache(self, tmp_path):
         """Loads lines from a file correctly."""
+        os.chmod(tmp_path, 0o700)
         cache_file = tmp_path / "cache.txt"
         cache_file.write_text("node1\nnode2\nnode3@folder")
-        
+        os.chmod(cache_file, 0o600)
+
         result = load_txt_cache(str(cache_file))
         assert result == ["node1", "node2", "node3@folder"]
 
@@ -193,10 +195,12 @@ class TestUserCompletions:
         import yaml
         
         # Create users directory and mock registry
+        os.chmod(tmp_path, 0o700)
         users_dir = tmp_path / "users"
-        users_dir.mkdir()
+        users_dir.mkdir(mode=0o700)
+        os.chmod(users_dir, 0o700)
         registry_file = users_dir / "registry.yaml"
-        
+
         registry_data = {
             "users": {
                 "fluzzi": {"password_hash": "hash1"},
@@ -205,6 +209,7 @@ class TestUserCompletions:
         }
         with open(registry_file, "w") as f:
             yaml.dump(registry_data, f)
+        os.chmod(registry_file, 0o600)
             
         tree = _build_tree([], [], [], {}, str(tmp_path))
         
@@ -250,6 +255,7 @@ class TestSsoCompletions:
         import yaml
         
         # Create mock config.yaml with SSO providers
+        os.chmod(tmp_path, 0o700)
         config_file = tmp_path / "config.yaml"
         config_data = {
             "config": {
@@ -263,6 +269,7 @@ class TestSsoCompletions:
         }
         with open(config_file, "w") as f:
             yaml.dump(config_data, f)
+        os.chmod(config_file, 0o600)
             
         tree = _build_tree([], [], [], {}, str(tmp_path))
         

@@ -20,18 +20,15 @@ class ConfigService(BaseService):
         return self.config.defaultdir
 
     def set_config_folder(self, folder_path: str):
-        """Set the default location for config file by writing to ~/.config/conn/.folder"""
-        if not os.path.isdir(folder_path):
-            raise ConnpyError(f"readable_dir:{folder_path} is not a valid path")
-            
-        pathfile = os.path.join(self.config.anchor_path, ".folder")
-        folder = os.path.abspath(folder_path).rstrip('/')
-        
+        """Set the default location for config file by writing atomically to .folder (0o600)."""
+        from ..auth_token_store import write_safe_folder_pointer
+
         try:
-            with open(pathfile, "w") as f:
-                f.write(str(folder))
+            write_safe_folder_pointer(self.config.anchor_path, folder_path)
+        except ConnpyError:
+            raise
         except Exception as e:
-            raise ConnpyError(f"Failed to save config folder: {e}")
+            raise ConnpyError(f"Failed to save config folder: {e}") from e
 
     def update_setting(self, key, value):
         """Update a setting in the configuration file."""

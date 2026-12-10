@@ -1,8 +1,11 @@
 import sys
+
 import yaml
 
 from .. import printer
+from ..auth_token_store import mask_cli_display_data
 from ..services.exceptions import ConnpyError, ProfileNotFoundError
+
 
 class ProfileHandler:
     def __init__(self, app):
@@ -54,7 +57,8 @@ class ProfileHandler:
     def show(self, args):
         try:
             profile = self.app.services.profiles.get_profile(args.data[0])
-            yaml_output = yaml.dump(profile, sort_keys=False, default_flow_style=False)
+            masked_profile = mask_cli_display_data(profile)
+            yaml_output = yaml.dump(masked_profile, sort_keys=False, default_flow_style=False)
             printer.data(args.data[0], yaml_output)
         except ProfileNotFoundError:
             printer.error(f"{args.data[0]} not found")

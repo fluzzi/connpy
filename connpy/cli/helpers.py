@@ -77,14 +77,11 @@ class ThemeProxy:
 theme = ThemeProxy()
 
 def get_config_dir():
+    from ..auth_token_store import read_safe_folder_pointer
+
     home = os.path.expanduser("~")
-    defaultdir = os.path.join(home, '.config/conn')
-    pathfile = os.path.join(defaultdir, '.folder')
-    try:
-        with open(pathfile, "r") as f:
-            return f.read().strip()
-    except:
-        return defaultdir
+    defaultdir = os.path.join(home, ".config/conn")
+    return read_safe_folder_pointer(defaultdir, fallback_to_default=True)
 
 def nodes_completer(prefix, parsed_args, **kwargs):
     configdir = get_config_dir()

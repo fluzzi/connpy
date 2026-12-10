@@ -344,9 +344,16 @@ class Entrypoint:
                     monitor_thread = None
 
                     if self.use_wireshark:
+                        from connpy.auth_token_store import scrub_child_environ
+
                         printer.info(f"Live capture from {self.node.unique}:{self.interface}, launching Wireshark...")
                         try:
-                            ws_proc = subprocess.Popen([self.wireshark_path, "-k", "-i", "-"], stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+                            ws_proc = subprocess.Popen(
+                                [self.wireshark_path, "-k", "-i", "-"],
+                                stdin=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                env=scrub_child_environ(),
+                            )
                         except Exception as e:
                             printer.error(f"Failed to launch Wireshark: {e}\nMake sure the path is correct and Wireshark is installed.")
                             exit(1)

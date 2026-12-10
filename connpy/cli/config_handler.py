@@ -4,6 +4,7 @@ import sys
 import yaml
 
 from .. import printer
+from ..auth_token_store import mask_cli_display_data, resolve_allow_insecure_legacy
 from ..auth_utils import (
     MAX_AUTH_PROMPTS_CAP,
     MAX_HOP_HOST_ATTEMPTS_CAP,
@@ -58,43 +59,61 @@ class ConfigHandler:
 
     def show_config(self, args):
         settings = self.app.services.config_svc.get_settings()
-        yaml_str = yaml.dump(settings, sort_keys=False, default_flow_style=False)
+        masked_settings = mask_cli_display_data(settings)
+        yaml_str = yaml.dump(masked_settings, sort_keys=False, default_flow_style=False)
         printer.data("Current Configuration", yaml_str)
 
     def set_service_mode(self, args):
         new_mode = args.data[0]
-        if new_mode == "remote":
-            settings = self.app.services.config_svc.get_settings()
-            if not settings.get("remote_host"):
-                printer.error("Remote host must be configured before switching to remote mode")
-                return
-        
-        self.app.services.config_svc.update_setting("service_mode", new_mode)
-        
-        # Immediate sync of fzf/text cache files for the new mode
-        try:
-            # 1. Clear old cache files to avoid discrepancies if fetch fails
-            self.app.config._generate_nodes_cache(nodes=[], folders=[], profiles=[])
-            
-            # 2. Re-initialize services for the new mode
-            from ..services.provider import ServiceProvider
-            settings = self.app.services.config_svc.get_settings()
-            new_services = ServiceProvider(self.app.config, mode=new_mode, remote_host=settings.get("remote_host"))
-            
-            # 3. Fetch data from new mode and generate cache
-            nodes = new_services.nodes.list_nodes()
-            folders = new_services.nodes.list_folders()
-            profiles = new_services.profiles.list_profiles()
-            new_services.nodes.generate_cache(nodes=nodes, folders=folders, profiles=profiles)
-            
-            printer.success("Config saved")
-        except Exception as e:
-            printer.success("Config saved")
-            printer.warning(f"Note: Could not synchronize fzf cache: {e}")
+        settings = self.app.services.config_svc.get_settings()
+        remote_host = settings.get("remote_host")
+        if new_mode == "remote" and not remote_host:
+            printer.error("Remote host must be configured before switching to remote mode")
+            return
 
+        from ..services.provider import ServiceProvider
+
+        allow_insecure = resolve_allow_insecure_legacy(args=args, app=self.app)
+        prior_mode = settings.get("service_mode", "local")
+        new_services = ServiceProvider(
+            self.app.config,
+            mode=new_mode,
+            remote_host=remote_host,
+            allow_insecure_legacy=allow_insecure,
+        )
+        try:
+            try:
+                self.app.services.config_svc.update_setting("service_mode", new_mode)
+            except Exception:
+                if isinstance(getattr(self.app.config, "config", None), dict):
+                    self.app.config.config["service_mode"] = prior_mode
+                raise
+
+            # Immediate sync of fzf/text cache files for the new mode
+            try:
+                self.app.config._generate_nodes_cache(nodes=[], folders=[], profiles=[])
+                nodes = new_services.nodes.list_nodes()
+                folders = new_services.nodes.list_folders()
+                profiles = new_services.profiles.list_profiles()
+                new_services.nodes.generate_cache(nodes=nodes, folders=folders, profiles=profiles)
+                printer.success("Config saved")
+            except Exception as e:  # noqa: BLE001
+                printer.success("Config saved")
+                printer.warning(f"Note: Could not synchronize fzf cache: {e}")
+        finally:
+            new_services.close()
 
     def set_remote_host(self, args):
-        self.app.services.config_svc.update_setting("remote_host", args.data[0])
+        from ..grpc_layer.tls import parse_grpc_endpoint
+
+        allow_insecure = resolve_allow_insecure_legacy(args=args, app=self.app)
+        ep = parse_grpc_endpoint(args.data[0], allow_insecure_legacy=allow_insecure)
+        if ep.scheme == "grpc" and not ep.is_loopback:
+            printer.warning(
+                f"Configured insecure non-loopback endpoint '{ep.normalized_config_value}' via --allow-insecure-legacy. "
+                "Switch to 'grpcs://' as soon as the server supports TLS."
+            )
+        self.app.services.config_svc.update_setting("remote_host", ep.normalized_config_value)
         printer.success("Config saved")
 
     def set_theme(self, args):

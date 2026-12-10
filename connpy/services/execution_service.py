@@ -2,6 +2,7 @@ import inspect
 import os
 import re
 import sys
+import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -36,6 +37,12 @@ class ExecutionService(BaseService):
         self.enforce_context = bool(enforce_context)
         self.last_fallback_used: dict[str, bool] = {}
         self.last_remote_duration_ms: int | None = None
+        self._channel_lock = threading.Lock()
+        self._channel = None
+        self._raw_channel = None
+        self._cached_remote_host: str | None = None
+        self._cached_allow_insecure: bool | None = None
+        self._closed: bool = False
 
     def _get_context_service(self):
         if (
@@ -70,28 +77,61 @@ class ExecutionService(BaseService):
     def _get_remote_channel(self):
         cfg = getattr(self.config, "config", None)
         remote_host = cfg.get("remote_host") if isinstance(cfg, dict) else None
-        if not remote_host:
+        if not remote_host or not isinstance(remote_host, str) or not remote_host.strip():
             raise ConnpyError("Remote host must be specified in remote mode")
+        remote_host = remote_host.strip()
 
-        import grpc
+        with self._channel_lock:
+            if self._closed:
+                raise ConnpyError("ExecutionService has been closed")
 
-        from connpy.grpc_layer.stubs import AuthClientInterceptor
+            from connpy.auth_token_store import (
+                TokenStore,
+                resolve_allow_insecure_legacy,
+            )
 
-        def get_token():
-            env_token = os.environ.get("CONNPY_TOKEN")
-            if env_token:
-                return env_token
-            defaultdir = getattr(self.config, "defaultdir", None)
-            if defaultdir:
-                token_path = os.path.join(defaultdir, ".token")
-                if os.path.exists(token_path):
-                    with suppress(OSError), open(token_path) as f:
-                        return f.read().strip()
-            return None
+            allow_insecure = bool(resolve_allow_insecure_legacy(config=self.config))
+            if (
+                self._channel is not None
+                and self._cached_remote_host == remote_host
+                and self._cached_allow_insecure == allow_insecure
+            ):
+                return self._channel, remote_host
 
-        channel = grpc.insecure_channel(remote_host)
-        channel = grpc.intercept_channel(channel, AuthClientInterceptor(get_token))
-        return channel, remote_host
+            if self._raw_channel is not None:
+                with suppress(Exception):
+                    self._raw_channel.close()
+                self._raw_channel = None
+                self._channel = None
+                self._cached_remote_host = None
+                self._cached_allow_insecure = None
+
+            from connpy.grpc_layer import tls
+
+            store = TokenStore.for_config(self.config)
+            channel, raw_channel, _ = tls.build_client_channel(
+                remote_host,
+                config=self.config,
+                token_store=store,
+                allow_insecure_legacy=allow_insecure,
+            )
+            self._channel = channel
+            self._raw_channel = raw_channel
+            self._cached_remote_host = remote_host
+            self._cached_allow_insecure = allow_insecure
+            return channel, remote_host
+
+    def close(self) -> None:
+        """Close any cached remote gRPC channel."""
+        with self._channel_lock:
+            self._closed = True
+            if self._raw_channel is not None:
+                with suppress(Exception):
+                    self._raw_channel.close()
+                self._raw_channel = None
+            self._channel = None
+            self._cached_remote_host = None
+            self._cached_allow_insecure = None
 
     def _get_remote_stub(self):
         """Return the configured or lazily constructed ExecutionStub for remote gRPC mode."""

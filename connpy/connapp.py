@@ -3,6 +3,7 @@ import argparse
 import os
 import re
 import sys
+from contextlib import suppress
 
 import yaml
 from rich_argparse import RichHelpFormatter
@@ -17,6 +18,44 @@ from .services.exceptions import ConnpyError, ProfileNotFoundError, ReservedName
 
 # Bridge rich-argparse with our design system
 RichHelpFormatter.console = printer.console
+
+_ALLOW_INSECURE_SKIP_NEXT_FLAGS = frozenset(
+    {
+        "-c",
+        "--config",
+        "-k",
+        "--key",
+        "-r",
+        "--remote",
+        "-e",
+        "--exec",
+        "--command",
+        "--cmd",
+        "-H",
+        "--host",
+        "-t",
+        "--token",
+        "-u",
+        "--user",
+        "-p",
+        "--password",
+        "--create-token",
+        "--revoke-token",
+        "--sso",
+        "--folder",
+        "--theme",
+        "--mode",
+        "--expires-days",
+        "-f",
+        "--file",
+        "-m",
+        "--message",
+        "-q",
+        "--query",
+    }
+)
+
+
 RichHelpFormatter.styles.update({
     "argparse.args": printer.STYLES["info"],
     "argparse.groups": printer.STYLES["header"],
@@ -29,6 +68,21 @@ RichHelpFormatter.styles.update({
 RichHelpFormatter.group_name_formatter = str.upper
 
 console = printer.console
+
+def _argv_has_allow_insecure_legacy(argv) -> bool:
+    skip_next = False
+    for raw in argv or ():
+        tok = str(raw)
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--":
+            return False
+        if tok == "--allow-insecure-legacy":
+            return True
+        if tok in _ALLOW_INSECURE_SKIP_NEXT_FLAGS:
+            skip_next = True
+    return False
 
 #functions and classes
 
@@ -73,16 +127,28 @@ class connapp:
 
         '''
         self.config = config
+        self.allow_insecure_legacy = _argv_has_allow_insecure_legacy(sys.argv[1:])
+        if not hasattr(self.config, "assert_called"):
+            self.config._allow_insecure_legacy = self.allow_insecure_legacy
+        self._deferred_remote_init_error: str | None = None
 
         # Instantiate services
         from .services.provider import ServiceProvider
         mode = self.config.config.get("service_mode", "local")
         remote_host = self.config.config.get("remote_host", None)
+        sp_kwargs = {"mode": mode, "remote_host": remote_host}
+        if self.allow_insecure_legacy:
+            sp_kwargs["allow_insecure_legacy"] = True
         try:
-            self.services = ServiceProvider(self.config, mode=mode, remote_host=remote_host)
+            self.services = ServiceProvider(self.config, **sp_kwargs)
         except ConnpyError as e:
-            printer.error(f"Initialization error: {e}")
-            sys.exit(1)
+            if mode == "remote" and self._is_recovery_argv(sys.argv[1:]):
+                self.services = ServiceProvider(self.config, mode="local")
+                self._deferred_remote_init_error = str(e)
+                printer.warning(f"Remote mode initialization deferred: {e}")
+            else:
+                printer.error(f"Initialization error: {e}")
+                sys.exit(1)
 
         self.node = node
         self.nodes = nodes
@@ -92,49 +158,14 @@ class connapp:
         self.ai = DeferredAIProxy()
 
         # Register context filtering hooks (only on Client CLI, bypass on gRPC Server)
-        is_api_server = len(sys.argv) > 1 and sys.argv[1] == "api"
-        if not is_api_server:
-            self.services.context.config._getallnodes.register_post_hook(self.services.context.filter_node_list)
-            self.services.context.config._getallfolders.register_post_hook(self.services.context.filter_node_list)
-            self.services.context.config._getallnodesfull.register_post_hook(self.services.context.filter_node_dict)
-            if hasattr(self.services.nodes, "list_nodes") and hasattr(self.services.nodes.list_nodes, "register_post_hook"):
-                self.services.nodes.list_nodes.register_post_hook(self.services.context.filter_node_list)
-            if hasattr(self.services.nodes, "list_folders") and hasattr(self.services.nodes.list_folders, "register_post_hook"):
-                self.services.nodes.list_folders.register_post_hook(self.services.context.filter_node_list)
+        self._register_context_hooks()
 
         # Apply theme from config if exists before remote connection attempts
         user_theme = self.config.config.get("theme", {})
         self._apply_app_theme(user_theme)
 
         # Populate data via services
-        try:
-            self.nodes_list = self.services.nodes.list_nodes()
-            self.folders = self.services.nodes.list_folders()
-            self.profiles = self.services.profiles.list_profiles()
-            
-            # Apply initial context filter to in-memory data
-            self.nodes_list = self.services.context.filter_node_list(result=self.nodes_list)
-            self.folders = self.services.context.filter_node_list(result=self.folders)
-        except NotImplementedError:
-            self.nodes_list = []
-            self.folders = []
-            self.profiles = []
-        except ConnpyError as e:
-            # If in remote mode, connectivity issues should be reported
-            if mode == "remote":
-                is_auth_cmd = len(sys.argv) > 1 and sys.argv[1] in ["login", "logout", "user"]
-                is_unauth = "unauthenticated" in str(e).lower() or "token" in str(e).lower()
-                if not (is_auth_cmd and is_unauth):
-                    printer.warning(f"Failed to fetch data from remote server: {e}")
-            self.nodes_list = []
-            self.folders = []
-            self.profiles = []
-        except Exception as e:
-            if mode == "remote":
-                printer.warning(f"Unexpected error connecting to remote: {e}")
-            self.nodes_list = []
-            self.folders = []
-            self.profiles = []
+        self._populate_initial_inventory(mode)
         
         # Get settings for CLI behavior from local config
         settings = self.services.config_svc.get_settings()
@@ -179,6 +210,70 @@ class connapp:
             return kwargs.get("result")
 
         configfile._saveconfig.register_post_hook(auto_sync_hook)
+
+    @staticmethod
+    def _is_recovery_argv(argv_list) -> bool:
+        recovery = {"config", "login", "logout", "sync", "-h", "--help", "-v", "--version"}
+        tokens = []
+        skip_next = False
+        after_double_dash = False
+        for raw in argv_list or ():
+            tok = str(raw)
+            if after_double_dash:
+                tokens.append(tok)
+                continue
+            if skip_next:
+                skip_next = False
+                tokens.append(tok)
+                continue
+            if tok == "--":
+                after_double_dash = True
+                continue
+            if tok == "--allow-insecure-legacy":
+                continue
+            if tok in _ALLOW_INSECURE_SKIP_NEXT_FLAGS:
+                skip_next = True
+            tokens.append(tok)
+        return (not tokens) or (tokens[0] in recovery)
+
+    def _register_context_hooks(self) -> None:
+        is_api_server = len(sys.argv) > 1 and sys.argv[1] == "api"
+        if not is_api_server:
+            self.services.context.config._getallnodes.register_post_hook(self.services.context.filter_node_list)
+            self.services.context.config._getallfolders.register_post_hook(self.services.context.filter_node_list)
+            self.services.context.config._getallnodesfull.register_post_hook(self.services.context.filter_node_dict)
+            if hasattr(self.services.nodes, "list_nodes") and hasattr(self.services.nodes.list_nodes, "register_post_hook"):
+                self.services.nodes.list_nodes.register_post_hook(self.services.context.filter_node_list)
+            if hasattr(self.services.nodes, "list_folders") and hasattr(self.services.nodes.list_folders, "register_post_hook"):
+                self.services.nodes.list_folders.register_post_hook(self.services.context.filter_node_list)
+
+    def _populate_initial_inventory(self, mode: str) -> None:
+        try:
+            self.nodes_list = self.services.nodes.list_nodes()
+            self.folders = self.services.nodes.list_folders()
+            self.profiles = self.services.profiles.list_profiles()
+
+            self.nodes_list = self.services.context.filter_node_list(result=self.nodes_list)
+            self.folders = self.services.context.filter_node_list(result=self.folders)
+        except NotImplementedError:
+            self.nodes_list = []
+            self.folders = []
+            self.profiles = []
+        except ConnpyError as e:
+            if mode == "remote":
+                is_auth_cmd = len(sys.argv) > 1 and sys.argv[1] in ["login", "logout", "user"]
+                is_unauth = "unauthenticated" in str(e).lower() or "token" in str(e).lower()
+                if not (is_auth_cmd and is_unauth):
+                    printer.warning(f"Failed to fetch data from remote server: {e}")
+            self.nodes_list = []
+            self.folders = []
+            self.profiles = []
+        except Exception as e:  # noqa: BLE001
+            if mode == "remote":
+                printer.warning(f"Unexpected error connecting to remote: {e}")
+            self.nodes_list = []
+            self.folders = []
+            self.profiles = []
 
     def _apply_app_theme(self, styles):
         """Unified method to apply theme to printer and help formatter."""
@@ -234,6 +329,7 @@ class connapp:
         defaultparser.add_argument("-s","--show", dest="action", action="store_const", help="Show node[@subfolder][@folder]", const="show", default="connect")
         defaultparser.add_argument("-d","--debug", dest="debug", action="store_true", help="Display all conections steps")
         defaultparser.add_argument("-t","--sftp", dest="sftp", action="store_true", help="Connects using sftp instead of ssh")
+        defaultparser.add_argument("--allow-insecure-legacy", dest="allow_insecure_legacy", action="store_true", default=False, help="Allow plaintext grpc:// connections to non-loopback hosts during migration")
         
         subparsers = defaultparser.add_subparsers(title="Commands", dest="subcommand", metavar="COMMAND")
         self.subparsers = subparsers
@@ -426,10 +522,15 @@ class connapp:
         loginparser.error = self._custom_error
         loginparser.add_argument("username", nargs='?', default=None, help="Username to authenticate")
         loginparser.add_argument("-s", "--status", action="store_true", help="Check current login status")
-        loginparser.add_argument("--create-token", dest="create_token", metavar="NAME", help="Create a permanent API token with the given name")
+        loginparser.add_argument("--with-token", dest="with_token", action="store_true", default=False, help="Read authentication token from stdin and store securely")
+        loginparser.add_argument("--create-token", dest="create_token", metavar="NAME", help="Create an API token with the given name")
         loginparser.add_argument("--list-tokens", dest="list_tokens", action="store_true", help="List all active API tokens")
         loginparser.add_argument("--revoke-token", dest="revoke_token", metavar="TOKEN_ID", help="Revoke an API token by its ID")
-        loginparser.add_argument("--expires-days", dest="expires_days", type=int, default=0, metavar="DAYS", help="Optional expiration in days for --create-token (default: permanent)")
+        loginparser.add_argument("--expires-days", dest="expires_days", type=int, default=None, metavar="DAYS", help="Expiration in days for --create-token (default: 90)")
+        loginparser.add_argument("--permanent", dest="permanent", action="store_true", default=False, help="Create a non-expiring API token (with --create-token)")
+        loginparser.add_argument("--save", dest="save_token", action="store_true", default=False, help="Save created API token locally (with --create-token)")
+        loginparser.add_argument("--print", dest="print_token", action="store_true", default=False, help="Print created API token even when --save is set")
+        loginparser.add_argument("--allow-file-store", dest="allow_file_store", action="store_true", default=False, help="Allow 0o600 .token fallback when no secure OS keyring is available")
         loginparser.set_defaults(func=self._login.dispatch, action="login")
 
         #LOGOUTPARSER
@@ -501,6 +602,20 @@ class connapp:
             self.services.import_export.set_reserved_names(self.commands)
         except (NotImplementedError, ConnpyError, Exception):
             self.commands = list(subparsers.choices.keys())
+
+        seen_subparsers = set()
+        for subp in subparsers.choices.values():
+            if id(subp) in seen_subparsers:
+                continue
+            seen_subparsers.add(id(subp))
+            if "--allow-insecure-legacy" not in getattr(subp, "_option_string_actions", {}):
+                subp.add_argument(
+                    "--allow-insecure-legacy",
+                    dest="allow_insecure_legacy",
+                    action="store_true",
+                    default=argparse.SUPPRESS,
+                    help=argparse.SUPPRESS,
+                )
             
         #Generate helps
         defaultparser.usage = get_help("usage", subparsers)
@@ -517,21 +632,62 @@ class connapp:
         """
         if argv is None:
             argv = sys.argv[1:]
-            
+        argv = list(argv)
+
+        if _argv_has_allow_insecure_legacy(argv) and not self.allow_insecure_legacy:
+            self.allow_insecure_legacy = True
+            if not hasattr(self.config, "assert_called"):
+                self.config._allow_insecure_legacy = True
+            mode = self.config.config.get("service_mode", "local")
+            remote_host = self.config.config.get("remote_host", None)
+            if mode == "remote":
+                from .services.provider import ServiceProvider
+
+                old_svc = getattr(self, "services", None)
+                if old_svc is not None and hasattr(old_svc, "close"):
+                    with suppress(Exception):
+                        old_svc.close()
+                try:
+                    self.services = ServiceProvider(
+                        self.config,
+                        mode=mode,
+                        remote_host=remote_host,
+                        allow_insecure_legacy=True,
+                    )
+                    self._deferred_remote_init_error = None
+                    self._register_context_hooks()
+                    self._populate_initial_inventory(mode)
+                except ConnpyError as e:
+                    printer.error(f"Initialization error: {e}")
+                    sys.exit(1)
+
         defaultparser, profilecmds = self.get_parser()
 
         if len(argv) >= 2 and argv[1] == "profile" and argv[0] in profilecmds:
             argv[1] = argv[0]
             argv[0] = "profile"
-        
-        # Only insert default 'node' command if missing
-        if len(argv) < 1 or (argv[0] not in self.commands and argv[0] not in ["-h", "--help"]):
-            argv.insert(0,"node")
+
+        # Skip leading global flags (e.g. --allow-insecure-legacy) before default 'node' insertion
+        first_cmd_idx = 0
+        while first_cmd_idx < len(argv) and argv[first_cmd_idx] == "--allow-insecure-legacy":
+            first_cmd_idx += 1
+        if (
+            first_cmd_idx >= len(argv)
+            or (argv[first_cmd_idx] not in self.commands and argv[first_cmd_idx] not in ["-h", "--help"])
+        ):
+            argv.insert(first_cmd_idx, "node")
         args, unknown_args = defaultparser.parse_known_args(argv)
         if hasattr(args, "unknown_args"):
             args.unknown_args = unknown_args
         else:
             args = defaultparser.parse_args(argv)
+
+        if self._deferred_remote_init_error:
+            subcmd = getattr(args, "subcommand", None)
+            action = getattr(args, "action", None)
+            if subcmd not in ("config", "login", "logout", "sync") and action != "version":
+                printer.error(f"Initialization error: {self._deferred_remote_init_error}")
+                sys.exit(1)
 
         try:
             if args.subcommand in getattr(self.plugins, "remote_plugins", {}):

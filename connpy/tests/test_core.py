@@ -1344,28 +1344,53 @@ class TestMoshProtocol:
             assert "Connection timeout" in res
 
     def test_mosh_spawn_child_env_isolation(self):
-        """_spawn_child applies LC_ALL=C.UTF-8 only for mosh and leaves env untouched for other protocols."""
+        """_spawn_child applies LC_ALL=C.UTF-8 only for mosh, preserves non-mosh locale, and scrubs secrets."""
         from connpy.core import node
 
         n_mosh = node("m1", "10.0.0.1", protocol="mosh")
         n_ssh = node("s1", "10.0.0.1", protocol="ssh")
 
-        # When running mosh with a non-utf8 environment, LC_ALL=C.UTF-8 is injected
-        with patch.dict(os.environ, {"LC_ALL": "C", "LANG": "C", "LC_CTYPE": "C"}, clear=True), \
-             patch("pexpect.spawn") as mock_spawn:
+        # When running mosh with a non-utf8 environment, LC_ALL=C.UTF-8 is injected and secrets are scrubbed
+        with patch.dict(
+            os.environ,
+            {
+                "LC_ALL": "C",
+                "LANG": "C",
+                "LC_CTYPE": "C",
+                "CONNPY_TOKEN": "secret-tok",
+                "CONNPY_JWT_SECRET": "secret-jwt",
+            },
+            clear=True,
+        ), patch("pexpect.spawn") as mock_spawn:
             mock_spawn.return_value = MagicMock()
             n_mosh._spawn_child(["mosh", "10.0.0.1"], protocol="mosh")
             _, kwargs = mock_spawn.call_args
             assert kwargs.get("env") is not None
             assert kwargs["env"]["LC_ALL"] == "C.UTF-8"
             assert kwargs["env"]["TERM"] == "xterm-256color"
+            assert "CONNPY_TOKEN" not in kwargs["env"]
+            assert "CONNPY_JWT_SECRET" not in kwargs["env"]
 
-        # When running ssh, env is not passed (pexpect inherits default untouched)
-        with patch("pexpect.spawn") as mock_spawn:
+        # When running ssh, non-mosh locale stays untouched while CONNPY_TOKEN/CONNPY_JWT_SECRET are scrubbed
+        with patch.dict(
+            os.environ,
+            {
+                "LC_ALL": "C",
+                "LANG": "en_US.ISO-8859-1",
+                "CONNPY_TOKEN": "secret-tok",
+                "CONNPY_JWT_SECRET": "secret-jwt",
+            },
+            clear=True,
+        ), patch("pexpect.spawn") as mock_spawn:
             mock_spawn.return_value = MagicMock()
             n_ssh._spawn_child(["ssh", "10.0.0.1"], protocol="ssh")
             _, kwargs = mock_spawn.call_args
-            assert kwargs.get("env") is None
+            env = kwargs.get("env")
+            assert env is not None
+            assert env["LC_ALL"] == "C"
+            assert env["LANG"] == "en_US.ISO-8859-1"
+            assert "CONNPY_TOKEN" not in env
+            assert "CONNPY_JWT_SECRET" not in env
 
     def test_mosh_prompt_rejects_bare_alternate_screen_without_prompt(self):
         """mosh_prompt does not match empty alternate screen without a real remote shell prompt."""

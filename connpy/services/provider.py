@@ -15,13 +15,26 @@ class RemoteStub:
 class ServiceProvider:
     """Dynamic service backend. Transparently provides local or remote services."""
 
-    def __init__(self, config, mode="local", remote_host=None, enforce_context: bool = True):
+    def __init__(
+        self,
+        config,
+        mode="local",
+        remote_host=None,
+        enforce_context: bool = True,
+        *,
+        allow_insecure_legacy: bool = False,
+    ):
         from ..auth_utils import AuthAttemptTracker
 
         self.mode = mode
         self.config = config
         self.remote_host = remote_host
         self.enforce_context = bool(enforce_context)
+        from ..auth_token_store import resolve_allow_insecure_legacy
+
+        self.allow_insecure_legacy = bool(
+            allow_insecure_legacy or resolve_allow_insecure_legacy(config=config)
+        )
         self.auth_tracker = AuthAttemptTracker()
         self.nodes = None
         self._system = None
@@ -30,7 +43,10 @@ class ServiceProvider:
         self._sync = None
         self._users = None
         self._ai = None
+        self._channel = None
         self._raw_channel = None
+        self._endpoint = None
+        self._token_store = None
         self.set_enforce_context(self.enforce_context)
 
         if mode == "local":
@@ -76,13 +92,10 @@ class ServiceProvider:
         if not self.remote_host:
             raise InvalidConfigurationError("Remote host must be specified in remote mode")
 
-        import os
-
-        import grpc
-
+        from ..auth_token_store import TokenStore
+        from ..grpc_layer import tls
         from ..grpc_layer.stubs import (
             AIStub,
-            AuthClientInterceptor,
             AuthStub,
             ConfigStub,
             ExecutionStub,
@@ -93,22 +106,17 @@ class ServiceProvider:
             SystemStub,
         )
 
-        def get_token():
-            env_token = os.environ.get("CONNPY_TOKEN")
-            if env_token is not None and env_token.strip():
-                return env_token.strip()
-            token_path = os.path.join(self.config.defaultdir, ".token")
-            if os.path.exists(token_path):
-                with suppress(OSError, UnicodeDecodeError), open(token_path, encoding="utf-8") as f:
-                    file_token = f.read().strip()
-                    if file_token:
-                        return file_token
-            return None
-
-        raw_channel = grpc.insecure_channel(self.remote_host)
+        store = TokenStore.for_config(self.config)
+        self._token_store = store
+        channel, raw_channel, endpoint = tls.build_client_channel(
+            self.remote_host,
+            config=self.config,
+            token_store=store,
+            allow_insecure_legacy=self.allow_insecure_legacy,
+        )
+        self._channel = channel
         self._raw_channel = raw_channel
-        interceptor = AuthClientInterceptor(get_token)
-        channel = grpc.intercept_channel(raw_channel, interceptor)
+        self._endpoint = endpoint
         
         # Surgical fix: Keep ConfigService local for mode/theme management, 
         # but delegate encryption to the server stub.
@@ -213,3 +221,7 @@ class ServiceProvider:
             with suppress(Exception):
                 self._raw_channel.close()
             self._raw_channel = None
+        self._channel = None
+        if self._execution is not None and hasattr(self._execution, "close"):
+            with suppress(Exception):
+                self._execution.close()

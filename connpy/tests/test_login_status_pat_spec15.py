@@ -15,6 +15,7 @@ import pytest
 from google.protobuf.empty_pb2 import Empty
 
 from connpy import printer
+from connpy.auth_token_store import TokenStore
 from connpy.cli.login_handler import LoginHandler
 from connpy.configfile import configfile
 from connpy.grpc_layer import connpy_pb2_grpc
@@ -40,12 +41,24 @@ def _make_jwt(payload: object) -> str:
 def _make_app(tmp_path, *, mode="local", remote_host=None, auth_stub=None):
     config_dir = tmp_path / ".config" / "conn"
     config_dir.mkdir(parents=True, exist_ok=True)
+    config_dir.chmod(0o700)
     cfg = {"remote_host": remote_host} if remote_host is not None else {}
     app = SimpleNamespace(
         config=SimpleNamespace(defaultdir=str(config_dir), config=cfg),
         services=SimpleNamespace(mode=mode, remote_host=remote_host, auth=auth_stub),
     )
     return app, config_dir
+
+
+def _write_token_file(config_dir, content):
+    TokenStore.clear_ram_cache()
+    token_file = config_dir / ".token"
+    if isinstance(content, bytes):
+        token_file.write_bytes(content)
+    else:
+        token_file.write_text(content)
+    token_file.chmod(0o600)
+    return token_file
 
 
 class _DummyRpcError(grpc.RpcError):
@@ -79,6 +92,9 @@ def recorded_printer(monkeypatch):
 @pytest.fixture(autouse=True)
 def clean_connpy_token(monkeypatch):
     monkeypatch.delenv("CONNPY_TOKEN", raising=False)
+    TokenStore.clear_ram_cache()
+    yield
+    TokenStore.clear_ram_cache()
 
 
 def _all_text(events: list[tuple[str, str]]) -> str:
@@ -101,8 +117,7 @@ class TestPATOnlineVerification:
         app, config_dir = _make_app(
             tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=auth_stub
         )
-        token_file = config_dir / ".token"
-        token_file.write_text(SAMPLE_PAT)
+        token_file = _write_token_file(config_dir, SAMPLE_PAT)
 
         LoginHandler(app).show_status()
 
@@ -129,7 +144,7 @@ class TestPATOnlineVerification:
         app, config_dir = _make_app(
             tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=auth_stub
         )
-        (config_dir / ".token").write_text(SAMPLE_PAT)
+        _write_token_file(config_dir, SAMPLE_PAT)
 
         LoginHandler(app).show_status()
 
@@ -159,7 +174,7 @@ class TestPATOnlineVerification:
             app, config_dir = _make_app(
                 tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=auth_stub
             )
-            (config_dir / ".token").write_text(SAMPLE_PAT)
+            _write_token_file(config_dir, SAMPLE_PAT)
 
             LoginHandler(app).show_status()
 
@@ -184,7 +199,7 @@ class TestPATOnlineVerification:
         app, config_dir = _make_app(
             tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=auth_stub
         )
-        (config_dir / ".token").write_text(SAMPLE_PAT)
+        _write_token_file(config_dir, SAMPLE_PAT)
 
         LoginHandler(app).show_status()
 
@@ -212,7 +227,7 @@ class TestPATOnlineVerification:
         app, config_dir = _make_app(
             tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=auth_stub
         )
-        (config_dir / ".token").write_text(SAMPLE_PAT)
+        _write_token_file(config_dir, SAMPLE_PAT)
 
         LoginHandler(app).show_status()
 
@@ -232,7 +247,7 @@ class TestPATOnlineVerification:
         app, config_dir = _make_app(
             tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=auth_stub
         )
-        (config_dir / ".token").write_text(SAMPLE_PAT)
+        _write_token_file(config_dir, SAMPLE_PAT)
 
         LoginHandler(app).show_status()
 
@@ -260,7 +275,7 @@ class TestPATOnlineVerification:
             app, config_dir = _make_app(
                 tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=auth_stub
             )
-            (config_dir / ".token").write_text(SAMPLE_PAT)
+            _write_token_file(config_dir, SAMPLE_PAT)
 
             LoginHandler(app).show_status()
 
@@ -274,7 +289,7 @@ class TestConnpyTokenPrecedenceAndNormalization:
     def test_env_token_overrides_dot_token_everywhere(self, tmp_path, monkeypatch, recorded_printer):
         app, config_dir = _make_app(tmp_path, mode="local", remote_host="localhost:50051")
         jwt_tok = _make_jwt({"sub": "file-user"})
-        (config_dir / ".token").write_text(jwt_tok)
+        _write_token_file(config_dir, jwt_tok)
         monkeypatch.setenv("CONNPY_TOKEN", f"  {SAMPLE_PAT} \n")
 
         handler = LoginHandler(app)
@@ -288,29 +303,30 @@ class TestConnpyTokenPrecedenceAndNormalization:
         captured_providers = []
         mock_channel = MagicMock()
 
-        def fake_interceptor(provider):
+        def fake_plugin(provider):
             captured_providers.append(provider)
             return MagicMock()
 
-        with patch("grpc.insecure_channel", return_value=mock_channel), \
-             patch("grpc.intercept_channel", return_value=mock_channel), \
-             patch("connpy.grpc_layer.stubs.AuthClientInterceptor", side_effect=fake_interceptor), \
+        with patch("grpc.secure_channel", return_value=mock_channel), \
+             patch("grpc.metadata_call_credentials", return_value=MagicMock()), \
+             patch("grpc.composite_channel_credentials", return_value=MagicMock()), \
+             patch("connpy.grpc_layer.tls._BearerMetadataPlugin", side_effect=fake_plugin), \
              patch("connpy.grpc_layer.stubs.AuthStub", return_value=MagicMock()):
             handler._get_auth_service()
 
         assert len(captured_providers) == 1
         assert captured_providers[0]() == SAMPLE_PAT
 
-        # Verify ServiceProvider._init_remote().get_token() uses stripped CONNPY_TOKEN
+        # Verify ServiceProvider._init_remote() uses stripped CONNPY_TOKEN
         sp_providers = []
 
-        def sp_interceptor(provider):
-            sp_providers.append(provider)
+        def sp_interceptor(*, token_provider=None, **_kwargs):
+            sp_providers.append(token_provider)
             return MagicMock()
 
-        with patch("grpc.insecure_channel", return_value=MagicMock()), \
+        with patch("grpc.secure_channel", return_value=MagicMock()), \
              patch("grpc.intercept_channel", return_value=MagicMock()), \
-             patch("connpy.grpc_layer.stubs.AuthClientInterceptor", side_effect=sp_interceptor):
+             patch("connpy.grpc_layer.tls._UnauthCacheInvalidationInterceptor", side_effect=sp_interceptor):
             ServiceProvider(app.config, mode="remote", remote_host="localhost:50051")
 
         assert len(sp_providers) == 1
@@ -320,8 +336,7 @@ class TestConnpyTokenPrecedenceAndNormalization:
         self, tmp_path, monkeypatch, recorded_printer
     ):
         app, config_dir = _make_app(tmp_path, mode="local", remote_host="localhost:50051")
-        token_file = config_dir / ".token"
-        token_file.write_text(f"  {ALT_PAT}  \n")
+        token_file = _write_token_file(config_dir, f"  {ALT_PAT}  \n")
         monkeypatch.setenv("CONNPY_TOKEN", "   \t\n  ")
 
         handler = LoginHandler(app)
@@ -330,18 +345,19 @@ class TestConnpyTokenPrecedenceAndNormalization:
         assert source == str(token_file)
 
         sp_providers = []
-        with patch("grpc.insecure_channel", return_value=MagicMock()), \
+        with patch("grpc.secure_channel", return_value=MagicMock()), \
              patch("grpc.intercept_channel", return_value=MagicMock()), \
              patch(
-                 "connpy.grpc_layer.stubs.AuthClientInterceptor",
-                 side_effect=lambda p: sp_providers.append(p) or MagicMock(),
+                 "connpy.grpc_layer.tls._UnauthCacheInvalidationInterceptor",
+                 side_effect=lambda *, token_provider=None, **_kw: sp_providers.append(token_provider) or MagicMock(),
              ):
             ServiceProvider(app.config, mode="remote", remote_host="localhost:50051")
 
         assert sp_providers[0]() == ALT_PAT
 
         # Empty/whitespace .token must resolve to None on both paths
-        token_file.write_text("   \n\t ")
+        _write_token_file(config_dir, "   \n\t ")
+        TokenStore.clear_ram_cache()
         assert handler._resolve_local_token() == (None, None)
         assert sp_providers[0]() is None
 
@@ -353,67 +369,77 @@ class TestConnpyTokenPrecedenceAndNormalization:
         )
         handler = LoginHandler(app)
         args_login = SimpleNamespace(
-            username="alice", status=False, create_token=None, list_tokens=False, revoke_token=None
+            username="alice",
+            status=False,
+            create_token=None,
+            list_tokens=False,
+            revoke_token=None,
+            allow_file_store=True,
+            print_token=False,
+            permanent=False,
+            expires_days=None,
+            with_token=False,
         )
 
-        monkeypatch.setenv("CONNPY_TOKEN", SAMPLE_PAT)
-        with patch("getpass.getpass", return_value="pw"):
-            handler.login(args_login)
+        with patch.object(TokenStore, "_get_secure_keyring_backend", return_value=None):
+            monkeypatch.setenv("CONNPY_TOKEN", SAMPLE_PAT)
+            with patch("getpass.getpass", return_value="pw"):
+                handler.login(args_login)
 
-        assert (
-            "warning",
-            "Note: CONNPY_TOKEN environment variable is set and takes precedence over ~/.config/conn/.token.",
-        ) in recorded_printer
-        assert (config_dir / ".token").exists()
+            assert (
+                "warning",
+                "Note: CONNPY_TOKEN environment variable is set and takes precedence over ~/.config/conn/.token.",
+            ) in recorded_printer
+            assert (config_dir / ".token").exists()
 
-        recorded_printer.clear()
-        handler.logout(SimpleNamespace())
-        assert (
-            "info",
-            "Note: CONNPY_TOKEN environment variable is still set and will continue to authenticate remote requests until unset.",
-        ) in recorded_printer
-        assert not (config_dir / ".token").exists()
+            recorded_printer.clear()
+            handler.logout(SimpleNamespace())
+            assert (
+                "info",
+                "Note: CONNPY_TOKEN environment variable is still set and will continue to authenticate remote requests until unset.",
+            ) in recorded_printer
+            assert not (config_dir / ".token").exists()
 
-        # Also emits notice on logout when .token already absent
-        recorded_printer.clear()
-        handler.logout(SimpleNamespace())
-        assert ("info", "No active session found (already logged out).") in recorded_printer
-        assert (
-            "info",
-            "Note: CONNPY_TOKEN environment variable is still set and will continue to authenticate remote requests until unset.",
-        ) in recorded_printer
+            # Also emits notice on logout when .token already absent
+            recorded_printer.clear()
+            handler.logout(SimpleNamespace())
+            assert ("info", "No active session found (already logged out).") in recorded_printer
+            assert (
+                "info",
+                "Note: CONNPY_TOKEN environment variable is still set and will continue to authenticate remote requests until unset.",
+            ) in recorded_printer
 
-        # Whitespace-only CONNPY_TOKEN should not emit notices
-        recorded_printer.clear()
-        monkeypatch.setenv("CONNPY_TOKEN", "   ")
-        with patch("getpass.getpass", return_value="pw"):
-            handler.login(args_login)
-        handler.logout(SimpleNamespace())
-        assert not any("CONNPY_TOKEN" in msg for _, msg in recorded_printer)
+            # Whitespace-only CONNPY_TOKEN should not emit notices
+            recorded_printer.clear()
+            monkeypatch.setenv("CONNPY_TOKEN", "   ")
+            with patch("getpass.getpass", return_value="pw"):
+                handler.login(args_login)
+            handler.logout(SimpleNamespace())
+            assert not any("CONNPY_TOKEN" in msg for _, msg in recorded_printer)
 
-        # login() closes temporary channel on success and on ConnpyError
-        app.services.auth = None
-        temp_login_chan = MagicMock()
-        with (
-            patch("getpass.getpass", return_value="pw"),
-            patch("grpc.insecure_channel", return_value=temp_login_chan),
-            patch("connpy.grpc_layer.stubs.AuthStub", return_value=auth_stub),
-        ):
-            handler.login(args_login)
-        temp_login_chan.close.assert_called_once()
+            # login() closes temporary channel on success and on ConnpyError
+            app.services.auth = None
+            temp_login_chan = MagicMock()
+            with (
+                patch("getpass.getpass", return_value="pw"),
+                patch("grpc.secure_channel", return_value=temp_login_chan),
+                patch("connpy.grpc_layer.stubs.AuthStub", return_value=auth_stub),
+            ):
+                handler.login(args_login)
+            temp_login_chan.close.assert_called_once()
 
-        err_login_chan = MagicMock()
-        err_auth_stub = MagicMock()
-        err_auth_stub.login.side_effect = ConnpyError("bad creds")
-        with (
-            patch("getpass.getpass", return_value="pw"),
-            patch("grpc.insecure_channel", return_value=err_login_chan),
-            patch("connpy.grpc_layer.stubs.AuthStub", return_value=err_auth_stub),
-            pytest.raises(SystemExit) as exc_info,
-        ):
-            handler.login(args_login)
-        assert exc_info.value.code == 1
-        err_login_chan.close.assert_called_once()
+            err_login_chan = MagicMock()
+            err_auth_stub = MagicMock()
+            err_auth_stub.login.side_effect = ConnpyError("bad creds")
+            with (
+                patch("getpass.getpass", return_value="pw"),
+                patch("grpc.secure_channel", return_value=err_login_chan),
+                patch("connpy.grpc_layer.stubs.AuthStub", return_value=err_auth_stub),
+                pytest.raises(SystemExit) as exc_info,
+            ):
+                handler.login(args_login)
+            assert exc_info.value.code == 1
+            err_login_chan.close.assert_called_once()
 
 
 class TestLocalModeAndNoRemoteIsolation:
@@ -423,8 +449,7 @@ class TestLocalModeAndNoRemoteIsolation:
         app, config_dir = _make_app(
             tmp_path, mode="local", remote_host="127.0.0.1:50051", auth_stub=fake_auth
         )
-        token_file = config_dir / ".token"
-        token_file.write_text(SAMPLE_PAT)
+        token_file = _write_token_file(config_dir, SAMPLE_PAT)
 
         imported_modules: list[str] = []
         real_import = builtins.__import__
@@ -448,9 +473,9 @@ class TestLocalModeAndNoRemoteIsolation:
 
     def test_remote_mode_without_host_or_auth_reports_no_remote(self, tmp_path, recorded_printer):
         app, config_dir = _make_app(tmp_path, mode="remote", remote_host=None, auth_stub=None)
-        (config_dir / ".token").write_text(SAMPLE_PAT)
+        _write_token_file(config_dir, SAMPLE_PAT)
 
-        with patch("grpc.insecure_channel", side_effect=AssertionError("must not open grpc channel")):
+        with patch("grpc.secure_channel", side_effect=AssertionError("must not open grpc channel")):
             LoginHandler(app).show_status()
 
         assert (
@@ -478,7 +503,7 @@ class TestErrorClassificationAndChannelLifecycle:
         app, config_dir = _make_app(
             tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=auth_stub
         )
-        (config_dir / ".token").write_text(SAMPLE_PAT)
+        _write_token_file(config_dir, SAMPLE_PAT)
 
         LoginHandler(app).show_status()
 
@@ -493,7 +518,7 @@ class TestErrorClassificationAndChannelLifecycle:
         app, config_dir = _make_app(
             tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=auth_stub
         )
-        (config_dir / ".token").write_text(SAMPLE_PAT)
+        _write_token_file(config_dir, SAMPLE_PAT)
 
         LoginHandler(app).show_status()
 
@@ -525,11 +550,9 @@ class TestErrorClassificationAndChannelLifecycle:
         app, config_dir = _make_app(
             tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=None
         )
-        (config_dir / ".token").write_text(SAMPLE_PAT)
+        _write_token_file(config_dir, SAMPLE_PAT)
 
-        with patch("grpc.insecure_channel", return_value=mock_channel), \
-             patch("grpc.intercept_channel", return_value=mock_channel), \
-             patch("connpy.grpc_layer.stubs.AuthClientInterceptor", return_value=MagicMock()), \
+        with patch("grpc.secure_channel", return_value=mock_channel), \
              patch("connpy.grpc_layer.stubs.AuthStub", return_value=mock_auth_stub):
             LoginHandler(app).show_status()
 
@@ -550,7 +573,7 @@ class TestErrorClassificationAndChannelLifecycle:
         app, config_dir = _make_app(
             tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=auth_stub
         )
-        (config_dir / ".token").write_text(SAMPLE_PAT)
+        _write_token_file(config_dir, SAMPLE_PAT)
 
         LoginHandler(app).show_status()
 
@@ -571,7 +594,7 @@ class TestErrorClassificationAndChannelLifecycle:
         app, config_dir = _make_app(
             tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=LegacyStub()
         )
-        (config_dir / ".token").write_text(SAMPLE_PAT)
+        _write_token_file(config_dir, SAMPLE_PAT)
         LoginHandler(app).show_status()
         assert (
             "success",
@@ -655,7 +678,7 @@ class TestErrorClassificationAndChannelLifecycle:
         app, config_dir = _make_app(
             tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=auth_stub
         )
-        (config_dir / ".token").write_text(SAMPLE_PAT)
+        _write_token_file(config_dir, SAMPLE_PAT)
 
         LoginHandler(app).show_status()
 
@@ -687,7 +710,7 @@ class TestSecurityAndFormatCounterexamples:
         app, config_dir = _make_app(
             tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=auth_stub
         )
-        (config_dir / ".token").write_text(bad_token)
+        _write_token_file(config_dir, bad_token)
 
         LoginHandler(app).show_status()
 
@@ -709,7 +732,7 @@ class TestSecurityAndFormatCounterexamples:
         app, config_dir = _make_app(
             tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=auth_stub
         )
-        (config_dir / ".token").write_text(SAMPLE_PAT)
+        _write_token_file(config_dir, SAMPLE_PAT)
 
         LoginHandler(app).show_status()
 
@@ -733,7 +756,7 @@ class TestSecurityAndFormatCounterexamples:
         app, config_dir = _make_app(
             tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=auth_stub
         )
-        (config_dir / ".token").write_text(SAMPLE_PAT)
+        _write_token_file(config_dir, SAMPLE_PAT)
 
         LoginHandler(app).show_status()
 
@@ -766,7 +789,7 @@ class TestUnreadableTokenAndGetAuthServiceLifecycle:
 
     def test_dot_token_invalid_utf8_fails_cleanly(self, tmp_path, recorded_printer):
         app, config_dir = _make_app(tmp_path, mode="remote", remote_host="localhost:50051")
-        (config_dir / ".token").write_bytes(b"\xff\xfe\xfd")
+        _write_token_file(config_dir, b"\xff\xfe\xfd")
 
         handler = LoginHandler(app)
         handler.show_status()
@@ -805,12 +828,10 @@ class TestUnreadableTokenAndGetAuthServiceLifecycle:
         assert no_host_app.services.auth is None
 
         # Channel closed on stub creation failure
-        (config_dir / ".token").write_text(SAMPLE_PAT)
+        _write_token_file(config_dir, SAMPLE_PAT)
         raw_chan = MagicMock()
         with (
-            patch("grpc.insecure_channel", return_value=raw_chan),
-            patch("grpc.intercept_channel", return_value=raw_chan),
-            patch("connpy.grpc_layer.stubs.AuthClientInterceptor", return_value=MagicMock()),
+            patch("grpc.secure_channel", return_value=raw_chan),
             patch("connpy.grpc_layer.stubs.AuthStub", side_effect=RuntimeError("init boom")),
             pytest.raises(SystemExit) as exc_info,
         ):
@@ -823,14 +844,36 @@ class TestUnreadableTokenAndGetAuthServiceLifecycle:
         self, tmp_path, recorded_printer
     ):
         app, config_dir = _make_app(tmp_path, mode="local", remote_host="localhost:50051")
-        (config_dir / ".token").write_text(SAMPLE_PAT)
+        _write_token_file(config_dir, SAMPLE_PAT)
         handler = LoginHandler(app)
 
         for method_name, args, fail in (
             ("list_tokens", SimpleNamespace(), False),
             ("list_tokens", SimpleNamespace(), True),
-            ("create_token", SimpleNamespace(create_token="ci", expires_days=0), False),
-            ("create_token", SimpleNamespace(create_token="ci", expires_days=0), True),
+            (
+                "create_token",
+                SimpleNamespace(
+                    create_token="ci",
+                    expires_days=90,
+                    permanent=False,
+                    save_token=False,
+                    print_token=False,
+                    allow_file_store=False,
+                ),
+                False,
+            ),
+            (
+                "create_token",
+                SimpleNamespace(
+                    create_token="ci",
+                    expires_days=90,
+                    permanent=False,
+                    save_token=False,
+                    print_token=False,
+                    allow_file_store=False,
+                ),
+                True,
+            ),
             ("revoke_token", SimpleNamespace(revoke_token="tok_1"), False),
             ("revoke_token", SimpleNamespace(revoke_token="tok_1"), True),
         ):
@@ -847,9 +890,7 @@ class TestUnreadableTokenAndGetAuthServiceLifecycle:
                 fake_stub.create_api_token.side_effect = ConnpyError("rpc fail")
                 fake_stub.revoke_api_token.side_effect = ConnpyError("rpc fail")
 
-            with patch("grpc.insecure_channel", return_value=raw_chan), \
-                 patch("grpc.intercept_channel", return_value=raw_chan), \
-                 patch("connpy.grpc_layer.stubs.AuthClientInterceptor", return_value=MagicMock()), \
+            with patch("grpc.secure_channel", return_value=raw_chan), \
                  patch("connpy.grpc_layer.stubs.AuthStub", return_value=fake_stub):
                 if fail:
                     with pytest.raises(SystemExit) as exc_info:
@@ -885,34 +926,34 @@ class TestJWTRegressionAndHardening:
         exp_ts = int(
             (datetime.datetime.now(_UTC) + datetime.timedelta(hours=2, minutes=10)).timestamp()
         )
-        (config_dir / ".token").write_text(_make_jwt({"sub": "alice", "exp": exp_ts}))
+        _write_token_file(config_dir, _make_jwt({"sub": "alice", "exp": exp_ts}))
         handler.show_status()
         assert ("success", "Logged in as 'alice'") in recorded_printer
         assert any(lvl == "info" and msg.startswith("Time remaining: 2h ") for lvl, msg in recorded_printer)
 
         # Indefinite JWT
         recorded_printer.clear()
-        (config_dir / ".token").write_text(_make_jwt({"sub": "alice"}))
+        _write_token_file(config_dir, _make_jwt({"sub": "alice"}))
         handler.show_status()
         assert ("success", "Active session as 'alice' (Indefinite expiration).") in recorded_printer
 
         # Expired JWT
         recorded_printer.clear()
         past_ts = int((datetime.datetime.now(_UTC) - datetime.timedelta(minutes=5)).timestamp())
-        (config_dir / ".token").write_text(_make_jwt({"sub": "alice", "exp": past_ts}))
+        _write_token_file(config_dir, _make_jwt({"sub": "alice", "exp": past_ts}))
         handler.show_status()
         assert ("error", "Session has expired. Please log in again using 'connpy login'.") in recorded_printer
 
         # Non-dict JSON JWT payload and malformed JWT segment counts
         for bad_jwt in (_make_jwt([1, 2]), "only.two", "a.b.c.d"):
             recorded_printer.clear()
-            (config_dir / ".token").write_text(bad_jwt)
+            _write_token_file(config_dir, bad_jwt)
             handler.show_status()
             assert ("error", "Invalid local session token format.") in recorded_printer
 
         # Malformed base64 JWT payload fails cleanly without crash
         recorded_printer.clear()
-        (config_dir / ".token").write_text("hdr.!!!.sig")
+        _write_token_file(config_dir, "hdr.!!!.sig")
         handler.show_status()
         assert any(
             lvl == "error" and msg.startswith("Failed to check local session status: ")
@@ -935,7 +976,7 @@ class TestJWTRegressionAndHardening:
     ):
         monkeypatch.delattr(datetime, "UTC", raising=False)
 
-        # PAT path without datetime.UTC
+        # PAT path without Python 3.11+ UTC attr
         future = datetime.datetime.now(_UTC) + datetime.timedelta(hours=3, minutes=10)
         auth_stub = MagicMock()
         auth_stub.list_api_tokens.return_value = [
@@ -949,17 +990,17 @@ class TestJWTRegressionAndHardening:
         app, config_dir = _make_app(
             tmp_path, mode="remote", remote_host="localhost:50051", auth_stub=auth_stub
         )
-        (config_dir / ".token").write_text(SAMPLE_PAT)
+        _write_token_file(config_dir, SAMPLE_PAT)
         LoginHandler(app).show_status()
         assert (
             "success",
             "Authenticated via Personal Access Token 'py310-pat' (tok_py310)",
         ) in recorded_printer
 
-        # JWT path without datetime.UTC
+        # JWT path without Python 3.11+ UTC attr
         recorded_printer.clear()
         exp_ts = int((datetime.datetime.now(_UTC) + datetime.timedelta(hours=1, minutes=5)).timestamp())
-        (config_dir / ".token").write_text(_make_jwt({"sub": "py310-user", "exp": exp_ts}))
+        _write_token_file(config_dir, _make_jwt({"sub": "py310-user", "exp": exp_ts}))
         LoginHandler(app).show_status()
         assert ("success", "Logged in as 'py310-user'") in recorded_printer
 
@@ -984,10 +1025,12 @@ class TestRealInProcessGrpcE2E:
 
         client_dir = tmp_path / "client_conf"
         client_dir.mkdir()
+        client_dir.chmod(0o700)
         (client_dir / "config.yaml").write_text("config:\n  service_mode: remote\nconnections: {}\nprofiles: {}\n")
+        (client_dir / "config.yaml").chmod(0o600)
         client_cfg = configfile(conf=str(client_dir / "config.yaml"), key=str(client_dir / ".osk"))
-        (client_dir / ".token").write_text(raw_pat)
-        provider = ServiceProvider(client_cfg, mode="remote", remote_host=f"127.0.0.1:{port}")
+        _write_token_file(client_dir, raw_pat)
+        provider = ServiceProvider(client_cfg, mode="remote", remote_host=f"grpc://127.0.0.1:{port}")
 
         try:
             # 1. ServiceProvider reuse path verifies PAT end-to-end
@@ -1005,7 +1048,7 @@ class TestRealInProcessGrpcE2E:
             recorded_printer.clear()
             fallback_app = SimpleNamespace(
                 config=client_cfg,
-                services=SimpleNamespace(mode="remote", remote_host=f"127.0.0.1:{port}", auth=None),
+                services=SimpleNamespace(mode="remote", remote_host=f"grpc://127.0.0.1:{port}", auth=None),
             )
             LoginHandler(fallback_app).show_status()
             assert (

@@ -1,10 +1,13 @@
 import sys
+
 import yaml
 
 from .. import printer
+from ..auth_token_store import mask_cli_display_data
 from ..services.exceptions import ConnpyError, InvalidConfigurationError
-from .helpers import choose
 from .help_text import get_instructions
+from .helpers import choose
+
 
 class NodeHandler:
     def __init__(self, app):
@@ -190,7 +193,8 @@ class NodeHandler:
             
         try:
             node = self.app.services.nodes.get_node_details(matches[0])
-            yaml_output = yaml.dump(node, sort_keys=False, default_flow_style=False)
+            masked_node = mask_cli_display_data(node)
+            yaml_output = yaml.dump(masked_node, sort_keys=False, default_flow_style=False)
             printer.data(matches[0], yaml_output)
         except ConnpyError as e:
             printer.error(str(e))

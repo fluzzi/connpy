@@ -1867,13 +1867,16 @@ class node:
                         and cfg_dict.get("remote_host").strip()
                     ):
                         try:
+                            from .auth_token_store import resolve_allow_insecure_legacy
                             from .services.provider import ServiceProvider
 
-                            prov = ServiceProvider(
-                                config,
-                                mode="remote",
-                                remote_host=cfg_dict["remote_host"].strip(),
-                            )
+                            sp_kwargs = {
+                                "mode": "remote",
+                                "remote_host": cfg_dict["remote_host"].strip(),
+                            }
+                            if resolve_allow_insecure_legacy(config=config):
+                                sp_kwargs["allow_insecure_legacy"] = True
+                            prov = ServiceProvider(config, **sp_kwargs)
                             if _owned_providers is not None:
                                 _owned_providers.append(prov)
                             resolved_ai_service = prov.ai
@@ -2615,20 +2618,19 @@ class node:
             sys.exit(1)
 
     def _spawn_child(self, args, protocol=None, encoding=None, *, _secrets=()):
+        from .auth_token_store import scrub_child_environ
+
         if protocol is None:
             protocol = getattr(self, "protocol", "")
-        env = None
+        env = scrub_child_environ()
         if protocol == "mosh":
-            env = os.environ.copy()
             if not any(
                 "utf-8" in env.get(k, "").lower() or "utf8" in env.get(k, "").lower()
                 for k in ("LC_ALL", "LC_CTYPE", "LANG")
             ):
                 env["LC_ALL"] = "C.UTF-8"
             env.setdefault("TERM", "xterm-256color")
-        spawn_kwargs = {}
-        if env is not None:
-            spawn_kwargs["env"] = env
+        spawn_kwargs = {"env": env}
         if encoding is not None:
             spawn_kwargs["encoding"] = encoding
         try:

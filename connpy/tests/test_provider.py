@@ -22,17 +22,25 @@ def test_service_provider_local_mode():
 
 def test_service_provider_remote_mode():
     config_mock = MagicMock()
-    with patch("connpy.services.provider.ConfigService", create=True) as MockConfigService, \
-         patch("grpc.insecure_channel", create=True) as MockChannel:
-        
+    mock_composite = MagicMock()
+    with patch("connpy.services.provider.ConfigService", create=True), \
+         patch("grpc.ssl_channel_credentials", return_value=MagicMock()), \
+         patch("grpc.metadata_call_credentials", return_value=MagicMock()), \
+         patch("grpc.composite_channel_credentials", return_value=mock_composite) as MockComposite, \
+         patch("grpc.secure_channel", return_value=MagicMock()) as MockChannel, \
+         patch("grpc.intercept_channel", return_value=MagicMock()):
+
         provider = ServiceProvider(config_mock, mode="remote", remote_host="localhost:50051")
-        
+
         # Verify ConfigService is initialized locally
         assert provider.config_svc is not None
-        
-        # Verify grpc channel was created
-        MockChannel.assert_called_once_with("localhost:50051")
-        
+
+        # Verify secure gRPC channel with composite credentials was created
+        MockComposite.assert_called_once()
+        MockChannel.assert_called_once()
+        assert MockChannel.call_args[0][0] == "localhost:50051"
+        assert MockChannel.call_args[0][1] is mock_composite
+
         # Verify a stub was assigned
         assert provider.nodes is not None
 

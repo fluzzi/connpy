@@ -1,14 +1,111 @@
 #!/usr/bin/env python3
+import grp
 import os
+import pwd
+import stat
 import sys
+import types
+from contextlib import suppress
+
+
+def _is_unsafe_non_owner_writable(st: os.stat_result) -> bool:
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o002) != 0:
+        return True
+    if (mode & 0o020) == 0:
+        return False
+    try:
+        uid = os.getuid()
+        if st.st_uid != uid or st.st_gid != os.getgid():
+            return True
+        grp_entry = grp.getgrgid(st.st_gid)
+        pw_entry = pwd.getpwuid(st.st_uid)
+        members = list(grp_entry.gr_mem)
+        return bool(members and members != [pw_entry.pw_name])
+    except (KeyError, OSError):
+        return True
+
+
+def _read_safe_fd_text(
+    filepath: str,
+    *,
+    require_0600: bool,
+    allow_root_owner: bool = False,
+) -> str | None:
+    """TOCTOU- & FIFO-free reader validating immediate parent dir, O_NOFOLLOW|O_NONBLOCK, and fstat(fd)."""
+    if not isinstance(filepath, str) or not filepath:
+        return None
+    abs_path = os.path.abspath(filepath)
+    parent_dir = os.path.dirname(abs_path) or "/"
+    try:
+        parent_st = os.lstat(parent_dir)
+    except OSError:
+        return None
+
+    uid = os.getuid()
+    allowed_uids = (uid, 0) if allow_root_owner else (uid,)
+    parent_unsafe_perm = _is_unsafe_non_owner_writable(parent_st)
+    if (
+        stat.S_ISLNK(parent_st.st_mode)
+        or not stat.S_ISDIR(parent_st.st_mode)
+        or parent_st.st_uid not in allowed_uids
+        or parent_unsafe_perm
+    ):
+        if (
+            stat.S_ISDIR(parent_st.st_mode)
+            and not stat.S_ISLNK(parent_st.st_mode)
+            and parent_st.st_uid == uid
+            and parent_unsafe_perm
+        ):
+            sys.stderr.write(
+                f"connpy: warning: ignoring {filepath} in directory {parent_dir} with unsafe "
+                "group/world permissions; run any 'connpy' command to migrate permissions automatically.\n"
+            )
+        return None
+
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(filepath, open_flags)
+    except OSError:
+        return None
+
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid not in allowed_uids:
+            return None
+        mode = stat.S_IMODE(st.st_mode)
+        if require_0600:
+            if (mode & 0o077) != 0:
+                if mode in (0o644, 0o664):
+                    sys.stderr.write(
+                        f"connpy: warning: ignoring {filepath} with mode {mode:04o} "
+                        "(expected 0600); run any 'connpy' command to migrate permissions automatically.\n"
+                    )
+                return None
+        elif _is_unsafe_non_owner_writable(st):
+            return None
+
+        with os.fdopen(fd, "r", encoding="utf-8") as fp:
+            fd_owned = False
+            return fp.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        if fd_owned:
+            with suppress(OSError):
+                os.close(fd)
 
 
 def load_txt_cache(filepath):
-    try:
-        with open(filepath, "r") as f:
-            return f.read().splitlines()
-    except FileNotFoundError:
+    content = _read_safe_fd_text(filepath, require_0600=False)
+    if content is None:
         return []
+    return content.splitlines()
 
 def get_cwd(words, option=None, folderonly=False):
     import glob
@@ -42,9 +139,11 @@ def _get_plugins(which, defaultdir):
     # Load preferences
     import json
     pref_path = os.path.join(defaultdir, "plugin_preferences.json")
+    raw_prefs = _read_safe_fd_text(pref_path, require_0600=False)
     try:
-        with open(pref_path) as f:
-            preferences = json.load(f)
+        preferences = json.loads(raw_prefs) if raw_prefs is not None else {}
+        if not isinstance(preferences, dict):
+            preferences = {}
     except Exception:  # noqa: BLE001
         preferences = {}
 
@@ -110,13 +209,13 @@ def _get_plugins(which, defaultdir):
 def _get_users(configdir):
     import yaml
     registry_file = os.path.join(configdir, "users", "registry.yaml")
-    if not os.path.exists(registry_file):
+    raw_text = _read_safe_fd_text(registry_file, require_0600=True)
+    if raw_text is None:
         return []
     try:
-        with open(registry_file, "r") as f:
-            data = yaml.safe_load(f) or {}
-            if isinstance(data, dict) and "users" in data:
-                return list(data["users"].keys())
+        data = yaml.safe_load(raw_text) or {}
+        if isinstance(data, dict) and isinstance(data.get("users"), dict):
+            return list(data["users"].keys())
     except Exception:  # noqa: BLE001, S110
         pass
     return []
@@ -125,18 +224,18 @@ def _get_users(configdir):
 def _get_sso_providers(configdir):
     import yaml
     config_file = os.path.join(configdir, "config.yaml")
-    if not os.path.exists(config_file):
+    raw_text = _read_safe_fd_text(config_file, require_0600=True)
+    if raw_text is None:
         return []
     try:
-        with open(config_file, "r") as f:
-            data = yaml.safe_load(f) or {}
-            config_data = data.get("config", {})
-            if isinstance(config_data, dict):
-                sso = config_data.get("sso", {})
-                if isinstance(sso, dict):
-                    providers = sso.get("providers", {})
-                    if isinstance(providers, dict):
-                        return list(providers.keys())
+        data = yaml.safe_load(raw_text) or {}
+        config_data = data.get("config", {})
+        if isinstance(config_data, dict):
+            sso = config_data.get("sso", {})
+            if isinstance(sso, dict):
+                providers = sso.get("providers", {})
+                if isinstance(providers, dict):
+                    return list(providers.keys())
     except Exception:  # noqa: BLE001, S110
         pass
     return []
@@ -600,21 +699,22 @@ def resolve_completion(words, tree):
 
 
 def main():
+    from connpy.auth_token_store import read_safe_folder_pointer
+
     home = os.path.expanduser("~")
-    defaultdir = home + '/.config/conn'
-    pathfile = defaultdir + '/.folder'
-    try:
-        with open(pathfile, "r") as f:
-            configdir = f.read().strip()
-    except (OSError, FileNotFoundError):
-        configdir = defaultdir
-    cachefile = configdir + '/.config.cache.json'
-    
-    nodes = load_txt_cache(configdir + '/.fzf_nodes_cache.txt')
-    folders = load_txt_cache(configdir + '/.folders_cache.txt')
-    profiles = load_txt_cache(configdir + '/.profiles_cache.txt')
+    defaultdir = os.path.join(home, ".config", "conn")
+    configdir = read_safe_folder_pointer(
+        defaultdir,
+        fallback_to_default=True,
+        warn_stderr=True,
+    )
+    cachefile = os.path.join(configdir, ".config.cache.json")
+
+    nodes = load_txt_cache(os.path.join(configdir, ".fzf_nodes_cache.txt"))
+    folders = load_txt_cache(os.path.join(configdir, ".folders_cache.txt"))
+    profiles = load_txt_cache(os.path.join(configdir, ".profiles_cache.txt"))
     plugins = _get_plugins("all", configdir)
-    
+
     info = {}
     info["config"] = None
     info["nodes"] = nodes
@@ -633,12 +733,29 @@ def main():
     # Try new tree API first: _connpy_tree integrates into the main tree.
     # Fall back to legacy _connpy_completion for older plugins.
     if wordsnumber >= 3 and plugins and words[0] in plugins:
-        import importlib.util
         plugin_path = plugins[words[0]]
+        builtin_core_dir = os.path.realpath(os.path.join(os.path.dirname(__file__), "core_plugins"))
+        real_plugin_path = os.path.realpath(plugin_path)
         try:
-            spec = importlib.util.spec_from_file_location("module.name", plugin_path)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            is_builtin_core = (
+                os.path.commonpath([builtin_core_dir, real_plugin_path]) == builtin_core_dir
+                and real_plugin_path != builtin_core_dir
+            )
+        except ValueError:
+            is_builtin_core = False
+
+        source_from_fd = _read_safe_fd_text(
+            plugin_path,
+            require_0600=False,
+            allow_root_owner=is_builtin_core,
+        )
+        if source_from_fd is None:
+            sys.exit()
+
+        try:
+            module = types.ModuleType("module.name")
+            module.__file__ = plugin_path
+            exec(compile(source_from_fd, plugin_path, "exec"), module.__dict__)  # noqa: S102
             module.get_cwd = get_cwd
         except Exception:  # noqa: BLE001
             sys.exit()
@@ -653,16 +770,25 @@ def main():
         # Legacy API: _connpy_completion → delegate entirely
         elif hasattr(module, "_connpy_completion"):
             import json
-            try:
-                with open(cachefile, "r") as jsonconf:
-                    info["config"] = json.load(jsonconf)
-            except Exception:  # noqa: BLE001
+            raw_cache = _read_safe_fd_text(cachefile, require_0600=True)
+            parsed_cfg = None
+            if raw_cache is not None:
                 try:
-                    import yaml
-                    with open(configdir + '/config.yaml', "r") as yamlconf:
-                        info["config"] = yaml.safe_load(yamlconf)
+                    parsed_cfg = json.loads(raw_cache)
                 except Exception:  # noqa: BLE001
-                    info["config"] = {}
+                    parsed_cfg = None
+            if parsed_cfg is None:
+                raw_yaml = _read_safe_fd_text(
+                    os.path.join(configdir, "config.yaml"),
+                    require_0600=True,
+                )
+                if raw_yaml is not None:
+                    try:
+                        import yaml
+                        parsed_cfg = yaml.safe_load(raw_yaml)
+                    except Exception:  # noqa: BLE001
+                        parsed_cfg = None
+            info["config"] = parsed_cfg if isinstance(parsed_cfg, dict) else {}
             try:
                 plugin_completion = module._connpy_completion
                 strings = plugin_completion(wordsnumber, words, info)

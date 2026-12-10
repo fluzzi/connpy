@@ -1,18 +1,30 @@
 import contextvars
 import datetime
+import errno
 import functools
 import json
 import os
+import stat
 from concurrent import futures
 from contextlib import suppress
 
 import grpc
+import yaml
 from google.protobuf.empty_pb2 import Empty
 
 # Suppress harmless but noisy gRPC fork() warnings from pexpect child processes
 os.environ["GRPC_VERBOSITY"] = "NONE"
 os.environ["GRPC_ENABLE_FORK_SUPPORT"] = "0"
 from .. import printer
+from ..auth_token_store import (
+    AUTH_ERR_INVALID_TOKEN,
+    AUTH_ERR_MISSING_TOKEN,
+    AUTH_ERR_REQUIRED,
+    OPEN_AUTH_METHODS,
+    TokenStoreSecurityError,
+    is_strict_loopback_host,
+    normalize_endpoint_host,
+)
 from ..auth_utils import (
     MAX_FALLBACK_ENTRIES,
     MAX_JSON_INPUT_BYTES,
@@ -24,10 +36,13 @@ from ..auth_utils import (
     validate_fallback_entries,
     validate_json_depth_and_size,
 )
-from ..services.exceptions import ConnpyError
+from ..services.exceptions import ConnpyError, InvalidConfigurationError
+from ..services.user_service import InvalidJwtSecretError, RegistryCorruptionError
 from . import connpy_pb2, connpy_pb2_grpc, remote_plugin_pb2, remote_plugin_pb2_grpc
+from .tls import _extract_tls_dict_and_defaultdir, build_server_credentials
 from .utils import from_struct, from_value, to_struct, to_value
 
+_UTC = datetime.timezone.utc  # noqa: UP017
 _current_user = contextvars.ContextVar("current_user", default=None)
 _BULK_ADDED_COUNT_META_KEY = "x-connpy-bulk-added-count"
 
@@ -787,7 +802,164 @@ class ConfigServicer(connpy_pb2_grpc.ConfigServiceServicer):
 
     @handle_errors
     def set_config_folder(self, request, context):
-        self.service.set_config_folder(request.value)
+        username = _current_user.get()
+        if not username:
+            context.abort(grpc.StatusCode.UNAUTHENTICATED, AUTH_ERR_REQUIRED)
+            return Empty()
+
+        raw_path = request.value
+        if (
+            not isinstance(raw_path, str)
+            or not raw_path
+            or "\x00" in raw_path
+            or any(ord(c) < 32 or ord(c) == 127 for c in raw_path)
+        ):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Invalid config folder path")
+            return Empty()
+        if not os.path.isabs(raw_path):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Config folder must be an absolute path")
+            return Empty()
+        if ".." in raw_path.replace("\\", "/").split("/"):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "Path traversal ('..') is not allowed in config folder",
+            )
+            return Empty()
+
+        # Omit O_DIRECTORY here so Linux returns ELOOP (PERMISSION_DENIED) on symlinks
+        # instead of ENOTDIR, and include O_NONBLOCK so FIFOs never block before fstat.
+        dir_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = None
+        try:
+            try:
+                fd = os.open(raw_path, dir_flags)
+            except (ValueError, NotADirectoryError, FileNotFoundError) as exc:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"Invalid config folder path: {sanitize_log_message(str(exc))}",
+                )
+                return Empty()
+            except (PermissionError, IsADirectoryError) as exc:
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    f"Access denied for config folder: {sanitize_log_message(str(exc))}",
+                )
+                return Empty()
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EACCES, errno.EPERM):
+                    context.abort(
+                        grpc.StatusCode.PERMISSION_DENIED,
+                        f"Access denied for config folder: {sanitize_log_message(str(exc))}",
+                    )
+                    return Empty()
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"Invalid config folder path: {sanitize_log_message(str(exc))}",
+                )
+                return Empty()
+
+            fd_st = os.fstat(fd)
+            if not stat.S_ISDIR(fd_st.st_mode):
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Config folder target is not a directory")
+                return Empty()
+            if fd_st.st_uid != os.getuid():
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    "Config folder must be owned by the current user",
+                )
+                return Empty()
+
+            proc_fd_path = f"/proc/self/fd/{fd}"
+            if os.path.exists(proc_fd_path):
+                canonical_target = os.path.realpath(proc_fd_path)
+            else:
+                canonical_target = os.path.realpath(raw_path)
+                try:
+                    recheck_st = os.stat(canonical_target)
+                except OSError as exc:
+                    context.abort(
+                        grpc.StatusCode.PERMISSION_DENIED,
+                        f"Config folder target vanished during validation: {sanitize_log_message(str(exc))}",
+                    )
+                    return Empty()
+                if (recheck_st.st_dev, recheck_st.st_ino) != (fd_st.st_dev, fd_st.st_ino):
+                    context.abort(
+                        grpc.StatusCode.PERMISSION_DENIED,
+                        "Config folder target changed during validation",
+                    )
+                    return Empty()
+        finally:
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)
+
+        if self._registry is not None:
+            try:
+                user_data = self._registry.user_service.get_user(username)
+            except ValueError:
+                context.abort(grpc.StatusCode.UNAUTHENTICATED, "Authenticated user not found")
+                return Empty()
+            except (RegistryCorruptionError, OSError) as exc:
+                printer.error(
+                    f"Config folder verification failed for {username!r}: "
+                    f"{sanitize_log_message(str(exc))}"
+                )
+                context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    "Authentication service unavailable",
+                )
+                return Empty()
+            allowed_roots = [
+                os.path.realpath(os.path.join(self._registry.user_service.users_dir, username))
+            ]
+            config_path = user_data.get("config_path")
+            if config_path:
+                allowed_roots.append(os.path.realpath(config_path))
+            in_root = False
+            for root in allowed_roots:
+                try:
+                    if os.path.commonpath([root, canonical_target]) == root:
+                        in_root = True
+                        break
+                except ValueError:
+                    continue
+            if not in_root:
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    "Config folder must reside inside the authenticated user's root directory",
+                )
+                return Empty()
+        else:
+            fallback_cfg = getattr(self._fallback_provider, "config", None)
+            root_candidate = getattr(fallback_cfg, "anchor_path", None)
+            if not isinstance(root_candidate, str) or not root_candidate:
+                root_candidate = getattr(fallback_cfg, "defaultdir", None)
+            if not isinstance(root_candidate, str) or not root_candidate:
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    "Config folder root is not configured",
+                )
+                return Empty()
+            allowed_root = os.path.realpath(root_candidate)
+            try:
+                in_root = os.path.commonpath([allowed_root, canonical_target]) == allowed_root
+            except ValueError:
+                in_root = False
+            if not in_root:
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    "Config folder must reside inside the configured root directory",
+                )
+                return Empty()
+
+        try:
+            self.service.set_config_folder(canonical_target)
+        except (ValueError, InvalidConfigurationError, TokenStoreSecurityError) as exc:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                sanitize_log_message(str(exc)),
+            )
+            return Empty()
         return Empty()
 
     @handle_errors
@@ -1563,13 +1735,23 @@ class AuthServicer(connpy_pb2_grpc.AuthServiceServicer):
     def login(self, request, context):
         username = request.username
         password = request.password
-        
-        if not self.registry.user_service.authenticate(username, password):
-            context.abort(grpc.StatusCode.UNAUTHENTICATED, "Invalid username or password")
-            
-        token = self.registry.user_service.generate_jwt(username)
-        expires_at = int((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=12)).timestamp())
-        
+
+        try:
+            if not self.registry.user_service.authenticate(username, password):
+                context.abort(grpc.StatusCode.UNAUTHENTICATED, "Invalid username or password")
+
+            token = self.registry.user_service.generate_jwt(username)
+        except (RegistryCorruptionError, InvalidJwtSecretError) as exc:
+            printer.error(
+                f"Login failed due to authentication service error: "
+                f"{sanitize_log_message(str(exc))}"
+            )
+            context.abort(
+                grpc.StatusCode.UNAVAILABLE,
+                "Authentication service unavailable",
+            )
+        expires_at = int((datetime.datetime.now(_UTC) + datetime.timedelta(hours=12)).timestamp())
+
         return connpy_pb2.LoginResponse(
             token=token,
             username=username,
@@ -1683,12 +1865,49 @@ class AuthServicer(connpy_pb2_grpc.AuthServiceServicer):
                 import secrets
                 # Provision new user with random password (never used directly)
                 self.registry.user_service.create_user(normalized_username, secrets.token_hex(32))
+            token = self.registry.user_service.generate_jwt(normalized_username)
+        except (RegistryCorruptionError, InvalidJwtSecretError) as exc:
+            printer.error(
+                f"SSO login failed due to authentication service error: "
+                f"{sanitize_log_message(str(exc))}"
+            )
+            context.abort(
+                grpc.StatusCode.UNAVAILABLE,
+                "Authentication service unavailable",
+            )
+            return connpy_pb2.LoginResponse()
+        except ValueError as exc:
+            existing_user = None
+            with suppress(ValueError, RegistryCorruptionError, OSError):
+                existing_user = self.registry.user_service.get_user(normalized_username)
+            if existing_user is not None:
+                try:
+                    token = self.registry.user_service.generate_jwt(normalized_username)
+                except (RegistryCorruptionError, InvalidJwtSecretError) as inner_exc:
+                    printer.error(
+                        f"SSO login token generation failed due to authentication service error: "
+                        f"{sanitize_log_message(str(inner_exc))}"
+                    )
+                    context.abort(
+                        grpc.StatusCode.UNAVAILABLE,
+                        "Authentication service unavailable",
+                    )
+                    return connpy_pb2.LoginResponse()
+            else:
+                printer.error(
+                    f"SSO workspace provisioning failed for {normalized_username!r}: "
+                    f"{sanitize_log_message(str(exc))}"
+                )
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "User workspace provisioning failed; contact administrator",
+                )
+                return connpy_pb2.LoginResponse()
         except Exception as e:
             context.abort(grpc.StatusCode.INTERNAL, f"Failed to auto-provision user: {str(e)}")
+            return connpy_pb2.LoginResponse()
 
-        # Generate native connpy JWT token
-        token = self.registry.user_service.generate_jwt(normalized_username)
-        expires_at = int((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=12)).timestamp())
+        expires_at = int((datetime.datetime.now(_UTC) + datetime.timedelta(hours=12)).timestamp())
 
         return connpy_pb2.LoginResponse(
             token=token,
@@ -1773,29 +1992,115 @@ class AuthServicer(connpy_pb2_grpc.AuthServiceServicer):
         
         return Empty()
 
-class AuthInterceptor(grpc.ServerInterceptor):
-    OPEN_METHODS = ["/connpy.AuthService/login", "/connpy.AuthService/login_sso", "/connpy.AuthService/get_sso_providers"]
+_STREAM_STREAM_METHODS = frozenset(
+    {
+        "/connpy.NodeService/interact_node",
+        "/connpy.AIService/ask",
+        "/connpy.AIService/build_playbook_chat",
+    }
+)
+_UNARY_STREAM_METHODS = frozenset(
+    {
+        "/connpy.ExecutionService/run_commands",
+        "/connpy.ExecutionService/test_commands",
+        "/connpy.AIService/ask_copilot_stream",
+        "/connpy.AIService/analyze_execution_results",
+        "/connpy.AIService/predict_execution_results",
+        "/connpy_remote.RemotePluginService/invoke_plugin",
+    }
+)
+_STREAM_UNARY_METHODS: frozenset[str] = frozenset()
 
-    def __init__(self, registry):
+
+class AuthInterceptor(grpc.ServerInterceptor):
+    OPEN_METHODS = OPEN_AUTH_METHODS
+
+    def __init__(self, registry, *, require_auth_on_empty: bool = False):
         self.registry = registry
+        self.require_auth_on_empty = bool(require_auth_on_empty)
+
+    @staticmethod
+    def _normalize_method(method) -> str:
+        if isinstance(method, bytes):
+            return method.decode("utf-8", errors="ignore")
+        return str(method or "")
 
     def intercept_service(self, continuation, handler_call_details):
-        method = handler_call_details.method
+        method = self._normalize_method(handler_call_details.method)
         if method in self.OPEN_METHODS:
             return continuation(handler_call_details)
 
-        if not self.registry.has_users():
+        try:
+            has_users = bool(self.registry.has_users())
+        except (RegistryCorruptionError, InvalidJwtSecretError, yaml.YAMLError, OSError) as exc:
+            printer.error(
+                f"Authentication service error during {method}: "
+                f"{sanitize_log_message(str(exc))}"
+            )
+            return self._abort_handler(
+                handler_call_details,
+                grpc.StatusCode.UNAVAILABLE,
+                "Authentication service unavailable",
+            )
+        except Exception as exc:  # noqa: BLE001
+            printer.error(
+                f"Unexpected authentication service error during {method}: "
+                f"{sanitize_log_message(str(exc))}"
+            )
+            return self._abort_handler(
+                handler_call_details,
+                grpc.StatusCode.UNAVAILABLE,
+                "Authentication service unavailable",
+            )
+
+        if not has_users and not self.require_auth_on_empty:
             return continuation(handler_call_details)
 
         token = self._extract_token(handler_call_details.invocation_metadata)
         if not token:
-            return self._unauthenticated_handler(handler_call_details, "Authorization token is missing")
+            msg = AUTH_ERR_MISSING_TOKEN if has_users else AUTH_ERR_REQUIRED
+            return self._unauthenticated_handler(handler_call_details, msg)
 
-        username = self.registry.user_service.verify_jwt(token)
-        if not username and token.startswith("cnp_pat_"):
-            username = self.registry.user_service.verify_api_token(token)
+        if not has_users:
+            return self._unauthenticated_handler(handler_call_details, AUTH_ERR_REQUIRED)
+
+        try:
+            if token.startswith("cnp_pat_"):
+                username = self.registry.user_service.verify_api_token(token)
+            else:
+                username = self.registry.user_service.verify_jwt(token)
+        except InvalidJwtSecretError as exc:
+            printer.error(
+                f"Invalid server JWT configuration during {method}: "
+                f"{sanitize_log_message(str(exc))}"
+            )
+            return self._unauthenticated_handler(
+                handler_call_details,
+                "Invalid server authentication configuration",
+            )
+        except (RegistryCorruptionError, yaml.YAMLError, OSError) as exc:
+            printer.error(
+                f"Token verification failed during {method}: "
+                f"{sanitize_log_message(str(exc))}"
+            )
+            return self._abort_handler(
+                handler_call_details,
+                grpc.StatusCode.UNAVAILABLE,
+                "Authentication service unavailable",
+            )
+        except Exception as exc:  # noqa: BLE001
+            printer.error(
+                f"Unexpected token verification failure during {method}: "
+                f"{sanitize_log_message(str(exc))}"
+            )
+            return self._abort_handler(
+                handler_call_details,
+                grpc.StatusCode.UNAVAILABLE,
+                "Authentication service unavailable",
+            )
+
         if not username:
-            return self._unauthenticated_handler(handler_call_details, "Invalid or expired token")
+            return self._unauthenticated_handler(handler_call_details, AUTH_ERR_INVALID_TOKEN)
 
         handler = continuation(handler_call_details)
         if handler is None:
@@ -1861,16 +2166,43 @@ class AuthInterceptor(grpc.ServerInterceptor):
         return handler
 
     def _extract_token(self, metadata):
-        for key, value in metadata:
-            if key.lower() == "authorization":
-                if value.startswith("Bearer "):
-                    return value[7:]
+        for item in metadata or ():
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                continue
+            key, value = item
+            if isinstance(key, bytes):
+                key = key.decode("utf-8", errors="ignore")
+            if isinstance(value, bytes):
+                value = value.decode("utf-8", errors="ignore")
+            if (
+                isinstance(key, str)
+                and key.lower() == "authorization"
+                and isinstance(value, str)
+                and value.startswith("Bearer ")
+            ):
+                return value[7:].strip()
         return None
 
-    def _unauthenticated_handler(self, handler_call_details, message):
+    def _abort_handler(self, handler_call_details, status_code, message):
+        method = self._normalize_method(getattr(handler_call_details, "method", ""))
+
         def abort_call(request_or_iterator, context):
-            context.abort(grpc.StatusCode.UNAUTHENTICATED, message)
+            context.abort(status_code, message)
+
+        if method in _STREAM_STREAM_METHODS:
+            return grpc.stream_stream_rpc_method_handler(abort_call)
+        if method in _UNARY_STREAM_METHODS:
+            return grpc.unary_stream_rpc_method_handler(abort_call)
+        if method in _STREAM_UNARY_METHODS:
+            return grpc.stream_unary_rpc_method_handler(abort_call)
         return grpc.unary_unary_rpc_method_handler(abort_call)
+
+    def _unauthenticated_handler(self, handler_call_details, message):
+        return self._abort_handler(
+            handler_call_details,
+            grpc.StatusCode.UNAUTHENTICATED,
+            message,
+        )
 
 class LoggingInterceptor(grpc.ServerInterceptor):
     def __init__(self):
@@ -1895,29 +2227,65 @@ class LoggingInterceptor(grpc.ServerInterceptor):
             
         return result
 
-def serve(config, port=8048, debug=False):
+def _is_require_auth_enabled(config) -> bool:
+    raw_env = os.environ.get("CONNPY_REQUIRE_AUTH", "")
+    env_val = raw_env.strip().lower()
+    if env_val in ("1", "true", "yes"):
+        return True
+    if env_val in ("0", "false", "no"):
+        return False
+    if env_val:
+        raise InvalidConfigurationError(
+            f"Invalid CONNPY_REQUIRE_AUTH value {raw_env!r}; expected 1/true/yes or 0/false/no"
+        )
+    if config is None or hasattr(config, "assert_called"):
+        return False
+    if _extract_tls_dict_and_defaultdir(config)[1] is None:
+        return False
+    raw_cfg = getattr(config, "config", None)
+    if isinstance(raw_cfg, dict) and "require_auth" in raw_cfg:
+        val = raw_cfg["require_auth"]
+        if not isinstance(val, bool):
+            raise InvalidConfigurationError(
+                f"Invalid config 'require_auth' value {val!r}; expected boolean"
+            )
+        return val
+    return False
+
+
+def serve(config, port=8048, debug=False, bind_host="[::]"):
     from connpy.grpc_layer.user_registry import UserRegistry
     from connpy.services.provider import ServiceProvider
+
+    canonical_bind = normalize_endpoint_host(bind_host)
+    is_loopback_bind = is_strict_loopback_host(canonical_bind)
+    allow_unauth_bootstrap = os.environ.get("CONNPY_ALLOW_UNAUTH_BOOTSTRAP", "").strip() == "1"
+    if not is_loopback_bind and allow_unauth_bootstrap:
+        printer.warning(
+            "CONNPY_ALLOW_UNAUTH_BOOTSTRAP=1 is enabled on non-loopback bind; "
+            "unauthenticated requests are permitted while zero users are registered."
+        )
+    require_auth_on_empty = (not is_loopback_bind and not allow_unauth_bootstrap) or _is_require_auth_enabled(config)
+
+    server_creds = build_server_credentials(config)
 
     fallback_provider = ServiceProvider(config, mode="local", enforce_context=False)
     registry = UserRegistry(config.defaultdir)
 
     # Check if trusted_gateway provider is configured if SSO Gateway Secret is present in env
-    import os
     if os.getenv("CONN_SSO_GATEWAY_SECRET") and registry._shared_config:
         sso_config = registry._shared_config.config.get("sso", {})
         providers = sso_config.get("providers", {})
         if "trusted_gateway" not in providers:
-            from connpy import printer
             printer.warning("CONN_SSO_GATEWAY_SECRET is defined in environment, but 'trusted_gateway' is not configured as an SSO provider in config.yaml. Forward Auth flow will not work.")
 
     interceptors = []
     if debug:
         interceptors.append(LoggingInterceptor())
-    interceptors.append(AuthInterceptor(registry))
-    
+    interceptors.append(AuthInterceptor(registry, require_auth_on_empty=require_auth_on_empty))
+
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=10), interceptors=interceptors)
-    
+
     connpy_pb2_grpc.add_NodeServiceServicer_to_server(NodeServicer(fallback_provider, registry=registry, debug=debug), server)
     connpy_pb2_grpc.add_ProfileServiceServicer_to_server(ProfileServicer(fallback_provider, registry=registry), server)
     connpy_pb2_grpc.add_ConfigServiceServicer_to_server(ConfigServicer(fallback_provider, registry=registry), server)
@@ -1929,7 +2297,12 @@ def serve(config, port=8048, debug=False):
     connpy_pb2_grpc.add_AIServiceServicer_to_server(AIServicer(fallback_provider, registry=registry, debug=debug), server)
     connpy_pb2_grpc.add_SystemServiceServicer_to_server(SystemServicer(fallback_provider, registry=registry), server)
     connpy_pb2_grpc.add_AuthServiceServicer_to_server(AuthServicer(registry), server)
-    
-    server.add_insecure_port(f'[::]:{port}')
+
+    bind_fmt = f"[{canonical_bind}]" if ":" in canonical_bind else canonical_bind
+    bound_port = server.add_secure_port(f"{bind_fmt}:{port}", server_creds)
+    if isinstance(bound_port, int) and bound_port <= 0:
+        raise InvalidConfigurationError(
+            f"Failed to bind secure gRPC server on {bind_fmt}:{port}"
+        )
     server.start()
     return server

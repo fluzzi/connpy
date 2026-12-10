@@ -327,7 +327,10 @@ def test_service_provider_close_releases_raw_channel(tmp_path):
 
     mock_raw_channel = MagicMock()
     with (
-        patch("grpc.insecure_channel", return_value=mock_raw_channel),
+        patch("grpc.ssl_channel_credentials", return_value=MagicMock()),
+        patch("grpc.metadata_call_credentials", return_value=MagicMock()),
+        patch("grpc.composite_channel_credentials", return_value=MagicMock()),
+        patch("grpc.secure_channel", return_value=mock_raw_channel),
         patch("grpc.intercept_channel", return_value=MagicMock()),
     ):
         prov = ServiceProvider(cfg, mode="remote", remote_host="127.0.0.1:50051")

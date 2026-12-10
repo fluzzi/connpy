@@ -29,21 +29,29 @@ class TestSyncService:
         assert s.sync_enabled is True
         assert s.token_file == os.path.join("/fake/dir", "gtoken.json")
 
-    @patch("connpy.services.sync_service.os.path.exists")
     @patch("connpy.services.sync_service.Credentials")
-    def test_get_credentials_success(self, MockCreds, mock_exists, mock_config):
-        mock_exists.return_value = True
+    def test_get_credentials_success(self, MockCreds, tmp_path, mock_config):
+        token_dir = tmp_path / "sync_dir"
+        token_dir.mkdir(mode=0o700)
+        os.chmod(token_dir, 0o700)
+        mock_config.defaultdir = str(token_dir)
+        token_file = token_dir / "gtoken.json"
+        token_file.write_text('{"token": "abc", "refresh_token": "r"}', encoding="utf-8")
+        os.chmod(token_file, 0o600)
+
         mock_cred_instance = MagicMock()
         mock_cred_instance.valid = True
-        MockCreds.from_authorized_user_file.return_value = mock_cred_instance
-        
+        MockCreds.from_authorized_user_info.return_value = mock_cred_instance
+
         s = SyncService(mock_config)
         creds = s.get_credentials()
         assert creds == mock_cred_instance
+        MockCreds.from_authorized_user_info.assert_called_once()
 
-    @patch("connpy.services.sync_service.os.path.exists")
-    def test_get_credentials_not_found(self, mock_exists, mock_config):
-        mock_exists.return_value = False
+    def test_get_credentials_not_found(self, tmp_path, mock_config):
+        token_dir = tmp_path / "missing_dir"
+        token_dir.mkdir(mode=0o700)
+        mock_config.defaultdir = str(token_dir)
         s = SyncService(mock_config)
         assert s.get_credentials() is None
 
@@ -54,42 +62,66 @@ class TestSyncService:
         mock_basename.return_value = "config.yaml"
         mock_exists.return_value = True
         s = SyncService(mock_config)
-        
+
         # Mocking list_backups and upload_file to avoid real API calls
         s.list_backups = MagicMock(return_value=[])
         s.upload_file = MagicMock(return_value=True)
-        
+
         zip_mock = MagicMock()
         MockZipFile.return_value.__enter__.return_value = zip_mock
-        
+
         s.compress_and_upload()
-        # Verify zip was created with local config and key
-        zip_mock.write.assert_any_call(s.config.file, "config.yaml")
-        zip_mock.write.assert_any_call(s.config.key, ".osk")
+        # Verify zip includes local config but NEVER includes .osk
+        zip_mock.write.assert_called_once_with(s.config.file, "config.yaml")
+        assert all(call.args[1] != ".osk" for call in zip_mock.write.call_args_list)
 
     @patch("connpy.services.sync_service.zipfile.ZipFile")
+    @patch("connpy.services.sync_service.os.stat")
+    @patch("connpy.services.sync_service.os.path.islink")
     @patch("connpy.services.sync_service.os.path.exists")
-    @patch("connpy.services.sync_service.os.path.dirname")
     @patch("connpy.services.sync_service.os.remove")
-    def test_perform_restore(self, mock_remove, mock_dirname, mock_exists, MockZipFile, mock_config):
-        mock_dirname.return_value = "/fake/dir"
-        # Mock exists to return True for key and zip, but False for caches during the cleanup phase
+    def test_perform_restore(
+        self, mock_remove, mock_exists, mock_islink, mock_stat, MockZipFile, mock_config
+    ):
+        import io
+        import stat as stat_mod
+
+        mock_islink.return_value = False
+        mock_stat.return_value = os.stat_result(
+            (stat_mod.S_IFREG | 0o600, 0, 0, 1, os.getuid(), os.getgid(), 128, 0, 0, 0)
+        )
+
+        # Mock exists to return False for caches during cleanup phase
         def exists_side_effect(path):
             if ".cache" in path or ".fzf_cache" in path:
                 return False
             return True
+
         mock_exists.side_effect = exists_side_effect
-        
+
         s = SyncService(mock_config)
         zip_mock = MagicMock()
-        zip_mock.namelist.return_value = ["config.yaml", ".osk"]
+        zip_mock.infolist.return_value = [
+            SimpleNamespace(
+                filename="config.yaml",
+                file_size=64,
+                external_attr=0,
+                is_dir=lambda: False,
+            ),
+            SimpleNamespace(
+                filename=".osk",
+                file_size=32,
+                external_attr=0,
+                is_dir=lambda: False,
+            ),
+        ]
+        zip_mock.open.return_value.__enter__.return_value = io.BytesIO(
+            b"connections: {}\nprofiles: {}\nconfig: {}\n"
+        )
         MockZipFile.return_value.__enter__.return_value = zip_mock
-        
-        with patch("connpy.services.sync_service.yaml.safe_load") as mock_load:
-            mock_load.return_value = {"connections": {}, "profiles": {}, "config": {}}
-            assert s.perform_restore("/fake/zip.zip") is True
-            
-        zip_mock.extract.assert_any_call(".osk", "/fake/dir")
+
+        assert s.perform_restore("/fake/zip.zip") is True
+        zip_mock.extract.assert_not_called()
 
     @patch.object(SyncService, "get_credentials")
     @patch("connpy.services.sync_service.build")
