@@ -31,6 +31,9 @@ _UTC = datetime.timezone.utc  # noqa: UP017
 MIN_JWT_SECRET_BYTES = 32
 LAST_USED_FLUSH_INTERVAL_SECONDS = 300.0
 LAST_USED_ERROR_BACKOFF_SECONDS = 60.0
+VALID_USER_ROLES: frozenset[str] = frozenset({"user", "admin"})
+DEFAULT_USER_ROLE: str = "user"
+VALID_JWT_AMR: frozenset[str] = frozenset({"pwd", "sso"})
 _DUMMY_BCRYPT_HASH: bytes = bcrypt.hashpw(b"connpy-dummy-timing-guard", bcrypt.gensalt())
 
 
@@ -218,6 +221,21 @@ class UserService:
             raise RegistryCorruptionError(
                 f"Missing jwt_secret in user registry {self.registry_file}"
             )
+
+        for uname, uentry in parsed["users"].items():
+            if not isinstance(uentry, dict):
+                raise RegistryCorruptionError(
+                    f"Invalid user entry for {uname!r} in user registry {self.registry_file}"
+                )
+            if "role" in uentry:
+                raw_role = uentry["role"]
+                if not isinstance(raw_role, str) or raw_role not in VALID_USER_ROLES:
+                    raise RegistryCorruptionError(
+                        f"Invalid role {raw_role!r} for user {uname!r} in {self.registry_file}; "
+                        f"expected one of {sorted(VALID_USER_ROLES)}"
+                    )
+            else:
+                uentry["role"] = DEFAULT_USER_ROLE
 
         return parsed, read_fp
 
@@ -440,8 +458,15 @@ class UserService:
             )
         return reg_secret
 
-    def create_user(self, username: str, password: str, config_path: str | None = None) -> dict[str, Any]:
-        """Create a new user with bcrypt-hashed credentials."""
+    def create_user(
+        self,
+        username: str,
+        password: str,
+        config_path: str | None = None,
+        *,
+        role: str = DEFAULT_USER_ROLE,
+    ) -> dict[str, Any]:
+        """Create a new user with bcrypt-hashed credentials and explicit RBAC role."""
         if not username or not isinstance(username, str):
             raise ValueError("Username cannot be empty")
         if not re.match(r"^[a-zA-Z0-9_-]+$", username):
@@ -450,6 +475,10 @@ class UserService:
             )
         if not password or not isinstance(password, str):
             raise ValueError("Password cannot be empty")
+        if not isinstance(role, str) or role not in VALID_USER_ROLES:
+            raise ValueError(
+                f"Invalid role {role!r}; must be one of {sorted(VALID_USER_ROLES)}"
+            )
 
         password_hash = bcrypt.hashpw(
             password.encode("utf-8"), bcrypt.gensalt()
@@ -501,12 +530,14 @@ class UserService:
             user_entry = {
                 "password_hash": password_hash,
                 "config_path": stored_config_path,
+                "role": role,
                 "created": datetime.datetime.now(_UTC).isoformat(),
             }
             registry["users"][username] = user_entry
             return {
                 "username": username,
                 "config_path": stored_config_path,
+                "role": role,
                 "created": user_entry["created"],
             }
 
@@ -560,13 +591,14 @@ class UserService:
             return bool(registry.get("users"))
 
     def list_users(self) -> list[dict[str, Any]]:
-        """List all registered users with metadata."""
+        """List all registered users with metadata and RBAC role."""
         with self._lock:
             registry = self._ensure_loaded_locked()
             return [
                 {
                     "username": name,
                     "config_path": data.get("config_path"),
+                    "role": str(data.get("role") or DEFAULT_USER_ROLE),
                     "created": data.get("created"),
                 }
                 for name, data in registry.get("users", {}).items()
@@ -574,7 +606,7 @@ class UserService:
             ]
 
     def get_user(self, username: str) -> dict[str, Any]:
-        """Retrieve raw metadata for a specific user."""
+        """Retrieve raw metadata and RBAC role for a specific user."""
         with self._lock:
             registry = self._ensure_loaded_locked()
             if username not in registry["users"]:
@@ -584,9 +616,83 @@ class UserService:
             return {
                 "username": username,
                 "config_path": data.get("config_path"),
+                "role": str(data.get("role") or DEFAULT_USER_ROLE),
                 "created": data.get("created"),
                 "password_hash": data.get("password_hash"),
             }
+
+    def set_role(self, username: str, role: str) -> dict[str, Any]:
+        """Explicitly update a registered user's RBAC role ('user' or 'admin')."""
+        if not isinstance(role, str) or role not in VALID_USER_ROLES:
+            raise ValueError(
+                f"Invalid role {role!r}; must be one of {sorted(VALID_USER_ROLES)}"
+            )
+
+        def _mutator(registry: dict[str, Any]) -> dict[str, Any]:
+            if username not in registry["users"]:
+                raise ValueError(f"User '{username}' not found")
+            registry["users"][username]["role"] = role
+            return {
+                "username": username,
+                "role": role,
+                "config_path": registry["users"][username].get("config_path"),
+            }
+
+        return self._mutate_registry_locked(_mutator)
+
+    def is_admin(self, username: str) -> bool:
+        """Fail-closed check returning True iff username exists and holds role=='admin'."""
+        if not username or not isinstance(username, str):
+            return False
+        with self._lock:
+            registry = self._ensure_loaded_locked()
+            entry = registry.get("users", {}).get(username)
+            return bool(
+                isinstance(entry, dict)
+                and entry.get("role") == "admin"
+                and entry.get("enabled", True) is not False
+            )
+
+    def count_admins(self) -> int:
+        """Return count of active users with role=='admin'."""
+        with self._lock:
+            registry = self._ensure_loaded_locked()
+            return sum(
+                1
+                for entry in registry.get("users", {}).values()
+                if isinstance(entry, dict)
+                and entry.get("role") == "admin"
+                and entry.get("enabled", True) is not False
+            )
+
+    def get_mode_b_status_and_fp(
+        self,
+        target_dir: str,
+    ) -> tuple[bool, tuple[int, int, int, int] | None]:
+        """Return (has_mode_b_user_at_target_dir, registry_stat_fp) under leaf UserService._lock."""
+        norm_target = os.path.realpath(os.path.abspath(target_dir))
+        with self._lock:
+            if not os.path.lexists(self.registry_file):
+                if (
+                    self._registry_ever_seen
+                    or os.path.lexists(self.initialized_marker_file)
+                    or self._cached_registry is not None
+                ):
+                    self._ensure_loaded_locked()
+                return False, None
+            registry = self._ensure_loaded_locked()
+            has_mode_b = any(
+                isinstance(entry, dict)
+                and entry.get("enabled", True) is not False
+                and bool(cp := entry.get("config_path"))
+                and os.path.realpath(os.path.abspath(str(cp))) == norm_target
+                for entry in registry.get("users", {}).values()
+            )
+            return has_mode_b, self._cached_stat
+
+    def has_mode_b_user_at_path(self, target_dir: str) -> bool:
+        """Return True iff at least one enabled Mode B user points to target_dir."""
+        return self.get_mode_b_status_and_fp(target_dir)[0]
 
     def change_password(self, username: str, old_password: str, new_password: str) -> None:
         """Verify old password and update registry with new hashed password."""
@@ -657,23 +763,27 @@ class UserService:
             current_hash = cur_user.get("password_hash") if isinstance(cur_user, dict) else None
             return isinstance(current_hash, str) and hmac.compare_digest(current_hash, checked_hash)
 
-    def generate_jwt(self, username: str) -> str:
-        """Generate a 12-hour HS256 JWT for username."""
+    def generate_jwt(self, username: str, *, amr: str = "pwd") -> str:
+        """Generate a 12-hour HS256 JWT for username bound to authentication method reference amr."""
+        if not isinstance(amr, str) or amr not in VALID_JWT_AMR:
+            raise ValueError(
+                f"Unsupported JWT amr {amr!r}; must be one of {sorted(VALID_JWT_AMR)}"
+            )
         with self._lock:
             registry = self._ensure_loaded_locked()
             if username not in registry["users"]:
                 raise ValueError(f"User '{username}' not found")
 
             expiration = datetime.datetime.now(_UTC) + datetime.timedelta(hours=12)
-            payload = {"sub": username, "exp": expiration}
+            payload = {"sub": username, "exp": expiration, "amr": amr}
             secret = self._resolve_jwt_secret_locked(registry)
             token = jwt.encode(payload, secret, algorithm="HS256")
             if isinstance(token, bytes):
                 token = token.decode("utf-8")
             return token
 
-    def verify_jwt(self, token: str) -> str | None:
-        """Decode HS256 JWT and verify sub exists in registered users."""
+    def verify_jwt_with_claims(self, token: str) -> tuple[str, str] | None:
+        """Decode HS256 JWT and return (username, amr) or None if invalid/expired."""
         with self._lock:
             registry = self._ensure_loaded_locked()
             secret = self._resolve_jwt_secret_locked(registry)
@@ -682,9 +792,19 @@ class UserService:
                 sub = payload.get("sub")
                 if not isinstance(sub, str) or sub not in registry.get("users", {}):
                     return None
-                return sub
+                if "amr" not in payload or payload["amr"] is None:
+                    return (sub, "unknown")
+                raw_amr = payload["amr"]
+                if not isinstance(raw_amr, str) or raw_amr not in VALID_JWT_AMR:
+                    return None
+                return (sub, raw_amr)
             except (jwt.ExpiredSignatureError, jwt.InvalidTokenError, KeyError, TypeError, ValueError):
                 return None
+
+    def verify_jwt(self, token: str) -> str | None:
+        """Decode HS256 JWT and verify sub exists in registered users."""
+        verified = self.verify_jwt_with_claims(token)
+        return verified[0] if verified is not None else None
 
     def create_api_token(
         self,

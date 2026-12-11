@@ -22,15 +22,26 @@ from connpy.secret_store import (
     KEYBAG_FILENAME,
     MIGRATE_JOURNAL_FILENAME,
     RESTORE_JOURNAL_FILENAME,
+    SERVER_CONFIG_FILENAME,
+    SERVER_KEYBAG_FILENAME,
+    SERVER_MIGRATE_JOURNAL_FILENAME,
+    SERVER_MIGRATED_FILENAME,
+    SERVER_VAULT_KEYSET_FILENAME,
     VAULT_KEYSET_FILENAME,
     read_keybag_public_header,
     validate_k8s_kek_path_containment,
+)
+from connpy.server_config import (
+    PERSONAL_CONFIG_FILENAME,
+    ServerConfig,
+    is_server_config_instance,
 )
 from connpy.services.exceptions import (
     InvalidConfigurationError,
     KeybagIntegrityError,
     KeybagLockedError,
 )
+from connpy.services.user_service import RegistryCorruptionError, UserService
 
 _UTC = datetime.timezone.utc  # noqa: UP017
 logger = logging.getLogger("connpy.mcp_core.reloader")
@@ -556,27 +567,49 @@ class InventoryReloader:
         )
         return conf_path, shared_path, osk_path, folder_path
 
+    def _server_tracked_paths(self, cfg: Any) -> tuple[str | None, list[str]]:
+        shared_cfg = getattr(cfg, "_shared_config", None)
+        if not is_server_config_instance(shared_cfg):
+            return None, []
+        srv_root = os.path.abspath(shared_cfg.defaultdir)
+        return srv_root, [
+            os.path.join(srv_root, SERVER_CONFIG_FILENAME),
+            os.path.join(srv_root, SERVER_MIGRATED_FILENAME),
+            os.path.join(srv_root, SERVER_KEYBAG_FILENAME),
+            os.path.join(srv_root, SERVER_VAULT_KEYSET_FILENAME),
+            os.path.join(srv_root, SERVER_MIGRATE_JOURNAL_FILENAME),
+            os.path.join(srv_root, PERSONAL_CONFIG_FILENAME),
+            os.path.join(srv_root, "users", "registry.yaml"),
+        ]
+
     def _read_tracked_startup(
         self, cfg: Any, conf_path: str
     ) -> tuple[tuple[FileFingerprint, ...], dict[str, bytes]]:
         conf_path, shared_path, osk_path, folder_path = self._tracked_paths(cfg, conf_path)
         kb_path, ks_path, _mig_j, _rst_j, k8s_items = self._security_tracked_paths(conf_path)
+        _, srv_paths = self._server_tracked_paths(cfg)
         raw_map: dict[str, bytes] = {}
         fps: list[FileFingerprint] = []
+        seen_paths: set[str] = set()
 
         conf_fp, conf_bytes = _read_trusted_file_bytes(conf_path)
         raw_map[conf_path] = conf_bytes
         fps.append(conf_fp)
+        seen_paths.add(os.path.abspath(conf_path))
 
-        for opt_path in (shared_path, osk_path, folder_path, kb_path, ks_path):
+        for opt_path in [shared_path, osk_path, folder_path, kb_path, ks_path, *srv_paths]:
             if not opt_path:
                 continue
-            if os.path.lexists(opt_path):
-                o_fp, o_bytes = _read_trusted_file_bytes(opt_path)
-                raw_map[opt_path] = o_bytes
+            abs_opt = os.path.abspath(opt_path)
+            if abs_opt in seen_paths:
+                continue
+            seen_paths.add(abs_opt)
+            if os.path.lexists(abs_opt):
+                o_fp, o_bytes = _read_trusted_file_bytes(abs_opt)
+                raw_map[abs_opt] = o_bytes
                 fps.append(o_fp)
             else:
-                fps.append(_missing_fingerprint(opt_path))
+                fps.append(_missing_fingerprint(abs_opt))
 
         for kpath, base_dir in k8s_items:
             k_fp, k_bytes = _read_trusted_k8s_file_bytes(kpath, base_dir)
@@ -712,33 +745,47 @@ class InventoryReloader:
         """Read tracked files outside lock (Phase 1) and swap CoW snapshot under lock (Phase 2)."""
         prev_map = {fp.path: fp for fp in prev_fps}
         kb_path, ks_path, _mig_j, _rst_j, k8s_items = self._security_tracked_paths(conf_path)
+        srv_root, srv_paths = self._server_tracked_paths(snap.config)
         raw_map: dict[str, bytes] = {}
         new_fps: list[FileFingerprint] = []
+        phase1_has_mode_b: bool | None = None
+        seen_paths: set[str] = set()
         try:
             if self._has_active_journal(conf_path):
                 raise InvalidConfigurationError(
                     "Active migration/restore journal detected on disk; reload paused"
                 )
+            if srv_root and os.path.lexists(os.path.join(srv_root, SERVER_MIGRATE_JOURNAL_FILENAME)):
+                raise InvalidConfigurationError(
+                    "Active server migration journal detected on disk; reload paused"
+                )
             conf_fp, conf_bytes = _read_trusted_file_bytes(conf_path)
             raw_map[conf_path] = conf_bytes
             new_fps.append(conf_fp)
+            seen_paths.add(os.path.abspath(conf_path))
 
             if shared_path:
-                if os.path.lexists(shared_path):
-                    s_fp, s_bytes = _read_trusted_file_bytes(shared_path)
-                    raw_map[shared_path] = s_bytes
+                abs_shared = os.path.abspath(shared_path)
+                seen_paths.add(abs_shared)
+                if os.path.lexists(abs_shared):
+                    s_fp, s_bytes = _read_trusted_file_bytes(abs_shared)
+                    raw_map[abs_shared] = s_bytes
                     new_fps.append(s_fp)
                 else:
-                    new_fps.append(_missing_fingerprint(shared_path))
+                    new_fps.append(_missing_fingerprint(abs_shared))
 
-            for opt_path in (osk_path, folder_path, kb_path, ks_path):
+            for opt_path in [osk_path, folder_path, kb_path, ks_path, *srv_paths]:
                 if not opt_path:
                     continue
-                prev_opt = prev_map.get(opt_path)
+                abs_opt = os.path.abspath(opt_path)
+                if abs_opt in seen_paths:
+                    continue
+                seen_paths.add(abs_opt)
+                prev_opt = prev_map.get(abs_opt)
                 try:
-                    st = os.stat(opt_path)
+                    st = os.stat(abs_opt)
                 except FileNotFoundError:
-                    new_fps.append(_missing_fingerprint(opt_path))
+                    new_fps.append(_missing_fingerprint(abs_opt))
                     continue
                 if (
                     not force
@@ -752,9 +799,15 @@ class InventoryReloader:
                 ):
                     new_fps.append(prev_opt)
                 else:
-                    o_fp, o_bytes = _read_trusted_file_bytes(opt_path)
-                    raw_map[opt_path] = o_bytes
+                    o_fp, o_bytes = _read_trusted_file_bytes(abs_opt)
+                    raw_map[abs_opt] = o_bytes
                     new_fps.append(o_fp)
+
+            if srv_root is not None:
+                try:
+                    phase1_has_mode_b = UserService(srv_root).has_mode_b_user_at_path(srv_root)
+                except (RegistryCorruptionError, OSError):
+                    phase1_has_mode_b = True
 
             for kpath, base_dir in k8s_items:
                 prev_k = prev_map.get(kpath)
@@ -830,8 +883,22 @@ class InventoryReloader:
                 or self._anchor_dir
                 or getattr(cur_snap.config, "defaultdir", None)
             )
+            cur_shared = getattr(cur_snap.config, "_shared_config", None)
             new_shared = None
-            if shared_path and shared_path in raw_map:
+            if is_server_config_instance(cur_shared) and srv_root is not None:
+                srv_yaml_p = os.path.join(srv_root, SERVER_CONFIG_FILENAME)
+                srv_raw_bytes = raw_map.get(srv_yaml_p)
+                new_shared = ServerConfig.load_validated_snapshot(
+                    srv_yaml_p if os.path.lexists(srv_yaml_p) else srv_root,
+                    raw_bytes=srv_raw_bytes,
+                    has_mode_b_at_root=bool(
+                        phase1_has_mode_b
+                        if phase1_has_mode_b is not None
+                        else getattr(cur_shared, "has_mode_b_at_root", False)
+                    ),
+                    ever_loaded_state_a=bool(getattr(cur_shared, "_ever_loaded_state_a", False)),
+                )
+            elif shared_path and shared_path in raw_map:
                 new_shared = configfile.load_validated_snapshot(
                     shared_path,
                     raw_bytes=raw_map[shared_path],
@@ -989,8 +1056,13 @@ class InventoryReloader:
             snap.config, os.path.abspath(snap.config.file)
         )
         kb_path, ks_path, _mig_j, _rst_j, k8s_items = self._security_tracked_paths(conf_path)
+        _, srv_paths = self._server_tracked_paths(snap.config)
         prev_map = {fp.path: fp for fp in prev_fps}
-        tracked = [p for p in (conf_path, shared_path, osk_path, folder_path, kb_path, ks_path) if p]
+        tracked = list(dict.fromkeys(
+            os.path.abspath(p)
+            for p in [conf_path, shared_path, osk_path, folder_path, kb_path, ks_path, *srv_paths]
+            if p
+        ))
         can_skip_read = (
             not force
             and not snap.stale
@@ -1066,8 +1138,13 @@ class InventoryReloader:
             snap.config, os.path.abspath(snap.config.file)
         )
         kb_path, ks_path, _mig_j, _rst_j, k8s_items = self._security_tracked_paths(conf_path)
+        _, srv_paths = self._server_tracked_paths(snap.config)
         prev_map = {fp.path: fp for fp in prev_fps}
-        tracked = [p for p in (conf_path, shared_path, osk_path, folder_path, kb_path, ks_path) if p]
+        tracked = list(dict.fromkeys(
+            os.path.abspath(p)
+            for p in [conf_path, shared_path, osk_path, folder_path, kb_path, ks_path, *srv_paths]
+            if p
+        ))
 
         # Cooldown gate ONLY while persistent active journal remains on disk (liveness wakes up on unlink!)
         if (

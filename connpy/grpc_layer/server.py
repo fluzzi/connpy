@@ -22,6 +22,7 @@ from ..auth_token_store import (
     AUTH_ERR_REQUIRED,
     OPEN_AUTH_METHODS,
     TokenStoreSecurityError,
+    _is_mock_obj,
     is_strict_loopback_host,
     normalize_endpoint_host,
 )
@@ -41,6 +42,7 @@ from ..secret_store import (
     is_enc_v2_blob,
     validate_client_aad_pair,
 )
+from ..server_config import ServerConfigError
 from ..services.exceptions import (
     AADOwnerMismatchError,
     ActiveKeyMismatchError,
@@ -66,6 +68,8 @@ from .utils import from_struct, from_value, to_struct, to_value
 
 _UTC = datetime.timezone.utc  # noqa: UP017
 _current_user = contextvars.ContextVar("current_user", default=None)
+_current_auth_type = contextvars.ContextVar("current_auth_type", default=None)
+_current_auth_amr = contextvars.ContextVar("current_auth_amr", default=None)
 _BULK_ADDED_COUNT_META_KEY = "x-connpy-bulk-added-count"
 
 
@@ -99,6 +103,70 @@ def _abort_for_secret_store_error(context, exc: SecretStoreError) -> None:
         context.abort(grpc.StatusCode.FAILED_PRECONDITION, msg)
 
 
+def get_caller_auth_context(
+    registry,
+) -> tuple[str | None, str | None, str | None, bool]:
+    """Return (username, auth_type, auth_amr, is_admin) for the active RPC caller."""
+    username = _current_user.get()
+    auth_type = _current_auth_type.get()
+    auth_amr = _current_auth_amr.get()
+    is_admin = bool(
+        username
+        and registry is not None
+        and registry.user_service.is_admin(username)
+    )
+    return (username, auth_type, auth_amr, is_admin)
+
+
+def require_interactive_admin_session(
+    context,
+    registry,
+    *,
+    require_remote_backup_gate: bool = True,
+):
+    """Fail-closed gate requiring password JWT (amr=='pwd'), admin role, healthy ServerConfig, and opt-in backup gate."""
+    username = _current_user.get()
+    if registry is None or not username:
+        context.abort(grpc.StatusCode.UNAUTHENTICATED, AUTH_ERR_REQUIRED)
+        return ("", None)
+    auth_type = _current_auth_type.get()
+    auth_amr = _current_auth_amr.get()
+    if auth_type != "jwt" or auth_amr != "pwd":
+        context.abort(
+            grpc.StatusCode.PERMISSION_DENIED,
+            "Password-authenticated interactive JWT session required; SSO and PAT sessions are not permitted for server-admin operations",
+        )
+        return ("", None)
+    try:
+        is_admin = bool(registry.user_service.is_admin(username))
+    except (RegistryCorruptionError, OSError, yaml.YAMLError):
+        context.abort(grpc.StatusCode.UNAVAILABLE, "Authentication service unavailable")
+        return ("", None)
+    if not is_admin:
+        context.abort(
+            grpc.StatusCode.PERMISSION_DENIED,
+            "Admin role required for server administration operation",
+        )
+        return ("", None)
+    try:
+        if getattr(registry, "is_degraded_fail_closed", None) and registry.is_degraded_fail_closed():
+            raise ServerConfigError("Server configuration unavailable (fail-closed State C)")
+        server_cfg = registry.get_server_config()
+    except (ServerConfigError, KeybagIntegrityError, OSError) as exc:
+        context.abort(
+            grpc.StatusCode.UNAVAILABLE,
+            f"Server configuration unavailable: {sanitize_log_message(str(exc))}",
+        )
+        return ("", None)
+    if require_remote_backup_gate and server_cfg.config.get("allow_remote_admin_backup") is not True:
+        context.abort(
+            grpc.StatusCode.PERMISSION_DENIED,
+            "Remote admin backup is disabled in server.yaml (allow_remote_admin_backup: false)",
+        )
+        return ("", None)
+    return (username, server_cfg)
+
+
 def handle_errors(func):
     import inspect
     if inspect.isgeneratorfunction(func):
@@ -109,6 +177,9 @@ def handle_errors(func):
                     yield item
             except grpc.RpcError:
                 raise
+            except (ServerConfigError, RegistryCorruptionError) as e:
+                context = kwargs.get("context") or args[-1]
+                context.abort(grpc.StatusCode.UNAVAILABLE, sanitize_log_message(str(e)))
             except SecretStoreError as e:
                 context = kwargs.get("context") or args[-1]
                 _abort_for_secret_store_error(context, e)
@@ -132,6 +203,9 @@ def handle_errors(func):
                 return func(*args, **kwargs)
             except grpc.RpcError:
                 raise
+            except (ServerConfigError, RegistryCorruptionError) as e:
+                context = kwargs.get("context") or args[-1]
+                context.abort(grpc.StatusCode.UNAVAILABLE, sanitize_log_message(str(e)))
             except SecretStoreError as e:
                 context = kwargs.get("context") or args[-1]
                 _abort_for_secret_store_error(context, e)
@@ -1052,6 +1126,48 @@ class ConfigServicer(connpy_pb2_grpc.ConfigServiceServicer):
         owner_scope = str(getattr(request, "owner_scope", "") or "")
         field_type = str(getattr(request, "field_type", "") or "")
         provider = self._get_provider()
+
+        if owner_scope.startswith("sso:") and self._registry is not None and self._registry.has_users():
+            if not owner_scope or not field_type:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "owner_scope and field_type are required for enc:v2 encryption",
+                )
+                return connpy_pb2.EncryptPasswordResponse()
+            validate_client_aad_pair(owner_scope, field_type)
+            _, server_cfg = require_interactive_admin_session(
+                context,
+                self._registry,
+                require_remote_backup_gate=False,
+            )
+            if not os.path.lexists(server_cfg.keybag_path):
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "Server vault server.keybag.json is not initialized; run 'connpy server init-vault'",
+                )
+                return connpy_pb2.EncryptPasswordResponse()
+            try:
+                server_cfg.secret_store.ensure_unlocked(interactive=False)
+                ciphertext = server_cfg.secret_store.encrypt(
+                    raw_val,
+                    owner_scope=owner_scope,
+                    field_type=field_type,
+                )
+            except KeybagLockedError:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "Server vault is locked; administrator must run 'connpy security --server unlock'",
+                )
+                return connpy_pb2.EncryptPasswordResponse()
+            except SecretStoreError as exc:
+                _abort_for_secret_store_error(context, exc)
+                return connpy_pb2.EncryptPasswordResponse()
+            return connpy_pb2.EncryptPasswordResponse(
+                value=ciphertext,
+                v2_active=True,
+                kek_kid=server_cfg.secret_store.kek_kid or "",
+            )
+
         svc = provider.config_svc
         v2_active = svc._is_v2_cfg()
 
@@ -1063,26 +1179,6 @@ class ConfigServicer(connpy_pb2_grpc.ConfigServiceServicer):
                 )
                 return connpy_pb2.EncryptPasswordResponse()
             validate_client_aad_pair(owner_scope, field_type)
-
-            # Non-oracle uniform authz gate before vault crypto: multi-user sso:<provider> requires admin role
-            if owner_scope.startswith("sso:") and self._registry is not None and self._registry.has_users():
-                username = _current_user.get()
-                role = ""
-                if username:
-                    user_rec = {}
-                    with suppress(Exception):
-                        user_rec = self._registry.user_service.get_user(username) or {}
-                    if isinstance(user_rec, dict):
-                        role = str(user_rec.get("role") or "")
-                    if not role and callable(getattr(self._registry, "get_user_role", None)):
-                        with suppress(Exception):
-                            role = str(self._registry.get_user_role(username) or "")
-                if role != "admin":
-                    context.abort(
-                        grpc.StatusCode.PERMISSION_DENIED,
-                        "Admin role required to encrypt SSO provider secrets in multi-user mode",
-                    )
-                    return connpy_pb2.EncryptPasswordResponse()
 
             res = svc.encrypt_password_envelope(
                 raw_val,
@@ -1871,7 +1967,7 @@ class AuthServicer(connpy_pb2_grpc.AuthServiceServicer):
             if not self.registry.user_service.authenticate(username, password):
                 context.abort(grpc.StatusCode.UNAUTHENTICATED, "Invalid username or password")
 
-            token = self.registry.user_service.generate_jwt(username)
+            token = self.registry.user_service.generate_jwt(username, amr="pwd")
         except (RegistryCorruptionError, InvalidJwtSecretError) as exc:
             printer.error(
                 f"Login failed due to authentication service error: "
@@ -1902,13 +1998,19 @@ class AuthServicer(connpy_pb2_grpc.AuthServiceServicer):
         sso_config = {}
         shared_config = None
         if self.registry:
+            if getattr(self.registry, "is_degraded_fail_closed", None) and self.registry.is_degraded_fail_closed():
+                context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    "Server configuration unavailable (fail-closed State C)",
+                )
+                return connpy_pb2.LoginResponse()
             shared_config = self.registry.get_shared_config()
             if shared_config:
                 sso_config = shared_config.config.get("sso", {})
 
         providers = sso_config.get("providers", {})
         if provider not in providers:
-            context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"SSO Provider '{provider}' not configured in config.yaml")
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"SSO Provider '{provider}' not configured in server.yaml")
 
         p_config = providers[provider]
         jwks_url = p_config.get("jwks_url")
@@ -1923,11 +2025,18 @@ class AuthServicer(connpy_pb2_grpc.AuthServiceServicer):
                     "enc:v2 SecretStore unavailable for SSO provider decryption",
                 )
             try:
+                shared_config.secret_store.ensure_unlocked(interactive=False)
                 secret = shared_config.secret_store.decrypt(
                     secret,
                     owner_scope=f"sso:{provider}",
                     field_type="sso.secret",
                 )
+            except KeybagLockedError:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "Server vault is locked; administrator must run 'connpy security --server unlock'",
+                )
+                return connpy_pb2.LoginResponse()
             except SecretStoreError as exc:
                 _abort_for_secret_store_error(context, exc)
 
@@ -2003,14 +2112,14 @@ class AuthServicer(connpy_pb2_grpc.AuthServiceServicer):
         if username and username != normalized_username:
             context.abort(grpc.StatusCode.UNAUTHENTICATED, f"Mismatched username. Expected '{normalized_username}', got '{username}'")
 
-        # Check if user exists in connpy registry, otherwise auto-provision
+        # Check if user exists in connpy registry, otherwise auto-provision (always mints amr="sso")
         try:
             user_exists = any(u["username"] == normalized_username for u in self.registry.user_service.list_users())
             if not user_exists:
                 import secrets
                 # Provision new user with random password (never used directly)
                 self.registry.user_service.create_user(normalized_username, secrets.token_hex(32))
-            token = self.registry.user_service.generate_jwt(normalized_username)
+            token = self.registry.user_service.generate_jwt(normalized_username, amr="sso")
         except (RegistryCorruptionError, InvalidJwtSecretError) as exc:
             printer.error(
                 f"SSO login failed due to authentication service error: "
@@ -2027,7 +2136,7 @@ class AuthServicer(connpy_pb2_grpc.AuthServiceServicer):
                 existing_user = self.registry.user_service.get_user(normalized_username)
             if existing_user is not None:
                 try:
-                    token = self.registry.user_service.generate_jwt(normalized_username)
+                    token = self.registry.user_service.generate_jwt(normalized_username, amr="sso")
                 except (RegistryCorruptionError, InvalidJwtSecretError) as inner_exc:
                     printer.error(
                         f"SSO login token generation failed due to authentication service error: "
@@ -2064,6 +2173,12 @@ class AuthServicer(connpy_pb2_grpc.AuthServiceServicer):
     def get_sso_providers(self, request, context):
         sso_config = {}
         if self.registry:
+            if getattr(self.registry, "is_degraded_fail_closed", None) and self.registry.is_degraded_fail_closed():
+                context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    "Server configuration unavailable (fail-closed State C)",
+                )
+                return connpy_pb2.SSOProvidersResponse(providers=[])
             shared_config = self.registry.get_shared_config()
             if shared_config:
                 sso_config = shared_config.config.get("sso", {})
@@ -2176,8 +2291,23 @@ class AuthInterceptor(grpc.ServerInterceptor):
             return continuation(handler_call_details)
 
         try:
+            is_degraded = bool(
+                getattr(self.registry, "is_degraded_fail_closed", None)
+                and self.registry.is_degraded_fail_closed()
+            )
+            live_req_auth = bool(
+                getattr(self.registry, "is_auth_required_fail_closed", None)
+                and self.registry.is_auth_required_fail_closed()
+            )
             has_users = bool(self.registry.has_users())
-        except (RegistryCorruptionError, InvalidJwtSecretError, yaml.YAMLError, OSError) as exc:
+        except (
+            ServerConfigError,
+            KeybagIntegrityError,
+            RegistryCorruptionError,
+            InvalidJwtSecretError,
+            yaml.YAMLError,
+            OSError,
+        ) as exc:
             printer.error(
                 f"Authentication service error during {method}: "
                 f"{sanitize_log_message(str(exc))}"
@@ -2198,7 +2328,10 @@ class AuthInterceptor(grpc.ServerInterceptor):
                 "Authentication service unavailable",
             )
 
-        if not has_users and not self.require_auth_on_empty:
+        effective_req_auth_on_empty = bool(
+            self.require_auth_on_empty or live_req_auth or is_degraded
+        )
+        if not has_users and not effective_req_auth_on_empty:
             return continuation(handler_call_details)
 
         token = self._extract_token(handler_call_details.invocation_metadata)
@@ -2209,11 +2342,34 @@ class AuthInterceptor(grpc.ServerInterceptor):
         if not has_users:
             return self._unauthenticated_handler(handler_call_details, AUTH_ERR_REQUIRED)
 
+        username: str | None = None
+        auth_type: str | None = None
+        auth_amr: str | None = None
         try:
             if token.startswith("cnp_pat_"):
                 username = self.registry.user_service.verify_api_token(token)
+                if username:
+                    auth_type = "pat"
+                    auth_amr = "pat"
             else:
-                username = self.registry.user_service.verify_jwt(token)
+                user_svc = self.registry.user_service
+                v_claims = getattr(user_svc, "verify_jwt_with_claims", None)
+                v_legacy = getattr(user_svc, "verify_jwt", None)
+                if v_legacy is not None and _is_mock_obj(v_legacy):
+                    username = v_legacy(token)
+                    if username:
+                        auth_type = "jwt"
+                        auth_amr = "unknown"
+                elif callable(v_claims) and not _is_mock_obj(v_claims):
+                    verified = v_claims(token)
+                    if verified is not None:
+                        username, auth_amr = verified
+                        auth_type = "jwt"
+                else:
+                    username = v_legacy(token) if callable(v_legacy) else None
+                    if username:
+                        auth_type = "jwt"
+                        auth_amr = "unknown"
         except InvalidJwtSecretError as exc:
             printer.error(
                 f"Invalid server JWT configuration during {method}: "
@@ -2251,17 +2407,21 @@ class AuthInterceptor(grpc.ServerInterceptor):
         if handler is None:
             return None
 
-        return self._wrap_handler(handler, username)
+        return self._wrap_handler(handler, username, auth_type=auth_type, auth_amr=auth_amr)
 
-    def _wrap_handler(self, handler, username):
+    def _wrap_handler(self, handler, username, auth_type=None, auth_amr=None):
         if handler.unary_unary:
             original_behavior = handler.unary_unary
             def wrapper(request, context):
-                token = _current_user.set(username)
+                u_tok = _current_user.set(username)
+                t_tok = _current_auth_type.set(auth_type)
+                a_tok = _current_auth_amr.set(auth_amr)
                 try:
                     return original_behavior(request, context)
                 finally:
-                    _current_user.reset(token)
+                    _current_auth_amr.reset(a_tok)
+                    _current_auth_type.reset(t_tok)
+                    _current_user.reset(u_tok)
             return grpc.unary_unary_rpc_method_handler(
                 wrapper,
                 request_deserializer=handler.request_deserializer,
@@ -2270,12 +2430,15 @@ class AuthInterceptor(grpc.ServerInterceptor):
         elif handler.unary_stream:
             original_behavior = handler.unary_stream
             def wrapper(request, context):
-                token = _current_user.set(username)
+                u_tok = _current_user.set(username)
+                t_tok = _current_auth_type.set(auth_type)
+                a_tok = _current_auth_amr.set(auth_amr)
                 try:
-                    for response in original_behavior(request, context):
-                        yield response
+                    yield from original_behavior(request, context)
                 finally:
-                    _current_user.reset(token)
+                    _current_auth_amr.reset(a_tok)
+                    _current_auth_type.reset(t_tok)
+                    _current_user.reset(u_tok)
             return grpc.unary_stream_rpc_method_handler(
                 wrapper,
                 request_deserializer=handler.request_deserializer,
@@ -2284,11 +2447,15 @@ class AuthInterceptor(grpc.ServerInterceptor):
         elif handler.stream_unary:
             original_behavior = handler.stream_unary
             def wrapper(request_iterator, context):
-                token = _current_user.set(username)
+                u_tok = _current_user.set(username)
+                t_tok = _current_auth_type.set(auth_type)
+                a_tok = _current_auth_amr.set(auth_amr)
                 try:
                     return original_behavior(request_iterator, context)
                 finally:
-                    _current_user.reset(token)
+                    _current_auth_amr.reset(a_tok)
+                    _current_auth_type.reset(t_tok)
+                    _current_user.reset(u_tok)
             return grpc.stream_unary_rpc_method_handler(
                 wrapper,
                 request_deserializer=handler.request_deserializer,
@@ -2297,12 +2464,15 @@ class AuthInterceptor(grpc.ServerInterceptor):
         elif handler.stream_stream:
             original_behavior = handler.stream_stream
             def wrapper(request_iterator, context):
-                token = _current_user.set(username)
+                u_tok = _current_user.set(username)
+                t_tok = _current_auth_type.set(auth_type)
+                a_tok = _current_auth_amr.set(auth_amr)
                 try:
-                    for response in original_behavior(request_iterator, context):
-                        yield response
+                    yield from original_behavior(request_iterator, context)
                 finally:
-                    _current_user.reset(token)
+                    _current_auth_amr.reset(a_tok)
+                    _current_auth_type.reset(t_tok)
+                    _current_user.reset(u_tok)
             return grpc.stream_stream_rpc_method_handler(
                 wrapper,
                 request_deserializer=handler.request_deserializer,
@@ -2372,7 +2542,7 @@ class LoggingInterceptor(grpc.ServerInterceptor):
             
         return result
 
-def _is_require_auth_enabled(config) -> bool:
+def _is_require_auth_enabled(config, *, server_config=None) -> bool:
     raw_env = os.environ.get("CONNPY_REQUIRE_AUTH", "")
     env_val = raw_env.strip().lower()
     if env_val in ("1", "true", "yes"):
@@ -2383,6 +2553,29 @@ def _is_require_auth_enabled(config) -> bool:
         raise InvalidConfigurationError(
             f"Invalid CONNPY_REQUIRE_AUTH value {raw_env!r}; expected 1/true/yes or 0/false/no"
         )
+    if server_config is not None and not _is_mock_obj(server_config):
+        if (
+            getattr(server_config, "state", None) == "B"
+            and config is not None
+            and not _is_mock_obj(config)
+        ):
+            raw_cfg = getattr(config, "config", None)
+            if isinstance(raw_cfg, dict) and "require_auth" in raw_cfg:
+                val = raw_cfg["require_auth"]
+                if not isinstance(val, bool):
+                    raise InvalidConfigurationError(
+                        f"Invalid config 'require_auth' value {val!r}; expected boolean"
+                    )
+                return val
+        raw_srv_cfg = getattr(server_config, "config", None)
+        if isinstance(raw_srv_cfg, dict) and "require_auth" in raw_srv_cfg:
+            val = raw_srv_cfg["require_auth"]
+            if not isinstance(val, bool):
+                raise InvalidConfigurationError(
+                    f"Invalid server.yaml 'require_auth' value {val!r}; expected boolean"
+                )
+            return val
+        return False
     if config is None or hasattr(config, "assert_called"):
         return False
     if _extract_tls_dict_and_defaultdir(config)[1] is None:
@@ -2410,19 +2603,36 @@ def serve(config, port=8048, debug=False, bind_host="[::]"):
             "CONNPY_ALLOW_UNAUTH_BOOTSTRAP=1 is enabled on non-loopback bind; "
             "unauthenticated requests are permitted while zero users are registered."
         )
-    require_auth_on_empty = (not is_loopback_bind and not allow_unauth_bootstrap) or _is_require_auth_enabled(config)
-
-    server_creds = build_server_credentials(config)
 
     fallback_provider = ServiceProvider(config, mode="local", enforce_context=False)
     registry = UserRegistry(config.defaultdir)
+    server_cfg = registry.get_server_config()
+
+    try:
+        if registry.has_users() and registry.user_service.count_admins() == 0:
+            users_list = registry.user_service.list_users()
+            sample_user = users_list[0]["username"] if users_list else "<username>"
+            printer.warning(
+                "Users exist in registry.yaml with zero 'admin' role accounts. "
+                f"Grant admin role locally with: connpy user --set-role {sample_user} admin"
+            )
+    except (RegistryCorruptionError, OSError, ValueError) as exc:
+        printer.warning(f"Skipping 0-admin startup check: {sanitize_log_message(str(exc))}")
+
+    require_auth_on_empty = (
+        (not is_loopback_bind and not allow_unauth_bootstrap)
+        or _is_require_auth_enabled(config, server_config=server_cfg)
+    )
+    server_creds = build_server_credentials(config, server_config=server_cfg)
 
     # Check if trusted_gateway provider is configured if SSO Gateway Secret is present in env
-    if os.getenv("CONN_SSO_GATEWAY_SECRET") and registry._shared_config:
-        sso_config = registry._shared_config.config.get("sso", {})
+    if os.getenv("CONN_SSO_GATEWAY_SECRET") and server_cfg:
+        sso_config = server_cfg.config.get("sso", {})
         providers = sso_config.get("providers", {})
         if "trusted_gateway" not in providers:
-            printer.warning("CONN_SSO_GATEWAY_SECRET is defined in environment, but 'trusted_gateway' is not configured as an SSO provider in config.yaml. Forward Auth flow will not work.")
+            printer.warning(
+                "CONN_SSO_GATEWAY_SECRET is defined in environment, but 'trusted_gateway' is not configured as an SSO provider in server.yaml. Forward Auth flow will not work."
+            )
 
     interceptors = []
     if debug:

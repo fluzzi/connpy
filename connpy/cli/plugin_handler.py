@@ -1,14 +1,67 @@
+import datetime
 import sys
+
 import yaml
+
 from .. import printer
 from ..services.exceptions import ConnpyError
+
+_UTC = datetime.timezone.utc  # noqa: UP017
+
 
 class PluginHandler:
     def __init__(self, app):
         self.app = app
 
+    def _dispatch_shared(self, args) -> None:
+        deferred_err = getattr(self.app, "_deferred_remote_init_error", None)
+        if self.app.services.mode == "remote" or deferred_err is not None:
+            printer.error("Shared plugin management (--shared) is only available in local server-side mode.")
+            sys.exit(1)
+        if getattr(args, "remote", False) is True or getattr(args, "sync", False) is True:
+            printer.error("Cannot combine --shared with --remote or --sync.")
+            sys.exit(1)
+
+        from ..services.plugin_service import PluginService
+
+        local_svc = PluginService(self.app.config)
+        if args.add:
+            local_svc.add_shared_plugin(args.add[0], args.add[1])
+            printer.success(f"Shared plugin {args.add[0]} added successfully.")
+        elif args.update:
+            local_svc.add_shared_plugin(args.update[0], args.update[1], update=True)
+            printer.success(f"Shared plugin {args.update[0]} updated successfully.")
+        elif args.delete:
+            local_svc.delete_shared_plugin(args.delete[0])
+            printer.success(f"Shared plugin {args.delete[0]} deleted successfully.")
+        elif args.enable:
+            local_svc.enable_shared_plugin(args.enable[0])
+            printer.success(f"Shared plugin {args.enable[0]} enabled successfully.")
+        elif args.disable:
+            local_svc.disable_shared_plugin(args.disable[0])
+            printer.success(f"Shared plugin {args.disable[0]} disabled successfully.")
+        elif args.list:
+            shared_plugins = local_svc.list_shared_plugins()
+            if not shared_plugins:
+                printer.console.print("  No shared plugins found.")
+                return
+            from rich.table import Table
+
+            table = Table(title="Shared Plugins", show_header=True, header_style="bold cyan")
+            table.add_column("Plugin", style="cyan")
+            table.add_column("State", style="bold")
+            table.add_column("Origin", style="magenta")
+            for name, details in shared_plugins.items():
+                state = "Disabled" if not details.get("enabled", True) else "Active"
+                color = "red" if state == "Disabled" else "green"
+                table.add_row(name, f"[{color}]{state}[/{color}]", "Shared")
+            printer.console.print(table)
+
     def dispatch(self, args):
         try:
+            if getattr(args, "shared", False) is True:
+                return self._dispatch_shared(args)
+
             # We determine the target PluginService/PluginStub based on standard 'mode'
             # But wait, local plugins should go to app.services._init_local version
             # Or we can just use the provided app.services.plugins and pass the appropriate grpc calls if needed.

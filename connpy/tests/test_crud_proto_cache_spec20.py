@@ -28,6 +28,7 @@ from connpy.secret_store import (
     generate_node_unique_id,
     is_enc_v2_blob,
 )
+from connpy.server_config import ServerConfig
 from connpy.services.config_service import ConfigService
 from connpy.services.exceptions import (
     AADOwnerMismatchError,
@@ -268,9 +269,15 @@ def test_rec3_rec4_per_user_v2_detection_sso_denial_and_remote_strip_secrets(tmp
 
             def _wrapped(request, context):
                 tok = server._current_user.set(user_val)
+                auth_tok = server._current_auth_type.set("jwt") if user_val else None
+                amr_tok = server._current_auth_amr.set("pwd") if user_val else None
                 try:
                     return inner(request, context)
                 finally:
+                    if amr_tok is not None:
+                        server._current_auth_amr.reset(amr_tok)
+                    if auth_tok is not None:
+                        server._current_auth_type.reset(auth_tok)
                     server._current_user.reset(tok)
 
             return grpc.unary_unary_rpc_method_handler(
@@ -373,9 +380,18 @@ def test_rec3_rec4_per_user_v2_detection_sso_denial_and_remote_strip_secrets(tmp
             reg_doc["users"]["alice"]["role"] = "admin"
             reg_yaml_path.write_text(yaml.safe_dump(reg_doc, sort_keys=False))
 
+            srv_cfg = ServerConfig(str(srv_dir))
+            srv_cfg.init_vault(passphrase=_TEST_PW, interactive=False, kdf_params=_FAST_KDF)
+            registry.get_server_config().secret_store.unlock_with_passphrase(_TEST_PW, cache_session=False)
+
             sso_tok = cfg_stub_alice.encrypt_password("oidc-sec", owner_scope="sso:okta", field_type="sso.secret")
             assert is_enc_v2_blob(sso_tok)
-            assert alice_prov.config.secret_store.decrypt(sso_tok, owner_scope="sso:okta", field_type="sso.secret") == "oidc-sec"
+            assert (
+                registry.get_server_config().secret_store.decrypt(
+                    sso_tok, owner_scope="sso:okta", field_type="sso.secret"
+                )
+                == "oidc-sec"
+            )
 
             # Non-oracle INVALID_ARGUMENT on global:keybag / oversized payload
             with pytest.raises(Exception) as exc_kb:

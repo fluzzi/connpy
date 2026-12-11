@@ -198,6 +198,7 @@ class connapp:
         from .cli.profile_handler import ProfileHandler
         from .cli.run_handler import RunHandler
         from .cli.security_handler import SecurityHandler
+        from .cli.server_handler import ServerHandler
         from .cli.shell_handler import ShellHandler
         from .cli.sso_handler import SSOHandler
         from .cli.sync_handler import SyncHandler
@@ -218,6 +219,7 @@ class connapp:
         self._user = UserHandler(self)
         self._login = LoginHandler(self)
         self._security = SecurityHandler(self)
+        self._server = ServerHandler(self)
         self._sso = SSOHandler(self)
 
         # Register auto-sync hook to trigger after config saves (disabled during recovery)
@@ -231,7 +233,7 @@ class connapp:
 
     @staticmethod
     def _is_recovery_argv(argv_list) -> bool:
-        recovery = {"config", "login", "logout", "sync", "security", "-h", "--help", "-v", "--version"}
+        recovery = {"config", "login", "logout", "sync", "security", "server", "sso", "user", "-h", "--help", "-v", "--version"}
         tokens = []
         skip_next = False
         after_double_dash = False
@@ -279,16 +281,21 @@ class connapp:
             self.profiles = []
         except ConnpyError as e:
             if mode == "remote":
-                is_auth_cmd = len(sys.argv) > 1 and sys.argv[1] in ["login", "logout", "user"]
+                argv_tokens = set(sys.argv[1:])
+                is_local_only_or_auth = bool(
+                    argv_tokens & {"login", "logout", "user", "server", "sso", "security"}
+                )
                 is_unauth = "unauthenticated" in str(e).lower() or "token" in str(e).lower()
-                if not (is_auth_cmd and is_unauth):
+                if not (is_local_only_or_auth or is_unauth):
                     printer.warning(f"Failed to fetch data from remote server: {e}")
             self.nodes_list = []
             self.folders = []
             self.profiles = []
         except Exception as e:  # noqa: BLE001
             if mode == "remote":
-                printer.warning(f"Unexpected error connecting to remote: {e}")
+                argv_tokens = set(sys.argv[1:])
+                if not (argv_tokens & {"server", "sso", "security", "user"}):
+                    printer.warning(f"Unexpected error connecting to remote: {e}")
             self.nodes_list = []
             self.folders = []
             self.profiles = []
@@ -304,6 +311,58 @@ class connapp:
             "argparse.metavar": active_styles["key"],
             "argparse.syntax": active_styles["header"],
         })
+
+    def _import_shared_plugins_to_argparse(self, shared_dir: str, user_plugins_dir: str, subparsers) -> None:
+        """Load local shared_plugins/*.py safely after plugins/, skipping shadowed or built-in commands."""
+        import stat as _stat
+        if not os.path.lexists(shared_dir):
+            return
+        st_dir = os.lstat(shared_dir)
+        if _stat.S_ISLNK(st_dir.st_mode) or not _stat.S_ISDIR(st_dir.st_mode):
+            return
+        if st_dir.st_uid != os.getuid() or (st_dir.st_mode & 0o077) != 0:
+            return
+        for fname in sorted(os.listdir(shared_dir)):
+            if not fname.endswith(".py"):
+                continue
+            root_name = fname[:-3]
+            if not re.fullmatch(r"[a-z]{1,15}", root_name):
+                continue
+            if root_name in subparsers.choices:
+                continue
+            if os.path.lexists(os.path.join(user_plugins_dir, f"{root_name}.py.bkp")):
+                continue
+            fpath = os.path.join(shared_dir, fname)
+            try:
+                st_f = os.lstat(fpath)
+            except OSError:
+                continue
+            if _stat.S_ISLNK(st_f.st_mode) or not _stat.S_ISREG(st_f.st_mode) or st_f.st_uid != os.getuid():
+                continue
+            err = self.plugins.verify_script(fpath)
+            if err:
+                printer.error(f"Failed to load shared plugin: {fname}. Reason: {err}")
+                continue
+            mod = self.plugins._import_from_path(fpath)
+            self.plugins.plugins[root_name] = mod
+            if hasattr(mod, "Parser"):
+                self.plugins.plugin_parsers[root_name] = mod.Parser()
+                plugin = self.plugins.plugin_parsers[root_name]
+                fmt = plugin.parser.formatter_class
+                if fmt in (argparse.HelpFormatter, argparse.RawTextHelpFormatter, argparse.RawDescriptionHelpFormatter):
+                    fmt = RichHelpFormatter
+                subparsers.add_parser(
+                    root_name,
+                    parents=[plugin.parser],
+                    add_help=False,
+                    help=plugin.parser.description,
+                    usage=plugin.parser.usage,
+                    description=plugin.parser.description,
+                    epilog=plugin.parser.epilog,
+                    formatter_class=fmt,
+                )
+            if hasattr(mod, "Preload"):
+                self.plugins.preloads[root_name] = mod
 
     def _service_logger(self, type, message):
         """Bridge between core services and CLI printer."""
@@ -463,8 +522,7 @@ class connapp:
         contextcrud.add_argument("-s", "--show", action='store_true', help="Show defined regex of a context")
         contextcrud.add_argument("-e", "--edit", "--mod", dest="edit", nargs='+', help='Modify an existing context')
         contextparser.set_defaults(func=self._context.dispatch)
-        #PLUGINSPARSER
-        pluginparser = subparsers.add_parser("plugin", help="Manage plugins", description="Manage plugins", formatter_class=RichHelpFormatter) 
+        pluginparser = subparsers.add_parser("plugin", help="Manage plugins", description=get_help("plugin"), formatter_class=RichHelpFormatter)
         pluginparser.error = self._custom_error
         plugincrud = pluginparser.add_mutually_exclusive_group(required=True)
         plugincrud.add_argument("--add", metavar=("PLUGIN", "FILE"), nargs=2, help="Add new plugin")
@@ -474,8 +532,10 @@ class connapp:
         plugincrud.add_argument("--disable", metavar="PLUGIN", nargs=1, help="Disable plugin")
         plugincrud.add_argument("--list", dest="list", action="store_true", help="List plugins")
         plugincrud.add_argument("--sync", dest="sync", action="store_true", help="Sync remote plugins cache")
-        
-        pluginparser.add_argument("--remote", action="store_true", help="Target remote server plugins")
+
+        plugin_scope = pluginparser.add_mutually_exclusive_group()
+        plugin_scope.add_argument("--remote", action="store_true", help="Target remote server plugins")
+        plugin_scope.add_argument("--shared", action="store_true", help="Target local shared server plugins (<server_root>/shared_plugins/)")
         pluginparser.set_defaults(func=self._plugin.dispatch)
         #CONFIGPARSER
         configparser = subparsers.add_parser("config", help="Manage app config", description="Manage app config", formatter_class=RichHelpFormatter) 
@@ -513,6 +573,7 @@ class connapp:
         #SECURITYPARSER
         securityparser = subparsers.add_parser("security", help="Manage enc:v2 vault encryption, migration, and recovery", description=get_help("security"), formatter_class=RichHelpFormatter)
         securityparser.error = self._custom_error
+        securityparser.add_argument("--server", dest="server", action="store_true", default=False, help="Operate on <server_root>/server.keybag.json")
         sec_sub = securityparser.add_subparsers(title="Security Commands", dest="security_action", metavar="ACTION", required=True)
         sec_mig = sec_sub.add_parser("migrate", help="Migrate v1 RSA vault to enc:v2", formatter_class=RichHelpFormatter)
         sec_mig_grp = sec_mig.add_mutually_exclusive_group()
@@ -520,6 +581,7 @@ class connapp:
         sec_mig_grp.add_argument("--rollback", action="store_true", help="Roll back an interrupted migration to v1")
         sec_mig.add_argument("--reject-pending-proposals", action="store_true", help="Reject pending MCP v1 proposals prior to migration")
         sec_mig.add_argument("--json", dest="json_output", action="store_true", help="Output JSON")
+        sec_mig.add_argument("--server", dest="server", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
 
         sec_rep = sec_sub.add_parser("repair-ids", help="Assign missing node unique_ids and resolve duplicates", formatter_class=RichHelpFormatter)
         sec_rep.add_argument("--strip-secrets", action="store_true", help="Strip locked node-bound secrets on duplicate unique_ids")
@@ -528,21 +590,29 @@ class connapp:
 
         sec_st = sec_sub.add_parser("status", help="Show vault enc:v2 status", formatter_class=RichHelpFormatter)
         sec_st.add_argument("--json", dest="json_output", action="store_true", help="Output JSON")
+        sec_st.add_argument("--server", dest="server", action="store_true", default=argparse.SUPPRESS, help="Operate on server vault")
 
-        sec_ver = sec_sub.add_parser("verify", help="Verify keybag, .vault.keyset, and all enc:v2 envelopes", formatter_class=RichHelpFormatter)
+        sec_ver = sec_sub.add_parser("verify", help="Verify keybag, vault keyset, and all enc:v2 envelopes", formatter_class=RichHelpFormatter)
         sec_ver.add_argument("--json", dest="json_output", action="store_true", help="Output JSON")
+        sec_ver.add_argument("--server", dest="server", action="store_true", default=argparse.SUPPRESS, help="Operate on server vault")
 
         sec_unl = sec_sub.add_parser("unlock", help="Unlock enc:v2 vault and optionally cache DEK in libkeyutils", formatter_class=RichHelpFormatter)
         sec_unl.add_argument("--ttl", default=None, help="Cache TTL duration (e.g. 24h, 3600)")
         sec_unl.add_argument("--no-cache", action="store_true", help="Do not populate kernel session keyring")
         sec_unl.add_argument("--recovery", action="store_true", help="Unlock using 200-bit recovery key")
+        sec_unl.add_argument("--server", dest="server", action="store_true", default=argparse.SUPPRESS, help="Operate on server vault")
 
-        sec_sub.add_parser("lock", help="Lock enc:v2 vault and purge session caches", formatter_class=RichHelpFormatter)
-        sec_sub.add_parser("enroll-keyring", help="Enroll OS keyring auto-unlock slot", formatter_class=RichHelpFormatter)
+        sec_lock = sec_sub.add_parser("lock", help="Lock enc:v2 vault and purge session caches", formatter_class=RichHelpFormatter)
+        sec_lock.add_argument("--server", dest="server", action="store_true", default=argparse.SUPPRESS, help="Operate on server vault")
+        sec_ekr = sec_sub.add_parser("enroll-keyring", help="Enroll OS keyring auto-unlock slot", formatter_class=RichHelpFormatter)
+        sec_ekr.add_argument("--server", dest="server", action="store_true", default=argparse.SUPPRESS, help="Operate on server vault")
         sec_k8s = sec_sub.add_parser("enroll-k8s", help="Enroll K8s mounted KEK slot", formatter_class=RichHelpFormatter)
         sec_k8s.add_argument("--kek-dir", dest="kek_dir", default=None, help="Directory holding kek.key")
-        sec_sub.add_parser("passwd", help="Rotate vault passphrase", formatter_class=RichHelpFormatter)
-        sec_sub.add_parser("rotate-recovery", help="Rotate offline recovery key slot", formatter_class=RichHelpFormatter)
+        sec_k8s.add_argument("--server", dest="server", action="store_true", default=argparse.SUPPRESS, help="Operate on server vault")
+        sec_pw = sec_sub.add_parser("passwd", help="Rotate vault passphrase", formatter_class=RichHelpFormatter)
+        sec_pw.add_argument("--server", dest="server", action="store_true", default=argparse.SUPPRESS, help="Operate on server vault")
+        sec_rot = sec_sub.add_parser("rotate-recovery", help="Rotate offline recovery key slot", formatter_class=RichHelpFormatter)
+        sec_rot.add_argument("--server", dest="server", action="store_true", default=argparse.SUPPRESS, help="Operate on server vault")
         sec_ret = sec_sub.add_parser("retire-legacy", help="Delete legacy .osk after verifying enc:v2 readiness", formatter_class=RichHelpFormatter)
         sec_ret.add_argument("--yes", action="store_true", help="Confirm permanent deletion of legacy .osk")
 
@@ -554,7 +624,42 @@ class connapp:
         sec_rr.add_argument("--yes", action="store_true", help="Confirm abandoning corrupt restore journal and renaming orphan files")
         sec_rr.add_argument("--json", dest="json_output", action="store_true", help="Output JSON")
         securityparser.set_defaults(func=self._security.dispatch)
- 
+
+        #SERVERPARSER
+        serverparser = subparsers.add_parser("server", help="Manage server.yaml, server vault, and migration", description=get_help("server"), formatter_class=RichHelpFormatter)
+        serverparser.error = self._custom_error
+        serverparser.add_argument("--json", dest="json_output", action="store_true", help="Output JSON")
+        serverparser.add_argument("--require-auth", dest="require_auth", default=None, help="Set require_auth (true/false)")
+        serverparser.add_argument("--allow-remote-admin-backup", dest="allow_remote_admin_backup", default=None, help="Set allow_remote_admin_backup opt-in gate (true/false)")
+        serverparser.add_argument("--tls-cert", dest="tls_cert", default=None, help="Server TLS certificate PEM path")
+        serverparser.add_argument("--tls-key", dest="tls_key", default=None, help="Server TLS private key PEM path")
+        serverparser.add_argument("--tls-client-ca-cert", dest="tls_client_ca_cert", default=None, help="Server mTLS client CA cert path")
+        serverparser.add_argument("--tls-require-client-cert", dest="tls_require_client_cert", default=None, help="Require client TLS certs (true/false)")
+        serverparser.add_argument("--engineer-model", dest="engineer_model", default=None, help="Set shared AI engineer model")
+        serverparser.add_argument("--engineer-api-key", dest="engineer_api_key", default=None, help="Set shared AI engineer API key")
+        serverparser.add_argument("--engineer-auth", dest="engineer_auth", default=None, help="Set shared AI engineer auth (JSON or k=v)")
+        serverparser.add_argument("--architect-model", dest="architect_model", default=None, help="Set shared AI architect model")
+        serverparser.add_argument("--architect-api-key", dest="architect_api_key", default=None, help="Set shared AI architect API key")
+        serverparser.add_argument("--architect-auth", dest="architect_auth", default=None, help="Set shared AI architect auth (JSON or k=v)")
+        serverparser.add_argument("--trusted-commands", dest="trusted_commands", default=None, help="Set shared AI trusted command regexes")
+        serverparser.add_argument("--mcp-add", dest="mcp_add", nargs="+", default=None, metavar=("NAME", "SPEC"), help="Add shared MCP server entry (URL or JSON)")
+        serverparser.add_argument("--mcp-remove", dest="mcp_remove", default=None, metavar="NAME", help="Remove shared MCP server entry")
+        serverparser.add_argument("--clear-ai", dest="clear_ai", action="store_true", default=False, help="Remove shared AI block from server.yaml")
+        srv_sub = serverparser.add_subparsers(title="Server Actions", dest="server_action", metavar="ACTION", required=False)
+        srv_show = srv_sub.add_parser("show", help="Display masked server.yaml settings", formatter_class=RichHelpFormatter)
+        srv_show.add_argument("--json", dest="json_output", action="store_true", help="Output JSON")
+        srv_init = srv_sub.add_parser("init-vault", help="Initialize server.keybag.json", formatter_class=RichHelpFormatter)
+        srv_init.add_argument("--enroll-keyring", dest="enroll_keyring", action="store_true", help="Enroll OS keyring slot")
+        srv_mig = srv_sub.add_parser("migrate", help="Migrate server settings from config.yaml/plugins to server.yaml", formatter_class=RichHelpFormatter)
+        srv_mig.add_argument("--include-shared-ai", dest="include_shared_ai", action="store_true", help="Migrate personal ai section as shared server AI")
+        srv_mig.add_argument("--include-shared-plugins", dest="include_shared_plugins", action="store_true", help="Move root plugins/ to shared_plugins/")
+        srv_mig.add_argument("--enroll-keyring", dest="enroll_keyring", action="store_true", help="Enroll OS keyring slot for newly created server vault")
+        srv_mig.add_argument("--yes", dest="yes", action="store_true", help="Confirm non-interactive server migration")
+        srv_mig_grp = srv_mig.add_mutually_exclusive_group()
+        srv_mig_grp.add_argument("--resume", dest="resume", action="store_true", help="Resume interrupted server migration")
+        srv_mig_grp.add_argument("--rollback", dest="rollback", action="store_true", help="Roll back interrupted server migration")
+        serverparser.set_defaults(func=self._server.dispatch)
+
         #SHELLPARSER
         shellparser = subparsers.add_parser("shell", help="Start local interactive shell with copilot", formatter_class=RichHelpFormatter)
         shellparser.error = self._custom_error
@@ -562,7 +667,7 @@ class connapp:
         shellparser.add_argument("--capture", dest="capture_file", help="Capture session to file")
         shellparser.add_argument("-d", "--debug", action="store_true", help="Debug mode")
         shellparser.set_defaults(func=self._shell.dispatch)
-        userparser = subparsers.add_parser("user", help="Manage server users", description="Manage server users", formatter_class=RichHelpFormatter)
+        userparser = subparsers.add_parser("user", help="Manage server users", description=get_help("user"), formatter_class=RichHelpFormatter)
         userparser.error = self._custom_error
         usercrud = userparser.add_mutually_exclusive_group(required=True)
         usercrud.add_argument("--add", nargs=1, dest="add", help="Add new user", metavar="USERNAME")
@@ -570,8 +675,10 @@ class connapp:
         usercrud.add_argument("--list", "--ls", dest="list", action="store_true", help="List all users")
         usercrud.add_argument("--show", nargs=1, dest="show", help="Show user details", metavar="USERNAME")
         usercrud.add_argument("--regen-password", nargs=1, dest="regen_password", help="Regenerate user password", metavar="USERNAME")
-        
-        userparser.add_argument("--path", dest="path", nargs=1, help="Custom configuration path for user configuration (in Mode B)")
+        usercrud.add_argument("--set-role", nargs=2, dest="set_role", metavar=("USERNAME", "ROLE"), help="Set explicit RBAC role ('user' or 'admin')")
+
+        userparser.add_argument("--admin", dest="admin", action="store_true", default=False, help="Grant admin role on user creation (only with --add)")
+        userparser.add_argument("--path", dest="path", nargs=1, help="Custom configuration path for user configuration (in Mode B, only with --add)")
         userparser.set_defaults(func=self._user.dispatch)
 
         #SSOPARSER
@@ -665,6 +772,18 @@ class connapp:
             self.plugins._import_plugins_to_argparse(file_path, subparsers, remote_enabled=remote_enabled)
         except Exception as e:
             printer.warning(e)
+
+        if not remote_enabled:
+            try:
+                user_plugins_dir = os.path.join(self.services.config_svc.get_default_dir(), "plugins")
+                shared_plugins_dir = os.path.join(self.services.config_svc.get_default_dir(), "shared_plugins")
+                self._import_shared_plugins_to_argparse(
+                    shared_plugins_dir,
+                    user_plugins_dir,
+                    subparsers,
+                )
+            except (ConnpyError, OSError, ImportError, SyntaxError, AttributeError) as e:
+                printer.warning(e)
             
         if remote_enabled:
             cache_dir = os.path.join(self.services.config_svc.get_default_dir(), "remote_plugins")

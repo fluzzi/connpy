@@ -1,11 +1,16 @@
+import datetime
 import math
 import os
+from copy import deepcopy
 from typing import Any
 
 from ..auth_token_store import _is_mock_obj
 from ..secret_store import parse_unlock_ttl
+from ..server_config import ALLOWED_CLIENT_TLS_KEYS, SERVER_ONLY_SETTING_KEYS
 from .base import BaseService
 from .exceptions import ConnpyError, InvalidConfigurationError
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 
 class ConfigService(BaseService):
@@ -35,9 +40,15 @@ class ConfigService(BaseService):
         return self._is_v2_cfg()
 
     def get_settings(self) -> dict[str, Any]:
-        """Get the global configuration settings block."""
+        """Get personal configuration settings block, stripping residual server-only keys."""
         raw_cfg = getattr(self.config, "config", None)
-        settings = raw_cfg.copy() if isinstance(raw_cfg, dict) else {}
+        settings = deepcopy(raw_cfg) if isinstance(raw_cfg, dict) else {}
+        for srv_key in SERVER_ONLY_SETTING_KEYS:
+            settings.pop(srv_key, None)
+        if isinstance(settings.get("tls"), dict):
+            settings["tls"] = {
+                k: v for k, v in settings["tls"].items() if k in ALLOWED_CLIENT_TLS_KEYS
+            }
         settings["configfolder"] = self.config.defaultdir
         if self._is_v2_cfg():
             cur_msv = settings.get("min_security_version", 1)
@@ -61,7 +72,29 @@ class ConfigService(BaseService):
             raise ConnpyError(f"Failed to save config folder: {e}") from e
 
     def update_setting(self, key, value):
-        """Update a setting in the configuration file."""
+        """Update a personal setting in config.yaml, rejecting server-daemon keys."""
+        if key in SERVER_ONLY_SETTING_KEYS or key == "configfolder":
+            raise InvalidConfigurationError(
+                f"Setting '{key}' is managed locally in server.yaml (run 'connpy server') "
+                "and cannot be modified via ConfigService.update_setting"
+            )
+        if isinstance(key, str) and key.startswith("tls."):
+            raise InvalidConfigurationError(
+                f"Dotted setting '{key}' is rejected; server TLS settings belong in server.yaml "
+                "and client TLS settings must use dict 'tls' with allowed client keys only"
+            )
+        if key == "tls":
+            if not isinstance(value, dict):
+                raise InvalidConfigurationError(
+                    "Personal 'tls' setting must be a dict containing only client keys "
+                    f"{sorted(ALLOWED_CLIENT_TLS_KEYS)}"
+                )
+            disallowed = set(value.keys()) - ALLOWED_CLIENT_TLS_KEYS
+            if disallowed:
+                raise InvalidConfigurationError(
+                    f"Server TLS keys {sorted(disallowed)} are not permitted in personal config.yaml; "
+                    f"allowed client TLS keys are {sorted(ALLOWED_CLIENT_TLS_KEYS)}"
+                )
         if key == "unlock_ttl_seconds" and value is not None:
             if isinstance(value, float) and not isinstance(value, bool) and math.isfinite(value) and value.is_integer():
                 value = int(value)

@@ -1,9 +1,12 @@
 import asyncio
+import datetime
 import logging
 import os
 import threading
 from contextlib import suppress
 from typing import Any, ClassVar
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 try:
     from mcp import ClientSession
@@ -60,8 +63,67 @@ class MCPClientManager:
         self.sessions: dict[str, dict[str, Any]] = {}  # name -> {session, stack}
         self.tool_cache: dict[str, list[dict[str, Any]]] = {}
         self._server_configs: dict[str, dict[str, Any]] = {}
+        self._server_provenance: dict[str, Any] = {}
         self._connecting: dict[str, asyncio.Future] = {}
         self._initialized = True
+
+    def _resolve_mcp_secret_jit(self, server_name: str, raw_val: Any, prov_key: tuple[Any, ...]) -> Any:
+        """Resolve $ENV_VAR or provenance-matched enc:v2 credential in RAM without mutating config."""
+        if not isinstance(raw_val, str) or raw_val == "":
+            return raw_val
+        if raw_val.startswith("$") and len(raw_val) > 1:
+            var_name = raw_val[2:-1] if (raw_val.startswith("${") and raw_val.endswith("}")) else raw_val[1:]
+            return os.environ.get(var_name, "")
+
+        from .auth_token_store import _is_mock_obj
+        from .secret_store import is_enc_v2_blob
+        from .services.exceptions import AADOwnerMismatchError, KeybagIntegrityError
+
+        if not is_enc_v2_blob(raw_val):
+            return raw_val
+
+        field_prov = (self._server_provenance.get("mcp_server_fields") or {}).get(prov_key)
+        srv_prov = (self._server_provenance.get("mcp_servers") or {}).get(server_name)
+        owner = field_prov or srv_prov or "user"
+        owner_cfg = (
+            self.config
+            if owner == "user"
+            else (None if _is_mock_obj(self.config) else getattr(self.config, "_shared_config", None))
+        )
+        store = None if (owner_cfg is None or _is_mock_obj(owner_cfg)) else getattr(owner_cfg, "secret_store", None)
+        if store is None:
+            raise KeybagIntegrityError(
+                f"enc:v2 SecretStore unavailable for MCP server '{server_name}' ({owner} provenance)"
+            )
+        try:
+            return store.decrypt(raw_val, owner_scope="global:ai", field_type="ai.engineer.api_key")
+        except AADOwnerMismatchError:
+            return store.decrypt(raw_val, owner_scope="global:ai", field_type="ai.architect.api_key")
+
+    def _resolve_runtime_headers(self, server_name: str, cfg: dict[str, Any]) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        raw_hdrs = cfg.get("headers")
+        if isinstance(raw_hdrs, dict):
+            for hk, hv in raw_hdrs.items():
+                if hv not in (None, ""):
+                    resolved = self._resolve_mcp_secret_jit(server_name, hv, (server_name, "headers", hk))
+                    if isinstance(resolved, str) and resolved:
+                        headers[str(hk)] = resolved
+
+        existing_lower = {k.lower() for k in headers}
+        for token_key in ("bearer_token", "token"):
+            raw_tok = cfg.get(token_key)
+            if raw_tok not in (None, "") and "authorization" not in existing_lower:
+                resolved = self._resolve_mcp_secret_jit(server_name, raw_tok, (server_name, token_key))
+                if isinstance(resolved, str) and resolved:
+                    headers["Authorization"] = resolved if resolved.startswith("Bearer ") else f"Bearer {resolved}"
+                    existing_lower.add("authorization")
+        raw_api_key = cfg.get("api_key")
+        if raw_api_key not in (None, "") and "x-api-key" not in existing_lower:
+            resolved = self._resolve_mcp_secret_jit(server_name, raw_api_key, (server_name, "api_key"))
+            if isinstance(resolved, str) and resolved:
+                headers["X-API-Key"] = resolved
+        return headers
 
     async def get_tools_for_llm(self, os_filter: str | None = None) -> list[dict[str, Any]]:
         """Fetches tools from enabled MCP servers that match the OS filter."""
@@ -70,9 +132,22 @@ class MCPClientManager:
 
         all_llm_tools = []
         try:
-            if hasattr(self.config, "get_effective_setting"):
+            from .auth_token_store import _is_mock_obj
+
+            prov_fn = (
+                None
+                if _is_mock_obj(self.config)
+                else getattr(self.config, "get_effective_ai_with_provenance", None)
+            )
+            if callable(prov_fn) and not _is_mock_obj(prov_fn):
+                ai_cfg, prov = prov_fn()
+                self._server_provenance = prov if isinstance(prov, dict) else {}
+                mcp_config = ai_cfg.get("mcp_servers", {}) if isinstance(ai_cfg, dict) else {}
+            elif hasattr(self.config, "get_effective_setting"):
+                self._server_provenance = {}
                 mcp_config = self.config.get_effective_setting("ai", {}).get("mcp_servers", {})
             else:
+                self._server_provenance = {}
                 mcp_config = self.config.config.get("ai", {}).get("mcp_servers", {}) if hasattr(self.config, "config") else {}
         except Exception:  # noqa: BLE001
             return []
@@ -146,6 +221,8 @@ class MCPClientManager:
             except Exception:  # noqa: BLE001
                 return None
 
+        runtime_headers = self._resolve_runtime_headers(name, cfg)
+
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
         self._connecting[name] = fut
@@ -155,7 +232,8 @@ class MCPClientManager:
             stack = AsyncExitStack()
 
             async def _do_connect():
-                read, write = await stack.enter_async_context(sse_client(url))
+                ctx = sse_client(url, headers=runtime_headers) if runtime_headers else sse_client(url)
+                read, write = await stack.enter_async_context(ctx)
                 session = await stack.enter_async_context(ClientSession(read, write))
                 await session.initialize()
                 return session

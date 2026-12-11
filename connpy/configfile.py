@@ -41,6 +41,13 @@ from .secret_store import (
     MIGRATE_JOURNAL_FILENAME,
     PORTABLE_KEYBAG_PENDING_FILENAME,
     RESTORE_JOURNAL_FILENAME,
+    SERVER_CONFIG_FILENAME,
+    SERVER_KEYBAG_FILENAME,
+    SERVER_LOCK_FILENAME,
+    SERVER_MIGRATE_JOURNAL_FILENAME,
+    SERVER_MIGRATED_FILENAME,
+    SERVER_VAULT_KEYSET_FILENAME,
+    SERVER_VAULT_LOCK_FILENAME,
     SYNC_PENDING_FILENAME,
     SYNC_PENDING_LOCK_FILENAME,
     VAULT_KEYSET_FILENAME,
@@ -54,6 +61,13 @@ from .secret_store import (
     read_keybag_public_header,
     wrap_scoped_secret,
 )
+
+_UTC = datetime.timezone.utc  # noqa: UP017
+_SERVER_DAEMON_TLS_KEYS: frozenset[str] = frozenset(
+    {"cert", "key", "client_ca_cert", "require_client_cert"}
+)
+_WARNED_PERSONAL_SERVER_KEYS: set[str] = set()
+_WARNED_PERSONAL_SERVER_KEYS_LOCK = threading.Lock()
 from .services.exceptions import (
     AADOwnerMismatchError,
     ConnpyError,
@@ -851,6 +865,112 @@ class configfile:
         self._publickey_obj = value
 
 
+    def get_effective_ai_with_provenance(self):
+        """Return (effective_ai_dict, provenance_map) distinguishing 'user' vs 'shared' secrets."""
+        import copy
+
+        val = self.config.get("ai")
+        shared_cfg = self._shared_config
+        raw_shared = (
+            shared_cfg.config.get("ai")
+            if shared_cfg is not None and isinstance(getattr(shared_cfg, "config", None), dict)
+            else None
+        )
+        shared_ai = copy.deepcopy(raw_shared) if isinstance(raw_shared, dict) and raw_shared else {}
+        user_ai = copy.deepcopy(val) if isinstance(val, dict) else {}
+
+        has_user_eng = any(
+            k in user_ai for k in ("engineer_api_key", "engineer_auth")
+        ) or (isinstance(user_ai.get("engineer"), dict) and "api_key" in user_ai["engineer"])
+        has_user_arch = any(
+            k in user_ai for k in ("architect_api_key", "architect_auth")
+        ) or (isinstance(user_ai.get("architect"), dict) and "api_key" in user_ai["architect"])
+
+        provenance = {
+            "engineer": (
+                "user"
+                if (has_user_eng or not shared_ai)
+                else (
+                    "shared"
+                    if any(k in shared_ai for k in ("engineer_api_key", "engineer_auth"))
+                    or (isinstance(shared_ai.get("engineer"), dict) and "api_key" in shared_ai["engineer"])
+                    else "user"
+                )
+            ),
+            "architect": (
+                "user"
+                if (has_user_arch or not shared_ai)
+                else (
+                    "shared"
+                    if any(k in shared_ai for k in ("architect_api_key", "architect_auth"))
+                    or (isinstance(shared_ai.get("architect"), dict) and "api_key" in shared_ai["architect"])
+                    else "user"
+                )
+            ),
+            "mcp_servers": {},
+            "mcp_server_fields": {},
+        }
+
+        if not shared_ai:
+            eff_user_mcp = user_ai.get("mcp_servers") if isinstance(user_ai.get("mcp_servers"), dict) else {}
+            for srv_name, srv_cfg in eff_user_mcp.items():
+                provenance["mcp_servers"][srv_name] = "user"
+                if isinstance(srv_cfg, dict):
+                    for fk in ("token", "api_key", "bearer_token", "secret", "password", "url"):
+                        if fk in srv_cfg:
+                            provenance["mcp_server_fields"][(srv_name, fk)] = "user"
+                    if isinstance(srv_cfg.get("headers"), dict):
+                        for hk in srv_cfg["headers"]:
+                            provenance["mcp_server_fields"][(srv_name, "headers", hk)] = "user"
+            return user_ai, provenance
+
+        base = copy.deepcopy(shared_ai)
+        if has_user_eng:
+            base.pop("engineer_api_key", None)
+            base.pop("engineer_auth", None)
+            if isinstance(base.get("engineer"), dict):
+                base["engineer"].pop("api_key", None)
+        if has_user_arch:
+            base.pop("architect_api_key", None)
+            base.pop("architect_auth", None)
+            if isinstance(base.get("architect"), dict):
+                base["architect"].pop("api_key", None)
+
+        shared_mcp = shared_ai.get("mcp_servers") if isinstance(shared_ai.get("mcp_servers"), dict) else {}
+        user_mcp = user_ai.get("mcp_servers") if isinstance(user_ai.get("mcp_servers"), dict) else {}
+        for srv_name in set(shared_mcp) | set(user_mcp):
+            s_entry = shared_mcp.get(srv_name) if isinstance(shared_mcp.get(srv_name), dict) else {}
+            u_entry = user_mcp.get(srv_name) if isinstance(user_mcp.get(srv_name), dict) else {}
+            s_creds = any(
+                s_entry.get(k) not in (None, "")
+                for k in ("token", "api_key", "bearer_token", "secret", "password")
+            ) or bool(isinstance(s_entry.get("headers"), dict) and s_entry["headers"])
+            u_creds = any(
+                u_entry.get(k) not in (None, "")
+                for k in ("token", "api_key", "bearer_token", "secret", "password")
+            ) or bool(isinstance(u_entry.get("headers"), dict) and u_entry["headers"])
+            provenance["mcp_servers"][srv_name] = "user" if (u_creds or srv_name not in shared_mcp) else ("shared" if s_creds else "user")
+            for fk in ("token", "api_key", "bearer_token", "secret", "password", "url"):
+                if fk in u_entry:
+                    provenance["mcp_server_fields"][(srv_name, fk)] = "user"
+                elif fk in s_entry:
+                    provenance["mcp_server_fields"][(srv_name, fk)] = "shared"
+            s_hdrs = s_entry.get("headers") if isinstance(s_entry.get("headers"), dict) else {}
+            u_hdrs = u_entry.get("headers") if isinstance(u_entry.get("headers"), dict) else {}
+            for hk in set(s_hdrs) | set(u_hdrs):
+                provenance["mcp_server_fields"][(srv_name, "headers", hk)] = "user" if hk in u_hdrs else "shared"
+
+        if val is not None and isinstance(val, dict):
+            def deep_merge(d1, d2):
+                for k, v in d2.items():
+                    if isinstance(v, dict) and k in d1 and isinstance(d1[k], dict):
+                        deep_merge(d1[k], v)
+                    else:
+                        d1[k] = copy.deepcopy(v)
+
+            deep_merge(base, user_ai)
+        return base, provenance
+
     def get_effective_setting(self, key, default=None):
         """Get config setting with shared fallback for inheritable keys."""
         val = self.config.get(key)
@@ -858,8 +978,8 @@ class configfile:
             if val is not None:
                 if self._shared_config:
                     import copy
-                    # Deep merge: shared as base, user overrides
-                    base = copy.deepcopy(self._shared_config.config.get(key, {}))
+                    raw_shared = self._shared_config.config.get(key)
+                    base = copy.deepcopy(raw_shared) if isinstance(raw_shared, dict) and raw_shared else None
                     if isinstance(base, dict) and isinstance(val, dict):
                         # Credential isolation:
                         # If user defines engineer credentials, discard shared ones
@@ -882,7 +1002,10 @@ class configfile:
                         return base
                 return val
             elif self._shared_config:
-                return self._shared_config.config.get(key, default)
+                raw_shared = self._shared_config.config.get(key)
+                if isinstance(raw_shared, dict) and raw_shared:
+                    return deepcopy(raw_shared)
+                return default
         
         return val if val is not None else default
 
@@ -954,6 +1077,32 @@ class configfile:
         if not isinstance(data["profiles"], dict):
             raise TypeError("'profiles' section must be a dict")
         cfg_sec = data["config"]
+        if "allow_remote_admin_backup" in cfg_sec:
+            raise ValueError(
+                "'allow_remote_admin_backup' is restricted to server.yaml and rejected in personal config.yaml"
+            )
+        defaultdir = getattr(self, "defaultdir", None)
+        if defaultdir and (
+            os.path.lexists(os.path.join(defaultdir, SERVER_CONFIG_FILENAME))
+            or os.path.lexists(os.path.join(defaultdir, SERVER_MIGRATED_FILENAME))
+        ):
+            residual = [k for k in ("require_auth", "sso") if k in cfg_sec]
+            tls_sec = cfg_sec.get("tls")
+            if isinstance(tls_sec, dict):
+                residual.extend(
+                    f"tls.{k}" for k in sorted(_SERVER_DAEMON_TLS_KEYS) if k in tls_sec
+                )
+            if residual:
+                warn_key = getattr(self, "file", None) or defaultdir
+                should_warn = False
+                with _WARNED_PERSONAL_SERVER_KEYS_LOCK:
+                    if warn_key not in _WARNED_PERSONAL_SERVER_KEYS:
+                        _WARNED_PERSONAL_SERVER_KEYS.add(warn_key)
+                        should_warn = True
+                if should_warn:
+                    printer.warning(
+                        f"Ignoring legacy server keys {residual} in '{warn_key}' because server.yaml is active."
+                    )
         if "unlock_ttl_seconds" in cfg_sec and cfg_sec["unlock_ttl_seconds"] is not None:
             parse_unlock_ttl(cfg_sec["unlock_ttl_seconds"])
         if (
@@ -1282,6 +1431,15 @@ class configfile:
                 self.defaultdir,
                 allow_migrate_journal=(getattr(self, "_recovery_write_scope", None) == "migrate"),
             )
+            srv_journal = os.path.join(self.defaultdir, SERVER_MIGRATE_JOURNAL_FILENAME)
+            if (
+                os.path.lexists(srv_journal)
+                and getattr(self, "_recovery_write_scope", None) != "server_migrate"
+            ):
+                raise InvalidConfigurationError(
+                    f"Interrupted server config migration detected ({srv_journal}). "
+                    "Run 'connpy server migrate --resume' or 'connpy server migrate --rollback'."
+                )
         # Save config file atomically inside _mutation_lock without invoking hooks or printer
         newconfig = {
             "config": self.config,
@@ -1568,6 +1726,7 @@ class configfile:
         dir_candidates = list(dict.fromkeys(p for p in (anchor_dir, config_dir) if p))
         if config_dir:
             dir_candidates.append(os.path.join(config_dir, "plugins"))
+            dir_candidates.append(os.path.join(config_dir, "shared_plugins"))
             dir_candidates.append(os.path.join(config_dir, "remote_plugins"))
         for base in dict.fromkeys(p for p in (anchor_dir, config_dir) if p):
             dir_candidates.append(os.path.join(base, "users"))
@@ -1607,6 +1766,13 @@ class configfile:
                     os.path.join(base, VAULT_LOCK_FILENAME),
                     os.path.join(base, MIGRATE_JOURNAL_FILENAME),
                     os.path.join(base, RESTORE_JOURNAL_FILENAME),
+                    os.path.join(base, SERVER_CONFIG_FILENAME),
+                    os.path.join(base, SERVER_MIGRATED_FILENAME),
+                    os.path.join(base, SERVER_LOCK_FILENAME),
+                    os.path.join(base, SERVER_KEYBAG_FILENAME),
+                    os.path.join(base, SERVER_VAULT_KEYSET_FILENAME),
+                    os.path.join(base, SERVER_VAULT_LOCK_FILENAME),
+                    os.path.join(base, SERVER_MIGRATE_JOURNAL_FILENAME),
                     os.path.join(base, SYNC_PENDING_FILENAME),
                     os.path.join(base, SYNC_PENDING_LOCK_FILENAME),
                     os.path.join(base, PORTABLE_KEYBAG_PENDING_FILENAME),

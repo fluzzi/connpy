@@ -16,9 +16,14 @@ from .mcp_client import MCPClientManager
 _UTC = datetime.timezone.utc  # noqa: UP017
 
 
-def _resolve_ai_secret_owner_config(config_obj, field_group: str):
-    """Identify which configfile instance owns the configured engineer/architect credentials."""
+def _resolve_ai_secret_owner_config(config_obj, field_group: str, *, provenance: dict | None = None):
+    """Identify which config object owns engineer/architect credentials using provenance when available."""
     shared = getattr(config_obj, "_shared_config", None)
+    if isinstance(provenance, dict) and provenance.get(field_group) in ("user", "shared"):
+        owner = provenance[field_group]
+        if owner == "user":
+            return config_obj
+        return shared
     raw_ai = config_obj.config.get("ai", {}) if hasattr(config_obj, "config") and isinstance(config_obj.config, dict) else {}
     if field_group == "engineer":
         has_local = isinstance(raw_ai, dict) and ("engineer_api_key" in raw_ai or "engineer_auth" in raw_ai)
@@ -29,14 +34,14 @@ def _resolve_ai_secret_owner_config(config_obj, field_group: str):
     return shared
 
 
-def _decrypt_ai_secret_jit(config_obj, raw_val, *, field_group: str, field_type: str):
-    """Decrypt enc:v2 AI API keys JIT without mutating cached config dictionaries."""
+def _decrypt_ai_secret_jit(config_obj, raw_val, *, field_group: str, field_type: str, provenance: dict | None = None):
+    """Decrypt enc:v2 AI API keys JIT from provenance-matched vault only (zero cross-vault fallback)."""
     if not isinstance(raw_val, str) or raw_val == "" or raw_val.startswith("$"):
         return raw_val
     from .auth_token_store import _is_mock_obj
 
-    owner_cfg = _resolve_ai_secret_owner_config(config_obj, field_group)
-    v2_fn = None if _is_mock_obj(owner_cfg) else getattr(owner_cfg, "_is_v2_security_active", None)
+    owner_cfg = _resolve_ai_secret_owner_config(config_obj, field_group, provenance=provenance)
+    v2_fn = None if (owner_cfg is None or _is_mock_obj(owner_cfg)) else getattr(owner_cfg, "_is_v2_security_active", None)
     v2_active = (v2_fn() is True) if (callable(v2_fn) and not _is_mock_obj(v2_fn)) else False
 
     from .auth_utils import is_rsa_blob
@@ -44,7 +49,7 @@ def _decrypt_ai_secret_jit(config_obj, raw_val, *, field_group: str, field_type:
     from .services.exceptions import KeybagIntegrityError, LegacyCiphertextRejectedError
 
     if is_enc_v2_blob(raw_val):
-        store = getattr(owner_cfg, "secret_store", None)
+        store = None if owner_cfg is None else getattr(owner_cfg, "secret_store", None)
         if store is None:
             raise KeybagIntegrityError("enc:v2 SecretStore unavailable for AI credentials")
         return store.decrypt(raw_val, owner_scope="global:ai", field_type=field_type)
@@ -160,11 +165,18 @@ class ai:
         self.one_shot = kwargs.get("one_shot", False)
 
         
-        # 1. Load generic configuration with global inheritance/merge
-        if hasattr(self.config, "get_effective_setting"):
+        # 1. Load generic configuration with global inheritance/merge and provenance
+        from .auth_token_store import _is_mock_obj
+        ai_prov = None
+        prov_fn = None if _is_mock_obj(self.config) else getattr(self.config, "get_effective_ai_with_provenance", None)
+        if callable(prov_fn) and not _is_mock_obj(prov_fn):
+            aiconfig, ai_prov = prov_fn()
+        elif hasattr(self.config, "get_effective_setting"):
             aiconfig = self.config.get_effective_setting("ai", {})
         else:
             aiconfig = self.config.config.get("ai", {}) if hasattr(self.config, "config") else {}
+        if not isinstance(aiconfig, dict):
+            aiconfig = {}
         
         # Modelos (Prioridad: Argumento -> Config -> Default)
         self.engineer_model = engineer_model or aiconfig.get("engineer_model") or "gemini/gemini-3.1-flash-lite"
@@ -181,6 +193,7 @@ class ai:
                 raw_eng_key,
                 field_group="engineer",
                 field_type="ai.engineer.api_key",
+                provenance=ai_prov,
             )
         )
         self.architect_key = (
@@ -191,6 +204,7 @@ class ai:
                 raw_arch_key,
                 field_group="architect",
                 field_type="ai.architect.api_key",
+                provenance=ai_prov,
             )
         )
 
@@ -203,6 +217,7 @@ class ai:
                 self.engineer_auth["api_key"],
                 field_group="engineer",
                 field_type="ai.engineer.api_key",
+                provenance=ai_prov,
             )
 
         src_arch_auth = architect_auth if architect_auth is not None else aiconfig.get("architect_auth")
@@ -213,6 +228,7 @@ class ai:
                 self.architect_auth["api_key"],
                 field_group="architect",
                 field_type="ai.architect.api_key",
+                provenance=ai_prov,
             )
 
         # Backward compatibility fallbacks: only inject api_key if the auth dict is empty/not configured
@@ -1854,11 +1870,18 @@ class PlaybookBuilderAgent:
         self.console = console or printer.console
         self.interrupted = False
         
-        # Load AI configuration
-        if hasattr(self.config, "get_effective_setting"):
+        # Load AI configuration with provenance
+        from .auth_token_store import _is_mock_obj
+        pb_prov = None
+        prov_fn = None if _is_mock_obj(self.config) else getattr(self.config, "get_effective_ai_with_provenance", None)
+        if callable(prov_fn) and not _is_mock_obj(prov_fn):
+            aiconfig, pb_prov = prov_fn()
+        elif hasattr(self.config, "get_effective_setting"):
             aiconfig = self.config.get_effective_setting("ai", {})
         else:
             aiconfig = self.config.config.get("ai", {}) if hasattr(self.config, "config") else {}
+        if not isinstance(aiconfig, dict):
+            aiconfig = {}
 
         # Default model for technical tasks
         self.model = kwargs.get("engineer_model") or aiconfig.get("engineer_model") or "gemini/gemini-3.1-flash-lite"
@@ -1871,6 +1894,7 @@ class PlaybookBuilderAgent:
                 raw_pb_key,
                 field_group="engineer",
                 field_type="ai.engineer.api_key",
+                provenance=pb_prov,
             )
         )
         src_pb_auth = kwargs.get("engineer_auth") or aiconfig.get("engineer_auth") or {}
@@ -1881,6 +1905,7 @@ class PlaybookBuilderAgent:
                 self.auth["api_key"],
                 field_group="engineer",
                 field_type="ai.engineer.api_key",
+                provenance=pb_prov,
             )
         if self.key and "api_key" not in self.auth:
             self.auth = self.auth.copy()

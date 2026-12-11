@@ -136,12 +136,13 @@ def get_cwd(words, option=None, folderonly=False):
     return pathstrings
 
 def _get_plugins(which, defaultdir):
-    # Path to core_plugins relative to this script
+    import json
+    import re as _re
+
     core_path = os.path.dirname(os.path.realpath(__file__)) + "/core_plugins"
     remote_path = os.path.join(defaultdir, "remote_plugins")
+    shared_path = os.path.join(defaultdir, "shared_plugins")
 
-    # Load preferences
-    import json
     pref_path = os.path.join(defaultdir, "plugin_preferences.json")
     raw_prefs = _read_safe_fd_text(pref_path, require_0600=False)
     try:
@@ -151,63 +152,85 @@ def _get_plugins(which, defaultdir):
     except Exception:  # noqa: BLE001
         preferences = {}
 
-    # Load service mode
-    # We try to infer if we are in remote mode by checking config.yaml or .folder
-    # but for completion usually we just want to know if remote cache exists.
-    # However, to be strict we should check preferences.
-
-    def get_plugins_from_directory(directory):
+    def get_plugins_from_directory(directory, *, verify_safe: bool = False, strict_0700: bool = False):
         enabled_files = []
         disabled_files = []
         all_plugins = {}
-        # Iterate over all files in the specified folder
-        if os.path.exists(directory):
-            for file in os.listdir(directory):
-                # Check if the file is a Python file
-                if file.endswith('.py'):
-                    name = os.path.splitext(file)[0]
-                    enabled_files.append(name)
-                    all_plugins[name] = os.path.join(directory, file)
-                # Check if the file is a Python backup file
-                elif file.endswith('.py.bkp'):
-                    name = os.path.splitext(os.path.splitext(file)[0])[0]
-                    disabled_files.append(name)
+        if not os.path.lexists(directory):
+            return enabled_files, disabled_files, all_plugins
+        try:
+            d_st = os.lstat(directory)
+        except OSError:
+            return enabled_files, disabled_files, all_plugins
+        if (
+            verify_safe
+            and (
+                stat.S_ISLNK(d_st.st_mode)
+                or not stat.S_ISDIR(d_st.st_mode)
+                or d_st.st_uid != os.getuid()
+                or (strict_0700 and (d_st.st_mode & 0o077) != 0)
+            )
+        ):
+            return enabled_files, disabled_files, all_plugins
+        if not stat.S_ISDIR(d_st.st_mode):
+            return enabled_files, disabled_files, all_plugins
+        for file in os.listdir(directory):
+            fpath = os.path.join(directory, file)
+            if file.endswith(".py"):
+                name = os.path.splitext(file)[0]
+                if verify_safe:
+                    if not _re.fullmatch(r"[a-z]{1,15}", name):
+                        continue
+                    if _read_safe_fd_text(fpath, require_0600=False, allow_root_owner=False) is None:
+                        continue
+                enabled_files.append(name)
+                all_plugins[name] = fpath
+            elif file.endswith(".py.bkp"):
+                name = os.path.splitext(os.path.splitext(file)[0])[0]
+                if verify_safe:
+                    if not _re.fullmatch(r"[a-z]{1,15}", name):
+                        continue
+                    if _read_safe_fd_text(fpath, require_0600=False, allow_root_owner=False) is None:
+                        continue
+                disabled_files.append(name)
         return enabled_files, disabled_files, all_plugins
 
-    # Get plugins from all directories
     user_enabled, user_disabled, user_all_plugins = get_plugins_from_directory(defaultdir + "/plugins")
     _core_enabled, _core_disabled, core_all_plugins = get_plugins_from_directory(core_path)
+    shared_enabled, shared_disabled, shared_all_plugins = get_plugins_from_directory(
+        shared_path, verify_safe=True, strict_0700=True
+    )
     _remote_enabled, _remote_disabled, remote_all_plugins = get_plugins_from_directory(remote_path)
 
-    # Calculate final paths respecting priorities and preferences
-    # Priority: User Local > Core Local > Remote (unless preferred)
-    
-    # Start with core
+    # Priority: User Local > Shared (non-shadowed) > Core Local > Remote (unless preferred)
     final_all_plugins = core_all_plugins.copy()
-    # Override with user local
+    for name, path in shared_all_plugins.items():
+        if name not in final_all_plugins and name not in user_disabled:
+            final_all_plugins[name] = path
     final_all_plugins.update(user_all_plugins)
-    
-    # For remote, we only use them if:
-    # 1. They don't exist locally OR
-    # 2. Preference is explicitly 'remote'
+
     for name, path in remote_all_plugins.items():
         if name not in final_all_plugins or preferences.get(name) == "remote":
             final_all_plugins[name] = path
 
-    # Combine enabled/disabled for the helper commands (excluding core plugins from management autocomplete)
-    enabled_files = list(set(user_enabled + [k for k,v in remote_all_plugins.items() if preferences.get(k) == "remote"]))
+    enabled_files = list(set(user_enabled + [k for k, v in remote_all_plugins.items() if preferences.get(k) == "remote"]))
     disabled_files = list(set(user_disabled))
 
-    # Return based on the command
     if which == "--disable":
         return enabled_files
     elif which == "--enable":
         return disabled_files
     elif which in ["--del", "--update"]:
-        all_files = enabled_files + disabled_files
-        return all_files
+        return enabled_files + disabled_files
+    elif which == "shared_disable":
+        return sorted(set(shared_enabled))
+    elif which == "shared_enable":
+        return sorted(set(shared_disabled))
+    elif which == "shared_all":
+        return sorted(set(shared_enabled) | set(shared_disabled))
     elif which == "all":
         return final_all_plugins
+    return []
 
 
 def _get_users(configdir):
@@ -227,8 +250,37 @@ def _get_users(configdir):
 
 def _get_sso_providers(configdir):
     import yaml
+
+    server_file = os.path.join(configdir, "server.yaml")
+    if os.path.lexists(server_file):
+        raw_text = _read_safe_fd_text(server_file, require_0600=True, allow_root_owner=False)
+        if raw_text is None:
+            return []
+        try:
+            data = yaml.safe_load(raw_text) or {}
+            if isinstance(data, dict):
+                sso = data.get("sso", {})
+                if isinstance(sso, dict):
+                    providers = sso.get("providers", {})
+                    if isinstance(providers, dict):
+                        return list(providers.keys())
+        except Exception:  # noqa: BLE001, S110
+            pass
+        return []
+
+    post_markers = (
+        ".server_migrated",
+        "server.keybag.json",
+        ".server.vault.keyset",
+        "shared_plugins",
+        ".server_migrate.journal.json",
+    )
+    if any(os.path.lexists(os.path.join(configdir, m)) for m in post_markers):
+        return []
+
+    # Guarded State B pre-migration fallback
     config_file = os.path.join(configdir, "config.yaml")
-    raw_text = _read_safe_fd_text(config_file, require_0600=True)
+    raw_text = _read_safe_fd_text(config_file, require_0600=True, allow_root_owner=False)
     if raw_text is None:
         return []
     try:
@@ -523,15 +575,52 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
 
     _users = lambda w=None: _get_users(configdir)
 
+    _add_user_opts = {
+        "--admin": {"--path": {"__extra__": lambda w: get_cwd(w, "--path", True), "*": None}, "--admin": None},
+        "--path": {"__extra__": lambda w: get_cwd(w, "--path", True), "*": {"--admin": None}},
+    }
     user_dict = {
-        "--add": {"*": {"--path": {"__extra__": lambda w: get_cwd(w, "--path", True), "*": None}}},
+        "--add": {"*": _add_user_opts},
         "--del": {"__extra__": _users},
         "--rm": {"__extra__": _users},
         "--show": {"__extra__": _users},
         "--regen-password": {"__extra__": _users},
+        "--set-role": {"__extra__": _users, "*": ["user", "admin"]},
         "--list": None,
         "--ls": None,
         "--help": None, "-h": None
+    }
+
+    server_dict = {
+        "show": {"--json": None, "--help": None, "-h": None},
+        "init-vault": {"--enroll-keyring": None, "--help": None, "-h": None},
+        "migrate": {
+            "--include-shared-ai": None,
+            "--include-shared-plugins": None,
+            "--enroll-keyring": None,
+            "--yes": None,
+            "--resume": None,
+            "--rollback": None,
+            "--help": None, "-h": None,
+        },
+        "--require-auth": ["true", "false"],
+        "--allow-remote-admin-backup": ["true", "false"],
+        "--tls-cert": {"__extra__": lambda w: get_cwd(w, "--tls-cert")},
+        "--tls-key": {"__extra__": lambda w: get_cwd(w, "--tls-key")},
+        "--tls-client-ca-cert": {"__extra__": lambda w: get_cwd(w, "--tls-client-ca-cert")},
+        "--tls-require-client-cert": ["true", "false"],
+        "--engineer-model": None,
+        "--engineer-api-key": None,
+        "--engineer-auth": None,
+        "--architect-model": None,
+        "--architect-api-key": None,
+        "--architect-auth": None,
+        "--trusted-commands": None,
+        "--mcp-add": None,
+        "--mcp-remove": None,
+        "--clear-ai": None,
+        "--json": None,
+        "--help": None, "-h": None,
     }
 
     _sso_providers = lambda w=None: _get_sso_providers(configdir)
@@ -632,17 +721,46 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
             "-a": None, "-r": None, "-s": None, "-e": None, "-h": None,
         },
         "plugin": {
-            "--add": {"*": lambda w: get_cwd(w, "--add")}, 
+            "--add": {"*": lambda w: get_cwd(w, "--add")},
             "--update": {
                 "__extra__": lambda w: _get_plugins("--update", configdir),
                 "*": lambda w: get_cwd(w, "--update")
             },
-            "--del":     lambda w: _get_plugins("--del", configdir),
-            "--enable":  lambda w: _get_plugins("--enable", configdir),
+            "--del": lambda w: _get_plugins("--del", configdir),
+            "--enable": lambda w: _get_plugins("--enable", configdir),
             "--disable": lambda w: _get_plugins("--disable", configdir),
+            "--shared": {
+                "--add": {"*": lambda w: get_cwd(w, "--add")},
+                "--update": {
+                    "__extra__": lambda w: _get_plugins("shared_all", configdir),
+                    "*": lambda w: get_cwd(w, "--update"),
+                },
+                "--del": lambda w: _get_plugins("shared_all", configdir),
+                "--enable": lambda w: _get_plugins("shared_enable", configdir),
+                "--disable": lambda w: _get_plugins("shared_disable", configdir),
+                "--list": None,
+                "--help": None, "-h": None,
+            },
+            "--remote": None,
             "--list": None, "--help": None,
             "-h": None,
         },
+        "security": {
+            "--server": None,
+            "status": {"--server": None, "--json": None, "--help": None},
+            "verify": {"--server": None, "--json": None, "--help": None},
+            "unlock": {"--server": None, "--ttl": None, "--no-cache": None, "--recovery": None, "--help": None},
+            "lock": {"--server": None, "--help": None},
+            "enroll-keyring": {"--server": None, "--help": None},
+            "enroll-k8s": {"--server": None, "--kek-dir": {"__extra__": lambda w: get_cwd(w, "--kek-dir", True)}, "--help": None},
+            "passwd": {"--server": None, "--help": None},
+            "rotate-recovery": {"--server": None, "--help": None},
+            "migrate": {"--resume": None, "--rollback": None, "--json": None, "--help": None},
+            "repair-ids": {"--strip-secrets": None, "--yes": None, "--json": None, "--help": None},
+            "retire-legacy": {"--yes": None, "--help": None},
+            "restore-recover": {"--resume": None, "--rollback": None, "--abandon": None, "--yes": None, "--json": None, "--help": None},
+        },
+        "server": server_dict,
         "user": user_dict,
         "sso": sso_dict,
         "login": {

@@ -1,3 +1,5 @@
+import datetime
+import os
 import sys
 
 import yaml
@@ -5,15 +7,33 @@ import yaml
 from .. import printer
 from ..auth_token_store import _is_mock_obj
 from ..secret_store import is_enc_v2_blob, validate_sso_provider_name
+from ..server_config import ServerConfig
 from ..services.exceptions import SecretFormatSkewError
+from ..services.user_service import UserService
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 
 class SSOHandler:
     def __init__(self, app):
         self.app = app
 
+    def _resolve_server_config(self) -> ServerConfig:
+        server_root = os.path.abspath(str(self.app.config.defaultdir))
+        users_svc = getattr(getattr(self.app, "services", None), "users", None)
+        if (
+            users_svc is not None
+            and not _is_mock_obj(users_svc)
+            and callable(getattr(users_svc, "has_mode_b_user_at_path", None))
+        ):
+            has_mode_b = users_svc.has_mode_b_user_at_path(server_root)
+        else:
+            has_mode_b = UserService(server_root).has_mode_b_user_at_path(server_root)
+        return ServerConfig(server_root, has_mode_b_at_root=has_mode_b, raise_on_error=True)
+
     def dispatch(self, args):
-        if self.app.services.mode == "remote":
+        deferred_err = getattr(self.app, "_deferred_remote_init_error", None)
+        if self.app.services.mode == "remote" or deferred_err is not None:
             printer.error("SSO management commands are only available in local/server-side mode.")
             sys.exit(1)
 
@@ -47,9 +67,10 @@ class SSOHandler:
     def add_provider(self, args):
         import inquirer
         provider = args.provider
-        sso = self.app.config.config.get("sso", {})
-        providers = sso.setdefault("providers", {})
-        
+        srv_cfg = self._resolve_server_config()
+        sso = srv_cfg.config.get("sso", {})
+        providers = sso.get("providers", {})
+
         existing = providers.get(provider, {})
         if existing:
             printer.warning(f"SSO Provider '{provider}' already exists. Overwriting/Editing it.")
@@ -87,56 +108,59 @@ class SSOHandler:
             algorithms = ["RS256"]
             
         allowed_domains = [domain.strip() for domain in allowed_domains_str.split(",") if domain.strip()]
-            
+
         provider_data = {
             "username_claim": username_claim,
-            "algorithms": algorithms
+            "algorithms": algorithms,
         }
         if jwks_url:
             provider_data["jwks_url"] = jwks_url
-        if secret:
-            cfg_svc = getattr(getattr(self.app, "services", None), "config_svc", None)
-            cfg_obj = getattr(self.app, "config", None)
-            v2_active = False
-            if cfg_svc is not None and not _is_mock_obj(cfg_svc) and not _is_mock_obj(cfg_obj):
-                fn = getattr(cfg_svc, "is_v2_security_active", None)
-                if callable(fn) and not _is_mock_obj(fn):
-                    res = fn()
-                    if isinstance(res, bool):
-                        v2_active = res
-            if v2_active and not secret.startswith("$") and not is_enc_v2_blob(secret):
-                validate_sso_provider_name(provider)
-                sealed = cfg_svc.encrypt_password(
-                    secret,
-                    owner_scope=f"sso:{provider}",
-                    field_type="sso.secret",
-                )
-                if not is_enc_v2_blob(sealed):
-                    raise SecretFormatSkewError("Expected enc:v2 envelope for SSO secret")
-                secret = sealed
-            provider_data["secret"] = secret
         if allowed_domains:
             provider_data["allowed_domains"] = allowed_domains
-            
-        providers[provider] = provider_data
-        
-        # Save config
+
+        def _mutator(doc, store):
+            eff_secret = secret
+            if eff_secret and not eff_secret.startswith("$") and not is_enc_v2_blob(eff_secret):
+                validate_sso_provider_name(provider)
+                if store is not None:
+                    sealed = store.encrypt(
+                        eff_secret,
+                        owner_scope=f"sso:{provider}",
+                        field_type="sso.secret",
+                    )
+                    if not is_enc_v2_blob(sealed):
+                        raise SecretFormatSkewError("Expected enc:v2 envelope for SSO secret")
+                    eff_secret = sealed
+            entry = dict(provider_data)
+            if eff_secret:
+                entry["secret"] = eff_secret
+            doc_sso = doc.setdefault("sso", {})
+            doc_provs = doc_sso.setdefault("providers", {})
+            doc_provs[provider] = entry
+            return doc
+
+        # Save server.yaml cleanly (bootstraps virgin root first; seals enc:v2 in server.keybag.json if active)
         try:
-            self.app.services.config_svc.update_setting("sso", sso)
-            printer.success(f"SSO Provider '{provider}' saved successfully.")
+            srv_cfg.mutate(
+                _mutator,
+                unlock_vault=bool(secret and not secret.startswith("$")),
+                interactive=sys.stdin.isatty(),
+            )
+            printer.success(f"SSO Provider '{provider}' saved successfully to server.yaml.")
         except Exception as e:
             printer.error(f"Failed to save SSO configuration: {e}")
             sys.exit(1)
 
     def delete_provider(self, args):
         provider = args.provider
-        sso = self.app.config.config.get("sso", {})
+        srv_cfg = self._resolve_server_config()
+        sso = srv_cfg.config.get("sso", {})
         providers = sso.get("providers", {})
-        
+
         if provider not in providers:
             printer.error(f"SSO Provider '{provider}' not found.")
             sys.exit(1)
-            
+
         # Confirm delete
         import inquirer
         questions = [inquirer.Confirm("confirm", message=f"Are you sure you want to delete SSO Provider '{provider}'?", default=False)]
@@ -144,19 +168,22 @@ class SSOHandler:
         if not answers or not answers["confirm"]:
             printer.info("Delete cancelled.")
             return
-            
-        del providers[provider]
-        
-        # Save config
+
+        def _mutator(doc, _store):
+            doc_provs = (doc.get("sso") or {}).get("providers") or {}
+            doc_provs.pop(provider, None)
+            return doc
+
         try:
-            self.app.services.config_svc.update_setting("sso", sso)
-            printer.success(f"SSO Provider '{provider}' deleted successfully.")
+            srv_cfg.mutate(_mutator)
+            printer.success(f"SSO Provider '{provider}' deleted successfully from server.yaml.")
         except Exception as e:
             printer.error(f"Failed to save SSO configuration: {e}")
             sys.exit(1)
 
     def list_providers(self, args):
-        sso = self.app.config.config.get("sso", {})
+        srv_cfg = self._resolve_server_config()
+        sso = srv_cfg.config.get("sso", {})
         providers = sso.get("providers", {})
         if not providers:
             printer.warning("No SSO providers configured.")
@@ -169,13 +196,14 @@ class SSOHandler:
 
     def show_provider(self, args):
         provider = args.provider
-        sso = self.app.config.config.get("sso", {})
+        srv_cfg = self._resolve_server_config()
+        sso = srv_cfg.config.get("sso", {})
         providers = sso.get("providers", {})
-        
+
         if provider not in providers:
             printer.error(f"SSO Provider '{provider}' not found.")
             sys.exit(1)
-            
+
         data = providers[provider]
         
         # Mask client secret for display if it's sensitive and not an env var starting with $

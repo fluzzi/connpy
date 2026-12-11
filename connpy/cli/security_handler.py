@@ -31,7 +31,9 @@ from ..secret_store import (
     MIN_PASSPHRASE_STRIPPED_LEN,
     PENDING_SYNC_FLUSH_TIMEOUT_SECONDS,
     RESTORE_JOURNAL_FILENAME,
+    SERVER_MIGRATE_JOURNAL_FILENAME,
     VAULT_KEYSET_FILENAME,
+    SecretStore,
     VaultFileLock,
     _assert_no_active_journals_locked,
     _sync_vault_keyset_locked,
@@ -49,6 +51,13 @@ from ..secret_store import (
     validate_sso_provider_name,
     verify_live_vault_structural_coherence,
     verify_token_with_raw_dek,
+)
+from ..server_config import (
+    _AI_SECRET_FIELD_BY_ROLE,
+    _MCP_CREDENTIAL_FIELDS,
+    ServerConfig,
+    read_regular_0600_server_yaml_bytes,
+    validate_server_doc,
 )
 from ..services.exceptions import (
     InvalidConfigurationError,
@@ -155,6 +164,14 @@ class SecurityHandler:
 
     def dispatch(self, args: Any) -> Any:
         cfg = self.app.config
+        is_server = getattr(args, "server", False) is True
+        deferred_err = getattr(self.app, "_deferred_remote_init_error", None)
+        if is_server and (
+            (getattr(self.app, "services", None) and getattr(self.app.services, "mode", "local") == "remote")
+            or deferred_err is not None
+        ):
+            printer.error("Server security commands (--server) are only available in local/server-side mode.")
+            sys.exit(1)
         if (
             getattr(self.app, "services", None)
             and getattr(self.app.services, "mode", "local") == "remote"
@@ -162,6 +179,9 @@ class SecurityHandler:
         ):
             printer.error("Security commands operate on a local vault configuration.")
             sys.exit(1)
+
+        if is_server:
+            return self._dispatch_server(args)
 
         action = getattr(args, "security_action", None)
         try:
@@ -216,6 +236,276 @@ class SecurityHandler:
         except Exception as exc:  # noqa: BLE001
             printer.error(sanitize_log_message(str(exc)))
             sys.exit(1)
+
+    def _dispatch_server(self, args: Any) -> Any:
+        """Route `connpy security --server ...` to ServerConfig / vault_domain='server'."""
+        action = getattr(args, "security_action", None)
+        try:
+            if action == "status":
+                return self.server_status(json_output=bool(getattr(args, "json_output", False)))
+            if action == "verify":
+                return self.server_verify(
+                    interactive=sys.stdin.isatty(),
+                    json_output=bool(getattr(args, "json_output", False)),
+                )
+            if action == "unlock":
+                return self.server_unlock(
+                    ttl=getattr(args, "ttl", None),
+                    no_cache=bool(getattr(args, "no_cache", False)),
+                    use_recovery=bool(getattr(args, "recovery", False)),
+                )
+            if action == "lock":
+                return self.server_lock()
+            if action == "enroll-keyring":
+                return self.server_enroll_keyring()
+            if action == "enroll-k8s":
+                return self.server_enroll_k8s(kek_dir=getattr(args, "kek_dir", None))
+            if action == "passwd":
+                return self.server_passwd()
+            if action == "rotate-recovery":
+                return self.server_rotate_recovery()
+            if action == "migrate":
+                printer.error("Use 'connpy server migrate' for server.yaml migration.")
+                sys.exit(1)
+            printer.error(f"Subcommand '{action}' is not supported with --server.")
+            sys.exit(1)
+        except Exception as exc:  # noqa: BLE001
+            printer.error(sanitize_log_message(str(exc)))
+            sys.exit(1)
+
+    def server_status(self, *, json_output: bool = False) -> dict[str, Any]:
+        cfg = self.app.config
+        server_root = os.path.abspath(str(cfg.defaultdir))
+        store = SecretStore(server_root, vault_domain="server")
+        mig_j = os.path.join(server_root, SERVER_MIGRATE_JOURNAL_FILENAME)
+        has_mig = os.path.lexists(mig_j)
+        try:
+            st = store.get_status(repair_keyset=False)
+        except Exception as exc:  # noqa: BLE001
+            st = {
+                "v2_active": os.path.lexists(store.keybag_path),
+                "keybag_exists": os.path.lexists(store.keybag_path),
+                "vault_domain": "server",
+                "migration_journal_present": has_mig,
+                "unlocked": False,
+                "vault_keyset_repaired": False,
+                "keybag_error": str(exc),
+            }
+        st = dict(st)
+        st["vault_domain"] = "server"
+        st["read_only_mode"] = "lockless"
+        if json_output:
+            printer.write_json_stdout(st)
+        else:
+            printer.info(json.dumps(st, indent=2))
+        return st
+
+    def server_verify(
+        self,
+        *,
+        interactive: bool = False,
+        json_output: bool = False,
+    ) -> dict[str, Any]:
+        cfg = self.app.config
+        server_root = os.path.abspath(str(cfg.defaultdir))
+        store = SecretStore(server_root, vault_domain="server")
+        mig_j = os.path.join(server_root, SERVER_MIGRATE_JOURNAL_FILENAME)
+        has_mig = os.path.lexists(mig_j)
+        if not os.path.lexists(store.keybag_path):
+            raise InvalidConfigurationError("Server vault is not using enc:v2 (server.keybag.json not found)")
+        st = store.get_status(repair_keyset=False)
+        try:
+            unlocked = store.ensure_unlocked(interactive=interactive, merge_sidecar=False)
+        except KeybagLockedError:
+            if has_mig:
+                res_locked = {
+                    "status": "verified_structural_locked",
+                    "vault_domain": "server",
+                    "keyset_public_id": st.get("keyset_public_id"),
+                    "active_kid": st.get("active_kid"),
+                    "unlocked": False,
+                    "migration_journal_present": True,
+                }
+                if json_output:
+                    printer.write_json_stdout(res_locked)
+                else:
+                    printer.info("Structural verification passed while server vault is locked.")
+                return res_locked
+            raise
+        if not unlocked:
+            raise KeybagLockedError("Unable to unlock server vault for AEAD verification")
+
+        srv_path = os.path.join(server_root, "server.yaml")
+        parsed = yaml.safe_load(read_regular_0600_server_yaml_bytes(srv_path).decode("utf-8"))
+        norm = validate_server_doc(parsed or {"schema_version": 1}, server_root=server_root)
+        verified_tokens = 0
+        for pname, pcfg in norm.get("sso", {}).get("providers", {}).items():
+            if isinstance(pcfg, dict):
+                sv = pcfg.get("secret")
+                if isinstance(sv, str) and sv and not sv.startswith("$"):
+                    store.verify_envelope(sv, owner_scope=f"sso:{pname}", field_type="sso.secret")
+                    verified_tokens += 1
+        ai_cfg = norm.get("ai")
+        if isinstance(ai_cfg, dict):
+            for role_name, ft in _AI_SECRET_FIELD_BY_ROLE.items():
+                v = ai_cfg.get(f"{role_name}_api_key")
+                if isinstance(v, str) and v and not v.startswith("$"):
+                    store.verify_envelope(v, owner_scope="global:ai", field_type=ft)
+                    verified_tokens += 1
+                auth_d = ai_cfg.get(f"{role_name}_auth")
+                if isinstance(auth_d, dict) and isinstance(auth_d.get("api_key"), str):
+                    ak = auth_d["api_key"]
+                    if ak and not ak.startswith("$"):
+                        store.verify_envelope(ak, owner_scope="global:ai", field_type=ft)
+                        verified_tokens += 1
+            mcp_srvs = ai_cfg.get("mcp_servers")
+            if isinstance(mcp_srvs, dict):
+                for srv_cfg in mcp_srvs.values():
+                    if not isinstance(srv_cfg, dict):
+                        continue
+                    for fk in _MCP_CREDENTIAL_FIELDS:
+                        mv = srv_cfg.get(fk)
+                        if isinstance(mv, str) and mv and not mv.startswith("$"):
+                            store.verify_envelope(mv, owner_scope="global:ai", field_type="ai.engineer.api_key")
+                            verified_tokens += 1
+                    if isinstance(srv_cfg.get("headers"), dict):
+                        for hv in srv_cfg["headers"].values():
+                            if isinstance(hv, str) and hv and not hv.startswith("$"):
+                                store.verify_envelope(hv, owner_scope="global:ai", field_type="ai.engineer.api_key")
+                                verified_tokens += 1
+        res = {
+            "status": "verified",
+            "vault_domain": "server",
+            "keyset_public_id": st.get("keyset_public_id"),
+            "active_kid": st.get("active_kid"),
+            "verified_envelopes": verified_tokens,
+            "migration_journal_present": has_mig,
+        }
+        if json_output:
+            printer.write_json_stdout(res)
+        else:
+            printer.success(f"Server vault verified cleanly ({verified_tokens} envelopes authenticated).")
+        return res
+
+    def server_unlock(
+        self,
+        *,
+        ttl: Any = None,
+        no_cache: bool = False,
+        use_recovery: bool = False,
+        passphrase_provider: Callable[[str], str] | None = None,
+    ) -> dict[str, Any]:
+        cfg = self.app.config
+        server_root = os.path.abspath(str(cfg.defaultdir))
+        srv_cfg = ServerConfig(server_root, raise_on_error=True)
+        eff_ttl = parse_unlock_ttl(ttl) if ttl is not None else None
+        prompt_fn = passphrase_provider or getpass.getpass
+        if use_recovery:
+            rec = prompt_fn("Server recovery key: ")
+            srv_cfg.secret_store.unlock_with_recovery(rec, ttl_seconds=eff_ttl, cache_session=not no_cache)
+        else:
+            pw = prompt_fn("Server vault passphrase: ")
+            srv_cfg.secret_store.unlock_with_passphrase(pw, ttl_seconds=eff_ttl, cache_session=not no_cache)
+        printer.success("Server vault unlocked cleanly.")
+        return {"status": "unlocked", "vault_domain": "server", "cached": not no_cache}
+
+    def server_lock(self) -> dict[str, Any]:
+        cfg = self.app.config
+        server_root = os.path.abspath(str(cfg.defaultdir))
+        store = SecretStore(server_root, vault_domain="server")
+        store.lock(local_only=False, purge_all_dir=True)
+        printer.success("Server vault locked and server session caches purged.")
+        return {"status": "locked", "vault_domain": "server"}
+
+    def server_enroll_keyring(
+        self,
+        *,
+        interactive: bool | None = None,
+        passphrase_provider: Callable[[str], str] | None = None,
+    ) -> dict[str, Any]:
+        cfg = self.app.config
+        server_root = os.path.abspath(str(cfg.defaultdir))
+        srv_cfg = ServerConfig(server_root, raise_on_error=True)
+        srv_cfg.bootstrap_if_virgin()
+        eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+        res = srv_cfg.secret_store.enroll_keyring(
+            config_obj=srv_cfg,
+            interactive=eff_interactive,
+            passphrase_provider=passphrase_provider,
+        )
+        printer.success(f"Server keyring slot enrolled (revision {res['revision']}).")
+        return res
+
+    def server_enroll_k8s(
+        self,
+        *,
+        kek_dir: str | None = None,
+        interactive: bool | None = None,
+        passphrase_provider: Callable[[str], str] | None = None,
+    ) -> dict[str, Any]:
+        cfg = self.app.config
+        server_root = os.path.abspath(str(cfg.defaultdir))
+        srv_cfg = ServerConfig(server_root, raise_on_error=True)
+        srv_cfg.bootstrap_if_virgin()
+        eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+        res = srv_cfg.secret_store.enroll_k8s(
+            kek_dir=kek_dir,
+            config_obj=srv_cfg,
+            interactive=eff_interactive,
+            passphrase_provider=passphrase_provider,
+        )
+        printer.success(f"Server K8s KEK slot enrolled (revision {res['revision']}).")
+        return res
+
+    def server_passwd(
+        self,
+        *,
+        new_passphrase: str | None = None,
+        interactive: bool | None = None,
+        passphrase_provider: Callable[[str], str] | None = None,
+        new_passphrase_provider: Callable[[], str] | None = None,
+        kdf_params: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        cfg = self.app.config
+        server_root = os.path.abspath(str(cfg.defaultdir))
+        srv_cfg = ServerConfig(server_root, raise_on_error=True)
+        srv_cfg.bootstrap_if_virgin()
+        eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+        res = srv_cfg.secret_store.change_passphrase(
+            new_passphrase=new_passphrase,
+            config_obj=srv_cfg,
+            interactive=eff_interactive,
+            passphrase_provider=passphrase_provider,
+            new_passphrase_provider=new_passphrase_provider,
+            kdf_params=kdf_params,
+        )
+        printer.success(f"Server vault passphrase rotated (revision {res['revision']}).")
+        return res
+
+    def server_rotate_recovery(
+        self,
+        *,
+        interactive: bool | None = None,
+        passphrase_provider: Callable[[str], str] | None = None,
+        confirm_provider: Callable[[str], str] | None = None,
+        kdf_params: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        cfg = self.app.config
+        server_root = os.path.abspath(str(cfg.defaultdir))
+        srv_cfg = ServerConfig(server_root, raise_on_error=True)
+        srv_cfg.bootstrap_if_virgin()
+        eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+        res = srv_cfg.secret_store.rotate_recovery(
+            config_obj=srv_cfg,
+            interactive=eff_interactive,
+            passphrase_provider=passphrase_provider,
+            confirm_provider=confirm_provider,
+            kdf_params=kdf_params,
+        )
+        if confirm_provider is None:
+            printer.warning(f"SAVE NEW SERVER RECOVERY KEY OFFLINE: {res['recovery_key']}")
+        printer.success(f"Server recovery slot rotated (revision {res['revision']}).")
+        return res
 
     @staticmethod
     def _candidate_proposal_dirs(cfg: Any) -> list[str]:

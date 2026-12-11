@@ -21,7 +21,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from copy import deepcopy
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from Crypto.Cipher import AES
@@ -54,15 +54,53 @@ from .services.exceptions import (
 _UTC = datetime.timezone.utc  # noqa: UP017
 
 ENC_V2_PREFIX = "enc:v2:"
+VALID_VAULT_DOMAINS = frozenset({"user", "server"})
 KEYBAG_FILENAME = "keybag.json"
 VAULT_KEYSET_FILENAME = ".vault.keyset"
 VAULT_LOCK_FILENAME = ".vault.lock"
 MIGRATE_JOURNAL_FILENAME = ".migrate.journal.json"
 RESTORE_JOURNAL_FILENAME = ".restore.journal.json"
+SERVER_CONFIG_FILENAME = "server.yaml"
+SERVER_MIGRATED_FILENAME = ".server_migrated"
+SERVER_LOCK_FILENAME = ".server.lock"
+SERVER_KEYBAG_FILENAME = "server.keybag.json"
+SERVER_VAULT_KEYSET_FILENAME = ".server.vault.keyset"
+SERVER_VAULT_LOCK_FILENAME = ".server.vault.lock"
+SERVER_MIGRATE_JOURNAL_FILENAME = ".server_migrate.journal.json"
 SYNC_PENDING_FILENAME = ".sync.pending"
 SYNC_PENDING_LOCK_FILENAME = ".sync.pending.lock"
 PORTABLE_KEYBAG_PENDING_FILENAME = ".keybag.portable.pending.json"
 KEYRING_SERVICE_NAME = "connpy"
+
+
+def _validate_vault_domain(vault_domain: str) -> str:
+    if vault_domain not in VALID_VAULT_DOMAINS:
+        raise ValueError(f"Unsupported vault_domain: {vault_domain!r}")
+    return vault_domain
+
+
+def _keybag_filename_for_domain(vault_domain: str) -> str:
+    return (
+        SERVER_KEYBAG_FILENAME
+        if _validate_vault_domain(vault_domain) == "server"
+        else KEYBAG_FILENAME
+    )
+
+
+def _vault_keyset_filename_for_domain(vault_domain: str) -> str:
+    return (
+        SERVER_VAULT_KEYSET_FILENAME
+        if _validate_vault_domain(vault_domain) == "server"
+        else VAULT_KEYSET_FILENAME
+    )
+
+
+def _vault_lock_filename_for_domain(vault_domain: str) -> str:
+    return (
+        SERVER_VAULT_LOCK_FILENAME
+        if _validate_vault_domain(vault_domain) == "server"
+        else VAULT_LOCK_FILENAME
+    )
 
 DEFAULT_VAULT_LOCK_TIMEOUT_SECONDS = 5.0
 DEFAULT_SYNC_PENDING_LOCK_TIMEOUT_SECONDS = 1.0
@@ -449,6 +487,8 @@ def parse_cli_bootstrap_args(
     config_dir: str | None = None
     positional: list[str] = []
     has_restore_flag = False
+    has_resume_flag = False
+    has_rollback_flag = False
     i = 0
     skip_next_flags = {
         "-c",
@@ -493,6 +533,10 @@ def parse_cli_bootstrap_args(
             break
         if tok == "--restore" or tok.startswith("--restore="):
             has_restore_flag = True
+        if tok == "--resume" or tok.startswith("--resume="):
+            has_resume_flag = True
+        if tok == "--rollback" or tok.startswith("--rollback="):
+            has_rollback_flag = True
         if tok == "--config-dir":
             if i + 1 >= len(tokens) or not str(tokens[i + 1]).strip():
                 raise InvalidConfigurationError("--config-dir requires a directory path")
@@ -546,9 +590,19 @@ def parse_cli_bootstrap_args(
         "rekey",
     }
     is_sec = bool(positional and positional[0] == "security")
+    is_srv = bool(positional and positional[0] == "server")
+    srv_recovery = is_srv and (
+        (len(positional) >= 2 and positional[1] == "show")
+        or (
+            len(positional) >= 2
+            and positional[1] == "migrate"
+            and (has_resume_flag or has_rollback_flag)
+        )
+    )
     recovery_mode = bool(
         (is_sec and (len(positional) < 2 or positional[1] in sec_recovery_subcommands))
         or (positional and positional[0] == "sync" and has_restore_flag)
+        or srv_recovery
     )
     return conf_path, recovery_mode
 
@@ -695,7 +749,14 @@ def _load_libkeyutils():
     return None
 
 
-def _keyutils_desc(dir_hash16: str, keyset_public_id: str) -> bytes:
+def _keyutils_desc(
+    dir_hash16: str,
+    keyset_public_id: str,
+    *,
+    vault_domain: str = "user",
+) -> bytes:
+    if _validate_vault_domain(vault_domain) == "server":
+        return f"connpy:v2:server-dek:{dir_hash16}:{keyset_public_id}".encode("ascii")
     return f"connpy:v2:dek:{dir_hash16}:{keyset_public_id}".encode("ascii")
 
 
@@ -704,13 +765,15 @@ def _write_keyutils_dek(
     keyset_public_id: str,
     payload: bytes,
     ttl_seconds: int,
+    *,
+    vault_domain: str = "user",
 ) -> bool:
     if ttl_seconds <= 0:
         return False
     lib = _load_libkeyutils()
     if lib is None:
         return False
-    desc = _keyutils_desc(dir_hash16, keyset_public_id)
+    desc = _keyutils_desc(dir_hash16, keyset_public_id, vault_domain=vault_domain)
     buf = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload)
     for keyring_id in (KEY_SPEC_SESSION_KEYRING, KEY_SPEC_USER_SESSION_KEYRING):
         ctypes.set_errno(0)
@@ -729,11 +792,16 @@ def _write_keyutils_dek(
     return False
 
 
-def _read_keyutils_dek(dir_hash16: str, keyset_public_id: str) -> bytes | None:
+def _read_keyutils_dek(
+    dir_hash16: str,
+    keyset_public_id: str,
+    *,
+    vault_domain: str = "user",
+) -> bytes | None:
     lib = _load_libkeyutils()
     if lib is None:
         return None
-    desc = _keyutils_desc(dir_hash16, keyset_public_id)
+    desc = _keyutils_desc(dir_hash16, keyset_public_id, vault_domain=vault_domain)
     for keyring_id in (KEY_SPEC_SESSION_KEYRING, KEY_SPEC_USER_SESSION_KEYRING):
         ctypes.set_errno(0)
         kid = int(lib.keyctl_search(ctypes.c_int32(keyring_id), b"user", desc, 0))
@@ -751,8 +819,14 @@ def _read_keyutils_dek(dir_hash16: str, keyset_public_id: str) -> bytes | None:
     return None
 
 
-def purge_session_caches(config_dir: str, keyset_public_id: str | None = None) -> int:
-    """Unlink cached libkeyutils session keys for config_dir (recovery-safe)."""
+def purge_session_caches(
+    config_dir: str,
+    keyset_public_id: str | None = None,
+    *,
+    vault_domain: str = "user",
+) -> int:
+    """Unlink cached libkeyutils session keys for config_dir and vault_domain."""
+    _validate_vault_domain(vault_domain)
     lib = _load_libkeyutils()
     if lib is None:
         return 0
@@ -761,15 +835,17 @@ def purge_session_caches(config_dir: str, keyset_public_id: str | None = None) -
         if (len(config_dir) == 16 and re.fullmatch(r"[0-9a-f]{16}", config_dir))
         else compute_dir_hash16(config_dir)
     )
+    kb_name = _keybag_filename_for_domain(vault_domain)
+    ks_name = _vault_keyset_filename_for_domain(vault_domain)
     candidates: list[str] = []
     if keyset_public_id:
         candidates.append(keyset_public_id)
     else:
-        for fname in (KEYBAG_FILENAME, VAULT_KEYSET_FILENAME):
+        for fname in (kb_name, ks_name):
             fpath = os.path.join(config_dir, fname)
             with suppress(OSError, ValueError):
                 raw = _read_regular_0600_text(fpath, strict_mode=False)
-                if fname == KEYBAG_FILENAME:
+                if fname == kb_name:
                     pub = json.loads(raw).get("keyset_public_id")
                 else:
                     pub = raw.strip()
@@ -778,7 +854,7 @@ def purge_session_caches(config_dir: str, keyset_public_id: str | None = None) -
 
     removed = 0
     for pub_id in candidates:
-        desc = _keyutils_desc(dir_hash16, pub_id)
+        desc = _keyutils_desc(dir_hash16, pub_id, vault_domain=vault_domain)
         for keyring_id in (KEY_SPEC_SESSION_KEYRING, KEY_SPEC_USER_SESSION_KEYRING):
             with suppress(OSError, ctypes.ArgumentError):
                 ctypes.set_errno(0)
@@ -791,10 +867,18 @@ def purge_session_caches(config_dir: str, keyset_public_id: str | None = None) -
     return removed
 
 
-def purge_configdir_session_caches(config_dir: str, keyset_public_id: str | None = None) -> int:
-    """Strictly idempotent libkeyutils session eviction helper for config_dir."""
+def purge_configdir_session_caches(
+    config_dir: str,
+    keyset_public_id: str | None = None,
+    *,
+    vault_domain: str = "user",
+) -> int:
+    """Strictly idempotent libkeyutils session eviction helper for config_dir and vault_domain."""
+    _validate_vault_domain(vault_domain)
     with suppress(OSError, ValueError):
-        return purge_session_caches(config_dir, keyset_public_id)
+        if vault_domain == "user":
+            return purge_session_caches(config_dir, keyset_public_id)
+        return purge_session_caches(config_dir, keyset_public_id, vault_domain=vault_domain)
     return 0
 
 
@@ -998,12 +1082,17 @@ class VaultFileLock:
         *,
         timeout: float = DEFAULT_VAULT_LOCK_TIMEOUT_SECONDS,
         non_blocking: bool = False,
+        vault_domain: Literal["user", "server"] = "user",
+        lock_filename: str | None = None,
     ) -> None:
         self.config_dir = os.path.abspath(config_dir)
         self.timeout = float(timeout)
         self.non_blocking = bool(non_blocking)
-        self._lock_key = os.path.realpath(self.config_dir)
-        self._lock_path = os.path.join(self.config_dir, VAULT_LOCK_FILENAME)
+        self.vault_domain = _validate_vault_domain(vault_domain)
+        eff_lock_file = lock_filename or _vault_lock_filename_for_domain(self.vault_domain)
+        self._lock_filename = eff_lock_file
+        self._lock_key = f"{os.path.realpath(self.config_dir)}\x00{eff_lock_file}"
+        self._lock_path = os.path.join(self.config_dir, eff_lock_file)
         self._entry: _VaultLockEntry | None = None
         self._fd: int | None = None
         self._reentrant = False
@@ -1414,9 +1503,21 @@ def _assert_no_active_journals_locked(
     config_dir: str,
     *,
     allow_migrate_journal: bool = False,
+    allow_server_migrate_journal: bool = False,
+    vault_domain: str = "user",
 ) -> None:
-    """Universal fail-closed journal gate checking .restore.journal.json and .migrate.journal.json."""
+    """Universal fail-closed journal gate checking domain migration/restore journals."""
+    dom = _validate_vault_domain(vault_domain)
     abs_dir = os.path.abspath(config_dir)
+    if dom == "server":
+        if not allow_server_migrate_journal:
+            srv_journal = os.path.join(abs_dir, SERVER_MIGRATE_JOURNAL_FILENAME)
+            if os.path.lexists(srv_journal):
+                raise InvalidConfigurationError(
+                    f"Interrupted server config migration detected ({srv_journal}). "
+                    "Run 'connpy server migrate --resume' or 'connpy server migrate --rollback'."
+                )
+        return
     restore_journal = os.path.join(abs_dir, RESTORE_JOURNAL_FILENAME)
     if os.path.lexists(restore_journal):
         raise InvalidConfigurationError(
@@ -1926,15 +2027,20 @@ def _sync_vault_keyset_locked(
     keyset_public_id: str,
     *,
     allow_migrate_journal: bool = False,
+    allow_server_migrate_journal: bool = False,
+    vault_domain: str = "user",
 ) -> str:
-    """Atomically write <config_dir>/.vault.keyset (0o600) with keyset_public_id."""
+    """Atomically write <config_dir>/<vault_keyset> (0o600) with keyset_public_id."""
+    dom = _validate_vault_domain(vault_domain)
     _assert_no_active_journals_locked(
         config_dir,
         allow_migrate_journal=allow_migrate_journal,
+        allow_server_migrate_journal=allow_server_migrate_journal,
+        vault_domain=dom,
     )
     if not isinstance(keyset_public_id, str) or not keyset_public_id.strip():
-        raise KeybagIntegrityError("Invalid keyset_public_id for .vault.keyset")
-    target = os.path.join(os.path.abspath(config_dir), VAULT_KEYSET_FILENAME)
+        raise KeybagIntegrityError("Invalid keyset_public_id for vault keyset marker")
+    target = os.path.join(os.path.abspath(config_dir), _vault_keyset_filename_for_domain(dom))
     _atomic_write_0600_bytes(target, (keyset_public_id.strip() + "\n").encode("utf-8"))
     return target
 
@@ -2187,12 +2293,16 @@ class SecretStore:
         *,
         keybag_path: str | None = None,
         config_settings_getter: Callable[[], dict[str, Any]] | None = None,
+        vault_domain: Literal["user", "server"] = "user",
     ) -> None:
+        self.vault_domain: Literal["user", "server"] = _validate_vault_domain(vault_domain)  # type: ignore[assignment]
         self.config_dir = os.path.abspath(config_dir)
+        self.vault_keyset_filename = _vault_keyset_filename_for_domain(self.vault_domain)
+        self.vault_lock_filename = _vault_lock_filename_for_domain(self.vault_domain)
         self.keybag_path = (
             os.path.abspath(keybag_path)
             if keybag_path
-            else os.path.join(self.config_dir, KEYBAG_FILENAME)
+            else os.path.join(self.config_dir, _keybag_filename_for_domain(self.vault_domain))
         )
         self.pending_sidecar_path = os.path.join(
             self.config_dir, PORTABLE_KEYBAG_PENDING_FILENAME
@@ -2218,6 +2328,22 @@ class SecretStore:
     @property
     def dir_hash16(self) -> str:
         return compute_dir_hash16(self.config_dir)
+
+    def _vault_lock(self, *, timeout: float = DEFAULT_VAULT_LOCK_TIMEOUT_SECONDS, non_blocking: bool = False) -> VaultFileLock:
+        return VaultFileLock(
+            self.config_dir,
+            timeout=timeout,
+            non_blocking=non_blocking,
+            vault_domain=self.vault_domain,
+        )
+
+    def _derive_k8s_slot_kek(self, raw_kek32: bytes) -> bytes:
+        """Bind server K8s KEK to (canonical_config_dir, 'server') via HKDF."""
+        if self.vault_domain != "server":
+            return raw_kek32
+        canonical_dir = os.path.realpath(self.config_dir)
+        info = f"connpy:v2:slot:s_k8s:{canonical_dir}:server".encode()
+        return HKDF(raw_kek32, 32, salt=b"", hashmod=SHA384, context=info)
 
     def _sync_public_fields_locked(self, header: dict[str, Any]) -> None:
         self._keyset_public_id = header["keyset_public_id"]
@@ -2356,7 +2482,7 @@ class SecretStore:
 
     def _try_libkeyutils_unlock_locked(self, header: dict[str, Any]) -> bool:
         pub_id = header["keyset_public_id"]
-        raw = _read_keyutils_dek(self.dir_hash16, pub_id)
+        raw = _read_keyutils_dek(self.dir_hash16, pub_id, vault_domain=self.vault_domain)
         if not raw:
             return False
         try:
@@ -2427,6 +2553,20 @@ class SecretStore:
         return st_tup
 
     def _resolve_k8s_kek_paths_with_base(self, slot: dict[str, Any]) -> list[tuple[str, str]]:
+        if self.vault_domain == "server":
+            srv_env_path = os.environ.get("CONNPY_SERVER_KEK_PATH", "").strip()
+            if srv_env_path:
+                abs_env = os.path.abspath(srv_env_path)
+                parent = os.path.dirname(abs_env)
+                return [(abs_env, parent), (os.path.join(parent, "kek.prev.key"), parent)]
+            srv_env_dir = os.environ.get("CONNPY_SERVER_K8S_KEK_DIR", "").strip()
+            kek_dir = (
+                srv_env_dir
+                or str(slot.get("kek_dir") or "").strip()
+                or os.path.join(self.config_dir, "server_k8s_kek")
+            )
+            abs_dir = os.path.abspath(kek_dir)
+            return [(os.path.join(abs_dir, "kek.key"), abs_dir), (os.path.join(abs_dir, "kek.prev.key"), abs_dir)]
         env_path = os.environ.get("CONNPY_KEK_PATH", "").strip()
         if env_path:
             abs_env = os.path.abspath(env_path)
@@ -2448,7 +2588,8 @@ class SecretStore:
                     continue
                 try:
                     raw, st_tup = self._read_k8s_kek_bytes_and_stat(kpath, base_dir)
-                    kek32 = _decode_raw_kek_material(raw)
+                    raw_kek32 = _decode_raw_kek_material(raw)
+                    kek32 = self._derive_k8s_slot_kek(raw_kek32)
                     vmk, deks = self._try_unlock_from_slot_kek(header, slot, kek32)
                 except _K8sEscapeError:
                     raise
@@ -2466,7 +2607,8 @@ class SecretStore:
         return False
 
     def _keyring_account_for(self, keyset_public_id: str, revision: int) -> str:
-        return f"keybag://{self.dir_hash16}/{keyset_public_id}/r{int(revision)}"
+        prefix = "server-keybag" if self.vault_domain == "server" else "keybag"
+        return f"{prefix}://{self.dir_hash16}/{keyset_public_id}/r{int(revision)}"
 
     def _try_keyring_unlock_locked(self, header: dict[str, Any]) -> bool:
         kr_slots = [s for s in header["slots"] if s.get("type") == "keyring"]
@@ -2621,7 +2763,13 @@ class SecretStore:
             },
             separators=(",", ":"),
         ).encode("utf-8")
-        return _write_keyutils_dek(self.dir_hash16, self._keyset_public_id, payload, ttl_seconds)
+        return _write_keyutils_dek(
+            self.dir_hash16,
+            self._keyset_public_id,
+            payload,
+            ttl_seconds,
+            vault_domain=self.vault_domain,
+        )
 
     def unlock_with_passphrase(
         self,
@@ -2634,8 +2782,8 @@ class SecretStore:
         if not isinstance(passphrase, str) or not passphrase:
             raise KeybagLockedError("Passphrase cannot be empty")
         if merge_sidecar:
-            with VaultFileLock(self.config_dir):
-                _assert_no_active_journals_locked(self.config_dir)
+            with self._vault_lock():
+                _assert_no_active_journals_locked(self.config_dir, vault_domain=self.vault_domain)
         hdr = read_keybag_public_header(self.keybag_path)
         slots = [s for s in hdr["slots"] if s.get("type") == "passphrase"]
         if not slots:
@@ -2686,8 +2834,8 @@ class SecretStore:
                     self._cache_deks_to_keyutils_locked(eff_ttl)
 
         if merge_sidecar:
-            with VaultFileLock(self.config_dir):
-                _assert_no_active_journals_locked(self.config_dir)
+            with self._vault_lock():
+                _assert_no_active_journals_locked(self.config_dir, vault_domain=self.vault_domain)
                 _commit_unlock_state()
                 if os.path.lexists(self.pending_sidecar_path):
                     self._merge_pending_portable_sidecar_locked(matched_vmk)
@@ -2707,8 +2855,8 @@ class SecretStore:
         if not norm:
             raise KeybagLockedError("Recovery key cannot be empty")
         if merge_sidecar:
-            with VaultFileLock(self.config_dir):
-                _assert_no_active_journals_locked(self.config_dir)
+            with self._vault_lock():
+                _assert_no_active_journals_locked(self.config_dir, vault_domain=self.vault_domain)
         hdr = read_keybag_public_header(self.keybag_path)
         slots = [s for s in hdr["slots"] if s.get("type") == "recovery"]
         if not slots:
@@ -2758,8 +2906,8 @@ class SecretStore:
                     self._cache_deks_to_keyutils_locked(eff_ttl)
 
         if merge_sidecar:
-            with VaultFileLock(self.config_dir):
-                _assert_no_active_journals_locked(self.config_dir)
+            with self._vault_lock():
+                _assert_no_active_journals_locked(self.config_dir, vault_domain=self.vault_domain)
                 _commit_unlock_state()
                 if os.path.lexists(self.pending_sidecar_path):
                     self._merge_pending_portable_sidecar_locked(matched_vmk)
@@ -2808,13 +2956,18 @@ class SecretStore:
             )
 
         if not unlocked_ok:
+            hint_cmd = (
+                "connpy security --server unlock"
+                if self.vault_domain == "server"
+                else "connpy security unlock"
+            )
             raise KeybagLockedError(
-                "Vault is locked. Run 'connpy security unlock' or enroll K8s/keyring slot."
+                f"Vault is locked. Run '{hint_cmd}' or enroll K8s/keyring slot."
             )
 
         if merge_sidecar and os.path.lexists(self.pending_sidecar_path):
-            with VaultFileLock(self.config_dir):
-                _assert_no_active_journals_locked(self.config_dir)
+            with self._vault_lock():
+                _assert_no_active_journals_locked(self.config_dir, vault_domain=self.vault_domain)
                 with self._state_lock:
                     vmk = self._vmk
                 if vmk is not None:
@@ -2822,19 +2975,25 @@ class SecretStore:
         return True
 
     def lock(self, *, local_only: bool = True, purge_all_dir: bool = True) -> None:
-        """Clear RAM key state and optionally unlink libkeyutils session cache (local_only=False)."""
+        """Clear RAM key state and optionally unlink domain-scoped libkeyutils session cache (local_only=False)."""
         with self._state_lock:
             pub_id = self._keyset_public_id
             self._clear_ram_state_locked()
         if not local_only:
-            if purge_all_dir:
-                purge_configdir_session_caches(self.config_dir, None)
-            elif pub_id:
-                purge_configdir_session_caches(self.config_dir, pub_id)
+            target_pub = None if purge_all_dir else pub_id
+            if target_pub is not None or purge_all_dir:
+                if self.vault_domain == "user":
+                    purge_configdir_session_caches(self.config_dir, target_pub)
+                else:
+                    purge_configdir_session_caches(
+                        self.config_dir,
+                        target_pub,
+                        vault_domain=self.vault_domain,
+                    )
 
     def _merge_pending_portable_sidecar_locked(self, vmk: bytes) -> bool:
         """Merge .keybag.portable.pending.json into keybag.json under VaultFileLock."""
-        _assert_no_active_journals_locked(self.config_dir)
+        _assert_no_active_journals_locked(self.config_dir, vault_domain=self.vault_domain)
         if not os.path.lexists(self.pending_sidecar_path):
             return False
         sidecar = read_portable_keybag(self.pending_sidecar_path)
@@ -2877,9 +3036,9 @@ class SecretStore:
         return True
 
     def reload_metadata_unlocked(self) -> dict[str, Any]:
-        """Re-read non-secret keybag.json metadata under VaultFileLock after checking journals."""
-        with VaultFileLock(self.config_dir):
-            _assert_no_active_journals_locked(self.config_dir)
+        """Re-read non-secret keybag metadata under VaultFileLock after checking journals."""
+        with self._vault_lock():
+            _assert_no_active_journals_locked(self.config_dir, vault_domain=self.vault_domain)
             hdr = read_keybag_public_header(self.keybag_path)
             with self._state_lock:
                 self._sync_public_fields_locked(hdr)
@@ -2974,10 +3133,10 @@ class SecretStore:
         return parsed
 
     def check_vault_keyset_consistency(self) -> dict[str, Any]:
-        """Compare keybag.json keyset_public_id against <config_dir>/.vault.keyset."""
+        """Compare keybag keyset_public_id against domain vault keyset marker."""
         hdr = read_keybag_public_header(self.keybag_path)
         expected = hdr["keyset_public_id"]
-        keyset_path = os.path.join(self.config_dir, VAULT_KEYSET_FILENAME)
+        keyset_path = os.path.join(self.config_dir, self.vault_keyset_filename)
         if not os.path.lexists(keyset_path):
             return {"consistent": False, "reason": "missing", "expected": expected, "actual": None}
         try:
@@ -2991,17 +3150,26 @@ class SecretStore:
             "actual": raw,
         }
 
-    def sync_vault_keyset_locked(self, *, allow_migrate_journal: bool = False) -> str:
-        """Self-repair <config_dir>/.vault.keyset from keybag.json under VaultFileLock."""
+    def sync_vault_keyset_locked(
+        self,
+        *,
+        allow_migrate_journal: bool = False,
+        allow_server_migrate_journal: bool = False,
+    ) -> str:
+        """Self-repair domain vault keyset marker from keybag under VaultFileLock."""
         _assert_no_active_journals_locked(
             self.config_dir,
             allow_migrate_journal=allow_migrate_journal,
+            allow_server_migrate_journal=allow_server_migrate_journal,
+            vault_domain=self.vault_domain,
         )
         hdr = read_keybag_public_header(self.keybag_path)
         return _sync_vault_keyset_locked(
             self.config_dir,
             hdr["keyset_public_id"],
             allow_migrate_journal=allow_migrate_journal,
+            allow_server_migrate_journal=allow_server_migrate_journal,
+            vault_domain=self.vault_domain,
         )
 
     @staticmethod
@@ -3107,6 +3275,7 @@ class SecretStore:
         recovery_key: str | None = None,
         kdf_params: dict[str, int] | None = None,
         include_keyring_slot: bool = False,
+        vault_domain: Literal["user", "server"] = "user",
     ) -> dict[str, Any]:
         """Pure Phase B helper producing keybag dict, VMK, DEK, active_kid, recovery key, and optional keyring material."""
         if not isinstance(passphrase, str) or len(passphrase.strip()) < MIN_PASSPHRASE_STRIPPED_LEN:
@@ -3189,7 +3358,8 @@ class SecretStore:
             kr_kek_kid = secrets.token_hex(8)
             kr_kek = secrets.token_bytes(32)
             keyring_secret = _b64u_encode(kr_kek)
-            keyring_account = f"keybag://{dir_hash16}/{keyset_public_id}/r1"
+            acc_prefix = "server-keybag" if _validate_vault_domain(vault_domain) == "server" else "keybag"
+            keyring_account = f"{acc_prefix}://{dir_hash16}/{keyset_public_id}/r1"
             slots.append(
                 {
                     "slot_id": kr_slot_id,
@@ -3262,8 +3432,8 @@ class SecretStore:
         passphrase_provider: Callable[[str], str] | None = None,
     ) -> tuple[str | None, str | None, int, int]:
         """Phase 1 lock-free unlock guaranteeing VMK is loaded (never holds locks during prompt)."""
-        with VaultFileLock(self.config_dir):
-            _assert_no_active_journals_locked(self.config_dir)
+        with self._vault_lock():
+            _assert_no_active_journals_locked(self.config_dir, vault_domain=self.vault_domain)
         self.ensure_unlocked(interactive=interactive, passphrase_provider=passphrase_provider)
         with self._state_lock:
             has_vmk = self._vmk is not None
@@ -3288,7 +3458,11 @@ class SecretStore:
     def _commit_updated_keybag_locked(self, updated: dict[str, Any]) -> None:
         raw_bytes = json.dumps(updated, indent=2, sort_keys=False).encode("utf-8")
         _atomic_write_0600_bytes(self.keybag_path, raw_bytes)
-        _sync_vault_keyset_locked(self.config_dir, updated["keyset_public_id"])
+        _sync_vault_keyset_locked(
+            self.config_dir,
+            updated["keyset_public_id"],
+            vault_domain=self.vault_domain,
+        )
         with self._state_lock:
             self._sync_public_fields_locked(updated)
             self._loaded_keybag_stat = self._stat_tuple(self.keybag_path)
@@ -3318,8 +3492,8 @@ class SecretStore:
         )
 
         def _do_commit() -> dict[str, Any]:
-            with VaultFileLock(self.config_dir):
-                _assert_no_active_journals_locked(self.config_dir)
+            with self._vault_lock():
+                _assert_no_active_journals_locked(self.config_dir, vault_domain=self.vault_domain)
                 hdr, vmk = self._assert_unlocked_with_vmk_and_stamp_locked(pre_stamp)
                 pub_id = hdr["keyset_public_id"]
                 old_rev = int(hdr["revision"])
@@ -3402,16 +3576,30 @@ class SecretStore:
         interactive: bool = True,
         passphrase_provider: Callable[[str], str] | None = None,
     ) -> dict[str, Any]:
-        """Two-phase lock-free enroll-k8s reading kek.key from kek_dir or CONNPY_K8S_KEK_DIR."""
-        eff_dir = os.path.abspath(
-            kek_dir or os.environ.get("CONNPY_K8S_KEK_DIR", "").strip() or os.path.join(self.config_dir, "k8s_kek")
-        )
-        kek_file = os.path.join(eff_dir, "kek.key")
+        """Two-phase lock-free enroll-k8s reading kek.key from kek_dir or domain env."""
+        if self.vault_domain == "server":
+            srv_kek_path = os.environ.get("CONNPY_SERVER_KEK_PATH", "").strip()
+            if kek_dir is None and srv_kek_path:
+                kek_file = os.path.abspath(srv_kek_path)
+                eff_dir = os.path.dirname(kek_file)
+            else:
+                eff_dir = os.path.abspath(
+                    kek_dir
+                    or os.environ.get("CONNPY_SERVER_K8S_KEK_DIR", "").strip()
+                    or os.path.join(self.config_dir, "server_k8s_kek")
+                )
+                kek_file = os.path.join(eff_dir, "kek.key")
+        else:
+            eff_dir = os.path.abspath(
+                kek_dir or os.environ.get("CONNPY_K8S_KEK_DIR", "").strip() or os.path.join(self.config_dir, "k8s_kek")
+            )
+            kek_file = os.path.join(eff_dir, "kek.key")
         if not os.path.lexists(kek_file):
             raise InvalidConfigurationError(f"K8s KEK file not found: {kek_file}")
         try:
             raw_bytes, _ = self._read_k8s_kek_bytes_and_stat(kek_file, eff_dir)
-            kek32 = _decode_raw_kek_material(raw_bytes)
+            raw_kek32 = _decode_raw_kek_material(raw_bytes)
+            kek32 = self._derive_k8s_slot_kek(raw_kek32)
         except InvalidConfigurationError:
             raise
         except (FileNotFoundError, OSError, ValueError) as exc:
@@ -3428,8 +3616,8 @@ class SecretStore:
         )
 
         def _do_commit() -> dict[str, Any]:
-            with VaultFileLock(self.config_dir):
-                _assert_no_active_journals_locked(self.config_dir)
+            with self._vault_lock():
+                _assert_no_active_journals_locked(self.config_dir, vault_domain=self.vault_domain)
                 hdr, vmk = self._assert_unlocked_with_vmk_and_stamp_locked(pre_stamp)
                 pub_id = hdr["keyset_public_id"]
                 next_rev = int(hdr["revision"]) + 1
@@ -3515,8 +3703,8 @@ class SecretStore:
         )
 
         def _do_commit() -> dict[str, Any]:
-            with VaultFileLock(self.config_dir):
-                _assert_no_active_journals_locked(self.config_dir)
+            with self._vault_lock():
+                _assert_no_active_journals_locked(self.config_dir, vault_domain=self.vault_domain)
                 hdr, vmk = self._assert_unlocked_with_vmk_and_stamp_locked(pre_stamp)
                 pub_id = hdr["keyset_public_id"]
                 next_rev = int(hdr["revision"]) + 1
@@ -3592,8 +3780,8 @@ class SecretStore:
         )
 
         def _do_commit() -> dict[str, Any]:
-            with VaultFileLock(self.config_dir):
-                _assert_no_active_journals_locked(self.config_dir)
+            with self._vault_lock():
+                _assert_no_active_journals_locked(self.config_dir, vault_domain=self.vault_domain)
                 hdr, vmk = self._assert_unlocked_with_vmk_and_stamp_locked(pre_stamp)
                 pub_id = hdr["keyset_public_id"]
                 next_rev = int(hdr["revision"]) + 1
@@ -3634,17 +3822,23 @@ class SecretStore:
         return _do_commit()
 
     def get_status(self, *, repair_keyset: bool = False) -> dict[str, Any]:
-        """Return non-secret vault security status, optionally self-repairing .vault.keyset."""
-        migrate_journal_path = os.path.join(self.config_dir, MIGRATE_JOURNAL_FILENAME)
+        """Return non-secret vault security status, optionally self-repairing vault keyset marker."""
+        mig_name = (
+            SERVER_MIGRATE_JOURNAL_FILENAME
+            if self.vault_domain == "server"
+            else MIGRATE_JOURNAL_FILENAME
+        )
+        migrate_journal_path = os.path.join(self.config_dir, mig_name)
         restore_journal_path = os.path.join(self.config_dir, RESTORE_JOURNAL_FILENAME)
         has_migrate_journal = os.path.lexists(migrate_journal_path)
-        has_restore_journal = os.path.lexists(restore_journal_path)
+        has_restore_journal = False if self.vault_domain == "server" else os.path.lexists(restore_journal_path)
         has_journal = has_migrate_journal or has_restore_journal
-        has_sidecar = os.path.lexists(self.pending_sidecar_path)
+        has_sidecar = False if self.vault_domain == "server" else os.path.lexists(self.pending_sidecar_path)
         if not os.path.lexists(self.keybag_path):
             return {
                 "v2_active": False,
                 "keybag_exists": False,
+                "vault_domain": self.vault_domain,
                 "migration_journal_present": has_migrate_journal,
                 "restore_journal_present": has_restore_journal,
                 "pending_sidecar_present": has_sidecar,
@@ -3656,9 +3850,11 @@ class SecretStore:
         consistency = self.check_vault_keyset_consistency()
         repaired = False
         if repair_keyset and not has_journal and not consistency["consistent"]:
-            with suppress(VaultLockBusyError), VaultFileLock(self.config_dir):
+            with suppress(VaultLockBusyError), self._vault_lock():
                 has_migrate_journal = os.path.lexists(migrate_journal_path)
-                has_restore_journal = os.path.lexists(restore_journal_path)
+                has_restore_journal = (
+                    False if self.vault_domain == "server" else os.path.lexists(restore_journal_path)
+                )
                 has_journal = has_migrate_journal or has_restore_journal
                 consistency = self.check_vault_keyset_consistency()
                 if not has_journal and not consistency["consistent"]:
@@ -3678,6 +3874,7 @@ class SecretStore:
         return {
             "v2_active": True,
             "keybag_exists": True,
+            "vault_domain": self.vault_domain,
             "migration_journal_present": has_migrate_journal,
             "restore_journal_present": has_restore_journal,
             "pending_sidecar_present": has_sidecar,

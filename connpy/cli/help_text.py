@@ -14,12 +14,30 @@ def get_help(type, parsers=None):
         return "Strip source node-bound secrets instead of copying encrypted secrets to the cloned node"
     if type == "security":
         return (
-            "Manage enc:v2 vault encryption, crash-journaled v1->v2 migration (--config-dir supported), "
+            "Manage enc:v2 vault encryption, crash-journaled v1->v2 migration (--config-dir and --server supported), "
             "restore recovery ('restore-recover --resume | --rollback | --abandon --yes'), "
             "slot enrollment (keyring, k8s), recovery keys, lockless read-only 'status', and read-only 'verify'. "
+            "Use '--server' (with local access) to manage <server_root>/server.keybag.json independently of personal keybag.json. "
             "If a corrupt .restore.journal.json blocks operations, verify vault health with 'connpy security verify', "
             "then run 'connpy security restore-recover --abandon --yes'. "
             "Note: once migrated to enc:v2, legacy v1 CLI/gRPC clients cannot decrypt enc:v2 secrets and must be upgraded."
+        )
+    if type == "server":
+        return (
+            "Manage dedicated server configuration (<server_root>/server.yaml, server.keybag.json, shared_plugins/). "
+            "Subcommands: 'show', 'init-vault [--enroll-keyring]', 'migrate [--include-shared-ai] [--include-shared-plugins] [--resume | --rollback] [--yes]'. "
+            "Daemon flags: '--require-auth', '--allow-remote-admin-backup', '--tls-{cert,key,client-ca-cert,require-client-cert}', "
+            "and shared AI flags ('--engineer-*', '--architect-*', '--trusted-commands', '--mcp-{add,remove}', '--clear-ai'). "
+            "Local server-side only."
+        )
+    if type == "user":
+        return (
+            "Manage server user accounts and explicit RBAC roles in users/registry.yaml (local server-side only). "
+            "Supports '--add <user> [--admin] [--path <dir>]', '--set-role <user> <user|admin>', '--del <user>', '--list', '--show <user>', and '--regen-password <user>'."
+        )
+    if type == "plugin":
+        return (
+            "Manage local, remote ('--remote'), or shared multi-user server plugins ('--shared', stored in <server_root>/shared_plugins/)."
         )
     if type == "sync":
         return (

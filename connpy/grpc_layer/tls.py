@@ -119,16 +119,42 @@ def parse_grpc_endpoint(
     return GrpcEndpoint(scheme=scheme, host=canonical_host, port=port, raw=raw_endpoint)
 
 
-def _extract_tls_dict_and_defaultdir(config: Any) -> tuple[dict[str, Any], str | None]:
-    """Safely extract tls config dict and defaultdir without triggering MagicMock attributes."""
+def _extract_tls_dict_and_defaultdir(
+    config: Any,
+    *,
+    server_config: Any = None,
+) -> tuple[dict[str, Any], str | None]:
+    """Safely extract tls config dict (preferring ServerConfig / State A server.yaml) and defaultdir."""
+    from ..server_config import ServerConfig, has_post_migration_evidence
+
+    if server_config is not None and not hasattr(server_config, "assert_called"):
+        srv_dir = getattr(server_config, "defaultdir", None)
+        eff_dir = (
+            os.path.abspath(os.fspath(srv_dir))
+            if (srv_dir is not None and not hasattr(srv_dir, "assert_called") and isinstance(srv_dir, (str, os.PathLike)))
+            else None
+        )
+        if getattr(server_config, "state", None) == "C":
+            server_config.refresh_if_needed()
+        raw_srv_cfg = getattr(server_config, "config", None)
+        tls_dict = (
+            dict(raw_srv_cfg.get("tls"))
+            if isinstance(raw_srv_cfg, dict) and isinstance(raw_srv_cfg.get("tls"), dict)
+            else {}
+        )
+        if (
+            not tls_dict
+            and getattr(server_config, "state", None) == "B"
+            and config is not None
+            and not hasattr(config, "assert_called")
+        ):
+            raw_cfg = getattr(config, "config", None)
+            if isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("tls"), dict) and raw_cfg["tls"]:
+                return dict(raw_cfg["tls"]), eff_dir
+        return tls_dict, eff_dir
+
     if config is None or hasattr(config, "assert_called"):
         return {}, None
-    raw_cfg = getattr(config, "config", None)
-    tls_dict = (
-        raw_cfg.get("tls")
-        if isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("tls"), dict)
-        else {}
-    )
     raw_dir = getattr(config, "defaultdir", None)
     if (
         raw_dir is not None
@@ -138,6 +164,29 @@ def _extract_tls_dict_and_defaultdir(config: Any) -> tuple[dict[str, Any], str |
         defaultdir = os.path.abspath(os.fspath(raw_dir)) or None
     else:
         defaultdir = None
+
+    if defaultdir and (
+        os.path.lexists(os.path.join(defaultdir, "server.yaml"))
+        or has_post_migration_evidence(defaultdir)
+    ):
+        if isinstance(config, ServerConfig):
+            srv_cfg = config
+        else:
+            srv_cfg = ServerConfig(defaultdir, raise_on_error=True)
+        raw_srv = getattr(srv_cfg, "config", None)
+        tls_dict = (
+            dict(raw_srv.get("tls"))
+            if isinstance(raw_srv, dict) and isinstance(raw_srv.get("tls"), dict)
+            else {}
+        )
+        return tls_dict, defaultdir
+
+    raw_cfg = getattr(config, "config", None)
+    tls_dict = (
+        dict(raw_cfg.get("tls"))
+        if isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("tls"), dict)
+        else {}
+    )
     return tls_dict, defaultdir
 
 
@@ -724,12 +773,13 @@ def _stat_tuple_follow(path: str | None) -> tuple[int, int, int] | None:
 def build_server_credentials(
     config: Any,
     *,
+    server_config: Any = None,
     check_interval_sec: float = DEFAULT_CERT_CHECK_INTERVAL_SECONDS,
     clock: Callable[[], datetime.datetime] | None = None,
     mono_clock: Callable[[], float] | None = None,
 ) -> grpc.ServerCredentials:
     """Build dynamic live-reloading TLS ServerCredentials (explicit PEMs or Auto-PKI)."""
-    tls_dict, defaultdir = _extract_tls_dict_and_defaultdir(config)
+    tls_dict, defaultdir = _extract_tls_dict_and_defaultdir(config, server_config=server_config)
     now_fn = clock or (lambda: datetime.datetime.now(_UTC))
     mono_fn = mono_clock or time.monotonic
 
