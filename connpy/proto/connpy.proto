@@ -37,7 +37,7 @@ service ConfigService {
     rpc get_default_dir (google.protobuf.Empty) returns (StringResponse) {}
     rpc set_config_folder (StringRequest) returns (google.protobuf.Empty) {}
     rpc update_setting (UpdateRequest) returns (google.protobuf.Empty) {}
-    rpc encrypt_password (StringRequest) returns (StringResponse) {}
+    rpc encrypt_password (EncryptPasswordRequest) returns (EncryptPasswordResponse) {}
     rpc apply_theme_from_file (StringRequest) returns (StructResponse) {}
 }
 
@@ -147,6 +147,20 @@ message MoveRequest {
     string src_id = 1;
     string dst_id = 2;
     bool copy = 3;
+    reserved 4;
+    bool strip_secrets = 5;
+}
+
+message EncryptPasswordRequest {
+    string value = 1;
+    string owner_scope = 2;
+    string field_type = 3;
+}
+
+message EncryptPasswordResponse {
+    string value = 1;
+    bool v2_active = 2;
+    string kek_kid = 3;
 }
 
 message BulkRequest {

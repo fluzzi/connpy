@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import ast
+import datetime
 import importlib
 import importlib.util
 import json
@@ -20,6 +20,42 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
+
+_UTC = datetime.timezone.utc  # noqa: UP017
+
+
+def _secret_store_module():
+    return importlib.import_module("connpy.secret_store")
+
+
+def _wrap_scoped_if_needed(value: Any, *, owner_scope: str, field_type: str) -> Any:
+    if not owner_scope or not isinstance(value, str) or value == "":
+        return value
+    return _secret_store_module().wrap_scoped_secret(
+        value,
+        owner_scope=owner_scope,
+        field_type=field_type,
+    )
+
+
+def _preserve_scoped_strip(raw: str) -> str:
+    stripped = raw.strip()
+    scope = getattr(raw, "owner_scope", "")
+    ft = getattr(raw, "field_type", "")
+    if scope:
+        if stripped == raw:
+            return raw
+        return _secret_store_module().ScopedSecretStr(
+            stripped,
+            owner_scope=scope,
+            field_type=ft,
+        )
+    return stripped
+
+
+def is_enc_v2_blob(value: Any) -> bool:
+    """Return True if value looks like an enc:v2 envelope token."""
+    return isinstance(value, str) and value.startswith("enc:v2:")
 
 
 def _load_connpy_error() -> type[Exception]:
@@ -75,6 +111,9 @@ SAFE_ERROR_TEMPLATES: dict[str, str] = {
     "EOF_BUDGET_EXHAUSTED": "[EOF_BUDGET_EXHAUSTED] EOF fallback advance budget exhausted",
     "NO_CREDS": "[NO_CREDS] No usable authentication credentials available",
     "SPAWN_ERROR": "[SPAWN_ERROR] Failed to spawn transport process",
+    "VAULT_LOCKED": "[VAULT_LOCKED] Vault is locked; unlock required to access secrets",
+    "AAD_OWNER_MISMATCH": "[AAD_OWNER_MISMATCH] Secret envelope owner AAD mismatch",
+    "SECRET_KEY_MISMATCH": "[SECRET_KEY_MISMATCH] Secret envelope key ID mismatch",
 }
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -102,6 +141,7 @@ _NON_SECRET_KEYS: frozenset[str] = frozenset({
     "max_hop_host_attempts",
     "max_global_user_attempts",
     "token_prefix",
+    "unique_id",
 })
 
 _MASKED_SECRET_EXACT_KEYS: frozenset[str] = frozenset({
@@ -441,17 +481,12 @@ def _tokenize_compose_body(body: str) -> list[tuple[str, str]]:
                 )
             blob_str = body[i:j]
             try:
-                parsed_blob = ast.literal_eval(blob_str)
+                _secret_store_module().decode_legacy_rsa_bytes_literal(blob_str)
             except Exception as exc:  # noqa: BLE001
                 raise_sanitized_auth_error(
                     exc,
                     code="AUTH_FAILED",
                     context_label="invalid rsa_blob literal",
-                )
-            if not isinstance(parsed_blob, bytes):
-                raise_sanitized_auth_error(
-                    code="AUTH_FAILED",
-                    context_label="invalid rsa_blob type",
                 )
             tokens.append(("rsa_blob", blob_str))
             i = j
@@ -559,6 +594,36 @@ def _tokenize_compose_body(body: str) -> list[tuple[str, str]]:
     return tokens
 
 
+def _decrypt_compose_item(
+    tok_arg: Any,
+    *,
+    decrypt_fn: Callable[[Any], str] | None,
+    missing_label: str,
+    fail_label: str,
+) -> str:
+    if decrypt_fn is None:
+        raise_sanitized_auth_error(
+            code="NO_CREDS",
+            context_label=missing_label,
+        )
+    san_err: SanitizedAuthError | None = None
+    decrypted: Any = None
+    try:
+        decrypted = decrypt_fn(tok_arg)
+    except Exception as exc:  # noqa: BLE001
+        raw_code = str(getattr(exc, "error_code", "") or "")
+        err_code = raw_code if raw_code in SAFE_ERROR_TEMPLATES else "AUTH_FAILED"
+        san_err = sanitize_exception(
+            exc,
+            code=err_code,
+            context_label=fail_label,
+        )
+    if san_err is not None:
+        san_err.__context__ = None
+        raise san_err from None
+    return str(decrypted)
+
+
 def _resolve_compose_internal(
     expr: str,
     *,
@@ -575,6 +640,7 @@ def _resolve_compose_internal(
             context_label="compose expression exceeds maximum length",
         )
 
+    expr_owner_scope = getattr(expr, "owner_scope", "")
     body = expr.removeprefix("compose:")
     if not body or not body.strip():
         raise_sanitized_auth_error(
@@ -588,27 +654,31 @@ def _resolve_compose_internal(
 
     for tok_type, tok_val in tokens:
         if tok_type in ("escaped_lit", "quoted_lit", "bare_lit"):
-            term_vals = [tok_val]
+            if is_enc_v2_blob(tok_val):
+                dec_arg = _wrap_scoped_if_needed(
+                    tok_val,
+                    owner_scope=expr_owner_scope,
+                    field_type="compose",
+                )
+                term_vals = [
+                    _decrypt_compose_item(
+                        dec_arg,
+                        decrypt_fn=decrypt_fn,
+                        missing_label="cannot decrypt compose enc:v2 token without decrypt_fn",
+                        fail_label="failed to decrypt compose enc:v2 token",
+                    )
+                ]
+            else:
+                term_vals = [tok_val]
         elif tok_type == "rsa_blob":
-            if decrypt_fn is None:
-                raise_sanitized_auth_error(
-                    code="NO_CREDS",
-                    context_label="cannot decrypt compose rsa_blob without decrypt_fn",
+            term_vals = [
+                _decrypt_compose_item(
+                    tok_val,
+                    decrypt_fn=decrypt_fn,
+                    missing_label="cannot decrypt compose rsa_blob without decrypt_fn",
+                    fail_label="failed to decrypt compose rsa_blob",
                 )
-            san_err: SanitizedAuthError | None = None
-            decrypted: Any = None
-            try:
-                decrypted = decrypt_fn(tok_val)
-            except Exception as exc:  # noqa: BLE001
-                san_err = sanitize_exception(
-                    exc,
-                    code="AUTH_FAILED",
-                    context_label="failed to decrypt compose rsa_blob",
-                )
-            if san_err is not None:
-                san_err.__context__ = None
-                raise san_err from None
-            term_vals = [str(decrypted)]
+            ]
         elif tok_type == "profile_ref":
             if tok_val in visited:
                 raise_sanitized_auth_error(
@@ -635,6 +705,7 @@ def _resolve_compose_internal(
             raw_items = list(raw_pw) if isinstance(raw_pw, (list, tuple)) else [raw_pw]
             term_vals = []
             next_visited = visited | {tok_val}
+            prof_scope = f"profile:{tok_val}"
             for item in raw_items:
                 if not isinstance(item, str) or item == "":
                     raise_sanitized_auth_error(
@@ -642,8 +713,13 @@ def _resolve_compose_internal(
                         context_label="invalid password entry in compose profile",
                     )
                 if item.startswith("compose:"):
-                    sub_vals = _resolve_compose_internal(
+                    scoped_item = _wrap_scoped_if_needed(
                         item,
+                        owner_scope=prof_scope,
+                        field_type="compose",
+                    )
+                    sub_vals = _resolve_compose_internal(
+                        scoped_item,
                         profiles=prof_map,
                         decrypt_fn=decrypt_fn,
                         depth=depth + 1,
@@ -667,26 +743,24 @@ def _resolve_compose_internal(
                         max_variants=max_variants,
                     )
                     term_vals.extend(sub_vals)
-                elif is_rsa_blob(item):
-                    if decrypt_fn is None:
-                        raise_sanitized_auth_error(
-                            code="NO_CREDS",
-                            context_label="cannot decrypt profile password rsa_blob without decrypt_fn",
+                elif is_rsa_blob(item) or is_enc_v2_blob(item):
+                    dec_arg = (
+                        _wrap_scoped_if_needed(
+                            item,
+                            owner_scope=prof_scope,
+                            field_type="node.password",
                         )
-                    san_item_err: SanitizedAuthError | None = None
-                    dec_item: Any = None
-                    try:
-                        dec_item = decrypt_fn(item)
-                    except Exception as exc:  # noqa: BLE001
-                        san_item_err = sanitize_exception(
-                            exc,
-                            code="AUTH_FAILED",
-                            context_label="failed to decrypt profile password in compose",
+                        if is_enc_v2_blob(item)
+                        else item
+                    )
+                    term_vals.append(
+                        _decrypt_compose_item(
+                            dec_arg,
+                            decrypt_fn=decrypt_fn,
+                            missing_label="cannot decrypt profile password without decrypt_fn",
+                            fail_label="failed to decrypt profile password in compose",
                         )
-                    if san_item_err is not None:
-                        san_item_err.__context__ = None
-                        raise san_item_err from None
-                    term_vals.append(str(dec_item))
+                    )
                 else:
                     term_vals.append(item)
                 if len(term_vals) > max_variants:
@@ -834,6 +908,9 @@ def mask_node_secrets(obj: Any) -> Any:
             finally:
                 visiting.discard(obj_id)
 
+        if isinstance(val, str) and is_enc_v2_blob(val):
+            return "***"
+
         return val
 
     return _recurse(obj)
@@ -850,7 +927,7 @@ def validate_fallback_entries(
 
     parsed = raw_fallback
     if isinstance(raw_fallback, str):
-        stripped = raw_fallback.strip()
+        stripped = _preserve_scoped_strip(raw_fallback)
         if not stripped:
             return []
         if stripped.startswith(("[", "{")):
@@ -959,6 +1036,7 @@ def _resolve_profile_field(
         )
     if field == "password" and isinstance(val, (list, tuple)):
         resolved_items: list[Any] = []
+        prof_scope = f"profile:{prof_name}"
         for item in val:
             if _is_profile_ref(item):
                 sub = _resolve_profile_field(
@@ -973,9 +1051,17 @@ def _resolve_profile_field(
                 elif sub is not None:
                     resolved_items.append(deepcopy(sub))
             else:
-                resolved_items.append(deepcopy(item))
+                copied_it = deepcopy(item)
+                ft = "compose" if is_compose_expression(copied_it) else "node.password"
+                resolved_items.append(
+                    _wrap_scoped_if_needed(copied_it, owner_scope=prof_scope, field_type=ft)
+                )
         return resolved_items
-    return deepcopy(val)
+    copied = deepcopy(val)
+    if field == "password" and isinstance(copied, str):
+        ft = "compose" if is_compose_expression(copied) else "node.password"
+        return _wrap_scoped_if_needed(copied, owner_scope=f"profile:{prof_name}", field_type=ft)
+    return copied
 
 
 def _resolve_fallback_entries_internal(
@@ -985,6 +1071,7 @@ def _resolve_fallback_entries_internal(
     max_entries: int = MAX_FALLBACK_ENTRIES,
     _depth: int = 0,
     _visited: frozenset[str] = frozenset(),
+    _owner_scope_hint: str = "",
 ) -> list[dict[str, Any]]:
     entries = validate_fallback_entries(raw_fallback, max_entries=max_entries)
     if not entries:
@@ -992,10 +1079,16 @@ def _resolve_fallback_entries_internal(
     prof_map = profiles if isinstance(profiles, dict) else {}
     resolved: list[dict[str, Any]] = []
 
+    def _apply_scope_hint(val: Any, default_ft: str = "node.fallback") -> Any:
+        if isinstance(val, str) and val != "" and not getattr(val, "owner_scope", "") and _owner_scope_hint:
+            ft = "compose" if is_compose_expression(val) else default_ft
+            return _wrap_scoped_if_needed(val, owner_scope=_owner_scope_hint, field_type=ft)
+        return val
+
     for entry in entries:
         if isinstance(entry, str):
             if entry.startswith("compose:"):
-                resolved.append({"user": "", "password": entry})
+                resolved.append({"user": "", "password": _apply_scope_hint(entry, "compose")})
             elif _is_profile_ref(entry):
                 ref_name = entry[1:]
                 if ref_name in _visited or _depth >= MAX_PROFILE_DEPTH:
@@ -1037,6 +1130,7 @@ def _resolve_fallback_entries_internal(
                         max_entries=max_entries,
                         _depth=_depth + 1,
                         _visited=_visited | {ref_name},
+                        _owner_scope_hint=f"profile:{ref_name}",
                     )
                     if not has_own and not sub_entries:
                         raise ValueError(
@@ -1059,7 +1153,7 @@ def _resolve_fallback_entries_internal(
                         )
                     resolved.append({"user": own_user, "password": own_pw})
             else:
-                resolved.append({"user": "", "password": entry})
+                resolved.append({"user": "", "password": _apply_scope_hint(entry)})
         elif isinstance(entry, dict):
             user_raw = entry.get("user", "")
             pw_raw = entry.get("password", "")
@@ -1079,11 +1173,16 @@ def _resolve_fallback_entries_internal(
                             prof_map, p_item[1:], "password", depth=_depth, visited=_visited
                         )
                         if isinstance(resolved_pw, list):
-                            pw_res_list.extend(str(x) for x in resolved_pw if x != "")
+                            for x in resolved_pw:
+                                if x != "":
+                                    pw_res_list.append(x if isinstance(x, str) else str(x))
                         elif resolved_pw not in (None, ""):
-                            pw_res_list.append(str(resolved_pw))
+                            pw_res_list.append(
+                                resolved_pw if isinstance(resolved_pw, str) else str(resolved_pw)
+                            )
                     else:
-                        pw_res_list.append(str(p_item))
+                        item_str = p_item if isinstance(p_item, str) else str(p_item)
+                        pw_res_list.append(_apply_scope_hint(item_str))
                 if not pw_res_list:
                     raise ValueError("Fallback entry password list resolved to empty")
                 pw_res: str | list[str] = pw_res_list
@@ -1093,7 +1192,7 @@ def _resolve_fallback_entries_internal(
                 )
                 pw_res = resolved_pw if resolved_pw is not None else ""
             else:
-                pw_res = pw_raw if pw_raw is not None else ""
+                pw_res = _apply_scope_hint(pw_raw) if pw_raw is not None else ""
 
             resolved.append({"user": user_res, "password": pw_res})
 
@@ -1238,6 +1337,14 @@ def validate_config_auth_settings(cfg: Any) -> None:
         and not isinstance(cfg["disable_fallback_on_insecure_hostkey"], bool)
     ):
         raise ValueError("Invalid config.disable_fallback_on_insecure_hostkey: expected boolean")
+    if "unlock_ttl_seconds" in cfg and cfg["unlock_ttl_seconds"] is not None:
+        _secret_store_module().parse_unlock_ttl(cfg["unlock_ttl_seconds"])
+    if (
+        "auto_cache_interactive_unlock" in cfg
+        and cfg["auto_cache_interactive_unlock"] is not None
+        and not isinstance(cfg["auto_cache_interactive_unlock"], bool)
+    ):
+        raise ValueError("Invalid config.auto_cache_interactive_unlock: expected boolean")
 
 
 def host_exact_re(host: str) -> re.Pattern[str]:

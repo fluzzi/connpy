@@ -36,7 +36,29 @@ from ..auth_utils import (
     validate_fallback_entries,
     validate_json_depth_and_size,
 )
-from ..services.exceptions import ConnpyError, InvalidConfigurationError
+from ..secret_store import (
+    MAX_ENCRYPT_VALUE_BYTES,
+    is_enc_v2_blob,
+    validate_client_aad_pair,
+)
+from ..services.exceptions import (
+    AADOwnerMismatchError,
+    ActiveKeyMismatchError,
+    ConnpyError,
+    InvalidConfigurationError,
+    KeybagIntegrityError,
+    KeybagLockedError,
+    KeybagSecurityFloorError,
+    LegacyCiphertextRejectedError,
+    NodeNotFoundError,
+    PlaintextSecretRejectedError,
+    SecretFormatSkewError,
+    SecretKeyMismatchError,
+    SecretStoreDependencyError,
+    SecretStoreError,
+    UnsupportedKeySlotError,
+    VaultLockBusyError,
+)
 from ..services.user_service import InvalidJwtSecretError, RegistryCorruptionError
 from . import connpy_pb2, connpy_pb2_grpc, remote_plugin_pb2, remote_plugin_pb2_grpc
 from .tls import _extract_tls_dict_and_defaultdir, build_server_credentials
@@ -45,6 +67,37 @@ from .utils import from_struct, from_value, to_struct, to_value
 _UTC = datetime.timezone.utc  # noqa: UP017
 _current_user = contextvars.ContextVar("current_user", default=None)
 _BULK_ADDED_COUNT_META_KEY = "x-connpy-bulk-added-count"
+
+
+def _abort_for_secret_store_error(context, exc: SecretStoreError) -> None:
+    msg = sanitize_log_message(str(exc))
+    if isinstance(exc, VaultLockBusyError):
+        context.abort(grpc.StatusCode.ABORTED, f"[VAULT_LOCK_BUSY] {msg}")
+    elif isinstance(exc, KeybagLockedError):
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"[VAULT_LOCKED] {msg}")
+    elif isinstance(exc, AADOwnerMismatchError):
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"[AAD_OWNER_MISMATCH] {msg}")
+    elif isinstance(exc, SecretKeyMismatchError):
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"[SECRET_KEY_MISMATCH] {msg}")
+    elif isinstance(exc, ActiveKeyMismatchError):
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"[ACTIVE_KEY_MISMATCH] {msg}")
+    elif isinstance(exc, UnsupportedKeySlotError):
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"[UNSUPPORTED_KEY_SLOT] {msg}")
+    elif isinstance(exc, PlaintextSecretRejectedError):
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"[PLAINTEXT_SECRET_REJECTED] {msg}")
+    elif isinstance(exc, LegacyCiphertextRejectedError):
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"[LEGACY_CIPHERTEXT_REJECTED] {msg}")
+    elif isinstance(exc, SecretFormatSkewError):
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"[SECRET_FORMAT_SKEW] {msg}")
+    elif isinstance(exc, KeybagSecurityFloorError):
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"[KEYBAG_SECURITY_FLOOR] {msg}")
+    elif isinstance(exc, SecretStoreDependencyError):
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"[SECRET_STORE_DEPENDENCY] {msg}")
+    elif isinstance(exc, KeybagIntegrityError):
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"[KEYBAG_INTEGRITY] {msg}")
+    else:
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, msg)
+
 
 def handle_errors(func):
     import inspect
@@ -56,16 +109,19 @@ def handle_errors(func):
                     yield item
             except grpc.RpcError:
                 raise
+            except SecretStoreError as e:
+                context = kwargs.get("context") or args[-1]
+                _abort_for_secret_store_error(context, e)
             except ConnpyError as e:
                 context = kwargs.get("context") or args[-1]
-                context.abort(grpc.StatusCode.INTERNAL, str(e))
+                context.abort(grpc.StatusCode.INTERNAL, sanitize_log_message(str(e)))
             except Exception as e:
                 if type(e) is Exception and not e.args:
                     raise e
                 if e.__class__.__name__ in ("_AbortError", "RpcError"):
                     raise e
                 context = kwargs.get("context") or args[-1]
-                context.abort(grpc.StatusCode.UNKNOWN, str(e))
+                context.abort(grpc.StatusCode.UNKNOWN, sanitize_log_message(str(e)))
             finally:
                 printer.clear_thread_state()
         return wrapper
@@ -76,16 +132,19 @@ def handle_errors(func):
                 return func(*args, **kwargs)
             except grpc.RpcError:
                 raise
+            except SecretStoreError as e:
+                context = kwargs.get("context") or args[-1]
+                _abort_for_secret_store_error(context, e)
             except ConnpyError as e:
                 context = kwargs.get("context") or args[-1]
-                context.abort(grpc.StatusCode.INTERNAL, str(e))
+                context.abort(grpc.StatusCode.INTERNAL, sanitize_log_message(str(e)))
             except Exception as e:
                 if type(e) is Exception and not e.args:
                     raise e
                 if e.__class__.__name__ in ("_AbortError", "RpcError"):
                     raise e
                 context = kwargs.get("context") or args[-1]
-                context.abort(grpc.StatusCode.UNKNOWN, str(e))
+                context.abort(grpc.StatusCode.UNKNOWN, sanitize_log_message(str(e)))
             finally:
                 printer.clear_thread_state()
         return wrapper
@@ -221,6 +280,8 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
                     dyn_kwargs["fallback"] = params["fallback"]
                 if "tags" in params:
                     dyn_kwargs["tags"] = params["tags"]
+                if "unique_id" in params:
+                    dyn_kwargs["unique_id"] = params["unique_id"]
                 n = node(
                     node_name,
                     host=params.get("host", ""),
@@ -480,7 +541,7 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
                         ai_task = asyncio.create_task(service.aask_copilot(context_buffer, question, ai_node_info, chunk_callback=chunk_callback))
                         wait_action_task = asyncio.create_task(remote_stream.copilot_queue.get())
                         
-                        done, pending = await asyncio.wait(
+                        done, _pending = await asyncio.wait(
                             [ai_task, wait_action_task],
                             return_when=asyncio.FIRST_COMPLETED
                         )
@@ -681,17 +742,28 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
 
     @handle_errors
     def move_node(self, request, context):
-        self.service.move_node(request.src_id, request.dst_id, request.copy)
+        self.service.move_node(
+            request.src_id,
+            request.dst_id,
+            request.copy,
+            strip_secrets=bool(getattr(request, "strip_secrets", False)),
+        )
         self.service.generate_cache()
         return Empty()
 
     @handle_errors
     def bulk_add(self, request, context):
-        added = self.service.bulk_add(
-            list(request.ids),
-            list(request.hosts),
-            from_struct(request.common_data),
-        )
+        try:
+            added = self.service.bulk_add(
+                list(request.ids),
+                list(request.hosts),
+                from_struct(request.common_data),
+            )
+        except (SecretStoreError, NodeNotFoundError):
+            raise
+        except ConnpyError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, sanitize_log_message(str(exc)))
+            return Empty()
         if type(added) is int and added >= 0:
             with suppress(Exception):
                 context.set_trailing_metadata(
@@ -969,7 +1041,66 @@ class ConfigServicer(connpy_pb2_grpc.ConfigServiceServicer):
 
     @handle_errors
     def encrypt_password(self, request, context):
-        return connpy_pb2.StringResponse(value=self.service.encrypt_password(request.value))
+        raw_val = str(request.value)
+        if len(raw_val.encode("utf-8")) > MAX_ENCRYPT_VALUE_BYTES:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"Secret value exceeds maximum allowed size ({MAX_ENCRYPT_VALUE_BYTES} bytes)",
+            )
+            return connpy_pb2.EncryptPasswordResponse()
+
+        owner_scope = str(getattr(request, "owner_scope", "") or "")
+        field_type = str(getattr(request, "field_type", "") or "")
+        provider = self._get_provider()
+        svc = provider.config_svc
+        v2_active = svc._is_v2_cfg()
+
+        if v2_active:
+            if not owner_scope or not field_type:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "owner_scope and field_type are required for enc:v2 encryption",
+                )
+                return connpy_pb2.EncryptPasswordResponse()
+            validate_client_aad_pair(owner_scope, field_type)
+
+            # Non-oracle uniform authz gate before vault crypto: multi-user sso:<provider> requires admin role
+            if owner_scope.startswith("sso:") and self._registry is not None and self._registry.has_users():
+                username = _current_user.get()
+                role = ""
+                if username:
+                    user_rec = {}
+                    with suppress(Exception):
+                        user_rec = self._registry.user_service.get_user(username) or {}
+                    if isinstance(user_rec, dict):
+                        role = str(user_rec.get("role") or "")
+                    if not role and callable(getattr(self._registry, "get_user_role", None)):
+                        with suppress(Exception):
+                            role = str(self._registry.get_user_role(username) or "")
+                if role != "admin":
+                    context.abort(
+                        grpc.StatusCode.PERMISSION_DENIED,
+                        "Admin role required to encrypt SSO provider secrets in multi-user mode",
+                    )
+                    return connpy_pb2.EncryptPasswordResponse()
+
+            res = svc.encrypt_password_envelope(
+                raw_val,
+                owner_scope=owner_scope,
+                field_type=field_type,
+            )
+            return connpy_pb2.EncryptPasswordResponse(
+                value=res["value"],
+                v2_active=True,
+                kek_kid=res["kek_kid"],
+            )
+
+        res = svc.encrypt_password_envelope(raw_val)
+        return connpy_pb2.EncryptPasswordResponse(
+            value=res["value"],
+            v2_active=False,
+            kek_kid="",
+        )
 
     @handle_errors
     def apply_theme_from_file(self, request, context):
@@ -1652,7 +1783,7 @@ class AIServicer(connpy_pb2_grpc.AIServiceServicer):
 
     @handle_errors
     def list_sessions(self, request, context):
-        sessions, total = self.service.list_sessions()
+        sessions, _total = self.service.list_sessions()
         return connpy_pb2.ValueResponse(data=to_value(sessions))
 
     @handle_errors
@@ -1769,6 +1900,7 @@ class AuthServicer(connpy_pb2_grpc.AuthServiceServicer):
 
         # Load SSO configuration
         sso_config = {}
+        shared_config = None
         if self.registry:
             shared_config = self.registry.get_shared_config()
             if shared_config:
@@ -1783,8 +1915,21 @@ class AuthServicer(connpy_pb2_grpc.AuthServiceServicer):
         secret = p_config.get("secret")
 
         if secret and secret.startswith("$"):
-            import os
             secret = os.getenv(secret[1:])
+        elif secret and is_enc_v2_blob(secret):
+            if shared_config is None or getattr(shared_config, "secret_store", None) is None:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "enc:v2 SecretStore unavailable for SSO provider decryption",
+                )
+            try:
+                secret = shared_config.secret_store.decrypt(
+                    secret,
+                    owner_scope=f"sso:{provider}",
+                    field_type="sso.secret",
+                )
+            except SecretStoreError as exc:
+                _abort_for_secret_store_error(context, exc)
 
         if not jwks_url and not secret:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"Provider '{provider}' has no jwks_url or secret configured")

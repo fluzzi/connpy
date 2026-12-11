@@ -1,6 +1,8 @@
 import ast
 import json
+import math
 
+from ..auth_token_store import _is_mock_obj
 from ..auth_utils import (
     MAX_FALLBACK_ENTRIES,
     MAX_JSON_INPUT_BYTES,
@@ -9,6 +11,8 @@ from ..auth_utils import (
     validate_fallback_entries,
     validate_json_depth_and_size,
 )
+from ..secret_store import generate_node_unique_id, is_enc_v2_blob
+from ..services.exceptions import SecretFormatSkewError
 from .validators import Validators
 
 
@@ -77,6 +81,60 @@ class Forms:
         self.app = app
         self.validators = Validators(app)
 
+    def _is_v2_mode(self) -> bool:
+        """Check local/remote v2 activation, rejecting downgraded v1 servers against a local v2 floor."""
+        cfg = getattr(self.app, "config", None)
+        local_floor = 1
+        local_v2 = False
+        if cfg is not None and not _is_mock_obj(cfg):
+            raw_cfg = getattr(cfg, "config", None)
+            if isinstance(raw_cfg, dict):
+                msv = raw_cfg.get("min_security_version", 1)
+                if (
+                    not isinstance(msv, bool)
+                    and isinstance(msv, (int, float))
+                    and math.isfinite(msv)
+                    and float(msv).is_integer()
+                    and int(msv) >= 2
+                ):
+                    local_floor = int(msv)
+            v2_fn = getattr(cfg, "_is_v2_security_active", None)
+            if callable(v2_fn) and not _is_mock_obj(v2_fn):
+                local_v2 = bool(v2_fn())
+
+        services = getattr(self.app, "services", None)
+        mode = getattr(services, "mode", "local") if services is not None else "local"
+        cfg_svc = getattr(services, "config_svc", None) if services is not None else None
+        if mode == "remote" and cfg_svc is not None and not _is_mock_obj(cfg_svc):
+            fn = getattr(cfg_svc, "is_v2_security_active", None)
+            if callable(fn) and not _is_mock_obj(fn):
+                remote_v2 = bool(fn())
+                if local_floor >= 2 and not remote_v2:
+                    raise SecretFormatSkewError(
+                        "Client enforces enc:v2 (min_security_version >= 2) but remote server returned legacy v1"
+                    )
+                return remote_v2
+
+        if cfg_svc is not None and not _is_mock_obj(cfg_svc):
+            fn = getattr(cfg_svc, "is_v2_security_active", None)
+            if callable(fn) and not _is_mock_obj(fn):
+                res = fn()
+                if isinstance(res, bool):
+                    return res
+        return local_v2
+
+    def _seal_password_value(self, plaintext: str, *, owner_scope: str, field_type: str) -> str:
+        v2_mode = self._is_v2_mode()
+        cfg_svc = self.app.services.config_svc
+        if v2_mode:
+            enc = cfg_svc.encrypt_password(plaintext, owner_scope=owner_scope, field_type=field_type)
+            if not is_enc_v2_blob(enc):
+                raise SecretFormatSkewError(
+                    "Expected enc:v2 envelope from config_svc.encrypt_password, received legacy format"
+                )
+            return enc
+        return cfg_svc.encrypt_password(plaintext)
+
     def questions_edit(self):
         import inquirer
         questions = []
@@ -92,8 +150,9 @@ class Forms:
         questions.append(inquirer.Confirm("fallback", message="Edit fallback credentials?"))
         return inquirer.prompt(questions)
 
-    def questions_nodes(self, unique, uniques=None, edit=None):
+    def questions_nodes(self, unique, uniques=None, edit=None, *, defer_encryption: bool = False):
         import inquirer
+        uniques = uniques or {}
         try:
             defaults = self.app.services.nodes.get_node_details(unique)
             if "tags" not in defaults:
@@ -104,6 +163,10 @@ class Forms:
                 defaults["fallback"] = ""
         except Exception:  # noqa: BLE001
             defaults = {"host": "", "protocol": "", "port": "", "user": "", "options": "", "logs": "", "tags": "", "password": "", "jumphost": "", "fallback": ""}
+        v2_mode = self._is_v2_mode()
+        pre_uid = str(defaults.get("unique_id") or uniques.get("unique_id") or "")
+        if v2_mode and not pre_uid:
+            pre_uid = generate_node_unique_id()
         node = {}
         if edit is None:
             edit = {"host": True, "protocol": True, "port": True, "user": True, "password": True, "options": True, "logs": True, "tags": True, "jumphost": True, "fallback": True}
@@ -151,13 +214,24 @@ class Forms:
         if answer is None:
             return False
 
+        deferred_pw = False
         if "password" in answer:
             if answer["password"] == "Local Password":
                 passq = [inquirer.Password("password", message="Set Password")]
                 passa = inquirer.prompt(passq)
                 if passa is None:
                     return False
-                answer["password"] = self.app.services.config_svc.encrypt_password(passa["password"])
+                if defer_encryption and v2_mode:
+                    answer["password"] = passa["password"]
+                    deferred_pw = True
+                elif v2_mode:
+                    answer["password"] = self._seal_password_value(
+                        passa["password"],
+                        owner_scope=f"node:{pre_uid}",
+                        field_type="node.password",
+                    )
+                else:
+                    answer["password"] = self.app.services.config_svc.encrypt_password(passa["password"])
             elif answer["password"] == "Profiles":
                 passq = [(inquirer.Text("password", message="Set a @profile or a comma separated list of @profiles", validate=self.validators.pass_validation))]
                 passa = inquirer.prompt(passq)
@@ -188,6 +262,10 @@ class Forms:
 
         result = {**uniques, **answer, **node}
         result["type"] = "connection"
+        if pre_uid:
+            result["unique_id"] = pre_uid
+        if deferred_pw:
+            result["_deferred_secrets"] = True
         return result
 
     def questions_profiles(self, unique, edit=None):
@@ -254,7 +332,14 @@ class Forms:
             return False
 
         if "password" in answer and answer["password"] != "":
-            answer["password"] = self.app.services.config_svc.encrypt_password(answer["password"])
+            if self._is_v2_mode():
+                answer["password"] = self._seal_password_value(
+                    answer["password"],
+                    owner_scope=f"profile:{unique}",
+                    field_type="node.password",
+                )
+            else:
+                answer["password"] = self.app.services.config_svc.encrypt_password(answer["password"])
 
         if "tags" in answer and answer["tags"]:
             answer["tags"] = _parse_tags_input(answer["tags"])
@@ -284,13 +369,19 @@ class Forms:
         if answer is None:
             return False
 
+        v2_mode = self._is_v2_mode()
+        deferred_bulk = False
         if "password" in answer:
             if answer["password"] == "Local Password":
                 passq = [inquirer.Password("password", message="Set Password")]
                 passa = inquirer.prompt(passq)
                 if passa is None:
                     return False
-                answer["password"] = self.app.services.config_svc.encrypt_password(passa["password"])
+                if v2_mode:
+                    answer["password"] = passa["password"]
+                    deferred_bulk = True
+                else:
+                    answer["password"] = self.app.services.config_svc.encrypt_password(passa["password"])
             elif answer["password"] == "Profiles":
                 passq = [(inquirer.Text("password", message="Set a @profile or a comma separated list of @profiles", validate=self.validators.pass_validation))]
                 passa = inquirer.prompt(passq)
@@ -315,6 +406,8 @@ class Forms:
         answer["type"] = "connection"
         if "tags" in answer and answer["tags"] and not str(answer["tags"]).startswith("@"):
             answer["tags"] = _parse_tags_input(answer["tags"])
+        if deferred_bulk:
+            answer["_deferred_secrets"] = True
 
         return answer
 

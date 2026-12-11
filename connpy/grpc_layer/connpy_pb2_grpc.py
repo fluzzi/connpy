@@ -4,7 +4,7 @@
 import grpc
 import warnings
 
-import connpy_pb2 as connpy__pb2
+from . import connpy_pb2 as connpy__pb2
 from google.protobuf import empty_pb2 as google_dot_protobuf_dot_empty__pb2
 
 GRPC_GENERATED_VERSION = '1.80.0'
@@ -1019,8 +1019,8 @@ class ConfigServiceStub(object):
                 _registered_method=True)
         self.encrypt_password = channel.unary_unary(
                 '/connpy.ConfigService/encrypt_password',
-                request_serializer=connpy__pb2.StringRequest.SerializeToString,
-                response_deserializer=connpy__pb2.StringResponse.FromString,
+                request_serializer=connpy__pb2.EncryptPasswordRequest.SerializeToString,
+                response_deserializer=connpy__pb2.EncryptPasswordResponse.FromString,
                 _registered_method=True)
         self.apply_theme_from_file = channel.unary_unary(
                 '/connpy.ConfigService/apply_theme_from_file',
@@ -1093,8 +1093,8 @@ def add_ConfigServiceServicer_to_server(servicer, server):
             ),
             'encrypt_password': grpc.unary_unary_rpc_method_handler(
                     servicer.encrypt_password,
-                    request_deserializer=connpy__pb2.StringRequest.FromString,
-                    response_serializer=connpy__pb2.StringResponse.SerializeToString,
+                    request_deserializer=connpy__pb2.EncryptPasswordRequest.FromString,
+                    response_serializer=connpy__pb2.EncryptPasswordResponse.SerializeToString,
             ),
             'apply_theme_from_file': grpc.unary_unary_rpc_method_handler(
                     servicer.apply_theme_from_file,
@@ -1235,8 +1235,8 @@ class ConfigService(object):
             request,
             target,
             '/connpy.ConfigService/encrypt_password',
-            connpy__pb2.StringRequest.SerializeToString,
-            connpy__pb2.StringResponse.FromString,
+            connpy__pb2.EncryptPasswordRequest.SerializeToString,
+            connpy__pb2.EncryptPasswordResponse.FromString,
             options,
             channel_credentials,
             insecure,

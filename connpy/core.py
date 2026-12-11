@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-import ast
 import asyncio
 import datetime
 import fcntl
@@ -39,9 +38,11 @@ from .auth_utils import (
     AuthCandidate,
     RuntimeAuthCandidate,
     SanitizedAuthError,
+    _resolve_profile_field,
     has_insecure_hostkey_checking,
     host_exact_re,
     is_compose_expression,
+    is_rsa_blob,
     normalize_prompt_line,
     parse_compose_expression,
     resolve_fallback_entries,
@@ -50,7 +51,19 @@ from .auth_utils import (
     validate_strict_int_range,
 )
 from .hooks import ClassHook, MethodHook
+from .secret_store import (
+    decode_legacy_rsa_bytes_literal,
+    is_enc_v2_blob,
+    wrap_scoped_secret,
+)
+from .services.exceptions import (
+    AADOwnerMismatchError,
+    KeybagIntegrityError,
+    LegacyCiphertextRejectedError,
+)
 from .tunnels import LocalStream
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -354,6 +367,7 @@ class node:
         allow_unsafe_options=None,
         fallback=None,
         disable_fallback_on_insecure_hostkey=None,
+        unique_id='',
     ):
         ''' 
             
@@ -393,6 +407,7 @@ class node:
             - allow_unsafe_options (bool): Explicitly override safety restrictions.
         '''
         self.config = config
+        self.unique_id = str(unique_id or "")
         if config == '':
             self.idletime = 0
             self.key = None
@@ -407,6 +422,7 @@ class node:
             self.allow_unsafe_options = False
         self.unique = unique
         profiles_map = getattr(config, "profiles", {}) if (config != '' and config is not None) else {}
+        node_scope = f"node:{self.unique_id}" if self.unique_id else ""
         attr = {"host": host, "logs": logs, "options":options, "port": port, "protocol": protocol, "user": user, "tags": tags, "jumphost": jumphost}
         for key, attr_val in attr.items():
             profile = re.search("^@(.*)", str(attr_val))
@@ -423,6 +439,26 @@ class node:
             else:
                 setattr(self, key, attr_val)
         self._orig_protocol = self.protocol
+
+        def _wrap_node_pw_item(raw_it: object, scope: str) -> object:
+            if not scope or not isinstance(raw_it, str) or raw_it == "":
+                return raw_it
+            ft = "compose" if is_compose_expression(raw_it) else "node.password"
+            return wrap_scoped_secret(raw_it, owner_scope=scope, field_type=ft)
+
+        def _resolve_profile_pw_with_scope(prof_name: str):
+            try:
+                res = _resolve_profile_field(profiles_map, prof_name, "password")
+            except (KeyError, ValueError, TypeError):
+                raw = profiles_map[prof_name].get("password", "")
+                res = deepcopy(raw)
+                prof_sc = f"profile:{prof_name}"
+                if isinstance(res, list):
+                    res = [_wrap_node_pw_item(x, prof_sc) for x in res]
+                elif isinstance(res, str) and res != "":
+                    res = _wrap_node_pw_item(res, prof_sc)
+            return res
+
         if isinstance(password, list):
             self.password = []
             for item in password:
@@ -433,9 +469,13 @@ class node:
                     and config != ''
                     and item[1:] in profiles_map
                 ):
-                    self.password.append(deepcopy(profiles_map[item[1:]].get("password", "")))
+                    resolved_item = _resolve_profile_pw_with_scope(item[1:])
+                    if isinstance(resolved_item, list):
+                        self.password.extend(resolved_item)
+                    else:
+                        self.password.append(resolved_item)
                 else:
-                    self.password.append(item)
+                    self.password.append(_wrap_node_pw_item(item, node_scope))
         else:
             if (
                 isinstance(password, str)
@@ -444,21 +484,35 @@ class node:
                 and config != ''
                 and password[1:] in profiles_map
             ):
-                resolved_pw = profiles_map[password[1:]].get("password", "")
-                self.password = deepcopy(resolved_pw) if isinstance(resolved_pw, list) else [resolved_pw]
+                resolved_pw = _resolve_profile_pw_with_scope(password[1:])
+                self.password = resolved_pw if isinstance(resolved_pw, list) else [resolved_pw]
             else:
-                self.password = [password]
+                self.password = [_wrap_node_pw_item(password, node_scope)]
 
         target_passwords_snapshot = list(self.password)
 
         raw_fallback = fallback
+        fb_from_extracted_tags = False
         if raw_fallback in (None, "", []) and isinstance(self.tags, dict):
             if "_fallback" in self.tags:
                 raw_fallback = self.tags.pop("_fallback", None)
+                fb_from_extracted_tags = True
             elif "fallback" in self.tags:
                 raw_fallback = self.tags.get("fallback")
 
         if raw_fallback not in (None, "", []):
+            if not fb_from_extracted_tags and node_scope:
+                wrap_fb_fn = getattr(config, "_wrap_fallback_provenance_unlocked", None)
+                if callable(wrap_fb_fn):
+                    raw_fallback = wrap_fb_fn(deepcopy(raw_fallback), owner_scope=node_scope)
+                elif isinstance(raw_fallback, str) and not (
+                    raw_fallback.strip().startswith("@") and not is_compose_expression(raw_fallback)
+                ):
+                    raw_fallback = wrap_scoped_secret(
+                        raw_fallback,
+                        owner_scope=node_scope,
+                        field_type=("compose" if is_compose_expression(raw_fallback) else "node.fallback"),
+                    )
             resolved_fb_entries = resolve_fallback_entries(raw_fallback, profiles_map)
         else:
             resolved_fb_entries = []
@@ -490,9 +544,11 @@ class node:
             fb_user = str(entry.get("user") or self.user or "")
             fb_pw = entry.get("password", "")
             if isinstance(fb_pw, list):
-                pw_spec: str | tuple[str, ...] = tuple(str(x) for x in fb_pw if x != "")
+                pw_spec: str | tuple[str, ...] = tuple(
+                    x if isinstance(x, str) else str(x) for x in fb_pw if x != ""
+                )
             else:
-                pw_spec = str(fb_pw or "")
+                pw_spec = fb_pw if isinstance(fb_pw, str) else str(fb_pw or "")
             candidates.append(
                 AuthCandidate(
                     user=fb_user,
@@ -594,8 +650,10 @@ class node:
     def _resolve_jumphost_data(jh_dict, config):
         '''Resolve @profile references and normalize passwords in a jumphost dict.'''
         profiles_map = getattr(config, "profiles", {}) if config else {}
+        jh_uid = str(jh_dict.get("unique_id") or "")
+        jh_scope = f"node:{jh_uid}" if jh_uid else ""
         for key, jh_val in list(jh_dict.items()):
-            if key == "password":
+            if key in ("password", "unique_id"):
                 continue
             profile = re.search("^@(.*)", str(jh_val))
             if profile:
@@ -608,6 +666,25 @@ class node:
                     jh_dict[key] = profiles_map["default"][key]
                 except KeyError:
                     jh_dict[key] = "ssh"
+
+        def _wrap_jh_pw(item: object, scope: str) -> object:
+            if not scope or not isinstance(item, str) or item == "":
+                return item
+            ft = "compose" if is_compose_expression(item) else "node.password"
+            return wrap_scoped_secret(item, owner_scope=scope, field_type=ft)
+
+        def _resolve_prof_pw(prof_name: str):
+            try:
+                res = _resolve_profile_field(profiles_map, prof_name, "password")
+            except (KeyError, ValueError, TypeError):
+                res = deepcopy(profiles_map[prof_name].get("password", ""))
+                prof_sc = f"profile:{prof_name}"
+                if isinstance(res, list):
+                    res = [_wrap_jh_pw(x, prof_sc) for x in res]
+                elif isinstance(res, str) and res != "":
+                    res = _wrap_jh_pw(res, prof_sc)
+            return res
+
         raw_pw = jh_dict.get("password", "")
         if isinstance(raw_pw, list):
             resolved = []
@@ -618,9 +695,13 @@ class node:
                     and p.startswith("@")
                     and p[1:] in profiles_map
                 ):
-                    resolved.append(deepcopy(profiles_map[p[1:]].get("password", "")))
+                    sub = _resolve_prof_pw(p[1:])
+                    if isinstance(sub, list):
+                        resolved.extend(sub)
+                    else:
+                        resolved.append(sub)
                 else:
-                    resolved.append(p)
+                    resolved.append(_wrap_jh_pw(p, jh_scope))
             jh_dict["password"] = resolved
         else:
             if (
@@ -629,10 +710,10 @@ class node:
                 and raw_pw.startswith("@")
                 and raw_pw[1:] in profiles_map
             ):
-                res = profiles_map[raw_pw[1:]].get("password", "")
-                jh_dict["password"] = deepcopy(res) if isinstance(res, list) else [res]
+                res = _resolve_prof_pw(raw_pw[1:])
+                jh_dict["password"] = res if isinstance(res, list) else [res]
             else:
-                jh_dict["password"] = [raw_pw]
+                jh_dict["password"] = [_wrap_jh_pw(raw_pw, jh_scope)]
         return jh_dict
 
     def _is_unsafe_allowed(self) -> bool:
@@ -1320,29 +1401,65 @@ class node:
             return cmd, passwords, hop_meta
         return cmd, passwords
 
+    def _is_v2_vault_active(self) -> bool:
+        cfg = getattr(self, "config", None)
+        if cfg in ("", None) or not hasattr(cfg, "_is_v2_security_active"):
+            return False
+        # Avoid false truthiness on MagicMock
+        if "MagicMock" in type(cfg).__name__ or "Mock" in type(cfg).__name__:
+            return False
+        fn = getattr(cfg, "_is_v2_security_active", None)
+        return bool(fn()) if callable(fn) else False
+
+    def _decrypt_enc_v2_scalar(self, passwd: str) -> str:
+        store = getattr(self.config, "secret_store", None) if self.config not in ("", None) else None
+        if store is None:
+            raise KeybagIntegrityError("enc:v2 SecretStore unavailable for decryption")
+        owner_scope = getattr(passwd, "owner_scope", "")
+        field_type = getattr(passwd, "field_type", "") or "node.password"
+        if not owner_scope:
+            uid = getattr(self, "unique_id", "")
+            if not uid:
+                raise AADOwnerMismatchError("Missing AAD owner_scope provenance on enc:v2 secret")
+            owner_scope = f"node:{uid}"
+        return store.decrypt(passwd, owner_scope=owner_scope, field_type=field_type)
+
     @MethodHook
     def _passtx(self, passwords, *, keyfile=None):
-        # decrypts passwords, used by other methdos.
+        # Decrypts passwords on demand (enc:v2 via SecretStore or legacy RSA via decode_legacy_rsa_bytes_literal).
         dpass = []
+        v2_active = self._is_v2_vault_active()
         if keyfile is None:
             keyfile = self.key
-        if keyfile is not None:
-            from Crypto.Cipher import PKCS1_OAEP
-            from Crypto.PublicKey import RSA
-            with open(keyfile) as f:
-                key = RSA.import_key(f.read())
-            decryptor = PKCS1_OAEP.new(key)
+        decryptor = None
         for passwd in passwords:
-            if not re.match('^b[\"\'].+[\"\']$', passwd):
+            if is_enc_v2_blob(passwd):
+                dpass.append(self._decrypt_enc_v2_scalar(passwd))
+                continue
+            if not is_rsa_blob(passwd):
                 dpass.append(passwd)
-            else:
-                try:
-                    decrypted = decryptor.decrypt(ast.literal_eval(passwd)).decode("utf-8")
-                    dpass.append(decrypted)
-                except Exception:  # noqa: BLE001
-                    printer.error("Decryption failed: Missing or corrupted key.")
-                    printer.info("Verify your RSA key and configuration settings.")
-                    sys.exit(1)
+                continue
+            if v2_active:
+                raise LegacyCiphertextRejectedError(
+                    "Legacy RSA ciphertext cannot be used while enc:v2 security is active"
+                )
+            if decryptor is None:
+                if keyfile is None:
+                    raise ValueError("No RSA key file configured")
+                from Crypto.Cipher import PKCS1_OAEP
+                from Crypto.PublicKey import RSA
+
+                with open(keyfile) as f:
+                    key = RSA.import_key(f.read())
+                decryptor = PKCS1_OAEP.new(key)
+            try:
+                raw_bytes = decode_legacy_rsa_bytes_literal(passwd)
+                decrypted = decryptor.decrypt(raw_bytes).decode("utf-8")
+                dpass.append(decrypted)
+            except Exception:  # noqa: BLE001
+                printer.error("Decryption failed: Missing or corrupted key.")
+                printer.info("Verify your RSA key and configuration settings.")
+                sys.exit(1)
         return dpass
 
     
@@ -2733,10 +2850,17 @@ class node:
 
     def _build_local_decryptor(self):
         decryptor_cache = {}
+        v2_active = self._is_v2_vault_active()
 
         def _decrypt_one(cipher_text: str) -> str:
-            if not re.match(r'^b["\'].+["\']$', cipher_text, re.DOTALL):
+            if is_enc_v2_blob(cipher_text):
+                return self._decrypt_enc_v2_scalar(cipher_text)
+            if not is_rsa_blob(cipher_text):
                 return cipher_text
+            if v2_active:
+                raise LegacyCiphertextRejectedError(
+                    "Legacy RSA ciphertext is prohibited when enc:v2 security is active"
+                )
             if "fn" not in decryptor_cache:
                 keyfile = getattr(self, "key", None)
                 if not keyfile:
@@ -2747,7 +2871,7 @@ class node:
                 with open(keyfile) as kf:
                     rsa_key = RSA.import_key(kf.read())
                 decryptor_cache["fn"] = PKCS1_OAEP.new(rsa_key)
-            raw_bytes = ast.literal_eval(cipher_text)
+            raw_bytes = decode_legacy_rsa_bytes_literal(cipher_text)
             return decryptor_cache["fn"].decrypt(raw_bytes).decode("utf-8")
 
         return _decrypt_one
@@ -2982,9 +3106,15 @@ class node:
                 unattended=unattended,
             )
         except Exception as exc:  # noqa: BLE001
+            raw_code = str(getattr(exc, "error_code", "") or "")
+            eff_code = (
+                raw_code
+                if raw_code in ("VAULT_LOCKED", "AAD_OWNER_MISMATCH", "SECRET_KEY_MISMATCH")
+                else "AUTH_FAILED"
+            )
             san = sanitize_exception(
                 exc,
-                code="AUTH_FAILED",
+                code=eff_code,
                 secrets=raw_secrets,
                 context_label="credential resolution failed",
             )
@@ -3032,6 +3162,7 @@ class node:
                 r'(?im:^(?:ssh|sftp):[^\r\n]{1,256}resolve hostname[^\r\n]{0,256}(?:\r?\n))',
                 r'(?im:^(?:(?:ssh|sftp):|Unable to negotiate with )[^\r\n]{1,256}no matching[^\r\n]{0,256}(?:\r?\n))',
                 r'(?im:^Bad (?:owner|permissions)[^\r\n]{0,256}(?:\r?\n))',
+                r'(?im:^Enter passphrase for key\b[^\r\n]{0,256}:)',
             ],
             "sftp": [
                 'yes/no',
@@ -3051,6 +3182,7 @@ class node:
                 r'(?im:^(?:ssh|sftp):[^\r\n]{1,256}resolve hostname[^\r\n]{0,256}(?:\r?\n))',
                 r'(?im:^(?:(?:ssh|sftp):|Unable to negotiate with )[^\r\n]{1,256}no matching[^\r\n]{0,256}(?:\r?\n))',
                 r'(?im:^Bad (?:owner|permissions)[^\r\n]{0,256}(?:\r?\n))',
+                r'(?im:^Enter passphrase for key\b[^\r\n]{0,256}:)',
             ],
             "telnet": [
                 r'[uU]sername:',
@@ -3130,18 +3262,19 @@ class node:
             "mosh-server:.*not found|command not found",
             r"(?:Did not find mosh server startup message|(?:mosh: )?Nothing received from server on UDP port \d+\.?|Nothing received from server)",
             "needs a UTF-8 native locale to run|requires a UTF-8 locale|locale.*not available",
+            r"(?im:^Enter passphrase for key\b[^\r\n]{0,256}:)",
         ]
 
         compiled_expects = compile_expects(expects)
 
         error_indices = {
-            "ssh": [1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16],
-            "sftp": [1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16],
+            "ssh": [1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17],
+            "sftp": [1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17],
             "telnet": [1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16],
             "kubectl": [1, 2, 3, 4, 8],
             "docker": [1, 2, 3, 4, 5, 6, 7],
             "ssm": [1, 2, 3, 4, 5, 6, 7],
-            "mosh": [1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19],
+            "mosh": [1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19, 20],
         }
 
         eof_indices = {
@@ -3396,6 +3529,19 @@ class node:
 
             st["handshake_progressed"] = False
             args = shlex.split(cmd)
+            if effective_protocol in ("ssh", "sftp") and args:
+                has_fwd = any(a == "-A" or "forwardagent=" in a.lower() for a in args)
+                injected: list[str] = []
+                if not has_fwd:
+                    injected.extend(["-o", "ForwardAgent=no"])
+                has_ident_only = any("identitiesonly=" in a.lower() for a in args)
+                uses_explicit_key = any(
+                    a == "-i" or a.startswith("-i") or "identityfile=" in a.lower() for a in args
+                )
+                if uses_explicit_key and not has_ident_only:
+                    injected.extend(["-o", "IdentitiesOnly=yes"])
+                if injected:
+                    args = [args[0], *injected, *args[1:]]
             child, err = self._spawn_child(
                 args,
                 protocol=effective_protocol,

@@ -14,7 +14,7 @@ from .cli.help_text import get_help
 from .cli.helpers import folders_completer, nodes_completer
 from .core import node, nodes
 from .plugins import Plugins
-from .services.exceptions import ConnpyError, ProfileNotFoundError, ReservedNameError
+from .services.exceptions import ConnpyError
 
 # Bridge rich-argparse with our design system
 RichHelpFormatter.console = printer.console
@@ -52,6 +52,9 @@ _ALLOW_INSECURE_SKIP_NEXT_FLAGS = frozenset(
         "--message",
         "-q",
         "--query",
+        "--config-dir",
+        "--ttl",
+        "--kek-dir",
     }
 )
 
@@ -116,7 +119,7 @@ class connapp:
     ''' This class starts the connection manager app. It's normally used by connection manager but you can use it on a script to run the connection manager your way and use a different configfile and key.
         '''
 
-    def __init__(self, config):
+    def __init__(self, config, *, recovery_mode: bool = False):
         ''' 
             
         ### Parameters:  
@@ -127,6 +130,7 @@ class connapp:
 
         '''
         self.config = config
+        self.recovery_mode = bool(recovery_mode)
         self.allow_insecure_legacy = _argv_has_allow_insecure_legacy(sys.argv[1:])
         if not hasattr(self.config, "assert_called"):
             self.config._allow_insecure_legacy = self.allow_insecure_legacy
@@ -142,7 +146,7 @@ class connapp:
         try:
             self.services = ServiceProvider(self.config, **sp_kwargs)
         except ConnpyError as e:
-            if mode == "remote" and self._is_recovery_argv(sys.argv[1:]):
+            if mode == "remote" and (self.recovery_mode or self._is_recovery_argv(sys.argv[1:])):
                 self.services = ServiceProvider(self.config, mode="local")
                 self._deferred_remote_init_error = str(e)
                 printer.warning(f"Remote mode initialization deferred: {e}")
@@ -165,27 +169,33 @@ class connapp:
         self._apply_app_theme(user_theme)
 
         # Populate data via services
-        self._populate_initial_inventory(mode)
+        if not self.recovery_mode:
+            self._populate_initial_inventory(mode)
+        else:
+            self.nodes_list = []
+            self.folders = []
+            self.profiles = []
         
         # Get settings for CLI behavior from local config
         settings = self.services.config_svc.get_settings()
         self.case = settings.get("case", False)
         self.fzf = settings.get("fzf", False)
         
-        from .cli.node_handler import NodeHandler
-        from .cli.profile_handler import ProfileHandler
-        from .cli.config_handler import ConfigHandler
-        from .cli.run_handler import RunHandler
         from .cli.ai_handler import AIHandler
         from .cli.api_handler import APIHandler
-        from .cli.plugin_handler import PluginHandler
+        from .cli.config_handler import ConfigHandler
         from .cli.context_handler import ContextHandler
         from .cli.import_export_handler import ImportExportHandler
+        from .cli.login_handler import LoginHandler
+        from .cli.node_handler import NodeHandler
+        from .cli.plugin_handler import PluginHandler
+        from .cli.profile_handler import ProfileHandler
+        from .cli.run_handler import RunHandler
+        from .cli.security_handler import SecurityHandler
+        from .cli.shell_handler import ShellHandler
+        from .cli.sso_handler import SSOHandler
         from .cli.sync_handler import SyncHandler
         from .cli.user_handler import UserHandler
-        from .cli.login_handler import LoginHandler
-        from .cli.sso_handler import SSOHandler
-        from .cli.shell_handler import ShellHandler
         
         # Instantiate Handlers
         self._node = NodeHandler(self)
@@ -201,19 +211,21 @@ class connapp:
         self._sync = SyncHandler(self)
         self._user = UserHandler(self)
         self._login = LoginHandler(self)
+        self._security = SecurityHandler(self)
         self._sso = SSOHandler(self)
 
-        # Register auto-sync hook to trigger after config saves
-        from .configfile import configfile
-        def auto_sync_hook(*args, **kwargs):
-            self.services.sync.perform_sync(self)
-            return kwargs.get("result")
+        # Register auto-sync hook to trigger after config saves (disabled during recovery)
+        if not self.recovery_mode:
+            from .configfile import configfile
+            def auto_sync_hook(*args, **kwargs):
+                self.services.sync.perform_sync(self)
+                return kwargs.get("result")
 
-        configfile._saveconfig.register_post_hook(auto_sync_hook)
+            configfile._saveconfig.register_post_hook(auto_sync_hook)
 
     @staticmethod
     def _is_recovery_argv(argv_list) -> bool:
-        recovery = {"config", "login", "logout", "sync", "-h", "--help", "-v", "--version"}
+        recovery = {"config", "login", "logout", "sync", "security", "-h", "--help", "-v", "--version"}
         tokens = []
         skip_next = False
         after_double_dash = False
@@ -329,6 +341,7 @@ class connapp:
         defaultparser.add_argument("-s","--show", dest="action", action="store_const", help="Show node[@subfolder][@folder]", const="show", default="connect")
         defaultparser.add_argument("-d","--debug", dest="debug", action="store_true", help="Display all conections steps")
         defaultparser.add_argument("-t","--sftp", dest="sftp", action="store_true", help="Connects using sftp instead of ssh")
+        defaultparser.add_argument("--config-dir", dest="config_dir", nargs=1, default=None, metavar="DIR", help=get_help("config-dir"))
         defaultparser.add_argument("--allow-insecure-legacy", dest="allow_insecure_legacy", action="store_true", default=False, help="Allow plaintext grpc:// connections to non-loopback hosts during migration")
         
         subparsers = defaultparser.add_subparsers(title="Commands", dest="subcommand", metavar="COMMAND")
@@ -365,6 +378,7 @@ class connapp:
         copyparser = subparsers.add_parser("copy", aliases=["cp"], help="Copy node", description="Copy node", formatter_class=RichHelpFormatter) 
         copyparser.error = self._custom_error
         copyparser.add_argument("cp", nargs=2, action=self._store_type, help="Copy node[@subfolder][@folder] new_node[@subfolder][@folder]", default="cp", type=self._type_node)
+        copyparser.add_argument("--strip-secrets", dest="strip_secrets", action="store_true", default=False, help=get_help("strip-secrets"))
         copyparser.set_defaults(func=self._mvcp)
         #LISTPARSER
         lsparser = subparsers.add_parser("list", aliases=["ls"], help="List profiles, nodes or folders", description="List profiles, nodes or folders", formatter_class=RichHelpFormatter) 
@@ -485,8 +499,47 @@ class connapp:
         configcrud.add_argument("--max-hop-host-attempts", dest="max_hop_host_attempts", nargs=1, action=self._store_type, help="Set max auth attempts per jumphost (1-10, 0 to reset)", type=int, metavar="INT")
         configcrud.add_argument("--max-global-user-attempts", dest="max_global_user_attempts", nargs=1, action=self._store_type, help="Set max global auth attempts per user (1-1000, 0 to reset)", type=int, metavar="INT")
         configcrud.add_argument("--disable-fallback-on-insecure-hostkey", dest="disable_fallback_on_insecure_hostkey", nargs=1, action=self._store_type, help="Disable AAA fallback when StrictHostKeyChecking=no", choices=["true", "false"])
+        configcrud.add_argument("--unlock-ttl", dest="unlock_ttl_seconds", nargs=1, action=self._store_type, help="Set enc:v2 kernel session cache TTL (e.g. 24h, 86400)", metavar="TTL")
+        configcrud.add_argument("--auto-cache-unlock", dest="auto_cache_interactive_unlock", nargs=1, action=self._store_type, help="Cache interactive passphrase unlock to session keyring", choices=["true", "false"])
         configparser.add_argument("--trusted-commands", dest="trusted_commands", nargs=1, action=self._store_type, help="Set custom trusted commands regexes (comma separated)", metavar="REGEX,REGEX")
         configparser.set_defaults(func=self._config.dispatch)
+
+        #SECURITYPARSER
+        securityparser = subparsers.add_parser("security", help="Manage enc:v2 vault encryption, migration, and recovery", description=get_help("security"), formatter_class=RichHelpFormatter)
+        securityparser.error = self._custom_error
+        sec_sub = securityparser.add_subparsers(title="Security Commands", dest="security_action", metavar="ACTION", required=True)
+        sec_mig = sec_sub.add_parser("migrate", help="Migrate v1 RSA vault to enc:v2", formatter_class=RichHelpFormatter)
+        sec_mig_grp = sec_mig.add_mutually_exclusive_group()
+        sec_mig_grp.add_argument("--resume", action="store_true", help="Resume an interrupted migration from journal")
+        sec_mig_grp.add_argument("--rollback", action="store_true", help="Roll back an interrupted migration to v1")
+        sec_mig.add_argument("--reject-pending-proposals", action="store_true", help="Reject pending MCP v1 proposals prior to migration")
+        sec_mig.add_argument("--json", dest="json_output", action="store_true", help="Output JSON")
+
+        sec_rep = sec_sub.add_parser("repair-ids", help="Assign missing node unique_ids and resolve duplicates", formatter_class=RichHelpFormatter)
+        sec_rep.add_argument("--strip-secrets", action="store_true", help="Strip locked node-bound secrets on duplicate unique_ids")
+        sec_rep.add_argument("--yes", action="store_true", help="Confirm secret stripping during ID repair")
+        sec_rep.add_argument("--json", dest="json_output", action="store_true", help="Output JSON")
+
+        sec_st = sec_sub.add_parser("status", help="Show vault enc:v2 status", formatter_class=RichHelpFormatter)
+        sec_st.add_argument("--json", dest="json_output", action="store_true", help="Output JSON")
+
+        sec_ver = sec_sub.add_parser("verify", help="Verify keybag, .vault.keyset, and all enc:v2 envelopes", formatter_class=RichHelpFormatter)
+        sec_ver.add_argument("--json", dest="json_output", action="store_true", help="Output JSON")
+
+        sec_unl = sec_sub.add_parser("unlock", help="Unlock enc:v2 vault and optionally cache DEK in libkeyutils", formatter_class=RichHelpFormatter)
+        sec_unl.add_argument("--ttl", default=None, help="Cache TTL duration (e.g. 24h, 3600)")
+        sec_unl.add_argument("--no-cache", action="store_true", help="Do not populate kernel session keyring")
+        sec_unl.add_argument("--recovery", action="store_true", help="Unlock using 200-bit recovery key")
+
+        sec_sub.add_parser("lock", help="Lock enc:v2 vault and purge session caches", formatter_class=RichHelpFormatter)
+        sec_sub.add_parser("enroll-keyring", help="Enroll OS keyring auto-unlock slot", formatter_class=RichHelpFormatter)
+        sec_k8s = sec_sub.add_parser("enroll-k8s", help="Enroll K8s mounted KEK slot", formatter_class=RichHelpFormatter)
+        sec_k8s.add_argument("--kek-dir", dest="kek_dir", default=None, help="Directory holding kek.key")
+        sec_sub.add_parser("passwd", help="Rotate vault passphrase", formatter_class=RichHelpFormatter)
+        sec_sub.add_parser("rotate-recovery", help="Rotate offline recovery key slot", formatter_class=RichHelpFormatter)
+        sec_ret = sec_sub.add_parser("retire-legacy", help="Delete legacy .osk after verifying enc:v2 readiness", formatter_class=RichHelpFormatter)
+        sec_ret.add_argument("--yes", action="store_true", help="Confirm permanent deletion of legacy .osk")
+        securityparser.set_defaults(func=self._security.dispatch)
  
         #SHELLPARSER
         shellparser = subparsers.add_parser("shell", help="Start local interactive shell with copilot", formatter_class=RichHelpFormatter)
@@ -589,12 +642,13 @@ class connapp:
         for preload in self.plugins.preloads.values():
             preload.Preload(self)
 
-        # Update internal state and force cache generation after all preloads
+        # Update internal state and force cache generation after all preloads (skip when recovery read-only)
         try:
             self.nodes_list = self.services.nodes.list_nodes()
             self.folders = self.services.nodes.list_folders()
             self.profiles = self.services.profiles.list_profiles()
-            self.services.nodes.generate_cache(nodes=self.nodes_list, folders=self.folders, profiles=self.profiles)
+            if not (self.recovery_mode or getattr(self.config, "_recovery_readonly", False)):
+                self.services.nodes.generate_cache(nodes=self.nodes_list, folders=self.folders, profiles=self.profiles)
 
             #Manage sys arguments
             self.commands = list(subparsers.choices.keys())
@@ -613,6 +667,14 @@ class connapp:
                     "--allow-insecure-legacy",
                     dest="allow_insecure_legacy",
                     action="store_true",
+                    default=argparse.SUPPRESS,
+                    help=argparse.SUPPRESS,
+                )
+            if "--config-dir" not in getattr(subp, "_option_string_actions", {}):
+                subp.add_argument(
+                    "--config-dir",
+                    dest="config_dir",
+                    nargs=1,
                     default=argparse.SUPPRESS,
                     help=argparse.SUPPRESS,
                 )
@@ -667,10 +729,16 @@ class connapp:
             argv[1] = argv[0]
             argv[0] = "profile"
 
-        # Skip leading global flags (e.g. --allow-insecure-legacy) before default 'node' insertion
+        # Skip leading global flags (e.g. --allow-insecure-legacy, --config-dir) before default 'node' insertion
         first_cmd_idx = 0
-        while first_cmd_idx < len(argv) and argv[first_cmd_idx] == "--allow-insecure-legacy":
-            first_cmd_idx += 1
+        while first_cmd_idx < len(argv):
+            tok = argv[first_cmd_idx]
+            if tok == "--allow-insecure-legacy" or tok.startswith("--config-dir="):
+                first_cmd_idx += 1
+            elif tok == "--config-dir":
+                first_cmd_idx += 2
+            else:
+                break
         if (
             first_cmd_idx >= len(argv)
             or (argv[first_cmd_idx] not in self.commands and argv[first_cmd_idx] not in ["-h", "--help"])
@@ -816,7 +884,10 @@ class connapp:
         src, dst = args.data[0], args.data[1]
         is_copy = (args.command == "cp")
         try:
-            self.services.nodes.move_node(src, dst, copy=is_copy)
+            mv_kwargs = {"copy": is_copy}
+            if is_copy and getattr(args, "strip_secrets", False):
+                mv_kwargs["strip_secrets"] = True
+            self.services.nodes.move_node(src, dst, **mv_kwargs)
             action = "moved" if not is_copy else "copied"
             printer.success(f"{src} {action} successfully to {dst}")
         except ConnpyError as e:

@@ -1,10 +1,18 @@
-import os
-
 def get_help(type, parsers=None):
     if type == "export":
         return "Export /path/to/file.yml \[@subfolder1]\[@folder1] \[@subfolderN]\[@folderN]"
     if type == "import":
         return "Import /path/to/file.yml"
+    if type == "config-dir":
+        return "Use an isolated configuration directory (containing config.yaml and keybag.json)"
+    if type == "strip-secrets":
+        return "Strip source node-bound secrets instead of copying encrypted secrets to the cloned node"
+    if type == "security":
+        return (
+            "Manage enc:v2 vault encryption, crash-journaled v1->v2 migration (--config-dir supported), "
+            "slot enrollment (keyring, k8s), recovery keys, and verification. "
+            "Note: once migrated to enc:v2, legacy v1 CLI/gRPC clients cannot decrypt enc:v2 secrets and must be upgraded."
+        )
     if type == "node":
         return "node\[@subfolder]\[@folder]\nConnect to specific node or show all matching nodes\n\[@subfolder]\[@folder]\nShow all available connections globally or in specified path"
     if type == "usage":

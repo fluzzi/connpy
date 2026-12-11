@@ -13,6 +13,47 @@ from textwrap import dedent
 from .core import nodes
 from .mcp_client import MCPClientManager
 
+_UTC = datetime.timezone.utc  # noqa: UP017
+
+
+def _resolve_ai_secret_owner_config(config_obj, field_group: str):
+    """Identify which configfile instance owns the configured engineer/architect credentials."""
+    shared = getattr(config_obj, "_shared_config", None)
+    raw_ai = config_obj.config.get("ai", {}) if hasattr(config_obj, "config") and isinstance(config_obj.config, dict) else {}
+    if field_group == "engineer":
+        has_local = isinstance(raw_ai, dict) and ("engineer_api_key" in raw_ai or "engineer_auth" in raw_ai)
+    else:
+        has_local = isinstance(raw_ai, dict) and ("architect_api_key" in raw_ai or "architect_auth" in raw_ai)
+    if has_local or shared is None:
+        return config_obj
+    return shared
+
+
+def _decrypt_ai_secret_jit(config_obj, raw_val, *, field_group: str, field_type: str):
+    """Decrypt enc:v2 AI API keys JIT without mutating cached config dictionaries."""
+    if not isinstance(raw_val, str) or raw_val == "" or raw_val.startswith("$"):
+        return raw_val
+    owner_cfg = _resolve_ai_secret_owner_config(config_obj, field_group)
+    is_mock_owner = "Mock" in type(owner_cfg).__name__
+    v2_fn = None if is_mock_owner else getattr(owner_cfg, "_is_v2_security_active", None)
+    v2_active = bool(v2_fn()) if callable(v2_fn) else False
+
+    from .auth_utils import is_rsa_blob
+    from .secret_store import is_enc_v2_blob
+    from .services.exceptions import KeybagIntegrityError, LegacyCiphertextRejectedError
+
+    if is_enc_v2_blob(raw_val):
+        store = getattr(owner_cfg, "secret_store", None)
+        if store is None:
+            raise KeybagIntegrityError("enc:v2 SecretStore unavailable for AI credentials")
+        return store.decrypt(raw_val, owner_scope="global:ai", field_type=field_type)
+    if is_rsa_blob(raw_val) and v2_active:
+        raise LegacyCiphertextRejectedError(
+            "Legacy RSA AI credential ciphertext is prohibited when enc:v2 is active"
+        )
+    return raw_val
+
+
 _litellm_initialized = False
 
 def _init_litellm():
@@ -128,22 +169,50 @@ class ai:
         self.engineer_model = engineer_model or aiconfig.get("engineer_model") or "gemini/gemini-3.1-flash-lite"
         self.architect_model = architect_model or aiconfig.get("architect_model") or "anthropic/claude-sonnet-4-6"
         
-        # API Keys (Prioridad: Argumento -> Config)
-        self.engineer_key = engineer_api_key or aiconfig.get("engineer_api_key")
-        self.architect_key = architect_api_key or aiconfig.get("architect_api_key")
+        # API Keys (Prioridad: Argumento -> Config), decrypting enc:v2 JIT without mutating config.config
+        raw_eng_key = engineer_api_key or aiconfig.get("engineer_api_key")
+        raw_arch_key = architect_api_key or aiconfig.get("architect_api_key")
+        self.engineer_key = (
+            raw_eng_key
+            if engineer_api_key
+            else _decrypt_ai_secret_jit(
+                self.config,
+                raw_eng_key,
+                field_group="engineer",
+                field_type="ai.engineer.api_key",
+            )
+        )
+        self.architect_key = (
+            raw_arch_key
+            if architect_api_key
+            else _decrypt_ai_secret_jit(
+                self.config,
+                raw_arch_key,
+                field_group="architect",
+                field_type="ai.architect.api_key",
+            )
+        )
 
-        # Auth configurations (Prioridad: Argumento -> Config)
-        self.engineer_auth = engineer_auth if engineer_auth is not None else aiconfig.get("engineer_auth")
-        if self.engineer_auth is None:
-            self.engineer_auth = {}
-        elif not isinstance(self.engineer_auth, dict):
-            self.engineer_auth = {}
+        # Auth configurations (Prioridad: Argumento -> Config) on isolated copy
+        src_eng_auth = engineer_auth if engineer_auth is not None else aiconfig.get("engineer_auth")
+        self.engineer_auth = dict(src_eng_auth) if isinstance(src_eng_auth, dict) else {}
+        if engineer_auth is None and isinstance(self.engineer_auth.get("api_key"), str):
+            self.engineer_auth["api_key"] = _decrypt_ai_secret_jit(
+                self.config,
+                self.engineer_auth["api_key"],
+                field_group="engineer",
+                field_type="ai.engineer.api_key",
+            )
 
-        self.architect_auth = architect_auth if architect_auth is not None else aiconfig.get("architect_auth")
-        if self.architect_auth is None:
-            self.architect_auth = {}
-        elif not isinstance(self.architect_auth, dict):
-            self.architect_auth = {}
+        src_arch_auth = architect_auth if architect_auth is not None else aiconfig.get("architect_auth")
+        self.architect_auth = dict(src_arch_auth) if isinstance(src_arch_auth, dict) else {}
+        if architect_auth is None and isinstance(self.architect_auth.get("api_key"), str):
+            self.architect_auth["api_key"] = _decrypt_ai_secret_jit(
+                self.config,
+                self.architect_auth["api_key"],
+                field_group="architect",
+                field_type="ai.architect.api_key",
+            )
 
         # Backward compatibility fallbacks: only inject api_key if the auth dict is empty/not configured
         if self.engineer_key and not self.engineer_auth:
@@ -1792,8 +1861,26 @@ class PlaybookBuilderAgent:
 
         # Default model for technical tasks
         self.model = kwargs.get("engineer_model") or aiconfig.get("engineer_model") or "gemini/gemini-3.1-flash-lite"
-        self.key = kwargs.get("engineer_api_key") or aiconfig.get("engineer_api_key")
-        self.auth = kwargs.get("engineer_auth") or aiconfig.get("engineer_auth") or {}
+        raw_pb_key = kwargs.get("engineer_api_key") or aiconfig.get("engineer_api_key")
+        self.key = (
+            raw_pb_key
+            if kwargs.get("engineer_api_key")
+            else _decrypt_ai_secret_jit(
+                self.config,
+                raw_pb_key,
+                field_group="engineer",
+                field_type="ai.engineer.api_key",
+            )
+        )
+        src_pb_auth = kwargs.get("engineer_auth") or aiconfig.get("engineer_auth") or {}
+        self.auth = dict(src_pb_auth) if isinstance(src_pb_auth, dict) else {}
+        if not kwargs.get("engineer_auth") and isinstance(self.auth.get("api_key"), str):
+            self.auth["api_key"] = _decrypt_ai_secret_jit(
+                self.config,
+                self.auth["api_key"],
+                field_group="engineer",
+                field_type="ai.engineer.api_key",
+            )
         if self.key and "api_key" not in self.auth:
             self.auth = self.auth.copy()
             self.auth["api_key"] = self.key

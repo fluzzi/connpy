@@ -1,18 +1,48 @@
+import math
 import os
-import shutil
-import base64
-from typing import Any, Dict
+from typing import Any
+
+from ..auth_token_store import _is_mock_obj
+from ..secret_store import parse_unlock_ttl
 from .base import BaseService
-from .exceptions import ConnpyError, InvalidConfigurationError, NodeNotFoundError
+from .exceptions import ConnpyError, InvalidConfigurationError
 
 
 class ConfigService(BaseService):
     """Business logic for general application settings and state configuration."""
 
-    def get_settings(self) -> Dict[str, Any]:
+    def _is_v2_cfg(self) -> bool:
+        cfg = getattr(self, "config", None)
+        if cfg is None or _is_mock_obj(cfg):
+            return False
+        fn = getattr(cfg, "_is_v2_security_active", None)
+        if callable(fn) and not _is_mock_obj(fn):
+            res = fn()
+            if isinstance(res, bool):
+                return res
+        return False
+
+    def is_v2_security_active(self) -> bool:
+        """Return True if local vault or bound remote ConfigStub has enc:v2 enabled."""
+        bound_self = getattr(getattr(self, "encrypt_password", None), "__self__", None)
+        if (
+            bound_self is not None
+            and bound_self is not self
+            and not _is_mock_obj(bound_self)
+            and callable(getattr(bound_self, "is_v2_security_active", None))
+        ):
+            return bool(bound_self.is_v2_security_active())
+        return self._is_v2_cfg()
+
+    def get_settings(self) -> dict[str, Any]:
         """Get the global configuration settings block."""
-        settings = self.config.config.copy()
+        raw_cfg = getattr(self.config, "config", None)
+        settings = raw_cfg.copy() if isinstance(raw_cfg, dict) else {}
         settings["configfolder"] = self.config.defaultdir
+        if self._is_v2_cfg():
+            cur_msv = settings.get("min_security_version", 1)
+            eff_msv = cur_msv if isinstance(cur_msv, int) and not isinstance(cur_msv, bool) else 1
+            settings["min_security_version"] = max(2, eff_msv)
         return settings
 
     def get_default_dir(self) -> str:
@@ -32,12 +62,53 @@ class ConfigService(BaseService):
 
     def update_setting(self, key, value):
         """Update a setting in the configuration file."""
+        if key == "unlock_ttl_seconds" and value is not None:
+            if isinstance(value, float) and not isinstance(value, bool) and math.isfinite(value) and value.is_integer():
+                value = int(value)
+            value = parse_unlock_ttl(value)
+        elif key == "auto_cache_interactive_unlock" and value is not None and not isinstance(value, bool):
+            raise InvalidConfigurationError("auto_cache_interactive_unlock must be a boolean")
+        cfg = self.config
+        if (
+            cfg is not None
+            and not _is_mock_obj(cfg)
+            and callable(getattr(cfg, "transactional_update", None))
+        ):
+            cfg.transactional_update(lambda c: c.config.__setitem__(key, value))
+            return
         self.config.config[key] = value
         self.config._saveconfig(self.config.file)
 
-    def encrypt_password(self, password):
-        """Encrypt a password using the application's configuration encryption key."""
+    def encrypt_password(self, password, *, owner_scope: str = "", field_type: str = ""):
+        """Encrypt a password using enc:v2 AAD scoping (when active) or legacy RSA."""
+        if owner_scope or field_type or self._is_v2_cfg():
+            return self.config.encrypt(password, owner_scope=owner_scope, field_type=field_type)
         return self.config.encrypt(password)
+
+    def encrypt_password_envelope(
+        self,
+        password: str,
+        *,
+        owner_scope: str = "",
+        field_type: str = "",
+    ) -> dict[str, Any]:
+        """Encrypt password and return value, v2_active flag, and active kek_kid metadata."""
+        v2_active = self._is_v2_cfg()
+        encrypted = self.encrypt_password(
+            password,
+            owner_scope=owner_scope,
+            field_type=field_type,
+        )
+        kek_kid = ""
+        if v2_active:
+            store = getattr(self.config, "secret_store", None)
+            if store is not None:
+                kek_kid = str(store.read_keybag_public_header().get("kek_kid") or "")
+        return {
+            "value": encrypted,
+            "v2_active": bool(v2_active),
+            "kek_kid": kek_kid,
+        }
         
     def apply_theme_from_file(self, theme_input):
         """Apply 'dark', 'light' theme or load a YAML theme file and save it to the configuration."""

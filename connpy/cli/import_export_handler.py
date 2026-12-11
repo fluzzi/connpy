@@ -1,7 +1,14 @@
 import os
 import sys
+
 from .. import printer
-from ..services.exceptions import ConnpyError
+from ..services.exceptions import (
+    AADOwnerMismatchError,
+    ConnpyError,
+    KeybagLockedError,
+    SecretKeyMismatchError,
+)
+
 
 class ImportExportHandler:
     def __init__(self, app):
@@ -31,6 +38,15 @@ class ImportExportHandler:
                 
             self.app.services.import_export.import_from_file(file_path)
             printer.success(f"File {file_path} imported successfully.")
+        except AADOwnerMismatchError as e:
+            printer.error(f"AAD owner mismatch during import: {e}")
+            sys.exit(1)
+        except SecretKeyMismatchError as e:
+            printer.error(f"Key ID mismatch during import: {e}")
+            sys.exit(1)
+        except KeybagLockedError as e:
+            printer.error(f"Vault is locked ({e}). Unlock with 'connpy security unlock' first.")
+            sys.exit(1)
         except ConnpyError as e:
             printer.error(str(e))
             sys.exit(1)

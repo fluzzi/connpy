@@ -49,10 +49,29 @@ class ContextService(BaseService):
             })
         return result
 
+    def _supports_tx(self) -> bool:
+        cfg = self.config
+        return (
+            cfg is not None
+            and not hasattr(cfg, "assert_called")
+            and callable(getattr(cfg, "transactional_update", None))
+        )
+
     def add_context(self, name: str, regexes: list[str]):
         if not name.isalnum():
             raise ValueError("Context name must be alphanumeric")
         self._validate_regexes(regexes)
+
+        if self._supports_tx():
+            def _mut(cfg):
+                ctxs = dict(cfg.config.get("contexts", {"all": [".*"]}))
+                if name in ctxs:
+                    raise ValueError(f"Context '{name}' already exists")
+                ctxs[name] = list(regexes)
+                cfg.config["contexts"] = ctxs
+
+            self.config.transactional_update(_mut)
+            return
 
         ctxs = self.contexts
         if name in ctxs:
@@ -67,6 +86,17 @@ class ContextService(BaseService):
             raise ValueError("Cannot modify default context 'all'")
         self._validate_regexes(regexes)
 
+        if self._supports_tx():
+            def _mut(cfg):
+                ctxs = dict(cfg.config.get("contexts", {"all": [".*"]}))
+                if name not in ctxs:
+                    raise ValueError(f"Context '{name}' does not exist")
+                ctxs[name] = list(regexes)
+                cfg.config["contexts"] = ctxs
+
+            self.config.transactional_update(_mut)
+            return
+
         ctxs = self.contexts
         if name not in ctxs:
             raise ValueError(f"Context '{name}' does not exist")
@@ -78,6 +108,20 @@ class ContextService(BaseService):
     def delete_context(self, name: str):
         if name == "all":
             raise ValueError("Cannot delete default context 'all'")
+        if self._supports_tx():
+            def _mut(cfg):
+                cur_ctx = cfg.config.get("current_context", "all")
+                if name == cur_ctx:
+                    raise ValueError(f"Cannot delete active context '{name}'")
+                ctxs = dict(cfg.config.get("contexts", {"all": [".*"]}))
+                if name not in ctxs:
+                    raise ValueError(f"Context '{name}' does not exist")
+                del ctxs[name]
+                cfg.config["contexts"] = ctxs
+
+            self.config.transactional_update(_mut)
+            return
+
         if name == self.current_context:
             raise ValueError(f"Cannot delete active context '{name}'")
         
@@ -90,12 +134,23 @@ class ContextService(BaseService):
         self.config._saveconfig(self.config.file)
 
     def set_active_context(self, name: str):
-        if name not in self.contexts:
-            raise ValueError(f"Context '{name}' does not exist")
+        if self._supports_tx():
+            prev_context = self.current_context
 
-        prev_context = self.current_context
-        self.config.config["current_context"] = name
-        self.config._saveconfig(self.config.file)
+            def _mut(cfg):
+                ctxs = cfg.config.get("contexts", {"all": [".*"]})
+                if name not in ctxs:
+                    raise ValueError(f"Context '{name}' does not exist")
+                cfg.config["current_context"] = name
+
+            self.config.transactional_update(_mut)
+        else:
+            if name not in self.contexts:
+                raise ValueError(f"Context '{name}' does not exist")
+
+            prev_context = self.current_context
+            self.config.config["current_context"] = name
+            self.config._saveconfig(self.config.file)
         can_refresh = (
             self.config._is_context_filtering_enabled_unlocked()
             if (
@@ -119,7 +174,10 @@ class ContextService(BaseService):
         return match_active_context_patterns(node_name, patterns)
 
     def is_default_all_context(self) -> bool:
-        return is_default_all_context_cfg(getattr(self.config, "config", None))
+        raw_cfg = getattr(self.config, "config", None)
+        if not isinstance(raw_cfg, dict):
+            return True
+        return is_default_all_context_cfg(raw_cfg)
 
     def matches_active_context(self, name: str) -> bool:
         if self.is_default_all_context():

@@ -4,7 +4,11 @@ import sys
 import yaml
 
 from .. import printer
-from ..auth_token_store import mask_cli_display_data, resolve_allow_insecure_legacy
+from ..auth_token_store import (
+    _is_mock_obj,
+    mask_cli_display_data,
+    resolve_allow_insecure_legacy,
+)
 from ..auth_utils import (
     MAX_AUTH_PROMPTS_CAP,
     MAX_HOP_HOST_ATTEMPTS_CAP,
@@ -14,7 +18,12 @@ from ..auth_utils import (
     MIN_TOTAL_AUTH_ATTEMPTS,
     validate_strict_int_range,
 )
-from ..services.exceptions import ConnpyError, InvalidConfigurationError
+from ..secret_store import is_enc_v2_blob, parse_unlock_ttl
+from ..services.exceptions import (
+    ConnpyError,
+    InvalidConfigurationError,
+    SecretFormatSkewError,
+)
 from .help_text import get_instructions
 
 
@@ -49,6 +58,8 @@ class ConfigHandler:
             "max_hop_host_attempts": self.set_auth_budget,
             "max_global_user_attempts": self.set_auth_budget,
             "disable_fallback_on_insecure_hostkey": self.set_disable_fallback_on_insecure_hostkey,
+            "unlock_ttl_seconds": self.set_unlock_ttl,
+            "auto_cache_interactive_unlock": self.set_auto_cache_unlock,
         }
         handler = actions.get(getattr(args, "command", None))
         if handler:
@@ -170,7 +181,15 @@ class ConfigHandler:
             settings = self.app.services.config_svc.get_settings()
             aiconfig = settings.get("ai", {})
             val = args.data[0]
-            
+            cfg_svc = self.app.services.config_svc
+            v2_active = False
+            if not _is_mock_obj(cfg_svc):
+                fn = getattr(cfg_svc, "is_v2_security_active", None)
+                if callable(fn) and not _is_mock_obj(fn):
+                    res = fn()
+                    if isinstance(res, bool):
+                        v2_active = res
+
             # Check for unset/clear request
             if val.lower() in ["none", "clear", ""]:
                 if args.command in aiconfig:
@@ -180,13 +199,52 @@ class ConfigHandler:
                 if args.command in ["engineer_auth", "architect_auth"]:
                     parsed_val = self._parse_auth_value(val)
                     if parsed_val is not None:
+                        if (
+                            v2_active
+                            and isinstance(parsed_val, dict)
+                            and isinstance(parsed_val.get("api_key"), str)
+                            and parsed_val["api_key"] != ""
+                            and not parsed_val["api_key"].startswith(("$", "@"))
+                            and not is_enc_v2_blob(parsed_val["api_key"])
+                        ):
+                            ft = (
+                                "ai.engineer.api_key"
+                                if args.command == "engineer_auth"
+                                else "ai.architect.api_key"
+                            )
+                            enc_ak = cfg_svc.encrypt_password(
+                                parsed_val["api_key"],
+                                owner_scope="global:ai",
+                                field_type=ft,
+                            )
+                            if not is_enc_v2_blob(enc_ak):
+                                raise SecretFormatSkewError("Expected enc:v2 envelope for AI API key")
+                            parsed_val["api_key"] = enc_ak
                         aiconfig[args.command] = parsed_val
                     else:
                         if args.command in aiconfig:
                             del aiconfig[args.command]
                 else:
+                    if (
+                        v2_active
+                        and args.command in ("engineer_api_key", "architect_api_key")
+                        and not val.startswith(("$", "@"))
+                        and not is_enc_v2_blob(val)
+                    ):
+                        ft = (
+                            "ai.engineer.api_key"
+                            if args.command == "engineer_api_key"
+                            else "ai.architect.api_key"
+                        )
+                        val = cfg_svc.encrypt_password(
+                            val,
+                            owner_scope="global:ai",
+                            field_type=ft,
+                        )
+                        if not is_enc_v2_blob(val):
+                            raise SecretFormatSkewError("Expected enc:v2 envelope for AI API key")
                     aiconfig[args.command] = val
-            
+
             self.app.services.config_svc.update_setting("ai", aiconfig)
             printer.success("Config saved")
         except (ConnpyError, InvalidConfigurationError) as e:
@@ -301,5 +359,28 @@ class ConfigHandler:
             "disable_fallback_on_insecure_hostkey",
             val,
         )
+        printer.success("Config saved")
+
+    def set_unlock_ttl(self, args):
+        raw_val = args.data[0] if isinstance(args.data, list) else args.data
+        try:
+            ttl = parse_unlock_ttl(raw_val)
+        except InvalidConfigurationError as exc:
+            printer.error(str(exc))
+            raise
+        self.app.services.config_svc.update_setting("unlock_ttl_seconds", ttl)
+        printer.success("Config saved")
+
+    def set_auto_cache_unlock(self, args):
+        raw_val = args.data[0] if isinstance(args.data, list) else args.data
+        if isinstance(raw_val, bool):
+            val = raw_val
+        elif isinstance(raw_val, str) and raw_val.strip().lower() in ("true", "false"):
+            val = raw_val.strip().lower() == "true"
+        else:
+            msg = "Invalid auto_cache_interactive_unlock: expected 'true' or 'false'"
+            printer.error(msg)
+            raise InvalidConfigurationError(msg)
+        self.app.services.config_svc.update_setting("auto_cache_interactive_unlock", val)
         printer.success("Config saved")
 

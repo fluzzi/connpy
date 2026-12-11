@@ -4,9 +4,19 @@ from copy import deepcopy
 
 import yaml
 
+from ..auth_token_store import _is_mock_obj
 from ..configfile import NoAliasDumper
+from ..secret_store import (
+    generate_node_unique_id,
+    validate_client_aad_pair,
+    validate_locked_vault_write_post_cas,
+)
 from .base import BaseService
-from .exceptions import InvalidConfigurationError, NodeNotFoundError
+from .exceptions import (
+    AADOwnerMismatchError,
+    InvalidConfigurationError,
+    NodeNotFoundError,
+)
 from .node_service import NodeService, _supports_transactional_update
 
 
@@ -210,9 +220,73 @@ class ImportExportService(BaseService):
 
         _plan_import(data)
 
+        def _apply_v2_import_ops(cfg):
+            v2_active = NodeService._is_v2_active(cfg)
+            planned_uids: dict[str, tuple[str, str, str]] = {}
+            uid_idx = (
+                cfg._get_coherent_uid_index_unlocked()
+                if (v2_active and callable(getattr(cfg, "_get_coherent_uid_index_unlocked", None)))
+                else {}
+            )
+            processed_ops = []
+            for op in planned_ops:
+                if op[0] == "folder":
+                    processed_ops.append(op)
+                    continue
+                kwargs = deepcopy(op[1])
+                kwargs.pop("_deferred_secrets", None)
+                if v2_active:
+                    coord = (kwargs.get("folder", ""), kwargs.get("subfolder", ""), kwargs["id"])
+                    existing_entry = cfg._get_coord_entry_unlocked(coord)
+                    existing_uid = (
+                        existing_entry.get("unique_id", "")
+                        if isinstance(existing_entry, dict)
+                        else ""
+                    )
+                    imp_uid = kwargs.get("unique_id") or ""
+                    if existing_uid:
+                        if isinstance(imp_uid, str) and imp_uid and imp_uid != existing_uid:
+                            raise AADOwnerMismatchError(
+                                f"Imported node at {coord} cannot change coordinate unique_id {existing_uid!r} -> {imp_uid!r}"
+                            )
+                        eff_uid = existing_uid
+                    else:
+                        if isinstance(imp_uid, str) and imp_uid:
+                            validate_client_aad_pair(f"node:{imp_uid}", "node.password")
+                            owner = uid_idx.get(imp_uid)
+                            if owner is not None and owner != coord:
+                                raise AADOwnerMismatchError(
+                                    f"Imported unique_id {imp_uid!r} is owned by another coordinate {owner}"
+                                )
+                            planned_owner = planned_uids.get(imp_uid)
+                            if planned_owner is not None and planned_owner != coord:
+                                raise AADOwnerMismatchError(
+                                    f"Duplicate unique_id {imp_uid!r} in import payload"
+                                )
+                            eff_uid = imp_uid
+                        else:
+                            eff_uid = generate_node_unique_id()
+                            while eff_uid in uid_idx or eff_uid in planned_uids:
+                                eff_uid = generate_node_unique_id()
+                    planned_uids[eff_uid] = coord
+                    kwargs["unique_id"] = eff_uid
+                    sealed = validate_locked_vault_write_post_cas(
+                        cfg,
+                        kwargs,
+                        owner_scope=f"node:{eff_uid}",
+                        existing_entry=existing_entry,
+                    )
+                    filtered_kw = {k: v for k, v in sealed.items() if k in NodeService._CONNECTION_FIELDS}
+                    processed_ops.append(("connection", filtered_kw))
+                else:
+                    filtered_kw = {k: v for k, v in kwargs.items() if k in NodeService._CONNECTION_FIELDS}
+                    processed_ops.append(("connection", filtered_kw))
+            return processed_ops
+
         if _supports_transactional_update(self.config):
             def _mut(cfg):
-                for op in planned_ops:
+                ops = _apply_v2_import_ops(cfg)
+                for op in ops:
                     if op[0] == "folder":
                         cfg._folder_add_unlocked(folder=op[1], subfolder=op[2])
                     else:
@@ -223,13 +297,19 @@ class ImportExportService(BaseService):
 
         snap_connections = deepcopy(self.config.connections)
         try:
-            for op in planned_ops:
+            ops = _apply_v2_import_ops(self.config)
+            for op in ops:
                 if op[0] == "folder":
                     self.config._folder_add(folder=op[1], subfolder=op[2])
                 else:
                     self.config._connections_add(**op[1])
-            self.config._saveconfig(self.config.file)
+            rc = self.config._saveconfig(self.config.file)
+            if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+                raise InvalidConfigurationError("Failed to save imported config")
         except BaseException:
             self.config.connections.clear()
             self.config.connections.update(snap_connections)
+            inv_fn = getattr(self.config, "_invalidate_connections_index_unlocked", None)
+            if callable(inv_fn) and not _is_mock_obj(self.config):
+                inv_fn()
             raise

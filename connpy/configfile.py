@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import datetime
 import errno
 import fcntl
 import hashlib
@@ -22,6 +23,7 @@ from .auth_token_store import read_safe_folder_pointer, write_safe_folder_pointe
 from .auth_utils import (
     MAX_PROFILE_DEPTH,
     SanitizedAuthError,
+    _tokenize_compose_body,
     compile_active_context_patterns_with_status,
     extract_profile_refs_from_value,
     is_compose_expression,
@@ -34,7 +36,50 @@ from .auth_utils import (
     validate_fallback_entries,
 )
 from .hooks import ClassHook, MethodHook
-from .services.exceptions import ConnpyError, InvalidConfigurationError
+from .secret_store import (
+    KEYBAG_FILENAME,
+    MIGRATE_JOURNAL_FILENAME,
+    VAULT_KEYSET_FILENAME,
+    VAULT_LOCK_FILENAME,
+    ScopedSecretStr,
+    SecretStore,
+    is_enc_v2_blob,
+    parse_unlock_ttl,
+    read_keybag_public_header,
+    wrap_scoped_secret,
+)
+from .services.exceptions import (
+    AADOwnerMismatchError,
+    ConnpyError,
+    InvalidConfigurationError,
+    KeybagIntegrityError,
+)
+
+_UTC = datetime.timezone.utc  # noqa: UP017
+_RSA_KEY_CACHE_LOCK = threading.Lock()
+_VALIDATED_RSA_KEY_CACHE: dict[bytes, tuple[int, int, int, int, int, int]] = {}
+_VALIDATED_RSA_KEY_CACHE_MAX = 256
+
+
+def _import_rsa_key_cached(pem_bytes: bytes):
+    """Validate and parse RSA PEM bytes once per SHA-256 digest in-process."""
+    from Crypto.PublicKey import RSA
+
+    digest = hashlib.sha256(pem_bytes).digest()
+    with _RSA_KEY_CACHE_LOCK:
+        cached = _VALIDATED_RSA_KEY_CACHE.get(digest)
+    if cached is not None:
+        return RSA.construct(cached, consistency_check=False)
+
+    key = RSA.import_key(pem_bytes)
+    if key.has_private() and all(hasattr(key, a) for a in ("n", "e", "d", "p", "q", "u")):
+        params = (int(key.n), int(key.e), int(key.d), int(key.p), int(key.q), int(key.u))
+        with _RSA_KEY_CACHE_LOCK:
+            if len(_VALIDATED_RSA_KEY_CACHE) >= _VALIDATED_RSA_KEY_CACHE_MAX:
+                oldest = next(iter(_VALIDATED_RSA_KEY_CACHE))
+                _VALIDATED_RSA_KEY_CACHE.pop(oldest, None)
+            _VALIDATED_RSA_KEY_CACHE[digest] = params
+    return key
 
 
 class ConcurrentModificationError(OSError):
@@ -44,6 +89,9 @@ class ConcurrentModificationError(OSError):
 class NoAliasDumper(yaml.SafeDumper):
     def ignore_aliases(self, data):
         return True
+
+
+NoAliasDumper.add_representer(ScopedSecretStr, NoAliasDumper.represent_str)
 
 @ClassHook
 class configfile:
@@ -71,11 +119,12 @@ class configfile:
                               passwords.
         '''
 
-    def __init__(self, conf = None, key = None, shared_config = None):
+    def __init__(self, conf = None, key = None, shared_config = None, *, recovery_mode = False):
         self._mutation_lock = threading.RLock()
         self._cache_dirty = False
         self._enforce_context = True
         self._shared_config = shared_config
+        self._connections_dict = {}
         ''' 
             
         ### Optional Parameters:  
@@ -109,6 +158,13 @@ class configfile:
             self.defaultdir = configdir
             self.file = configdir + '/config.yaml'
             self.key = key or (configdir + '/.osk')
+            self.cachefile = configdir + '/.config.cache.json'
+            self.fzf_cachefile = configdir + '/.fzf_nodes_cache.txt'
+            self.folders_cachefile = configdir + '/.folders_cache.txt'
+            self.profiles_cachefile = configdir + '/.profiles_cache.txt'
+
+            # Initialize security state and verify crash journal BEFORE any legacy/config writes
+            self._init_security_state(recovery_mode=recovery_mode)
 
             # Ensure redirected directories exist
             Path(configdir).mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -121,7 +177,7 @@ class configfile:
             if os.path.exists(legacy_json): legacy_file = legacy_json
             elif os.path.exists(legacy_noext): legacy_file = legacy_noext
 
-            if not os.path.exists(self.file) and legacy_file:
+            if not os.path.exists(self.file) and legacy_file and not self._recovery_readonly:
                 try:
                     with open(legacy_file, 'r') as f:
                         old_data = json.load(f)
@@ -161,12 +217,11 @@ class configfile:
             self.anchor_path = configdir
             self.defaultdir = configdir
             self.key = os.path.abspath(key) if key else (configdir + '/.osk')
-
-        # Sidecar files always live next to the config file (or in the redirected configdir)
-        self.cachefile = configdir + '/.config.cache.json'
-        self.fzf_cachefile = configdir + '/.fzf_nodes_cache.txt'
-        self.folders_cachefile = configdir + '/.folders_cache.txt'
-        self.profiles_cachefile = configdir + '/.profiles_cache.txt'
+            self.cachefile = configdir + '/.config.cache.json'
+            self.fzf_cachefile = configdir + '/.fzf_nodes_cache.txt'
+            self.folders_cachefile = configdir + '/.folders_cache.txt'
+            self.profiles_cachefile = configdir + '/.profiles_cache.txt'
+            self._init_security_state(recovery_mode=recovery_mode)
 
         # Upgrade migration: tighten legacy 0o775/0o755 dirs to 0o700 and 0o644 files to 0o600 first
         if not getattr(self, "_readonly_snapshot", False):
@@ -181,16 +236,78 @@ class configfile:
         self.connections = config["connections"]
         self.profiles = config["profiles"]
 
+        # Track loaded digest for post-CAS divergence detection and build UID index
+        if os.path.exists(self.file):
+            with suppress(OSError), open(self.file, "rb") as fp:
+                self._loaded_config_sha256 = hashlib.sha256(fp.read()).hexdigest()
+
+        if self._recovery_mode:
+            with suppress(Exception):
+                self._rebuild_uid_index_unlocked(allow_dup_diag=True)
+        else:
+            self._rebuild_uid_index_unlocked(allow_dup_diag=False)
+
         self._privatekey_obj = None
         self._publickey_obj = None
-        if not os.path.lexists(self.key):
-            self._privatekey_obj = self._createkey(self.key)
+        has_keybag = bool(self.keybag_path and os.path.lexists(self.keybag_path))
+        if self._recovery_mode:
+            v2_active = False
+            if os.path.lexists(self.key) and not os.path.islink(self.key):
+                with suppress(Exception):
+                    self._privatekey_obj = self._load_and_validate_key(self.key)
         else:
-            self._privatekey_obj = self._load_and_validate_key(self.key)
+            v2_active = self._is_v2_security_active()
+            if not v2_active and not has_keybag:
+                if not os.path.lexists(self.key):
+                    self._privatekey_obj = self._createkey(self.key)
+                else:
+                    self._privatekey_obj = self._load_and_validate_key(self.key)
+            elif os.path.lexists(self.key):
+                self._privatekey_obj = self._load_and_validate_key(self.key)
 
-        # Self-heal text caches if they are missing
-        if not os.path.exists(self.fzf_cachefile) or not os.path.exists(self.folders_cachefile) or not os.path.exists(self.profiles_cachefile):
+        # Self-heal text caches if they are missing (never in recovery read-only mode)
+        if not self._recovery_readonly and (
+            not os.path.exists(self.fzf_cachefile)
+            or not os.path.exists(self.folders_cachefile)
+            or not os.path.exists(self.profiles_cachefile)
+        ):
             self._generate_nodes_cache()
+
+    def _init_security_state(self, *, recovery_mode: bool = False):
+        """Initialize shared v2 security, UID index, and crash-journal guards."""
+        self._recovery_mode = bool(recovery_mode)
+        self._recovery_readonly = False
+        self._allow_recovery_write = False
+        self._recovery_write_scope = None
+        self._diagnostic_duplicate_uids = []
+        self._loaded_config_sha256 = None
+        self._uid_to_coord_index = None
+        self._uid_index_gen = -1
+        if not hasattr(self, "_connections_mutation_gen"):
+            self._connections_mutation_gen = 0
+        self._v2_active_cache = None
+        self._tx_v2_active_depth = 0
+        self._tx_v2_active_val = None
+
+        eff_dir = getattr(self, "defaultdir", "") or ""
+        if eff_dir:
+            self.keybag_path = os.path.join(eff_dir, KEYBAG_FILENAME)
+            self.secret_store = SecretStore(
+                eff_dir,
+                keybag_path=self.keybag_path,
+                config_settings_getter=lambda: getattr(self, "config", {}),
+            )
+            journal_path = os.path.join(eff_dir, MIGRATE_JOURNAL_FILENAME)
+            if os.path.lexists(journal_path):
+                if not self._recovery_mode:
+                    raise InvalidConfigurationError(
+                        f"Interrupted vault migration detected ({journal_path}). "
+                        "Run 'connpy security migrate --resume' or 'connpy security migrate --rollback'."
+                    )
+                self._recovery_readonly = True
+        else:
+            self.keybag_path = None
+            self.secret_store = None
 
     @classmethod
     def load_validated_snapshot(
@@ -202,14 +319,16 @@ class configfile:
         key_bytes=None,
         shared_config=None,
         anchor_path=None,
+        recovery_mode=False,
     ):
         """Build an isolated read-only snapshot without invoking __init__ or write side effects."""
         abs_conf = os.path.abspath(conf_path)
         if raw_bytes is None:
             with open(abs_conf, "rb") as fp:
                 raw_bytes = fp.read()
+        raw_bytes_obj = raw_bytes if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes).encode("utf-8")
         try:
-            text = raw_bytes.decode("utf-8") if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes)
+            text = raw_bytes_obj.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise InvalidConfigurationError(f"Invalid UTF-8 in configuration file: {exc}") from None
         try:
@@ -218,15 +337,14 @@ class configfile:
             raise InvalidConfigurationError(f"Failed to parse YAML configuration: {exc}") from None
 
         inst = cls.__new__(cls)
-        inst._validate_config_strict(data)
-
-        configdir = os.path.dirname(abs_conf)
         inst._readonly_snapshot = True
         inst._mutation_lock = threading.RLock()
         inst._cache_dirty = False
         inst._enforce_context = True
         inst._shared_config = shared_config
+        inst._connections_dict = {}
         inst.file = abs_conf
+        configdir = os.path.dirname(abs_conf)
         inst.defaultdir = configdir
         inst.anchor_path = os.path.abspath(anchor_path) if anchor_path else configdir
         inst.key = os.path.abspath(key_path) if key_path else os.path.join(configdir, ".osk")
@@ -236,13 +354,15 @@ class configfile:
         inst.profiles_cachefile = os.path.join(configdir, ".profiles_cache.txt")
         inst._publickey_obj = None
 
+        inst._init_security_state(recovery_mode=recovery_mode)
+        inst._validate_config_strict(data, allow_dup_diag=bool(recovery_mode))
+
         if key_bytes is not None:
             if not key_bytes:
                 raise InvalidConfigurationError("Failed to load RSA key file")
             try:
-                from Crypto.PublicKey import RSA
-
-                inst._privatekey_obj = RSA.import_key(key_bytes)
+                raw_key_bytes = bytes(key_bytes) if isinstance(key_bytes, (bytes, bytearray)) else str(key_bytes).encode("utf-8")
+                inst._privatekey_obj = _import_rsa_key_cached(raw_key_bytes)
             except (ValueError, TypeError, IndexError):
                 raise InvalidConfigurationError("Failed to load RSA key file") from None
         else:
@@ -251,13 +371,229 @@ class configfile:
         inst.config = deepcopy(data["config"])
         inst.connections = deepcopy(data["connections"])
         inst.profiles = deepcopy(data["profiles"])
+        inst._loaded_config_sha256 = hashlib.sha256(bytes(raw_bytes_obj)).hexdigest()
+        inst._rebuild_uid_index_unlocked(allow_dup_diag=bool(recovery_mode))
+        if not recovery_mode:
+            inst._is_v2_security_active()
         return inst
+
+    @property
+    def connections(self):
+        return self.__dict__.get("_connections_dict", {})
+
+    @connections.setter
+    def connections(self, value):
+        self._connections_dict = value
+        self._connections_mutation_gen = int(self.__dict__.get("_connections_mutation_gen", 0)) + 1
+        self._uid_to_coord_index = None
+        self._uid_index_gen = -1
+        self._v2_active_cache = None
+
+    def _invalidate_connections_index_unlocked(self):
+        """Mark _uid_to_coord_index and v2 status cache stale after out-of-band/in-place mutation."""
+        self._connections_mutation_gen = int(self.__dict__.get("_connections_mutation_gen", 0)) + 1
+        self._uid_to_coord_index = None
+        self._uid_index_gen = -1
+        self._v2_active_cache = None
+
+    def _has_any_enc_v2_tokens(self) -> bool:
+        """Scan config/connections/profiles for any enc:v2 envelope token (including inline compose)."""
+        stack: list[object] = []
+        cfg_dict = getattr(self, "config", None)
+        if isinstance(cfg_dict, dict):
+            if "ai" in cfg_dict:
+                stack.append(cfg_dict["ai"])
+            if "sso" in cfg_dict:
+                stack.append(cfg_dict["sso"])
+        conns = self.connections
+        if conns:
+            stack.append(conns)
+        profs = getattr(self, "profiles", None)
+        if profs:
+            stack.append(profs)
+
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, str):
+                if "enc:v2:" not in cur:
+                    continue
+                if is_enc_v2_blob(cur):
+                    return True
+                if is_compose_expression(cur):
+                    body = cur[len("compose:"):]
+                    if body.strip():
+                        with suppress(Exception):
+                            for tok_type, tok_val in _tokenize_compose_body(body):
+                                if tok_type in ("bare_lit", "quoted_lit") and is_enc_v2_blob(tok_val):
+                                    return True
+            elif isinstance(cur, dict):
+                stack.extend(cur.values())
+            elif isinstance(cur, (list, tuple)):
+                stack.extend(cur)
+        return False
+
+    def _compute_is_v2_security_active_uncached(self) -> bool:
+        """Fail-closed evaluation of enc:v2 vault activation (safe on bare object.__new__ clones)."""
+        raw_cfg = getattr(self, "config", None)
+        if not isinstance(raw_cfg, dict):
+            raw_cfg = {}
+        raw_min = raw_cfg.get("min_security_version", 1)
+        if isinstance(raw_min, bool) or not isinstance(raw_min, int) or raw_min < 1:
+            raise KeybagIntegrityError(f"Invalid min_security_version: {raw_min!r}")
+
+        eff_dir = getattr(self, "defaultdir", "") or ""
+        if not eff_dir and getattr(self, "file", None):
+            eff_dir = os.path.dirname(os.path.abspath(self.file))
+        eff_keybag_path = getattr(self, "keybag_path", None) or (
+            os.path.join(eff_dir, KEYBAG_FILENAME) if eff_dir else ""
+        )
+        kb_exists = bool(eff_keybag_path and os.path.lexists(eff_keybag_path))
+        has_v2 = self._has_any_enc_v2_tokens()
+        store = getattr(self, "secret_store", None)
+
+        if raw_min >= 2 or has_v2 or kb_exists:
+            if store is None or not kb_exists:
+                raise KeybagIntegrityError(
+                    "Uninitialized/bare configfile clone or missing keybag.json on enc:v2 inventory"
+                )
+            read_keybag_public_header(eff_keybag_path)
+            return True
+        return False
+
+    def _is_v2_security_active(self) -> bool:
+        """Cached v2 activation check obeying active transactional cache and bare-clone safety."""
+        if getattr(self, "_tx_v2_active_depth", 0) > 0:
+            cached_tx = getattr(self, "_tx_v2_active_val", None)
+            if cached_tx is not None:
+                return bool(cached_tx)
+
+        raw_cfg = getattr(self, "config", None)
+        if not isinstance(raw_cfg, dict):
+            raw_cfg = {}
+        raw_min = raw_cfg.get("min_security_version", 1)
+        if isinstance(raw_min, bool) or not isinstance(raw_min, int) or raw_min < 1:
+            raise KeybagIntegrityError(f"Invalid min_security_version: {raw_min!r}")
+
+        eff_dir = getattr(self, "defaultdir", "") or ""
+        if not eff_dir and getattr(self, "file", None):
+            eff_dir = os.path.dirname(os.path.abspath(self.file))
+        eff_keybag_path = getattr(self, "keybag_path", None) or (
+            os.path.join(eff_dir, KEYBAG_FILENAME) if eff_dir else ""
+        )
+        kb_stat = None
+        if eff_keybag_path:
+            try:
+                st = os.lstat(eff_keybag_path)
+                kb_stat = (int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+            except FileNotFoundError:
+                kb_stat = None
+
+        cache = getattr(self, "_v2_active_cache", None)
+        gen = int(getattr(self, "_connections_mutation_gen", 0))
+        store = getattr(self, "secret_store", None)
+        ai_sso_sig = (
+            repr(raw_cfg.get("ai")) if isinstance(raw_cfg.get("ai"), dict) else None,
+            repr(raw_cfg.get("sso")) if isinstance(raw_cfg.get("sso"), dict) else None,
+        )
+        cache_key = (raw_min, kb_stat, gen, store is not None, len(getattr(self, "profiles", {}) or {}), ai_sso_sig)
+        if isinstance(cache, tuple) and len(cache) == 2 and cache[0] == cache_key:
+            return bool(cache[1])
+
+        result = self._compute_is_v2_security_active_uncached()
+        if "_v2_active_cache" in self.__dict__:
+            self._v2_active_cache = (cache_key, result)
+        return result
+
+    def _get_coord_entry_unlocked(self, coord):
+        folder, subfolder, nid = coord
+        conns = self.connections
+        if not isinstance(conns, dict):
+            return None
+        if folder == "":
+            bucket = conns
+        elif subfolder == "":
+            bucket = conns.get(folder)
+        else:
+            f_dict = conns.get(folder)
+            bucket = f_dict.get(subfolder) if isinstance(f_dict, dict) else None
+        if not isinstance(bucket, dict):
+            return None
+        entry = bucket.get(nid)
+        if isinstance(entry, dict) and entry.get("type") not in ("folder", "subfolder"):
+            return entry
+        return None
+
+    def _rebuild_uid_index_unlocked(self, *, allow_dup_diag: bool | None = None):
+        if allow_dup_diag is None:
+            allow_dup_diag = bool(getattr(self, "_recovery_mode", False))
+        new_idx = {}
+        dups = []
+
+        def _visit(coord, entry):
+            if not isinstance(entry, dict):
+                return
+            uid = entry.get("unique_id")
+            if isinstance(uid, str) and uid:
+                prev = new_idx.get(uid)
+                if prev is not None and prev != coord:
+                    if allow_dup_diag:
+                        dups.append((uid, prev, coord))
+                    else:
+                        raise InvalidConfigurationError(
+                            f"Duplicate node unique_id {uid!r} at {prev} and {coord}"
+                        )
+                else:
+                    new_idx[uid] = coord
+
+        conns = self.connections
+        if isinstance(conns, dict):
+            for k1, v1 in conns.items():
+                if k1 == "type" or not isinstance(v1, dict):
+                    continue
+                t1 = v1.get("type")
+                if t1 == "folder":
+                    for k2, v2 in v1.items():
+                        if k2 == "type" or not isinstance(v2, dict):
+                            continue
+                        if v2.get("type") == "subfolder":
+                            for k3, v3 in v2.items():
+                                if k3 == "type" or not isinstance(v3, dict):
+                                    continue
+                                if v3.get("type") not in ("folder", "subfolder"):
+                                    _visit((k1, k2, k3), v3)
+                        else:
+                            _visit((k1, "", k2), v2)
+                elif t1 != "subfolder":
+                    _visit(("", "", k1), v1)
+
+        if allow_dup_diag:
+            self._diagnostic_duplicate_uids = dups
+            if dups:
+                self._recovery_readonly = True
+
+        self._uid_to_coord_index = new_idx
+        self._uid_index_gen = int(getattr(self, "_connections_mutation_gen", 0))
+        return new_idx
+
+    def _get_coherent_uid_index_unlocked(self):
+        cur_gen = int(getattr(self, "_connections_mutation_gen", 0))
+        idx = getattr(self, "_uid_to_coord_index", None)
+        idx_gen = int(getattr(self, "_uid_index_gen", -1))
+        if idx is None or idx_gen != cur_gen:
+            return self._rebuild_uid_index_unlocked(allow_dup_diag=False)
+        return idx
 
     @property
     def privatekey(self):
         if getattr(self, '_privatekey_obj', None) is None:
             if not os.path.lexists(self.key):
-                if getattr(self, '_readonly_snapshot', False):
+                has_keybag = bool(getattr(self, "keybag_path", None) and os.path.lexists(self.keybag_path))
+                if (
+                    getattr(self, '_readonly_snapshot', False)
+                    or getattr(self, '_recovery_mode', False)
+                    or has_keybag
+                    or self._is_v2_security_active()
+                ):
                     raise FileNotFoundError(f"RSA key file not found: {self.key}")
                 self._privatekey_obj = self._createkey(self.key)
             else:
@@ -331,7 +667,14 @@ class configfile:
                 if is_compose_expression(item):
                     validate_compose_syntax(item)
 
-    def _walk_connections_validate_unlocked(self, container):
+    def _walk_connections_validate_unlocked(
+        self,
+        container,
+        *,
+        seen_uids=None,
+        allow_dup_diag: bool = False,
+        _prefix: tuple[str, ...] = (),
+    ):
         """Recursively validate all connection dicts inside nested folders/subfolders."""
         if not isinstance(container, dict):
             raise TypeError("Connections container must be a dict")
@@ -339,13 +682,30 @@ class configfile:
             if key == "type" or not isinstance(val, dict):
                 continue
             entry_type = val.get("type")
+            coord_path = (*_prefix, key)
             if entry_type in ("folder", "subfolder"):
-                self._walk_connections_validate_unlocked(val)
+                self._walk_connections_validate_unlocked(
+                    val,
+                    seen_uids=seen_uids,
+                    allow_dup_diag=allow_dup_diag,
+                    _prefix=coord_path,
+                )
             else:
                 self._validate_config_entry_unlocked(val)
+                if seen_uids is not None:
+                    uid = val.get("unique_id")
+                    if isinstance(uid, str) and uid:
+                        prev = seen_uids.get(uid)
+                        if prev is not None and prev != coord_path:
+                            if not allow_dup_diag:
+                                raise ValueError(
+                                    f"Duplicate node unique_id {uid!r} at {prev} and {coord_path}"
+                                )
+                        else:
+                            seen_uids[uid] = coord_path
 
-    def _validate_config_strict(self, data):
-        """Strictly validate config structure, budgets, and fallback rules; raises on error."""
+    def _validate_config_strict(self, data, *, allow_dup_diag: bool = False):
+        """Strictly validate config structure, budgets, UIDs, and fallback rules; raises on error."""
         if not isinstance(data, dict):
             raise TypeError("Config root must be a dict")
         required = {"config", "connections", "profiles"}
@@ -357,8 +717,25 @@ class configfile:
             raise TypeError("'connections' section must be a dict")
         if not isinstance(data["profiles"], dict):
             raise TypeError("'profiles' section must be a dict")
-        validate_config_auth_settings(data["config"])
-        self._walk_connections_validate_unlocked(data["connections"])
+        cfg_sec = data["config"]
+        if "unlock_ttl_seconds" in cfg_sec and cfg_sec["unlock_ttl_seconds"] is not None:
+            parse_unlock_ttl(cfg_sec["unlock_ttl_seconds"])
+        if (
+            "auto_cache_interactive_unlock" in cfg_sec
+            and cfg_sec["auto_cache_interactive_unlock"] is not None
+            and not isinstance(cfg_sec["auto_cache_interactive_unlock"], bool)
+        ):
+            raise ValueError("auto_cache_interactive_unlock must be a boolean")
+        if "min_security_version" in cfg_sec and cfg_sec["min_security_version"] is not None:
+            msv = cfg_sec["min_security_version"]
+            if isinstance(msv, bool) or not isinstance(msv, int) or msv < 1:
+                raise KeybagIntegrityError(f"Invalid min_security_version: {msv!r}")
+        validate_config_auth_settings(cfg_sec)
+        self._walk_connections_validate_unlocked(
+            data["connections"],
+            seen_uids={},
+            allow_dup_diag=allow_dup_diag,
+        )
         for prof_val in data["profiles"].values():
             if not isinstance(prof_val, dict):
                 raise TypeError("Each profile entry must be a dict")
@@ -367,13 +744,16 @@ class configfile:
     def _validate_config(self, data):
         """Verify config data has the required structure."""
         try:
-            self._validate_config_strict(data)
+            self._validate_config_strict(
+                data,
+                allow_dup_diag=bool(getattr(self, "_recovery_mode", False)),
+            )
         except (ValueError, TypeError, SanitizedAuthError):
             return False
         return True
 
-    def _atomic_write_text_unlocked(self, target_path, writer, *, expected_fingerprint=None):
-        """Atomically write text file with symlink refusal, 0o600 mode, fsync, optional CAS, and os.replace."""
+    def _atomic_write_text_unlocked(self, target_path, writer, *, expected_fingerprint=None, fsync_file=True):
+        """Atomically write text file with symlink refusal, 0o600 mode, optional fsync, CAS, and os.replace."""
         if os.path.islink(target_path):
             raise OSError(f"Refusing to write through symlink: {target_path}")
         target_dir = os.path.dirname(os.path.abspath(target_path)) or "."
@@ -388,7 +768,8 @@ class configfile:
                 os.fchmod(f.fileno(), 0o600)
                 writer(f)
                 f.flush()
-                os.fsync(f.fileno())
+                if fsync_file:
+                    os.fsync(f.fileno())
             if expected_fingerprint is not None:
                 open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                 try:
@@ -438,15 +819,25 @@ class configfile:
                 os.close(dir_fd)
 
     def _loadconfig(self, conf):
-        #Loads config file using dual cache
+        # Loads config file using dual cache (never silently wipes v2/recovery vaults)
         cache_exists = os.path.exists(self.cachefile)
         yaml_time = os.path.getmtime(conf) if os.path.exists(conf) else 0
         cache_time = os.path.getmtime(self.cachefile) if cache_exists else 0
+        has_keybag = bool(getattr(self, "keybag_path", None) and os.path.lexists(self.keybag_path))
+        has_journal = bool(
+            getattr(self, "defaultdir", None)
+            and os.path.lexists(os.path.join(self.defaultdir, MIGRATE_JOURNAL_FILENAME))
+        )
+        no_wipe = bool(getattr(self, "_recovery_mode", False) or has_keybag or has_journal)
 
-        if not cache_exists or yaml_time > cache_time:
+        if no_wipe or not cache_exists or yaml_time > cache_time:
             with open(conf, 'r') as f:
                 data = yaml.safe_load(f)
             if not self._validate_config(data):
+                if no_wipe:
+                    raise InvalidConfigurationError(
+                        f"Refusing to overwrite protected or recovery configuration {conf}"
+                    )
                 # YAML is broken, try to recover from cache
                 if cache_exists:
                     printer.warning("Config file appears corrupt, recovering from cache...")
@@ -469,8 +860,9 @@ class configfile:
                 # Both broken or no cache - create fresh
                 printer.error("Config file is corrupt and no valid cache exists. Creating default config.")
                 return self._createconfig(conf)
-            with suppress(OSError, TypeError, ValueError):
-                self._atomic_write_text_unlocked(self.cachefile, lambda fp: json.dump(data, fp))
+            if not getattr(self, "_recovery_readonly", False) and not getattr(self, "_readonly_snapshot", False):
+                with suppress(OSError, TypeError, ValueError):
+                    self._atomic_write_text_unlocked(self.cachefile, lambda fp: json.dump(data, fp), fsync_file=False)
             return data
         else:
             with open(self.cachefile, 'r') as f:
@@ -487,17 +879,61 @@ class configfile:
             return data
 
     def _createconfig(self, conf):
-        #Create config file (always writes defaults, safe for recovery)
+        has_keybag = bool(getattr(self, "keybag_path", None) and os.path.lexists(self.keybag_path))
+        has_journal = bool(
+            getattr(self, "defaultdir", None)
+            and os.path.lexists(os.path.join(self.defaultdir, MIGRATE_JOURNAL_FILENAME))
+        )
+        if getattr(self, "_recovery_readonly", False) or has_keybag or has_journal:
+            raise InvalidConfigurationError(
+                f"Refusing to recreate config.yaml in presence of v2 keybag or migration journal: {conf}"
+            )
+        # Create config file (always writes defaults, safe for recovery)
         defaultconfig = {'config': {'case': False, 'idletime': 30, 'fzf': False}, 'connections': {}, 'profiles': { "default": { "host":"", "protocol":"ssh", "port":"", "user":"", "password":"", "options":"", "logs":"", "tags": "", "jumphost":"", "fallback": ""}}}
         self._atomic_write_text_unlocked(
             conf,
             lambda f: yaml.dump(defaultconfig, f, Dumper=NoAliasDumper, default_flow_style=False, sort_keys=False),
         )
         with suppress(OSError, TypeError, ValueError):
-            self._atomic_write_text_unlocked(self.cachefile, lambda f: json.dump(defaultconfig, f))
+            self._atomic_write_text_unlocked(self.cachefile, lambda f: json.dump(defaultconfig, f), fsync_file=False)
         return defaultconfig
 
+    def _reload_from_disk_if_stale_unlocked(self) -> bool:
+        """Reload RAM state from disk if config.yaml digest changed out-of-band; returns True if reloaded."""
+        conf_path = getattr(self, "file", None)
+        loaded_sha = getattr(self, "_loaded_config_sha256", None)
+        if not conf_path or loaded_sha is None or not os.path.exists(conf_path):
+            return False
+        try:
+            with open(conf_path, "rb") as fp:
+                disk_bytes = fp.read()
+        except OSError:
+            return False
+        disk_sha = hashlib.sha256(disk_bytes).hexdigest()
+        if disk_sha == loaded_sha:
+            return False
+        data = yaml.safe_load(disk_bytes.decode("utf-8"))
+        self._validate_config_strict(
+            data,
+            allow_dup_diag=bool(getattr(self, "_recovery_mode", False)),
+        )
+        self.config.clear()
+        self.config.update(deepcopy(data["config"]))
+        self.connections.clear()
+        self.connections.update(deepcopy(data["connections"]))
+        self.profiles.clear()
+        self.profiles.update(deepcopy(data["profiles"]))
+        self._loaded_config_sha256 = disk_sha
+        self._invalidate_connections_index_unlocked()
+        return True
+
     def _saveconfig_unlocked(self, conf, *, _raise_on_error=False, expected_fingerprint=None):
+        if getattr(self, "_readonly_snapshot", False) and not getattr(self, "file", None):
+            raise InvalidConfigurationError("Cannot save read-only configfile snapshot")
+        if getattr(self, "_recovery_readonly", False) and not getattr(self, "_allow_recovery_write", False):
+            raise InvalidConfigurationError(
+                "Configuration is in recovery read-only mode; complete migration recovery or repair first."
+            )
         # Save config file atomically inside _mutation_lock without invoking hooks or printer
         newconfig = {
             "config": self.config,
@@ -521,10 +957,13 @@ class configfile:
                 raise
             return 1, f"Failed to save config: {e}"
 
+        with suppress(OSError), open(conf, "rb") as fp:
+            self._loaded_config_sha256 = hashlib.sha256(fp.read()).hexdigest()
+
         # YAML is safely committed on disk; fsync dir and sidecar caches are non-fatal
         self._fsync_dir_nonfatal(conf)
         try:
-            self._atomic_write_text_unlocked(self.cachefile, lambda f: json.dump(newconfig, f))
+            self._atomic_write_text_unlocked(self.cachefile, lambda f: json.dump(newconfig, f), fsync_file=False)
             self._cache_dirty = False
             if self._is_context_filtering_enabled_unlocked():
                 self._generate_nodes_cache_unlocked(_raise_on_error=True)
@@ -560,10 +999,23 @@ class configfile:
         return rc
 
     def transactional_update(self, mutator, *, expected_fingerprint=None, _run_post_hooks=True):
-        """Run mutator atomically inside _mutation_lock with in-place RAM rollback on error."""
+        """Run mutator atomically inside _mutation_lock with in-place RAM rollback and reentrant tx caching."""
+        if getattr(self, "_readonly_snapshot", False) and not getattr(self, "file", None):
+            raise InvalidConfigurationError("Cannot run transactional_update on read-only snapshot")
+        if getattr(self, "_recovery_readonly", False) and not getattr(self, "_allow_recovery_write", False):
+            raise InvalidConfigurationError(
+                "Configuration is in recovery read-only mode; complete migration recovery or repair first."
+            )
         save_desc = type(self).__dict__.get("_saveconfig")
         mocked_save = "_saveconfig" in self.__dict__ or not isinstance(save_desc, MethodHook)
         with self._mutation_lock:
+            tx_depth = int(getattr(self, "_tx_v2_active_depth", 0))
+            if tx_depth == 0:
+                if not mocked_save and expected_fingerprint is None:
+                    self._reload_from_disk_if_stale_unlocked()
+                self._tx_v2_active_val = self._is_v2_security_active()
+            self._tx_v2_active_depth = tx_depth + 1
+
             snap_config = deepcopy(self.config)
             snap_connections = deepcopy(self.connections)
             snap_profiles = deepcopy(self.profiles)
@@ -574,7 +1026,8 @@ class configfile:
                         "config": self.config,
                         "connections": self.connections,
                         "profiles": self.profiles,
-                    }
+                    },
+                    allow_dup_diag=bool(getattr(self, "_recovery_mode", False) and getattr(self, "_allow_recovery_write", False)),
                 )
                 if mocked_save:
                     rc = self._saveconfig(self.file)
@@ -593,7 +1046,14 @@ class configfile:
                 self.connections.update(snap_connections)
                 self.profiles.clear()
                 self.profiles.update(snap_profiles)
+                self._invalidate_connections_index_unlocked()
                 raise
+            finally:
+                new_depth = max(0, int(getattr(self, "_tx_v2_active_depth", 1)) - 1)
+                self._tx_v2_active_depth = new_depth
+                if new_depth == 0:
+                    self._tx_v2_active_val = None
+                    self._v2_active_cache = None
         if not mocked_save and _run_post_hooks:
             self._run_saveconfig_post_hooks(self.file, 0)
         return result
@@ -607,7 +1067,7 @@ class configfile:
                 "profiles": self.profiles,
             }
             try:
-                self._atomic_write_text_unlocked(self.cachefile, lambda f: json.dump(snapshot, f))
+                self._atomic_write_text_unlocked(self.cachefile, lambda f: json.dump(snapshot, f), fsync_file=False)
                 self._generate_nodes_cache_unlocked(_raise_on_error=True)
                 self._cache_dirty = False
                 return True
@@ -637,9 +1097,9 @@ class configfile:
             if profiles is None:
                 profiles = list(self.profiles.keys())
 
-            self._atomic_write_text_unlocked(self.fzf_cachefile, lambda f: f.write("\n".join(nodes)))
-            self._atomic_write_text_unlocked(self.folders_cachefile, lambda f: f.write("\n".join(folders)))
-            self._atomic_write_text_unlocked(self.profiles_cachefile, lambda f: f.write("\n".join(profiles)))
+            self._atomic_write_text_unlocked(self.fzf_cachefile, lambda f: f.write("\n".join(nodes)), fsync_file=False)
+            self._atomic_write_text_unlocked(self.folders_cachefile, lambda f: f.write("\n".join(folders)), fsync_file=False)
+            self._atomic_write_text_unlocked(self.profiles_cachefile, lambda f: f.write("\n".join(profiles)), fsync_file=False)
             if err_n or err_f:
                 self._cache_dirty = True
         except (OSError, TypeError, ValueError):
@@ -761,6 +1221,10 @@ class configfile:
                     os.path.join(base, ".token"),
                     os.path.join(base, ".token.lock"),
                     os.path.join(base, "gtoken.json"),
+                    os.path.join(base, KEYBAG_FILENAME),
+                    os.path.join(base, VAULT_KEYSET_FILENAME),
+                    os.path.join(base, VAULT_LOCK_FILENAME),
+                    os.path.join(base, MIGRATE_JOURNAL_FILENAME),
                     os.path.join(base, "users", "registry.yaml"),
                     os.path.join(base, "users", ".registry_initialized"),
                     os.path.join(base, "users", ".registry.lock"),
@@ -770,8 +1234,6 @@ class configfile:
             self._harden_single_file_0600(path)
 
     def _load_and_validate_key(self, keyfile):
-        from Crypto.PublicKey import RSA
-
         open_flags = (
             os.O_RDONLY
             | getattr(os, "O_NOFOLLOW", 0)
@@ -834,7 +1296,7 @@ class configfile:
                 os.close(fd)
 
         try:
-            return RSA.import_key(pem_bytes)
+            return _import_rsa_key_cached(pem_bytes)
         except (ValueError, TypeError, IndexError) as exc:
             raise InvalidConfigurationError(
                 f"RSA key file {keyfile} is corrupt or invalid PEM ({exc}); restore a valid .osk backup or remove the corrupt file explicitly (encrypted passwords will need re-entry)"
@@ -948,10 +1410,11 @@ class configfile:
         if not isinstance(prof, dict) or key not in prof:
             return None
         val = prof[key]
+        prof_scope = f"profile:{prof_name}"
         if key == "password":
             if isinstance(val, str):
                 if is_compose_expression(val):
-                    return val
+                    return wrap_scoped_secret(val, owner_scope=prof_scope, field_type="compose")
                 if val.startswith("@") and val[1:] in self.profiles:
                     sub = self._resolve_profile_attr_unlocked(
                         val[1:],
@@ -960,7 +1423,7 @@ class configfile:
                         visited=visited | {prof_name},
                     )
                     return sub if sub is not None else val
-                return val
+                return wrap_scoped_secret(val, owner_scope=prof_scope, field_type="node.password")
             if isinstance(val, list):
                 resolved_list = []
                 for item in val:
@@ -983,7 +1446,9 @@ class configfile:
                         else:
                             resolved_list.append(item)
                     else:
-                        resolved_list.append(deepcopy(item))
+                        copied_item = deepcopy(item)
+                        ft = "compose" if is_compose_expression(copied_item) else "node.password"
+                        resolved_list.append(wrap_scoped_secret(copied_item, owner_scope=prof_scope, field_type=ft))
                 return resolved_list
             return deepcopy(val)
 
@@ -996,6 +1461,54 @@ class configfile:
             )
             return sub if sub is not None else ""
         return deepcopy(val)
+
+    @staticmethod
+    def _wrap_fallback_provenance_unlocked(raw_fb, *, owner_scope: str):
+        """Attach ScopedSecretStr provenance to direct secrets inside a fallback structure."""
+        if not owner_scope or raw_fb in (None, "", []):
+            return raw_fb
+
+        def _wrap_scalar(val, default_ft="node.fallback"):
+            if not isinstance(val, str) or not val:
+                return val
+            if is_compose_expression(val):
+                return wrap_scoped_secret(val, owner_scope=owner_scope, field_type="compose")
+            if val.startswith("@") and "+" not in val:
+                return val
+            return wrap_scoped_secret(val, owner_scope=owner_scope, field_type=default_ft)
+
+        if isinstance(raw_fb, str):
+            stripped = raw_fb.strip()
+            if stripped.startswith("@") and not stripped.startswith("@@") and not is_compose_expression(stripped):
+                return raw_fb
+            return _wrap_scalar(raw_fb)
+
+        if isinstance(raw_fb, dict):
+            out = deepcopy(raw_fb)
+            pw = out.get("password")
+            if isinstance(pw, list):
+                out["password"] = [_wrap_scalar(x) for x in pw]
+            elif pw not in (None, ""):
+                out["password"] = _wrap_scalar(pw)
+            return out
+
+        if isinstance(raw_fb, list):
+            out_list = []
+            for item in raw_fb:
+                if isinstance(item, str):
+                    out_list.append(_wrap_scalar(item))
+                elif isinstance(item, dict):
+                    item_copy = deepcopy(item)
+                    pw = item_copy.get("password")
+                    if isinstance(pw, list):
+                        item_copy["password"] = [_wrap_scalar(x) for x in pw]
+                    elif pw not in (None, ""):
+                        item_copy["password"] = _wrap_scalar(pw)
+                    out_list.append(item_copy)
+                else:
+                    out_list.append(deepcopy(item))
+            return out_list
+        return raw_fb
 
     def _find_inherited_profile_fallback_unlocked(self, raw_user, raw_pw):
         """Inherit fallback from a primary @profile referenced by node user/password."""
@@ -1025,7 +1538,10 @@ class configfile:
                     if prof_fb in (None, "", []) and isinstance(prof.get("tags"), dict):
                         prof_fb = prof["tags"].get("fallback")
                     if prof_fb not in (None, "", []):
-                        return deepcopy(prof_fb)
+                        return self._wrap_fallback_provenance_unlocked(
+                            deepcopy(prof_fb),
+                            owner_scope=f"profile:{prof_name}",
+                        )
                     next_val = prof.get(field)
                     if isinstance(next_val, (list, tuple)):
                         next_ref = next(
@@ -1056,15 +1572,32 @@ class configfile:
         raw_user = node_dict.get("user")
         raw_pw = node_dict.get("password")
         raw_fb = node_dict.pop("fallback", None)
+        node_uid = str(node_dict.get("unique_id") or "")
+        node_scope = f"node:{node_uid}" if node_uid else ""
+        fb_is_inherited = False
 
         for key, value in list(node_dict.items()):
+            if key == "unique_id":
+                continue
             if key == "password":
                 if isinstance(value, str):
                     if is_compose_expression(value):
+                        if node_scope:
+                            node_dict["password"] = wrap_scoped_secret(
+                                value,
+                                owner_scope=node_scope,
+                                field_type="compose",
+                            )
                         continue
                     if value.startswith("@") and value[1:] in self.profiles:
                         resolved = self._resolve_profile_attr_unlocked(value[1:], "password")
                         node_dict["password"] = resolved if resolved is not None else ""
+                    elif node_scope and value != "":
+                        node_dict["password"] = wrap_scoped_secret(
+                            value,
+                            owner_scope=node_scope,
+                            field_type="node.password",
+                        )
                 elif isinstance(value, list):
                     resolved_pw = []
                     for item in value:
@@ -1082,7 +1615,11 @@ class configfile:
                             else:
                                 resolved_pw.append("")
                         else:
-                            resolved_pw.append(deepcopy(item))
+                            copied_item = deepcopy(item)
+                            if node_scope and isinstance(copied_item, str) and copied_item != "":
+                                ft = "compose" if is_compose_expression(copied_item) else "node.password"
+                                copied_item = wrap_scoped_secret(copied_item, owner_scope=node_scope, field_type=ft)
+                            resolved_pw.append(copied_item)
                     node_dict["password"] = resolved_pw
                 continue
 
@@ -1103,9 +1640,12 @@ class configfile:
         )
         if raw_fb in (None, "", []) and not tags_fb_present:
             raw_fb = self._find_inherited_profile_fallback_unlocked(raw_user, raw_pw)
+            fb_is_inherited = raw_fb not in (None, "", [])
 
         resolved_fb = []
         if raw_fb not in (None, "", []):
+            if not fb_is_inherited and node_scope:
+                raw_fb = self._wrap_fallback_provenance_unlocked(raw_fb, owner_scope=node_scope)
             resolved_fb = resolve_fallback_entries(raw_fb, self.profiles)
 
         if resolved_fb:
@@ -1120,7 +1660,10 @@ class configfile:
                 node_dict["tags"] = {"_raw": tags_val, "_fallback": resolved_fb}
         elif isinstance(node_dict.get("tags"), dict) and node_dict["tags"].get("fallback") not in (None, "", []):
             tags_copy = deepcopy(node_dict["tags"])
-            tags_copy["_fallback"] = resolve_fallback_entries(tags_copy["fallback"], self.profiles)
+            tags_fb = tags_copy["fallback"]
+            if node_scope:
+                tags_fb = self._wrap_fallback_provenance_unlocked(tags_fb, owner_scope=node_scope)
+            tags_copy["_fallback"] = resolve_fallback_entries(tags_fb, self.profiles)
             node_dict["tags"] = tags_copy
 
     def getitem_unlocked(self, unique, keys=None, extract=False):
@@ -1220,7 +1763,38 @@ class configfile:
         jumphost='',
         fallback='',
         type="connection",
+        unique_id='',
+        ignore_coord=None,
     ):
+        target_coord = (folder, subfolder, id)
+        existing_entry = self._get_coord_entry_unlocked(target_coord)
+        existing_uid = existing_entry.get("unique_id", "") if isinstance(existing_entry, dict) else ""
+        if isinstance(unique_id, str) and unique_id:
+            effective_uid = unique_id
+        elif isinstance(existing_uid, str) and existing_uid:
+            effective_uid = existing_uid
+        else:
+            effective_uid = ""
+
+        cur_idx = getattr(self, "_uid_to_coord_index", None)
+        cur_gen = int(getattr(self, "_connections_mutation_gen", 0))
+        cur_idx_gen = int(getattr(self, "_uid_index_gen", -1))
+
+        if effective_uid:
+            idx = self._get_coherent_uid_index_unlocked()
+            owner_coord = idx.get(effective_uid)
+            eff_ignore = ignore_coord if ignore_coord is not None else target_coord
+            if owner_coord is not None:
+                live_owner = self._get_coord_entry_unlocked(owner_coord)
+                if live_owner is None or live_owner.get("unique_id") != effective_uid:
+                    idx.pop(effective_uid, None)
+                elif owner_coord != target_coord and owner_coord != eff_ignore:
+                    raise InvalidConfigurationError(
+                        f"Duplicate node unique_id {effective_uid!r} already owned by {owner_coord}"
+                    )
+        else:
+            idx = cur_idx if (cur_idx is not None and cur_idx_gen == cur_gen) else None
+
         entry = {
             "host": host,
             "options": options,
@@ -1234,6 +1808,9 @@ class configfile:
             "fallback": fallback,
             "type": type,
         }
+        if effective_uid:
+            entry["unique_id"] = effective_uid
+
         if folder == '':
             self.connections[id] = entry
         elif subfolder == '':
@@ -1241,9 +1818,22 @@ class configfile:
         else:
             self.connections[folder][subfolder][id] = entry
 
+        if isinstance(idx, dict):
+            if existing_uid and existing_uid != effective_uid and idx.get(existing_uid) == target_coord:
+                idx.pop(existing_uid, None)
+            if effective_uid:
+                idx[effective_uid] = target_coord
+        self._connections_mutation_gen = cur_gen + 1
+        if isinstance(idx, dict):
+            self._uid_index_gen = self._connections_mutation_gen
+        else:
+            self._uid_to_coord_index = None
+            self._uid_index_gen = -1
+        self._v2_active_cache = None
+
     @MethodHook
-    def _connections_add(self,*, id, host, folder='', subfolder='', options='', logs='', password='', port='', protocol='', user='', tags='', jumphost='', fallback='', type = "connection" ):
-        #Add connection from config
+    def _connections_add(self, *, id, host, folder='', subfolder='', options='', logs='', password='', port='', protocol='', user='', tags='', jumphost='', fallback='', type = "connection", unique_id = '', ignore_coord = None):
+        # Add connection from config
         with self._mutation_lock:
             self._connections_add_unlocked(
                 id=id,
@@ -1260,16 +1850,35 @@ class configfile:
                 jumphost=jumphost,
                 fallback=fallback,
                 type=type,
+                unique_id=unique_id,
+                ignore_coord=ignore_coord,
             )
-            
 
     def _connections_del_unlocked(self, *, id, folder='', subfolder=''):
+        target_coord = (folder, subfolder, id)
+        deleted_entry = self._get_coord_entry_unlocked(target_coord)
+        deleted_uid = deleted_entry.get("unique_id", "") if isinstance(deleted_entry, dict) else ""
+
         if folder == '':
             del self.connections[id]
         elif subfolder == '':
             del self.connections[folder][id]
         else:
             del self.connections[folder][subfolder][id]
+
+        cur_gen = int(getattr(self, "_connections_mutation_gen", 0))
+        cur_idx = getattr(self, "_uid_to_coord_index", None)
+        cur_idx_gen = int(getattr(self, "_uid_index_gen", -1))
+        if isinstance(cur_idx, dict) and cur_idx_gen == cur_gen:
+            if deleted_uid and cur_idx.get(deleted_uid) == target_coord:
+                cur_idx.pop(deleted_uid, None)
+            self._connections_mutation_gen = cur_gen + 1
+            self._uid_index_gen = self._connections_mutation_gen
+        else:
+            self._connections_mutation_gen = cur_gen + 1
+            self._uid_to_coord_index = None
+            self._uid_index_gen = -1
+        self._v2_active_cache = None
 
     @MethodHook
     def _connections_del(self,*, id, folder='', subfolder=''):
@@ -1296,6 +1905,7 @@ class configfile:
             del self.connections[folder]
         else:
             del self.connections[folder][subfolder]
+        self._invalidate_connections_index_unlocked()
 
     @MethodHook
     def _folder_del(self,*, folder, subfolder=''):
@@ -1316,6 +1926,7 @@ class configfile:
             "jumphost": jumphost,
             "fallback": fallback,
         }
+        self._v2_active_cache = None
 
     @MethodHook
     def _profiles_add(self,*, id, host = '', options='', logs='', password='', port='', protocol='', user='', tags='', jumphost='', fallback=''):
@@ -1337,6 +1948,7 @@ class configfile:
 
     def _profiles_del_unlocked(self, *, id):
         del self.profiles[id]
+        self._v2_active_cache = None
 
     @MethodHook
     def _profiles_del(self,*, id ):
@@ -1478,24 +2090,20 @@ class configfile:
             return self._profileused_unlocked(profile)
 
     @MethodHook
-    def encrypt(self, password, keyfile=None):
+    def encrypt(self, password, keyfile=None, *, owner_scope="", field_type=""):
         '''
-        Encrypts password using RSA keyfile
-
-        ### Parameters:  
-
-            - password (str): Plaintext password to encrypt.
-
-        ### Optional Parameters:  
-
-            - keyfile  (str): Path/file to keyfile. Default is config keyfile.
-                              
-
-        ### Returns:  
-
-            str: Encrypted password.
-
+        Encrypts password using enc:v2 AES-256-GCM (when v2 active) or RSA keyfile (legacy v1)
         '''
+        if owner_scope or field_type or self._is_v2_security_active():
+            if not owner_scope or not field_type:
+                raise AADOwnerMismatchError(
+                    "owner_scope and field_type are required to encrypt secrets on an enc:v2 vault"
+                )
+            store = getattr(self, "secret_store", None)
+            if store is None:
+                raise KeybagIntegrityError("SecretStore is not initialized")
+            return store.encrypt(password, owner_scope=owner_scope, field_type=field_type)
+
         from Crypto.Cipher import PKCS1_OAEP
         if keyfile is None and getattr(self, "_readonly_snapshot", False):
             publickey = self.publickey

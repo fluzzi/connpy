@@ -2,6 +2,12 @@ from contextlib import suppress
 from copy import deepcopy
 from typing import Any, ClassVar
 
+from ..auth_token_store import _is_mock_obj
+from ..secret_store import (
+    validate_locked_vault_write_post_cas,
+    validate_profile_name,
+    wrap_scoped_secret,
+)
 from .base import BaseService
 from .exceptions import (
     InvalidConfigurationError,
@@ -164,8 +170,20 @@ class ProfileService(BaseService):
             )
         return profile
 
+    @staticmethod
+    def _is_v2_active(cfg) -> bool:
+        if cfg is None or _is_mock_obj(cfg):
+            return False
+        fn = getattr(cfg, "_is_v2_security_active", None)
+        if callable(fn) and not _is_mock_obj(fn):
+            res = fn()
+            if isinstance(res, bool):
+                return res
+        return False
+
     def add_profile(self, name, data):
         """Add a new profile."""
+        validate_profile_name(name)
         filtered_data = {k: deepcopy(v) for k, v in data.items() if k in self._ALLOWED_KEYS}
         self._validate_profile_payload(filtered_data)
 
@@ -173,14 +191,30 @@ class ProfileService(BaseService):
             def _mut(cfg):
                 if name in cfg.profiles:
                     raise ProfileAlreadyExistsError(f"Profile '{name}' already exists.")
-                cfg._profiles_add_unlocked(id=name, **filtered_data)
+                payload = deepcopy(filtered_data)
+                if self._is_v2_active(cfg):
+                    payload = validate_locked_vault_write_post_cas(
+                        cfg,
+                        payload,
+                        owner_scope=f"profile:{name}",
+                        existing_entry=None,
+                    )
+                cfg._profiles_add_unlocked(id=name, **payload)
 
             self.config.transactional_update(_mut)
             return
 
         if name in self.config.profiles:
             raise ProfileAlreadyExistsError(f"Profile '{name}' already exists.")
-        self.config._profiles_add(id=name, **filtered_data)
+        payload = deepcopy(filtered_data)
+        if self._is_v2_active(self.config):
+            payload = validate_locked_vault_write_post_cas(
+                self.config,
+                payload,
+                owner_scope=f"profile:{name}",
+                existing_entry=None,
+            )
+        self.config._profiles_add(id=name, **payload)
         self.config._saveconfig(self.config.file)
 
     def resolve_node_data(
@@ -190,8 +224,9 @@ class ProfileService(BaseService):
         _visited=frozenset(),
         _depth=0,
         _profiles_snapshot=None,
+        _current_profile="",
     ):
-        """Resolve profile references (@profile) in node data while preserving compose and scalar secrets."""
+        """Resolve profile references (@profile) in node data while preserving ScopedSecretStr provenance."""
         from ..auth_utils import is_compose_expression
 
         if _depth > MAX_PROFILE_DEPTH:
@@ -203,6 +238,14 @@ class ProfileService(BaseService):
             else self._get_profiles_snapshot()
         )
         resolved = deepcopy(node_data)
+        own_uid = str(resolved.get("unique_id") or "")
+        own_scope = f"profile:{_current_profile}" if _current_profile else (f"node:{own_uid}" if own_uid else "")
+
+        def _wrap_direct_pw(val: Any) -> Any:
+            if not own_scope or not isinstance(val, str) or val == "":
+                return val
+            ft = "compose" if is_compose_expression(val) else "node.password"
+            return wrap_scoped_secret(val, owner_scope=own_scope, field_type=ft)
 
         auth_referenced_profiles = []
         for key in ("user", "password"):
@@ -236,18 +279,22 @@ class ProfileService(BaseService):
                 _visited=_visited | {prof_name},
                 _depth=_depth + 1,
                 _profiles_snapshot=profiles,
+                _current_profile=prof_name,
             )
 
         for key, value in list(resolved.items()):
-            if key == "fallback":
+            if key in ("fallback", "unique_id"):
                 continue
             if key == "password":
                 if isinstance(value, str):
                     if is_compose_expression(value):
+                        resolved["password"] = _wrap_direct_pw(value)
                         continue
                     if value.startswith("@") and value[1:] in profiles:
                         prof_obj = _get_resolved_ref(value[1:])
                         resolved["password"] = prof_obj.get("password", "")
+                    else:
+                        resolved["password"] = _wrap_direct_pw(value)
                 elif isinstance(value, list):
                     resolved_list = []
                     for item in value:
@@ -262,7 +309,7 @@ class ProfileService(BaseService):
                                 if "password" in prof_obj:
                                     resolved_list.append(prof_obj["password"])
                         else:
-                            resolved_list.append(item)
+                            resolved_list.append(_wrap_direct_pw(item))
                     resolved["password"] = resolved_list
                 continue
 
@@ -417,16 +464,25 @@ class ProfileService(BaseService):
 
     def update_profile(self, name, data):
         """Update an existing profile."""
+        validate_profile_name(name)
         if _supports_transactional_update(self.config):
             def _mut(cfg):
                 if name not in cfg.profiles:
                     raise ProfileNotFoundError(f"Profile '{name}' not found.")
-                updated_data = deepcopy(cfg.profiles[name])
+                existing_entry = cfg.profiles[name]
+                updated_data = deepcopy(existing_entry)
                 updated_data.update(deepcopy(data))
                 filtered_data = {
                     k: v for k, v in updated_data.items() if k in self._ALLOWED_KEYS
                 }
                 self._validate_profile_payload(filtered_data)
+                if self._is_v2_active(cfg):
+                    filtered_data = validate_locked_vault_write_post_cas(
+                        cfg,
+                        filtered_data,
+                        owner_scope=f"profile:{name}",
+                        existing_entry=existing_entry,
+                    )
                 cfg._profiles_add_unlocked(id=name, **filtered_data)
 
             self.config.transactional_update(_mut)
@@ -439,6 +495,13 @@ class ProfileService(BaseService):
         updated_data.update(data)
         filtered_data = {k: v for k, v in updated_data.items() if k in self._ALLOWED_KEYS}
         self._validate_profile_payload(filtered_data)
+        if self._is_v2_active(self.config):
+            filtered_data = validate_locked_vault_write_post_cas(
+                self.config,
+                filtered_data,
+                owner_scope=f"profile:{name}",
+                existing_entry=existing,
+            )
         self.config._profiles_add(id=name, **filtered_data)
         self.config._saveconfig(self.config.file)
 

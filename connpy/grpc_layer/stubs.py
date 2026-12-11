@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import queue
 import re
 import threading
@@ -12,10 +13,40 @@ from google.protobuf.empty_pb2 import Empty
 from .. import printer
 from ..auth_utils import MAX_REMOTE_FILTER_NODES, sanitize_log_message
 from ..hooks import MethodHook
-from ..services.exceptions import ConnpyError, NodeNotFoundError
-from ..utils import log_cleaner
+from ..secret_store import is_enc_v2_blob
+from ..services.exceptions import (
+    AADOwnerMismatchError,
+    ActiveKeyMismatchError,
+    ConnpyError,
+    KeybagIntegrityError,
+    KeybagLockedError,
+    KeybagSecurityFloorError,
+    LegacyCiphertextRejectedError,
+    NodeNotFoundError,
+    PlaintextSecretRejectedError,
+    SecretFormatSkewError,
+    SecretKeyMismatchError,
+    SecretStoreDependencyError,
+    UnsupportedKeySlotError,
+    VaultLockBusyError,
+)
 from . import connpy_pb2, connpy_pb2_grpc, remote_plugin_pb2, remote_plugin_pb2_grpc
 from .utils import from_struct, from_value, to_struct, to_value
+
+_RPC_ERR_PREFIX_MAP: tuple[tuple[str, type[ConnpyError]], ...] = (
+    ("[VAULT_LOCKED]", KeybagLockedError),
+    ("[VAULT_LOCK_BUSY]", VaultLockBusyError),
+    ("[AAD_OWNER_MISMATCH]", AADOwnerMismatchError),
+    ("[SECRET_KEY_MISMATCH]", SecretKeyMismatchError),
+    ("[ACTIVE_KEY_MISMATCH]", ActiveKeyMismatchError),
+    ("[UNSUPPORTED_KEY_SLOT]", UnsupportedKeySlotError),
+    ("[PLAINTEXT_SECRET_REJECTED]", PlaintextSecretRejectedError),
+    ("[LEGACY_CIPHERTEXT_REJECTED]", LegacyCiphertextRejectedError),
+    ("[SECRET_FORMAT_SKEW]", SecretFormatSkewError),
+    ("[KEYBAG_INTEGRITY]", KeybagIntegrityError),
+    ("[KEYBAG_SECURITY_FLOOR]", KeybagSecurityFloorError),
+    ("[SECRET_STORE_DEPENDENCY]", SecretStoreDependencyError),
+)
 
 
 def handle_errors(func):
@@ -36,6 +67,7 @@ def handle_errors(func):
             host = getattr(instance, "remote_host", "remote host")
 
             # Make common gRPC errors more readable
+            err_cls: type[ConnpyError] = ConnpyError
             if "failed to connect to all addresses" in details:
                 simplified = f"Failed to connect to remote host at {host} (Connection refused)"
             elif "Method not found" in details:
@@ -44,8 +76,13 @@ def handle_errors(func):
                 simplified = f"Request to {host} timed out"
             else:
                 simplified = details
+                for prefix, cls in _RPC_ERR_PREFIX_MAP:
+                    if prefix in details:
+                        err_cls = cls
+                        simplified = details.replace(prefix, "", 1).strip() or details
+                        break
 
-            err = ConnpyError(simplified)
+            err = err_cls(simplified)
             grpc_code = None
             if hasattr(e, "code") and callable(e.code):
                 with suppress(Exception):
@@ -61,6 +98,7 @@ _BULK_ADDED_COUNT_RE = re.compile(r"^[0-9]{1,10}$", re.ASCII)
 
 class NodeStub:
     def __init__(self, channel, remote_host, config=None):
+        self._channel = channel
         self.stub = connpy_pb2_grpc.NodeServiceStub(channel)
         self.remote_host = remote_host
         self.config = config
@@ -579,14 +617,27 @@ class NodeStub:
             self._trigger_local_cache_sync()
 
     @handle_errors
-    def move_node(self, src_id, dst_id, copy=False):
+    def move_node(self, src_id, dst_id, copy=False, strip_secrets=False):
         self._ensure_in_active_context(
             src_id, is_folder=False, not_found_msg=f"Source node '{src_id}' not found."
         )
         ctx_svc = self._get_context_service()
         if ctx_svc is not None:
             ctx_svc.validate_in_active_context(dst_id, is_folder=False)
-        req = connpy_pb2.MoveRequest(src_id=src_id, dst_id=dst_id, copy=copy)
+        if (
+            copy
+            and strip_secrets
+            and not ConfigStub(self._channel, self.remote_host).is_v2_security_active()
+        ):
+            raise SecretFormatSkewError(
+                "Remote server does not support enc:v2 --strip-secrets (upgrade server to v2)"
+            )
+        req = connpy_pb2.MoveRequest(
+            src_id=src_id,
+            dst_id=dst_id,
+            copy=copy,
+            strip_secrets=bool(strip_secrets) if copy else False,
+        )
         self.stub.move_node(req)
         self._trigger_local_cache_sync()
 
@@ -721,8 +772,32 @@ class ConfigStub:
         self.stub.set_config_folder(connpy_pb2.StringRequest(value=folder))
 
     @handle_errors
-    def encrypt_password(self, password):
-        return self.stub.encrypt_password(connpy_pb2.StringRequest(value=password)).value
+    def is_v2_security_active(self) -> bool:
+        """Check whether the authenticated remote user vault runs enc:v2 via get_settings RPC."""
+        settings = self.get_settings()
+        msv = settings.get("min_security_version", 1) if isinstance(settings, dict) else 1
+        return (
+            not isinstance(msv, bool)
+            and isinstance(msv, (int, float))
+            and math.isfinite(msv)
+            and float(msv).is_integer()
+            and int(msv) >= 2
+        )
+
+    @handle_errors
+    def encrypt_password(self, password, *, owner_scope: str = "", field_type: str = ""):
+        req = connpy_pb2.EncryptPasswordRequest(
+            value=password,
+            owner_scope=owner_scope,
+            field_type=field_type,
+        )
+        resp = self.stub.encrypt_password(req)
+        val = resp.value
+        if (owner_scope or field_type) and (not getattr(resp, "v2_active", False) or not is_enc_v2_blob(val)):
+            raise SecretFormatSkewError(
+                "Remote server returned legacy ciphertext instead of enc:v2 envelope"
+            )
+        return val
 
 class PluginStub:
     def __init__(self, channel, remote_host):

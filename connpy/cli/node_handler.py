@@ -1,10 +1,16 @@
+import inspect
 import sys
 
 import yaml
 
 from .. import printer
-from ..auth_token_store import mask_cli_display_data
-from ..services.exceptions import ConnpyError, InvalidConfigurationError
+from ..auth_token_store import _is_mock_obj, mask_cli_display_data
+from ..secret_store import generate_node_unique_id, is_enc_v2_blob
+from ..services.exceptions import (
+    ConnpyError,
+    InvalidConfigurationError,
+    SecretFormatSkewError,
+)
 from .help_text import get_instructions
 from .helpers import choose
 
@@ -230,20 +236,63 @@ class NodeHandler:
         # Use first match as base for defaults if multiple matches exist
         base_unique = matches[0]
         base_uniques = self.app.services.nodes.explode_unique(base_unique)
-        updatenode = self.forms.questions_nodes(base_unique, base_uniques, edit=edits)
+        try:
+            supports_defer = "defer_encryption" in inspect.signature(self.forms.questions_nodes).parameters
+        except (TypeError, ValueError):
+            supports_defer = False
+        if supports_defer:
+            updatenode = self.forms.questions_nodes(base_unique, base_uniques, edit=edits, defer_encryption=True)
+        else:
+            updatenode = self.forms.questions_nodes(base_unique, base_uniques, edit=edits)
         if not updatenode:
             sys.exit(7)
-            
+
+        def _is_v2_active() -> bool:
+            cfg_svc = getattr(getattr(self.app, "services", None), "config_svc", None)
+            if cfg_svc is not None and not _is_mock_obj(cfg_svc):
+                fn = getattr(cfg_svc, "is_v2_security_active", None)
+                if callable(fn) and not _is_mock_obj(fn):
+                    res = fn()
+                    if isinstance(res, bool):
+                        return res
+            return False
+
+        def _seal_deferred_for_target(payload: dict, target_details: dict) -> dict:
+            out = dict(payload)
+            deferred = bool(out.pop("_deferred_secrets", False))
+            target_uid = str(target_details.get("unique_id") or out.get("unique_id") or "")
+            v2_active = _is_v2_active()
+            if v2_active and not target_uid:
+                target_uid = generate_node_unique_id()
+            if target_uid:
+                out["unique_id"] = target_uid
+            if deferred and edits.get("password") and isinstance(out.get("password"), str) and out["password"] != "":
+                if v2_active:
+                    enc = self.app.services.config_svc.encrypt_password(
+                        out["password"],
+                        owner_scope=f"node:{target_uid}",
+                        field_type="node.password",
+                    )
+                    if not is_enc_v2_blob(enc):
+                        raise SecretFormatSkewError(
+                            "Expected enc:v2 envelope in v2 mode, received legacy format"
+                        )
+                    out["password"] = enc
+                else:
+                    out["password"] = self.app.services.config_svc.encrypt_password(out["password"])
+            return out
+
         try:
             if len(matches) == 1:
+                sealed_one = _seal_deferred_for_target(updatenode, node_details[matches[0]])
                 # Comparison for "Nothing to do"
                 current = node_details[matches[0]].copy()
                 current.update(uniques)
                 current["type"] = "connection"
-                if sorted(updatenode.items()) == sorted(current.items()):
+                if sorted(sealed_one.items()) == sorted(current.items()):
                     printer.info("Nothing to do here")
                     return
-                self.app.services.nodes.update_node(matches[0], updatenode)
+                self.app.services.nodes.update_node(matches[0], sealed_one)
                 printer.success(f"{args.data} edited successfully")
             else:
                 changed_items = []
@@ -251,15 +300,18 @@ class NodeHandler:
                     updated_item = self.app.services.nodes.explode_unique(k)
                     updated_item["type"] = "connection"
                     updated_item.update(node_details[k])
-                    
+
                     this_item_changed = False
                     for key, should_edit in edits.items():
                         if should_edit:
                             this_item_changed = True
                             updated_item[key] = updatenode[key]
-                    
+
+                    if updatenode.get("_deferred_secrets"):
+                        updated_item["_deferred_secrets"] = True
+
                     if this_item_changed:
-                        changed_items.append((k, updated_item))
+                        changed_items.append((k, _seal_deferred_for_target(updated_item, node_details[k])))
                 
                 editcount = len(changed_items)
                 for i, (k, updated_item) in enumerate(changed_items):

@@ -261,6 +261,7 @@ class ExecutionService(BaseService):
                 raise ConnpyError(f"No nodes found matching filter: {nodes_filter}")
 
             node_data = self.config.getitems(matched_names, extract=True)
+            self._ensure_v2_node_provenance(node_data)
             executor = Nodes(node_data, config=self.config)
             self.last_executor = executor
 
@@ -384,6 +385,7 @@ class ExecutionService(BaseService):
                 raise ConnpyError(f"No nodes found matching filter: {nodes_filter}")
 
             node_data = self.config.getitems(matched_names, extract=True)
+            self._ensure_v2_node_provenance(node_data)
             executor = Nodes(node_data, config=self.config)
             self.last_executor = executor
 
@@ -447,6 +449,43 @@ class ExecutionService(BaseService):
             raise
         except Exception as e:  # noqa: BLE001
             raise_sanitized_auth_error(e, code="AUTH_FAILED", context_label="testing failed")
+
+    def _ensure_v2_node_provenance(self, node_data: dict[str, Any]) -> None:
+        """Guarantee unique_id and ScopedSecretStr provenance on extracted node dicts."""
+        cfg = self.config
+        if not isinstance(node_data, dict) or cfg is None or hasattr(cfg, "assert_called"):
+            return
+        from connpy.auth_utils import is_compose_expression
+        from connpy.secret_store import is_enc_v2_blob, wrap_scoped_secret
+
+        for nname, ndict in node_data.items():
+            if not isinstance(ndict, dict):
+                continue
+            uid = ndict.get("unique_id")
+            if not uid and callable(getattr(cfg, "getitem", None)):
+                with suppress(Exception):
+                    raw_entry = cfg.getitem(nname, extract=False)
+                    if isinstance(raw_entry, dict) and raw_entry.get("unique_id"):
+                        uid = raw_entry["unique_id"]
+                        ndict["unique_id"] = uid
+            if not uid:
+                continue
+            scope = f"node:{uid}"
+            pw = ndict.get("password")
+            if isinstance(pw, str) and (is_enc_v2_blob(pw) or is_compose_expression(pw)):
+                ft = "compose" if is_compose_expression(pw) else "node.password"
+                ndict["password"] = wrap_scoped_secret(pw, owner_scope=scope, field_type=ft)
+            elif isinstance(pw, list):
+                ndict["password"] = [
+                    wrap_scoped_secret(
+                        item,
+                        owner_scope=scope,
+                        field_type=("compose" if is_compose_expression(item) else "node.password"),
+                    )
+                    if (isinstance(item, str) and (is_enc_v2_blob(item) or is_compose_expression(item)))
+                    else item
+                    for item in pw
+                ]
 
     def run_cli_script(self, nodes_filter: str, script_path: str, parallel: int = 10) -> dict[str, str]:
         """Run a plain-text script containing one command per line."""

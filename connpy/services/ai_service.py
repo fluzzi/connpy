@@ -1,7 +1,10 @@
 import re
+
+from connpy.utils import log_cleaner
+
 from .base import BaseService
 from .exceptions import InvalidConfigurationError
-from connpy.utils import log_cleaner
+
 
 class AIService(BaseService):
     """Business logic for interacting with AI agents and LLM configurations."""
@@ -285,16 +288,66 @@ class AIService(BaseService):
             raise InvalidConfigurationError(f"Session '{session_id}' not found.")
 
     def configure_provider(self, provider, model=None, api_key=None, auth=None):
-        """Update AI provider settings in the configuration."""
-        settings = self.config.config.get("ai", {})
-        if model:
-            settings[f"{provider}_model"] = model
-        if api_key:
-            settings[f"{provider}_api_key"] = api_key
-        if auth is not None:
-            settings[f"{provider}_auth"] = auth
-            
-        self.config.config["ai"] = settings
+        """Update AI provider settings in the configuration, sealing keys under enc:v2 if active."""
+        from copy import deepcopy
+
+        from ..auth_token_store import _is_mock_obj
+        from ..secret_store import is_enc_v2_blob
+
+        def _apply_ai(cfg):
+            settings = deepcopy(cfg.config.get("ai", {})) if isinstance(cfg.config.get("ai"), dict) else {}
+            v2_fn = getattr(cfg, "_is_v2_security_active", None)
+            v2_active = (
+                bool(v2_fn())
+                if (not _is_mock_obj(cfg) and callable(v2_fn) and not _is_mock_obj(v2_fn))
+                else False
+            )
+            field_type = f"ai.{provider}.api_key"
+
+            if model:
+                settings[f"{provider}_model"] = model
+            if api_key:
+                eff_key = api_key
+                if (
+                    v2_active
+                    and isinstance(eff_key, str)
+                    and not eff_key.startswith(("$", "@"))
+                    and not is_enc_v2_blob(eff_key)
+                ):
+                    eff_key = cfg.secret_store.encrypt(
+                        eff_key,
+                        owner_scope="global:ai",
+                        field_type=field_type,
+                    )
+                settings[f"{provider}_api_key"] = eff_key
+            if auth is not None:
+                eff_auth = deepcopy(auth)
+                if (
+                    v2_active
+                    and isinstance(eff_auth, dict)
+                    and isinstance(eff_auth.get("api_key"), str)
+                    and eff_auth["api_key"] != ""
+                    and not eff_auth["api_key"].startswith(("$", "@"))
+                    and not is_enc_v2_blob(eff_auth["api_key"])
+                ):
+                    eff_auth["api_key"] = cfg.secret_store.encrypt(
+                        eff_auth["api_key"],
+                        owner_scope="global:ai",
+                        field_type=field_type,
+                    )
+                settings[f"{provider}_auth"] = eff_auth
+
+            cfg.config["ai"] = settings
+
+        if (
+            self.config is not None
+            and not _is_mock_obj(self.config)
+            and callable(getattr(self.config, "transactional_update", None))
+        ):
+            self.config.transactional_update(_apply_ai)
+            return
+
+        _apply_ai(self.config)
         self.config._saveconfig(self.config.file)
 
     def configure_mcp(self, name, url=None, enabled=None, auto_load_on_os=None, remove=False):

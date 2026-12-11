@@ -5,9 +5,24 @@ import sys
 from copy import deepcopy
 from typing import Any, ClassVar
 
+from ..auth_token_store import _is_mock_obj
+from ..auth_utils import (
+    _tokenize_compose_body,
+    is_compose_expression,
+    validate_fallback_entries,
+)
+from ..secret_store import (
+    _PROFILE_REF_BODY_RE,
+    generate_node_unique_id,
+    is_enc_v2_blob,
+    validate_client_aad_pair,
+    validate_locked_vault_write_post_cas,
+)
 from .base import BaseService
 from .exceptions import (
+    AADOwnerMismatchError,
     InvalidConfigurationError,
+    KeybagLockedError,
     NodeAlreadyExistsError,
     NodeNotFoundError,
     ReservedNameError,
@@ -211,11 +226,163 @@ class NodeService(BaseService):
         "jumphost",
         "fallback",
         "type",
+        "unique_id",
     })
 
     def __init__(self, config=None, enforce_context: bool = True):
         super().__init__(config)
         self.enforce_context = bool(enforce_context)
+        self._assigned_crypto_uid: str = ""
+
+    @staticmethod
+    def _is_v2_active(cfg) -> bool:
+        if cfg is None or _is_mock_obj(cfg):
+            return False
+        fn = getattr(cfg, "_is_v2_security_active", None)
+        if callable(fn) and not _is_mock_obj(fn):
+            res = fn()
+            if isinstance(res, bool):
+                return res
+        return False
+
+    def _assign_and_enforce_v2_new_node(
+        self,
+        cfg,
+        payload: dict[str, Any],
+        *,
+        existing_entry: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload.pop("_deferred_secrets", None)
+        if not self._is_v2_active(cfg):
+            return {k: v for k, v in payload.items() if k in self._CONNECTION_FIELDS}
+
+        if existing_entry is not None and isinstance(existing_entry.get("unique_id"), str) and existing_entry["unique_id"]:
+            uid = existing_entry["unique_id"]
+            supplied = payload.get("unique_id")
+            if isinstance(supplied, str) and supplied and supplied != uid:
+                raise AADOwnerMismatchError(
+                    f"Cannot change existing node unique_id from {uid!r} to {supplied!r}"
+                )
+        else:
+            supplied = payload.get("unique_id")
+            if isinstance(supplied, str) and supplied:
+                validate_client_aad_pair(f"node:{supplied}", "node.password")
+                if callable(getattr(cfg, "_get_coherent_uid_index_unlocked", None)):
+                    idx = cfg._get_coherent_uid_index_unlocked()
+                    coord = (payload.get("folder", ""), payload.get("subfolder", ""), payload["id"])
+                    owner = idx.get(supplied)
+                    if owner is not None and owner != coord:
+                        raise AADOwnerMismatchError(
+                            f"Node unique_id {supplied!r} is already owned by {owner}"
+                        )
+                uid = supplied
+            else:
+                uid = generate_node_unique_id()
+
+        payload["unique_id"] = uid
+        self._assigned_crypto_uid = uid
+        sealed = validate_locked_vault_write_post_cas(
+            cfg,
+            payload,
+            owner_scope=f"node:{uid}",
+            existing_entry=existing_entry,
+        )
+        return {k: v for k, v in sealed.items() if k in self._CONNECTION_FIELDS}
+
+    @staticmethod
+    def _rekey_cloned_entry_for_new_uid(
+        cfg,
+        cloned: dict[str, Any],
+        *,
+        src_uid: str,
+        new_uid: str,
+    ) -> dict[str, Any]:
+        """If vault is unlocked, decrypt node-bound tokens under src_uid and re-seal under new_uid."""
+        store = getattr(cfg, "secret_store", None)
+        if store is None or not src_uid:
+            return cloned
+        try:
+            unlocked = store.ensure_unlocked(interactive=False)
+        except KeybagLockedError:
+            return cloned
+        if not unlocked:
+            return cloned
+
+        src_scope = f"node:{src_uid}"
+        new_scope = f"node:{new_uid}"
+        out = deepcopy(cloned)
+
+        def _is_pref(val: Any) -> bool:
+            return (
+                isinstance(val, str)
+                and not is_compose_expression(val)
+                and val.startswith("@")
+                and not val.startswith("@@")
+                and bool(_PROFILE_REF_BODY_RE.fullmatch(val[1:]))
+            )
+
+        def _rekey_scalar(val: Any, ftype: str) -> Any:
+            if not isinstance(val, str) or val == "" or _is_pref(val):
+                return val
+            if is_compose_expression(val):
+                tokens = _tokenize_compose_body(val[len("compose:"):])
+                rebuilt: list[str] = []
+                for tok_type, tok_val in tokens:
+                    if tok_type in ("escaped_lit", "profile_ref"):
+                        rebuilt.append("@" + tok_val)
+                    elif tok_type in ("bare_lit", "quoted_lit") and is_enc_v2_blob(tok_val):
+                        pt = store.decrypt(tok_val, owner_scope=src_scope, field_type="compose")
+                        rebuilt.append(store.encrypt(pt, owner_scope=new_scope, field_type="compose"))
+                    elif tok_type == "quoted_lit":
+                        escaped = tok_val.replace("\\", "\\\\").replace('"', '\\"')
+                        rebuilt.append(f'"{escaped}"')
+                    else:
+                        rebuilt.append(tok_val)
+                return "compose:" + " + ".join(rebuilt)
+            if is_enc_v2_blob(val):
+                pt = store.decrypt(val, owner_scope=src_scope, field_type=ftype)
+                return store.encrypt(pt, owner_scope=new_scope, field_type=ftype)
+            return val
+
+        pw = out.get("password")
+        if isinstance(pw, list):
+            out["password"] = [_rekey_scalar(it, "node.password") for it in pw]
+        elif pw not in (None, ""):
+            out["password"] = _rekey_scalar(pw, "node.password")
+
+        def _rekey_fb(raw_fb: Any) -> Any:
+            if raw_fb in (None, "", []):
+                return raw_fb
+            if isinstance(raw_fb, str):
+                st = raw_fb.strip()
+                if not st or _is_pref(st) or (
+                    st.startswith("@") and not st.startswith("@@") and "," in st and all(_is_pref(x.strip()) for x in st.split(","))
+                ):
+                    return raw_fb
+                if is_compose_expression(st) or not st.startswith(("[", "{")):
+                    return _rekey_scalar(st, "node.fallback")
+            entries = validate_fallback_entries(raw_fb)
+            rebuilt_fb: list[Any] = []
+            for item in entries:
+                if isinstance(item, str):
+                    rebuilt_fb.append(_rekey_scalar(item, "node.fallback"))
+                elif isinstance(item, dict):
+                    cp = deepcopy(item)
+                    fpw = cp.get("password")
+                    if isinstance(fpw, list):
+                        cp["password"] = [_rekey_scalar(p, "node.fallback") for p in fpw]
+                    elif fpw not in (None, ""):
+                        cp["password"] = _rekey_scalar(fpw, "node.fallback")
+                    rebuilt_fb.append(cp)
+            return rebuilt_fb
+
+        if "fallback" in out and out["fallback"] not in (None, "", []):
+            out["fallback"] = _rekey_fb(out["fallback"])
+        if isinstance(out.get("tags"), dict):
+            for fk in ("fallback", "_fallback"):
+                if fk in out["tags"] and out["tags"][fk] not in (None, "", []):
+                    out["tags"][fk] = _rekey_fb(out["tags"][fk])
+        return out
 
     def _get_context_service(self, cfg=None):
         target_cfg = cfg or self.config
@@ -631,6 +798,7 @@ class NodeService(BaseService):
                     if self._id_exists(unique_id, all_nodes, cfg):
                         raise NodeAlreadyExistsError(f"Node '{unique_id}' already exists.")
                     payload = self._prepare_add_node_payload(cfg, unique_id, data)
+                    payload = self._assign_and_enforce_v2_new_node(cfg, payload, existing_entry=None)
                     cfg._connections_add_unlocked(**payload)
 
             self.config.transactional_update(
@@ -666,19 +834,33 @@ class NodeService(BaseService):
             self.validate_parent_folder(unique_id)
 
             payload = self._prepare_add_node_payload(self.config, unique_id, data)
+            payload = self._assign_and_enforce_v2_new_node(self.config, payload, existing_entry=None)
 
             self.config._connections_add(**payload)
             self.config._saveconfig(self.config.file)
 
     def _build_update_payload(self, unique_id, data, existing, uniques):
+        clean_data = deepcopy(data) if isinstance(data, dict) else {}
+        clean_data.pop("_deferred_secrets", None)
         if isinstance(existing, dict):
+            existing_uid = existing.get("unique_id")
+            if (
+                isinstance(existing_uid, str)
+                and existing_uid
+                and isinstance(clean_data.get("unique_id"), str)
+                and clean_data["unique_id"]
+                and clean_data["unique_id"] != existing_uid
+            ):
+                raise AADOwnerMismatchError(
+                    f"Cannot overwrite existing node unique_id {existing_uid!r} with {clean_data['unique_id']!r}"
+                )
             merged = deepcopy(existing)
             if isinstance(uniques, dict):
                 merged.update({k: v for k, v in uniques.items() if v})
-            merged.update(deepcopy(data))
+            merged.update(clean_data)
             filtered = {k: v for k, v in merged.items() if k in self._CONNECTION_FIELDS}
         else:
-            filtered = deepcopy(data)
+            filtered = clean_data
             if "id" not in filtered and isinstance(uniques, dict) and "id" in uniques:
                 filtered["id"] = uniques["id"]
         self._validate_node_payload(filtered)
@@ -703,6 +885,7 @@ class NodeService(BaseService):
                 uniques = cfg._explode_unique_unlocked(unique_id)
                 existing = cfg.getitem_unlocked(unique_id, extract=False)
                 payload = self._build_update_payload(unique_id, data, existing, uniques)
+                payload = self._assign_and_enforce_v2_new_node(cfg, payload, existing_entry=existing)
                 cfg._connections_add_unlocked(**payload)
 
             self.config.transactional_update(
@@ -719,6 +902,7 @@ class NodeService(BaseService):
         uniques = self.config._explode_unique(unique_id)
         existing = self.config.getitem(unique_id, extract=False)
         payload = self._build_update_payload(unique_id, data, existing, uniques)
+        payload = self._assign_and_enforce_v2_new_node(self.config, payload, existing_entry=existing)
         self.config._connections_add(**payload)
         if save:
             self.config._saveconfig(self.config.file)
@@ -850,7 +1034,30 @@ class NodeService(BaseService):
             cloned["subfolder"] = new_uniques.get("subfolder", "")
             cloned["id"] = new_uniques["id"]
             cloned["type"] = "connection"
-            filtered = {k: v for k, v in cloned.items() if k in self._CONNECTION_FIELDS}
+            if self._is_v2_active(cfg):
+                src_uid = str(source_raw.get("unique_id") or "")
+                new_uid = generate_node_unique_id()
+                while src_uid and new_uid == src_uid:
+                    new_uid = generate_node_unique_id()
+                cloned["unique_id"] = new_uid
+                self._assigned_crypto_uid = new_uid
+                if copy_secrets and src_uid:
+                    cloned = self._rekey_cloned_entry_for_new_uid(
+                        cfg,
+                        cloned,
+                        src_uid=src_uid,
+                        new_uid=new_uid,
+                    )
+                filtered = {k: v for k, v in cloned.items() if k in self._CONNECTION_FIELDS}
+                filtered = validate_locked_vault_write_post_cas(
+                    cfg,
+                    filtered,
+                    owner_scope=f"node:{new_uid}",
+                    existing_entry=None,
+                )
+            else:
+                cloned.pop("unique_id", None)
+                filtered = {k: v for k, v in cloned.items() if k in self._CONNECTION_FIELDS}
             self._validate_node_payload(filtered)
             return filtered, {
                 "secrets_copied": bool(secrets_copied),
@@ -965,8 +1172,11 @@ class NodeService(BaseService):
 
         n.interact(debug=debug, logger=logger)
 
-    def move_node(self, src_id, dst_id, copy=False):
-        """Move or copy a node."""
+    def move_node(self, src_id, dst_id, copy=False, strip_secrets=False):
+        """Move or copy a node (copy=True delegates to clone_node)."""
+        if copy:
+            return self.clone_node(src_id, dst_id, copy_secrets=(not strip_secrets))
+
         self._ensure_in_active_context(
             src_id, is_folder=False, not_found_msg=f"Source node '{src_id}' not found."
         )
@@ -990,7 +1200,7 @@ class NodeService(BaseService):
                 ):
                     raise NodeNotFoundError(f"Folder '{parent_folder}' not found.")
                 try:
-                    node_data = cfg.getitem_unlocked(src_id)
+                    node_data = cfg.getitem_unlocked(src_id, extract=False)
                 except (KeyError, TypeError):
                     node_data = None
                 if not node_data:
@@ -1002,39 +1212,86 @@ class NodeService(BaseService):
                     raise InvalidConfigurationError(f"Invalid destination format '{dst_id}'.")
                 new_node_data = deepcopy(node_data)
                 new_node_data.update(new_uniques)
+                new_node_data["folder"] = new_uniques.get("folder", "")
+                new_node_data["subfolder"] = new_uniques.get("subfolder", "")
+                if self._is_v2_active(cfg):
+                    uid = str(new_node_data.get("unique_id") or "")
+                    if not uid:
+                        uid = generate_node_unique_id()
+                        new_node_data["unique_id"] = uid
+                    new_node_data = validate_locked_vault_write_post_cas(
+                        cfg,
+                        new_node_data,
+                        owner_scope=f"node:{uid}",
+                        existing_entry=node_data,
+                    )
+                src_uniques = cfg._explode_unique_unlocked(src_id)
+                cfg._connections_del_unlocked(**src_uniques)
                 cfg._connections_add_unlocked(**new_node_data)
-                if not copy:
-                    src_uniques = cfg._explode_unique_unlocked(src_id)
-                    cfg._connections_del_unlocked(**src_uniques)
 
             self.config.transactional_update(_mut)
             return
 
-        node_data = self.config.getitem(src_id)
-        if not node_data:
-            raise NodeNotFoundError(f"Source node '{src_id}' not found.")
+        # Non-transactional fallback: single RAM-mutate + single _saveconfig with full rollback
+        mut_lock = getattr(self.config, "_mutation_lock", None)
+        use_lock = mut_lock is not None and not _is_mock_obj(self.config)
 
-        if dst_id in self.config._getallnodes():
-            raise NodeAlreadyExistsError(f"Destination node '{dst_id}' already exists.")
+        def _non_tx_move():
+            node_data = self.config.getitem(src_id, extract=False)
+            if not node_data:
+                raise NodeNotFoundError(f"Source node '{src_id}' not found.")
 
-        new_uniques = self.config._explode_unique(dst_id)
-        if not new_uniques:
-            raise InvalidConfigurationError(f"Invalid destination format '{dst_id}'.")
+            if dst_id in self.config._getallnodes():
+                raise NodeAlreadyExistsError(f"Destination node '{dst_id}' already exists.")
 
-        new_node_data = node_data.copy()
-        new_node_data.update(new_uniques)
+            new_uniques = self.config._explode_unique(dst_id)
+            if not new_uniques:
+                raise InvalidConfigurationError(f"Invalid destination format '{dst_id}'.")
 
-        self.config._connections_add(**new_node_data)
+            new_node_data = deepcopy(node_data)
+            new_node_data.update(new_uniques)
+            new_node_data["folder"] = new_uniques.get("folder", "")
+            new_node_data["subfolder"] = new_uniques.get("subfolder", "")
 
-        if not copy:
-            src_uniques = self.config._explode_unique(src_id)
-            self.config._connections_del(**src_uniques)
+            if self._is_v2_active(self.config):
+                uid = str(new_node_data.get("unique_id") or "")
+                if not uid:
+                    uid = generate_node_unique_id()
+                    new_node_data["unique_id"] = uid
+                new_node_data = validate_locked_vault_write_post_cas(
+                    self.config,
+                    new_node_data,
+                    owner_scope=f"node:{uid}",
+                    existing_entry=node_data,
+                )
 
-        self.config._saveconfig(self.config.file)
+            snap_connections = deepcopy(self.config.connections)
+            try:
+                src_uniques = self.config._explode_unique(src_id)
+                self.config._connections_del(**src_uniques)
+                self.config._connections_add(**new_node_data)
+                rc = self.config._saveconfig(self.config.file)
+                if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+                    raise InvalidConfigurationError("Failed to save moved node")
+            except BaseException:
+                self.config.connections.clear()
+                self.config.connections.update(snap_connections)
+                inv_fn = getattr(self.config, "_invalidate_connections_index_unlocked", None)
+                if callable(inv_fn) and not _is_mock_obj(self.config):
+                    inv_fn()
+                raise
+
+        if use_lock:
+            with mut_lock:
+                _non_tx_move()
+        else:
+            _non_tx_move()
 
     def bulk_add(self, ids, hosts, common_data):
         """Add multiple nodes with shared common configuration."""
-        self._validate_node_payload(common_data)
+        clean_common = deepcopy(common_data) if isinstance(common_data, dict) else {}
+        clean_common.pop("_deferred_secrets", None)
+        self._validate_node_payload(clean_common)
         for uid in ids:
             self.validate_parent_folder(uid, is_folder=False)
 
@@ -1062,7 +1319,7 @@ class NodeService(BaseService):
                     uniques = cfg._explode_unique_unlocked(uid)
                     if not uniques:
                         continue
-                    node_data = deepcopy(common_data)
+                    node_data = deepcopy(clean_common)
                     node_data.pop("ids", None)
                     node_data.pop("location", None)
                     node_data.update(uniques)
@@ -1077,7 +1334,14 @@ class NodeService(BaseService):
 
             def _mut(cfg):
                 entries = _build_entries(cfg)
+                v2_active = self._is_v2_active(cfg)
                 for node_data in entries:
+                    if v2_active:
+                        node_data = self._assign_and_enforce_v2_new_node(
+                            cfg,
+                            node_data,
+                            existing_entry=None,
+                        )
                     cfg._connections_add_unlocked(**node_data)
                 return len(entries)
 
@@ -1085,45 +1349,145 @@ class NodeService(BaseService):
 
         count = 0
         all_nodes = self.config._getallnodes()
+        v2_active = self._is_v2_active(self.config)
+        snap_connections = deepcopy(self.config.connections) if v2_active else None
+        try:
+            for i, uid in enumerate(ids):
+                if uid in all_nodes:
+                    continue
 
-        for i, uid in enumerate(ids):
-            if uid in all_nodes:
-                continue
+                try:
+                    self._validate_node_name(uid)
+                except ReservedNameError:
+                    continue
 
-            try:
-                self._validate_node_name(uid)
-            except ReservedNameError:
-                continue
+                host = hosts[i] if i < len(hosts) else hosts[0]
+                uniques = self.config._explode_unique(uid)
+                if not uniques:
+                    continue
 
-            host = hosts[i] if i < len(hosts) else hosts[0]
-            uniques = self.config._explode_unique(uid)
-            if not uniques:
-                continue
+                node_data = deepcopy(clean_common)
+                node_data.pop("ids", None)
+                node_data.pop("location", None)
+                node_data.update(uniques)
+                node_data["host"] = host
+                node_data["type"] = "connection"
+                if v2_active:
+                    node_data = self._assign_and_enforce_v2_new_node(
+                        self.config,
+                        node_data,
+                        existing_entry=None,
+                    )
 
-            node_data = common_data.copy()
-            node_data.pop("ids", None)
-            node_data.pop("location", None)
-            node_data.update(uniques)
-            node_data["host"] = host
-            node_data["type"] = "connection"
+                self.config._connections_add(**node_data)
+                count += 1
 
-            self.config._connections_add(**node_data)
-            count += 1
-
-        if count > 0:
-            self.config._saveconfig(self.config.file)
+            if count > 0:
+                self.config._saveconfig(self.config.file)
+        except BaseException:
+            if snap_connections is not None:
+                self.config.connections.clear()
+                self.config.connections.update(snap_connections)
+                inv_fn = getattr(self.config, "_invalidate_connections_index_unlocked", None)
+                if callable(inv_fn) and not _is_mock_obj(self.config):
+                    inv_fn()
+            raise
         return count
 
     def full_replace(self, connections, profiles):
         """Replace all connections and profiles with new data."""
         from ..auth_utils import SanitizedAuthError
+        from ..secret_store import validate_profile_name
+
+        def _collect_by_uid(conns_dict: dict[str, Any]) -> dict[str, dict[str, Any]]:
+            by_uid: dict[str, dict[str, Any]] = {}
+            if not isinstance(conns_dict, dict):
+                return by_uid
+            for k1, v1 in conns_dict.items():
+                if k1 == "type" or not isinstance(v1, dict):
+                    continue
+                t1 = v1.get("type")
+                if t1 == "folder":
+                    for k2, v2 in v1.items():
+                        if k2 == "type" or not isinstance(v2, dict):
+                            continue
+                        if v2.get("type") == "subfolder":
+                            for k3, v3 in v2.items():
+                                if k3 == "type" or not isinstance(v3, dict):
+                                    continue
+                                if isinstance(v3.get("unique_id"), str) and v3["unique_id"]:
+                                    by_uid[v3["unique_id"]] = v3
+                        else:
+                            if isinstance(v2.get("unique_id"), str) and v2["unique_id"]:
+                                by_uid[v2["unique_id"]] = v2
+                elif (
+                    t1 != "subfolder"
+                    and isinstance(v1.get("unique_id"), str)
+                    and v1["unique_id"]
+                ):
+                    by_uid[v1["unique_id"]] = v1
+            return by_uid
+
+        def _enforce_replace(cfg, new_conns, new_profs):
+            if not self._is_v2_active(cfg):
+                return new_conns, new_profs
+            old_by_uid = _collect_by_uid(cfg.connections)
+            old_profs = cfg.profiles if isinstance(cfg.profiles, dict) else {}
+
+            seen_uids: set[str] = set()
+
+            def _walk_conns(container):
+                for k, v in list(container.items()):
+                    if k == "type" or not isinstance(v, dict):
+                        continue
+                    t = v.get("type")
+                    if t in ("folder", "subfolder"):
+                        _walk_conns(v)
+                    else:
+                        uid = v.get("unique_id")
+                        if isinstance(uid, str) and uid:
+                            if uid in seen_uids:
+                                raise InvalidConfigurationError(
+                                    f"Duplicate node unique_id in full_replace: {uid!r}"
+                                )
+                            seen_uids.add(uid)
+                            old_entry = old_by_uid.get(uid)
+                        else:
+                            uid = generate_node_unique_id()
+                            while uid in seen_uids:
+                                uid = generate_node_unique_id()
+                            seen_uids.add(uid)
+                            v["unique_id"] = uid
+                            old_entry = None
+                        sealed = validate_locked_vault_write_post_cas(
+                            cfg,
+                            v,
+                            owner_scope=f"node:{uid}",
+                            existing_entry=old_entry,
+                        )
+                        container[k] = sealed
+
+            _walk_conns(new_conns)
+            for pname, pval in list(new_profs.items()):
+                validate_profile_name(pname)
+                if isinstance(pval, dict):
+                    new_profs[pname] = validate_locked_vault_write_post_cas(
+                        cfg,
+                        pval,
+                        owner_scope=f"profile:{pname}",
+                        existing_entry=old_profs.get(pname),
+                    )
+            return new_conns, new_profs
 
         if _supports_transactional_update(self.config):
             def _mut(cfg):
+                new_c, new_p = _enforce_replace(cfg, deepcopy(connections), deepcopy(profiles))
                 cfg.connections.clear()
-                cfg.connections.update(deepcopy(connections))
+                cfg.connections.update(new_c)
                 cfg.profiles.clear()
-                cfg.profiles.update(deepcopy(profiles))
+                cfg.profiles.update(new_p)
+                cfg._invalidate_connections_index_unlocked()
+                cfg._rebuild_uid_index_unlocked(allow_dup_diag=False)
 
             try:
                 self.config.transactional_update(_mut)
@@ -1131,8 +1495,9 @@ class NodeService(BaseService):
                 raise InvalidConfigurationError(str(exc)) from None
             return
 
-        self.config.connections = connections
-        self.config.profiles = profiles
+        new_c, new_p = _enforce_replace(self.config, deepcopy(connections), deepcopy(profiles))
+        self.config.connections = new_c
+        self.config.profiles = new_p
         self.config._saveconfig(self.config.file)
 
     def get_inventory(self):

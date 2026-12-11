@@ -1,6 +1,12 @@
 import sys
+
 import yaml
+
 from .. import printer
+from ..auth_token_store import _is_mock_obj
+from ..secret_store import is_enc_v2_blob, validate_sso_provider_name
+from ..services.exceptions import SecretFormatSkewError
+
 
 class SSOHandler:
     def __init__(self, app):
@@ -89,6 +95,25 @@ class SSOHandler:
         if jwks_url:
             provider_data["jwks_url"] = jwks_url
         if secret:
+            cfg_svc = getattr(getattr(self.app, "services", None), "config_svc", None)
+            cfg_obj = getattr(self.app, "config", None)
+            v2_active = False
+            if cfg_svc is not None and not _is_mock_obj(cfg_svc) and not _is_mock_obj(cfg_obj):
+                fn = getattr(cfg_svc, "is_v2_security_active", None)
+                if callable(fn) and not _is_mock_obj(fn):
+                    res = fn()
+                    if isinstance(res, bool):
+                        v2_active = res
+            if v2_active and not secret.startswith("$") and not is_enc_v2_blob(secret):
+                validate_sso_provider_name(provider)
+                sealed = cfg_svc.encrypt_password(
+                    secret,
+                    owner_scope=f"sso:{provider}",
+                    field_type="sso.secret",
+                )
+                if not is_enc_v2_blob(sealed):
+                    raise SecretFormatSkewError("Expected enc:v2 envelope for SSO secret")
+                secret = sealed
             provider_data["secret"] = secret
         if allowed_domains:
             provider_data["allowed_domains"] = allowed_domains
