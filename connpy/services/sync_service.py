@@ -719,7 +719,7 @@ class SyncService(BaseService):
         self._last_creds_refresh_error = False
         try:
             creds = self._load_safe_gtoken_credentials(Credentials, self.scopes)
-        except (ValueError, TypeError, OSError, TokenStoreSecurityError) as exc:
+        except (ValueError, TypeError, OSError) as exc:
             printer.error(f"Refusing Google Drive token file: {exc}")
             return None
         if creds is None:
@@ -768,7 +768,7 @@ class SyncService(BaseService):
         Credentials, Request, _, RefreshError, _, _, _, _ = _get_google_libs()
         try:
             creds = self._load_safe_gtoken_credentials(Credentials)
-        except (ValueError, TypeError, OSError, TokenStoreSecurityError) as exc:
+        except (ValueError, TypeError, OSError) as exc:
             printer.warning(f"Refusing Google Drive token file: {exc}")
             return False
         if creds is None:
