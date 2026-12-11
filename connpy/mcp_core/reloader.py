@@ -41,7 +41,6 @@ from connpy.services.exceptions import (
     KeybagIntegrityError,
     KeybagLockedError,
 )
-from connpy.services.user_service import RegistryCorruptionError, UserService
 
 _UTC = datetime.timezone.utc  # noqa: UP017
 logger = logging.getLogger("connpy.mcp_core.reloader")
@@ -804,6 +803,11 @@ class InventoryReloader:
                     new_fps.append(o_fp)
 
             if srv_root is not None:
+                from connpy.services.user_service import (
+                    RegistryCorruptionError,
+                    UserService,
+                )
+
                 try:
                     phase1_has_mode_b = UserService(srv_root).has_mode_b_user_at_path(srv_root)
                 except (RegistryCorruptionError, OSError):

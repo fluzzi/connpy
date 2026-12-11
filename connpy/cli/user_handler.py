@@ -7,7 +7,6 @@ import yaml
 
 from .. import printer
 from ..services.exceptions import ConnpyError
-from ..services.user_service import DEFAULT_USER_ROLE, VALID_USER_ROLES
 
 _UTC = datetime.timezone.utc  # noqa: UP017
 
@@ -85,6 +84,8 @@ class UserHandler:
             custom_path = custom_path[0] if custom_path else None
         elif not isinstance(custom_path, str):
             custom_path = None
+        from ..services.user_service import DEFAULT_USER_ROLE
+
         role = "admin" if (getattr(args, "admin", False) is True) else DEFAULT_USER_ROLE
 
         try:
@@ -114,7 +115,7 @@ class UserHandler:
         except ValueError as e:
             printer.error(str(e))
             sys.exit(1)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             printer.error(f"Failed to create user: {e}")
             sys.exit(1)
 
@@ -141,11 +142,13 @@ class UserHandler:
         except ValueError as e:
             printer.error(str(e))
             sys.exit(1)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             printer.error(f"Failed to delete user: {e}")
             sys.exit(1)
 
     def set_role(self, args):
+        from ..services.user_service import VALID_USER_ROLES
+
         username = getattr(args, "username", None)
         role = getattr(args, "role", None)
         if not username or not isinstance(role, str) or role not in VALID_USER_ROLES:
@@ -188,7 +191,7 @@ class UserHandler:
             
             yaml_str = yaml.dump(formatted_users, sort_keys=False, default_flow_style=False)
             printer.data("Registered Users", yaml_str)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             printer.error(f"Failed to list users: {e}")
             sys.exit(1)
 
@@ -214,7 +217,7 @@ class UserHandler:
         except ValueError as e:
             printer.error(str(e))
             sys.exit(1)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             printer.error(f"Failed to retrieve user details: {e}")
             sys.exit(1)
 
@@ -232,7 +235,7 @@ class UserHandler:
         except ValueError as e:
             printer.error(str(e))
             sys.exit(1)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             printer.error(f"Failed to retrieve user details: {e}")
             sys.exit(1)
 
@@ -255,6 +258,6 @@ class UserHandler:
         except ValueError as e:
             printer.error(str(e))
             sys.exit(1)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             printer.error(f"Failed to regenerate password: {e}")
             sys.exit(1)

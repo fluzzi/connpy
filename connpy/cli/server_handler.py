@@ -18,7 +18,6 @@ from ..server_config import (
     validate_mcp_server_credentials,
 )
 from ..services.exceptions import ConnpyError, InvalidConfigurationError
-from ..services.user_service import UserService
 
 _UTC = datetime.timezone.utc  # noqa: UP017
 
@@ -91,6 +90,8 @@ class ServerHandler:
             and callable(getattr(users_svc, "get_mode_b_status_and_fp", None))
         ):
             return users_svc.get_mode_b_status_and_fp(server_root)
+        from ..services.user_service import UserService
+
         return UserService(server_root).get_mode_b_status_and_fp(server_root)
 
     def _open_server_config(self, server_root: str) -> tuple[ServerConfig, bool, tuple[int, int, int, int] | None]:

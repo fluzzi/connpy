@@ -9,7 +9,6 @@ from ..auth_token_store import _is_mock_obj
 from ..secret_store import is_enc_v2_blob, validate_sso_provider_name
 from ..server_config import ServerConfig
 from ..services.exceptions import SecretFormatSkewError
-from ..services.user_service import UserService
 
 _UTC = datetime.timezone.utc  # noqa: UP017
 
@@ -28,6 +27,8 @@ class SSOHandler:
         ):
             has_mode_b = users_svc.has_mode_b_user_at_path(server_root)
         else:
+            from ..services.user_service import UserService
+
             has_mode_b = UserService(server_root).has_mode_b_user_at_path(server_root)
         return ServerConfig(server_root, has_mode_b_at_root=has_mode_b, raise_on_error=True)
 
@@ -147,7 +148,7 @@ class SSOHandler:
                 interactive=sys.stdin.isatty(),
             )
             printer.success(f"SSO Provider '{provider}' saved successfully to server.yaml.")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             printer.error(f"Failed to save SSO configuration: {e}")
             sys.exit(1)
 
@@ -177,7 +178,7 @@ class SSOHandler:
         try:
             srv_cfg.mutate(_mutator)
             printer.success(f"SSO Provider '{provider}' deleted successfully from server.yaml.")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             printer.error(f"Failed to save SSO configuration: {e}")
             sys.exit(1)
 
