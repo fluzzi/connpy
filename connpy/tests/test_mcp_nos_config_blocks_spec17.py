@@ -683,7 +683,7 @@ class TestSpec17StatefulConfigBlocks:
             assert out_el["elicitation_approved"] is True
         assert len(prompts) == 2
         for msg in prompts:
-            assert "max_tier='L1_CONFIGURE'" in msg
+            assert "**Tier:** `L1_CONFIGURE`" in msg
             assert "L2_DESTRUCTIVE" not in msg
 
         # Decline on @int@dish denies with zero SSH

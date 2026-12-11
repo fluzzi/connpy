@@ -804,7 +804,7 @@ class TestSpec18ConfigModeShowDisplay:
 
         assert len(prompts) == 3
         for msg in prompts:
-            assert "max_tier='L1_CONFIGURE'" in msg
+            assert "**Tier:** `L1_CONFIGURE`" in msg
             assert "L2_DESTRUCTIVE" not in msg
 
         expected_tier_pairs = [

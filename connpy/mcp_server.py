@@ -215,10 +215,14 @@ _ELICITATION_SAFE_ERROR_KEYS: tuple[str, ...] = (
 _WYSIWYS_CTRL_BIDI_SET: frozenset[int] = frozenset({
     0x7F,
     0x061C,
+    0x200B,
+    0x200C,
+    0x200D,
     0x200E,
     0x200F,
     0x2028,
     0x2029,
+    0xFEFF,
     *range(0x20),
     *range(0x80, 0xA0),
     *range(0x202A, 0x202F),
@@ -4597,6 +4601,37 @@ class ConnpyMCPServer:
                 return True
         return False
 
+    @staticmethod
+    def _max_backtick_run(text: str) -> int:
+        """Return the longest contiguous backtick run in text (0 if none)."""
+        best = 0
+        cur = 0
+        for ch in text:
+            if ch == "`":
+                cur += 1
+                best = max(best, cur)
+            else:
+                cur = 0
+        return best
+
+    @classmethod
+    def _md_inline_code(cls, value: Any) -> str:
+        """Wrap value in a CommonMark-safe inline code span avoiding empty-span breakout."""
+        s = "" if value is None else str(value)
+        if not s or not s.strip():
+            return "*(vacío)*"
+        ticks = "`" * (cls._max_backtick_run(s) + 1)
+        if s.startswith("`") or s.endswith("`") or (s.startswith(" ") and s.endswith(" ")):
+            return f"{ticks} {s} {ticks}"
+        return f"{ticks}{s}{ticks}"
+
+    @classmethod
+    def _md_code_fence(cls, lines: Sequence[str], *, info: str = "") -> list[str]:
+        """Wrap pre-scrubbed lines in a fenced code block longer than any inner backtick run."""
+        body = "\n".join(lines)
+        fence = "`" * max(3, cls._max_backtick_run(body) + 1)
+        return [f"{fence}{info}", *lines, fence]
+
     def _build_device_elicitation_message(
         self,
         *,
@@ -4605,7 +4640,7 @@ class ConnpyMCPServer:
         task_entries: list[dict[str, Any]],
         known_secrets: Iterable[str] = (),
     ) -> str | None:
-        """Build dual-readable full-batch WYSIWYS device prompt; fail closed on ctrl/BiDi/leak/cap."""
+        """Build minimalist CommonMark WYSIWYS device prompt; fail closed on ctrl/BiDi/leak/cap."""
         check_values: list[Any] = [tool_name, snap.inventory_hash, self.policy_engine.config.device_mode]
         for entry in task_entries:
             check_values.append(entry.get("task_name"))
@@ -4629,63 +4664,69 @@ class ConnpyMCPServer:
             if self._has_wysiwys_ctrl_or_bidi(val):
                 return None
 
-        tool_label = _AXIS_B_TOOL_LABELS.get(str(tool_name or ""), "EXECUTION")
-        lines: list[str] = [
-            f"[CONNPY DEVICE EXECUTION APPROVAL \u2014 {tool_label}]",
-            (
-                f"Tool: {tool_name!r} | "
-                f"Device Mode: {self.policy_engine.config.device_mode!r} | "
-                f"Inventory Hash: {snap.inventory_hash!r}"
-            ),
-        ]
-        for idx, entry in enumerate(task_entries):
-            t_name = str(entry.get("task_name") or tool_name)
-            t_act = str(entry.get("action") or "run")
-            target_details = list(entry.get("target_details") or ())
-            cmd_list = list(entry.get("commands") or ())
-            exp_list = list(entry.get("expected") or ())
-
-            lines.append(f"[TASK {idx}] name={t_name!r} | action={t_act!r}")
-            lines.append(f"[TARGETS ({len(target_details)})]")
-            for td in target_details:
-                l2_note = " [L2_DESTRUCTIVE WARNING]" if td.get("has_l2") else ""
-                lines.append(
-                    "  \u2022 "
-                    f"node={str(td.get('node', ''))!r} | "
-                    f"scope={str(td.get('scope_tag', ''))!r} | "
-                    f"max_tier={str(td.get('max_tier', ''))!r}{l2_note} | "
-                    f"host={str(td.get('host', ''))!r} | "
-                    f"port={str(td.get('port', ''))!r} | "
-                    f"protocol={str(td.get('protocol', ''))!r} | "
-                    f"user={str(td.get('user', ''))!r} | "
-                    f"jumphost={str(td.get('jumphost', ''))!r} | "
-                    f"os={str(td.get('os', ''))!r};"
-                )
-            lines.append(f"[COMMANDS ({len(cmd_list)})]")
-            for c_idx, cmd in enumerate(cmd_list):
-                lines.append(f"  \u2022 [{c_idx}] {str(cmd)!r};")
-            if exp_list:
-                lines.append(f"[EXPECTED PATTERNS ({len(exp_list)})]")
-                for e_idx, exp in enumerate(exp_list):
-                    lines.append(f"  \u2022 [{e_idx}] {str(exp)!r};")
-
-        lines.extend([
-            "[ACTIONS]",
-            "  \u2022 Accept: APPROVE & execute each listed task's commands on its listed targets above.",
-            "  \u2022 Decline: DENY execution (closing/dismissing this dialog also declines on some clients).",
-            "  \u2022 Cancel: Fail closed (DENIED, zero SSH).",
-        ])
-
-        raw_message = "\n".join(lines)
         secrets_list = [s for s in known_secrets if isinstance(s, str) and len(s) >= 4]
-        scrubbed = self._scrub_elicitation_text(raw_message, secrets_list=secrets_list)
 
-        if self._has_verbatim_secret(scrubbed, secrets_list):
-            return None
+        def _scrub(v: Any) -> str:
+            return self._scrub_elicitation_text(str(v or ""), secrets_list=secrets_list)
 
-        if len(scrubbed) > MAX_ELICITATION_MESSAGE_CHARS:
+        ic = self._md_inline_code
+
+        s_tool = _scrub(tool_name)
+        s_mode = _scrub(self.policy_engine.config.device_mode)
+        s_inv_hash = _scrub(snap.inventory_hash)
+        lines: list[str] = [
+            f"### Connpy · Aprobación de ejecución ({ic(s_tool)})",
+            f"- **Modo:** {ic(s_mode)} · **Inventory Hash:** {ic(s_inv_hash)}",
+        ]
+        show_task_hdr = (str(tool_name or "") == "run_playbook") or (len(task_entries) > 1)
+        for idx, entry in enumerate(task_entries):
+            s_tname = _scrub(entry.get("task_name") or tool_name)
+            s_tact = _scrub(entry.get("action") or "run")
+            target_details = list(entry.get("target_details") or ())
+            s_cmds = [_scrub(c) for c in (entry.get("commands") or ())]
+            s_exps = [_scrub(e) for e in (entry.get("expected") or ())]
+
+            if show_task_hdr:
+                lines.append(f"#### Task {idx + 1} · {ic(s_tname)} ({ic(s_tact)})")
+            lines.append(f"**Destino(s) ({len(target_details)}):**")
+            for td in target_details:
+                s_host = _scrub(td.get("host", ""))
+                s_port = _scrub(td.get("port", ""))
+                endpoint = f"{s_host}:{s_port}" if (s_host and s_port) else (s_host or s_port)
+                meta_parts = [
+                    ic(endpoint),
+                    ic(_scrub(td.get("protocol", ""))),
+                    f"os={ic(_scrub(td.get('os', '')))}",
+                    f"user={ic(_scrub(td.get('user', '')))}",
+                ]
+                s_jump = _scrub(td.get("jumphost", ""))
+                if s_jump.strip():
+                    meta_parts.append(f"jumphost={ic(s_jump)}")
+                l2_badge = " ⚠️ **L2_DESTRUCTIVE WARNING**" if td.get("has_l2") else ""
+                lines.append(
+                    f"- {ic(_scrub(td.get('node', '')))} ({', '.join(meta_parts)})"
+                    f" · **Tier:** {ic(_scrub(td.get('max_tier', '')))}{l2_badge}"
+                    f" · **Scope:** {ic(_scrub(td.get('scope_tag', '')))}"
+                )
+            lines.append(f"**Comandos ({len(s_cmds)}):**")
+            if s_cmds:
+                lines.extend(self._md_code_fence(s_cmds, info=""))
+            else:
+                lines.append("*(vacío)*")
+            if s_exps:
+                lines.append(f"**Expected patterns ({len(s_exps)}):**")
+                lines.extend(self._md_code_fence(s_exps, info=""))
+
+        lines.append("*Accept = aprobar y ejecutar · Decline = rechazar · Cancel = abortar (sin SSH)*")
+        final_msg = "\n".join(lines)
+        if self._has_verbatim_secret(final_msg, secrets_list):
             return None
-        return scrubbed
+        post_check, _ = redact_output(final_msg, known_secrets=secrets_list, enabled=True)
+        if post_check != final_msg:
+            return None
+        if len(final_msg) > MAX_ELICITATION_MESSAGE_CHARS:
+            return None
+        return final_msg
 
     def _materialize_verified_execution_snap(
         self, snap2: InventorySnapshot
@@ -6687,125 +6728,59 @@ class ConnpyMCPServer:
         *,
         known_secrets: Iterable[str] = (),
     ) -> str | None:
-        """Build bounded dual-readable WYSIWYS approval prompt; return None (fail-closed) on overflow or leak."""
+        """Build minimalist CommonMark WYSIWYS approval prompt; return None (fail-closed) on overflow or leak."""
         diff_text = str(staged.get("diff") or "")
         if len(diff_text) > MAX_PROPOSAL_DIFF_CHARS:
             return None
 
         raw_action = str(staged.get("action") or "")
-        action_label = _AXIS_A_ACTION_LABELS.get(raw_action, "PROPOSAL")
-
-        proposal_id = _sanitize_wysiwys_text(staged.get("proposal_id", ""), single_line=True)
-        action = _sanitize_wysiwys_text(raw_action, single_line=True)
-        target = _sanitize_wysiwys_text(staged.get("target", ""), single_line=True)
-        before_hash = _sanitize_wysiwys_text(
-            staged.get("inventory_hash", ""), single_line=True
-        )
-        expires_at = _sanitize_wysiwys_text(staged.get("expires_at", ""), single_line=True)
-        secret_fields = [
-            _sanitize_wysiwys_text(f, single_line=True)
-            for f in (staged.get("secret_fields_changed") or [])
-            if f
-        ]
-        warnings = [
-            _sanitize_wysiwys_text(w, single_line=True)
-            for w in (staged.get("warnings") or [])
-            if w
-        ]
-        sanitized_diff = _sanitize_wysiwys_text(diff_text, single_line=False)
-
         secrets_list = [s for s in known_secrets if isinstance(s, str) and len(s) >= 4]
+        def _scrub(v: Any, *, sl: bool = True) -> str:
+            return self._scrub_elicitation_text(
+                _sanitize_wysiwys_text(v, single_line=sl),
+                secrets_list=secrets_list,
+            )
 
-        def _assemble(
-            *,
-            p_id: str,
-            act: str,
-            tgt: str,
-            b_hash: str,
-            exp: str,
-            s_fields: list[str],
-            warns: list[str],
-            diff_str: str,
-        ) -> str:
-            lines = [
-                f"[CONNPY INVENTORY CHANGE APPROVAL \u2014 {action_label}]",
-                f"Proposal ID: {p_id} | Action: {act} | Target: {tgt}",
-                f"Inventory Hash: {b_hash} | Expires At: {exp}",
-            ]
-            if s_fields:
-                lines.append(f"[SECRET FIELDS CHANGED] {', '.join(s_fields)}")
-            if warns:
-                lines.append("[WARNINGS]")
-                for w in warns:
-                    lines.append(f"  - {w};")
-            lines.append("[DIFF]")
-            diff_lines = diff_str.splitlines()
-            if diff_lines:
-                for dline in diff_lines:
-                    lines.append(f"  \u2502 {dline}")
-            else:
-                lines.append("  \u2502 (empty)")
-            lines.extend([
-                "[ACTIONS]",
-                "  \u2022 Accept: APPROVE & apply this inventory change.",
-                "  \u2022 Decline: PERMANENTLY REJECT this proposal (closing/dismissing also declines on some clients).",
-                "  \u2022 Cancel: Leave proposal PENDING for offline CLI approval.",
-            ])
-            return "\n".join(lines)
-
-        # Pre-escape secret scrub & verbatim leak check
-        proposal_id = self._scrub_elicitation_text(proposal_id, secrets_list=secrets_list)
-        action = self._scrub_elicitation_text(action, secrets_list=secrets_list)
-        target = self._scrub_elicitation_text(target, secrets_list=secrets_list)
-        before_hash = self._scrub_elicitation_text(before_hash, secrets_list=secrets_list)
-        expires_at = self._scrub_elicitation_text(expires_at, secrets_list=secrets_list)
+        proposal_id = _scrub(staged.get("proposal_id", ""))
+        action = _scrub(raw_action)
+        target = _scrub(staged.get("target", ""))
+        before_hash = _scrub(staged.get("inventory_hash", ""))
+        expires_at = _scrub(staged.get("expires_at", ""))
         secret_fields = [
-            self._scrub_elicitation_text(f, secrets_list=secrets_list) for f in secret_fields
+            _scrub(f) for f in (staged.get("secret_fields_changed") or []) if f
         ]
-        warnings = [
-            self._scrub_elicitation_text(w, secrets_list=secrets_list) for w in warnings
-        ]
-        sanitized_diff = self._scrub_elicitation_text(
-            sanitized_diff, secrets_list=secrets_list
-        )
+        warnings = [_scrub(w) for w in (staged.get("warnings") or []) if w]
+        sanitized_diff = _scrub(diff_text, sl=False)
 
-        pre_escape_msg = self._scrub_elicitation_text(
-            _assemble(
-                p_id=proposal_id,
-                act=action,
-                tgt=target,
-                b_hash=before_hash,
-                exp=expires_at,
-                s_fields=secret_fields,
-                warns=warnings,
-                diff_str=sanitized_diff,
-            ),
-            secrets_list=secrets_list,
-        )
-        if self._has_verbatim_secret(pre_escape_msg, secrets_list):
+        ic = self._md_inline_code
+        lines: list[str] = [
+            f"### Connpy · Aprobación de inventario ({ic(action)})",
+            f"- **Proposal ID:** {ic(proposal_id)} · **Target:** {ic(target)}",
+            f"- **Inventory Hash:** {ic(before_hash)} · **Expires At:** {ic(expires_at)}",
+        ]
+        if secret_fields:
+            lines.append("- **Secret Fields Changed:** " + ", ".join(ic(f) for f in secret_fields))
+        if warnings:
+            lines.append(f"**Warnings ({len(warnings)}):**")
+            lines.extend(f"- {ic(w)}" for w in warnings)
+        lines.append("**Diff:**")
+        diff_lines = sanitized_diff.splitlines() or ["(empty)"]
+        lines.extend(self._md_code_fence(diff_lines, info="diff"))
+        lines.append("*Accept = aprobar y aplicar · Decline = rechazar · Cancel = dejar pendiente (CLI)*")
+
+        final_msg = "\n".join(lines)
+        if self._has_verbatim_secret(final_msg, secrets_list):
             return None
-
-        # Neutralize structural delimiters on sanitized dynamic fields
         neu = self._neutralize_wysiwys_delimiters
-        final_msg = _assemble(
-            p_id=neu(proposal_id),
-            act=neu(action),
-            tgt=neu(target),
-            b_hash=neu(before_hash),
-            exp=neu(expires_at),
-            s_fields=[neu(f) for f in secret_fields],
-            warns=[neu(w) for w in warnings],
-            diff_str=neu(sanitized_diff),
-        )
-
-        # Post-escape scrub, leak check (raw and delimiter-escaped), and size cap
-        final_msg, _ = redact_output(final_msg, known_secrets=secrets_list, enabled=True)
         for sec in secrets_list:
             if _REDACTED_MARKER_RE.match(sec):
                 continue
-            if sec in final_msg or neu(sec) in final_msg:
+            if neu(sec) in final_msg:
                 return None
 
+        post_check, _ = redact_output(final_msg, known_secrets=secrets_list, enabled=True)
+        if post_check != final_msg:
+            return None
         if len(final_msg) > MAX_ELICITATION_MESSAGE_CHARS:
             return None
         return final_msg
