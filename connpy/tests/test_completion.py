@@ -109,10 +109,25 @@ class TestTreeCompletions:
         assert "--max-hop-host-attempts" in config_completions
         assert "--max-global-user-attempts" in config_completions
         assert "--disable-fallback-on-insecure-hostkey" in config_completions
+        assert "--ca-cert" in config_completions
 
         # Resolve when --engineer-auth is chosen in config
         auth_comp = resolve_completion(["config", "--engineer-auth", ""], tree)
         assert isinstance(auth_comp, list)
+
+        # Resolve file paths when --ca-cert is chosen (must NOT suggest nodes or other flags)
+        with patch.object(completion_mod, "get_cwd", return_value=["ca.crt", "certs/"]):
+            ca_comp = resolve_completion(["config", "--ca-cert", ""], tree)
+        assert ca_comp == ["ca.crt", "certs/"]
+        assert "--theme" not in ca_comp
+
+        # Loop back check for --ca-cert (and --ca-cert=VALUE)
+        ca_loop = resolve_completion(["config", "--ca-cert", "/tmp/ca.crt", ""], tree)
+        assert "--theme" in ca_loop
+        assert "--ca-cert" not in ca_loop
+        ca_eq_loop = resolve_completion(["config", "--ca-cert=/tmp/ca.crt", ""], tree)
+        assert "--theme" in ca_eq_loop
+        assert "--ca-cert" not in ca_eq_loop
 
         # Resolve boolean values for --disable-fallback-on-insecure-hostkey
         assert resolve_completion(
@@ -480,7 +495,7 @@ class TestPluginSelectorsAndClosureSafety:
                 p2.symlink_to(tgt)
             assert gp("--disable", str(sub)) == [] and gp("remote_enable", str(sub)) == ["rem"]
 
-    @pytest.mark.parametrize("cmd,opt,fo", [("server --tls-cert", "--tls-cert", False), ("server --tls-key", "--tls-key", False), ("server --engineer-auth", "--engineer-auth", False), ("config --engineer-auth", "--engineer-auth", False), ("config --architect-auth", "--architect-auth", False), ("config --configfolder", "--configfolder", True), ("security enroll-k8s --kek-dir", "--kek-dir", True), ("user --add a --path", "--path", True), ("--config-dir", "--config-dir", True)])
+    @pytest.mark.parametrize("cmd,opt,fo", [("server --tls-cert", "--tls-cert", False), ("server --tls-key", "--tls-key", False), ("server --engineer-auth", "--engineer-auth", False), ("config --engineer-auth", "--engineer-auth", False), ("config --architect-auth", "--architect-auth", False), ("config --ca-cert", "--ca-cert", False), ("config --configfolder", "--configfolder", True), ("security enroll-k8s --kek-dir", "--kek-dir", True), ("user --add a --path", "--path", True), ("--config-dir", "--config-dir", True)])
     def test_closure_binding_passes_exact_option_to_get_cwd(self, cmd, opt, fo):
         calls, tree = [], _build_tree([], [], [], {}, "/tmp")
         with patch.object(completion_mod, "get_cwd", side_effect=lambda w, o=None, f=False: calls.append((o, f)) or ["/x"]):

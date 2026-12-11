@@ -19,7 +19,7 @@ import time
 import urllib.parse
 import warnings
 import zipfile
-from contextlib import suppress
+from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from pathlib import PurePosixPath
 from typing import Any
@@ -121,20 +121,27 @@ from ..secret_store import (
     MAX_ARGON2_TIME_COST,
     PENDING_SYNC_FLUSH_TIMEOUT_SECONDS,
     PORTABLE_KEYBAG_PENDING_FILENAME,
+    REMOTE_SYNC_PENDING_FILENAME,
     RESTORE_ARTIFACT_FILENAMES,
     RESTORE_JOURNAL_FILENAME,
     VAULT_KEYSET_FILENAME,
+    RemoteSyncPendingLock,
+    RemoteSyncUploadLock,
     SecretStore,
     SyncPendingLock,
     VaultFileLock,
     _assert_no_active_journals_locked,
     _atomic_write_0600_bytes,
     _b64u_decode,
+    _bump_remote_pending_marker_raw,
+    _delete_remote_pending_marker_cas_raw,
     _fsync_dir,
     _normalize_recovery_key,
     _read_pending_token_raw,
     _read_regular_0600_text,
+    _read_remote_pending_marker_raw,
     _unlink_pending_raw,
+    _update_remote_pending_marker_raw,
     _write_pending_token_raw,
     build_ephemeral_secret_store_from_keybag,
     delete_keyring_entry,
@@ -468,6 +475,9 @@ class SyncService(BaseService):
         self.sync_enabled = self.config.config.get("sync", False)
         self.sync_remote = self.config.config.get("sync_remote", False)
         self._bg_sync_lock = threading.Lock()
+        self._bg_upload_lock = threading.RLock()
+        self._gtoken_lock = threading.Lock()
+        self._last_creds_refresh_error = False
         self._bg_sync_pending = False
         self._bg_sync_inflight = False
         self._last_bg_sync_skip_key: str | None = None
@@ -476,6 +486,15 @@ class SyncService(BaseService):
         self._upload_meta_tls = threading.local()
         self._local_host_fp_cache: str | None = None
         self._wakeup_worker_thread: threading.Thread | None = None
+        self._remote_sf_lock = threading.Lock()
+        self._remote_sf_active = False
+        self._remote_sf_dirty = False
+        self._remote_sf_app: Any = None
+        self._remote_sf_thread: threading.Thread | None = None
+        self._spawned_sync_threads_lock = threading.Lock()
+        self._spawned_sync_threads: list[threading.Thread] = []
+        self._suppress_lock = threading.Lock()
+        self._suppress_auto_sync_depth = 0
         if not _is_mock_obj(self.config):
             with suppress(Exception):
                 self.config._on_portable_slot_updated = self._handle_portable_slot_updated
@@ -673,6 +692,7 @@ class SyncService(BaseService):
 
                 self._write_gtoken_atomic(creds.to_json())
 
+            self._clear_remote_auth_paused_on_login()
             printer.success("Logged in successfully.")
             return True
 
@@ -696,9 +716,10 @@ class SyncService(BaseService):
     def get_credentials(self):
         """Get valid credentials, refreshing if necessary."""
         Credentials, Request, _, RefreshError, _, _, _, _ = _get_google_libs()
+        self._last_creds_refresh_error = False
         try:
             creds = self._load_safe_gtoken_credentials(Credentials, self.scopes)
-        except (ValueError, TypeError, OSError) as exc:
+        except (ValueError, TypeError, OSError, TokenStoreSecurityError) as exc:
             printer.error(f"Refusing Google Drive token file: {exc}")
             return None
         if creds is None:
@@ -706,6 +727,55 @@ class SyncService(BaseService):
 
         if not creds or not creds.valid:
             if creds and creds.expired and creds.refresh_token:
+                with self._gtoken_lock:
+                    try:
+                        creds.refresh(Request())
+                        with suppress(Exception):
+                            refreshed_json = creds.to_json()
+                            if isinstance(refreshed_json, str):
+                                self._write_gtoken_atomic(refreshed_json)
+                    except RefreshError:
+                        self._last_creds_refresh_error = True
+                        return None
+            else:
+                return None
+        return creds
+
+    def has_local_drive_token(self) -> bool:
+        """Check locally if Drive credentials exist without performing HTTP refresh calls."""
+        cls_fn = getattr(type(self), "check_login_status", None)
+        cur_fn = getattr(self, "check_login_status", None)
+        if (
+            "check_login_status" in self.__dict__
+            or _is_mock_obj(cur_fn)
+            or (cur_fn is not None and getattr(cur_fn, "__func__", None) is not cls_fn)
+        ):
+            return cur_fn() is True
+        try:
+            Credentials, _, _, _, _, _, _, _ = _get_google_libs()
+            creds = self._load_safe_gtoken_credentials(Credentials)
+        except (ValueError, TypeError, OSError, TokenStoreSecurityError) as exc:
+            printer.warning(f"Refusing Google Drive token file: {exc}")
+            return False
+        if creds is None:
+            return False
+        if getattr(creds, "valid", False):
+            return True
+        return bool(getattr(creds, "refresh_token", None))
+
+    def check_login_status(self):
+        """Check if logged in to Google Drive."""
+        Credentials, Request, _, RefreshError, _, _, _, _ = _get_google_libs()
+        try:
+            creds = self._load_safe_gtoken_credentials(Credentials)
+        except (ValueError, TypeError, OSError, TokenStoreSecurityError) as exc:
+            printer.warning(f"Refusing Google Drive token file: {exc}")
+            return False
+        if creds is None:
+            return False
+
+        if creds and creds.expired and creds.refresh_token:
+            with self._gtoken_lock:
                 try:
                     creds.refresh(Request())
                     with suppress(Exception):
@@ -713,31 +783,7 @@ class SyncService(BaseService):
                         if isinstance(refreshed_json, str):
                             self._write_gtoken_atomic(refreshed_json)
                 except RefreshError:
-                    return None
-            else:
-                return None
-        return creds
-
-    def check_login_status(self):
-        """Check if logged in to Google Drive."""
-        Credentials, Request, _, RefreshError, _, _, _, _ = _get_google_libs()
-        try:
-            creds = self._load_safe_gtoken_credentials(Credentials)
-        except (ValueError, TypeError, OSError) as exc:
-            printer.warning(f"Refusing Google Drive token file: {exc}")
-            return False
-        if creds is None:
-            return False
-
-        if creds and creds.expired and creds.refresh_token:
-            try:
-                creds.refresh(Request())
-                with suppress(Exception):
-                    refreshed_json = creds.to_json()
-                    if isinstance(refreshed_json, str):
-                        self._write_gtoken_atomic(refreshed_json)
-            except RefreshError:
-                pass
+                    pass
         return True if creds.valid else "Invalid"
 
     def _call_list_backups_compat(self, **filters) -> list[dict[str, Any]]:
@@ -918,32 +964,83 @@ class SyncService(BaseService):
             printer.warning(f"Could not write .sync.pending marker: {exc}")
             return None
 
+    def _clear_remote_auth_paused_on_login(self) -> None:
+        config_dir = self._config_dir_or_none()
+        if not config_dir or _is_mock_obj(self.config) or not os.path.isdir(config_dir):
+            return
+        try:
+            with RemoteSyncPendingLock(config_dir, timeout=1.0):
+                seq, obj = _read_remote_pending_marker_raw(config_dir)
+                if isinstance(seq, int) and isinstance(obj, dict) and obj.get("auth_paused") is True:
+                    _update_remote_pending_marker_raw(
+                        config_dir,
+                        expected_seq=seq,
+                        reason="login_resumed",
+                        retryable=True,
+                        auth_paused=False,
+                    )
+        except (VaultLockBusyError, KeybagIntegrityError, OSError) as exc:
+            printer.warning(f"Could not resume .remote_sync.pending marker after login: {exc}")
+
+    @contextmanager
+    def suppress_auto_sync(self):
+        """Suppress auto-sync hooks and marker bumps across all threads on this instance."""
+        with self._suppress_lock:
+            self._suppress_auto_sync_depth += 1
+        try:
+            yield
+        finally:
+            with self._suppress_lock:
+                self._suppress_auto_sync_depth = max(0, self._suppress_auto_sync_depth - 1)
+
+    def is_auto_sync_suppressed(self) -> bool:
+        with self._suppress_lock:
+            return self._suppress_auto_sync_depth > 0
+
+    def _track_spawned_thread(self, thread: threading.Thread) -> None:
+        with self._spawned_sync_threads_lock:
+            self._spawned_sync_threads = [t for t in self._spawned_sync_threads if t.is_alive()]
+            self._spawned_sync_threads.append(thread)
+
     def clear_pending_sync_marker(self) -> bool:
-        """Explicitly remove .sync.pending (including corrupt or symlinked markers) under leaf lock."""
+        """Explicitly remove .sync.pending and .remote_sync.pending under leaf locks."""
         config_dir = self._config_dir_or_none()
         if not config_dir or _is_mock_obj(self.config):
             return False
         pending_path = os.path.join(config_dir, ".sync.pending")
-        removed = False
+        remote_pending_path = os.path.join(config_dir, REMOTE_SYNC_PENDING_FILENAME)
+        removed_local = False
+        removed_remote = False
         try:
             with SyncPendingLock(config_dir, timeout=1.0):
                 if os.path.islink(pending_path):
                     os.unlink(pending_path)
                     _fsync_dir(config_dir)
-                    removed = True
+                    removed_local = True
                 else:
-                    removed = _unlink_pending_raw(config_dir)
+                    removed_local = _unlink_pending_raw(config_dir)
         except KeybagIntegrityError:
             if os.path.islink(pending_path):
                 with suppress(OSError):
                     os.unlink(pending_path)
                     _fsync_dir(config_dir)
-                    removed = True
+                    removed_local = True
+            else:
+                raise
+        try:
+            with RemoteSyncPendingLock(config_dir, timeout=1.0):
+                removed_remote = _delete_remote_pending_marker_cas_raw(config_dir, expected_seq=None)
+        except KeybagIntegrityError:
+            if os.path.islink(remote_pending_path):
+                with suppress(OSError):
+                    os.unlink(remote_pending_path)
+                    _fsync_dir(config_dir)
+                    removed_remote = True
             else:
                 raise
         self._bg_sync_pending = False
         self._clear_bg_warning_dedup()
-        return removed
+        return bool(removed_local or removed_remote)
 
     def flush_pending_sync_best_effort(
         self,
@@ -2382,83 +2479,148 @@ class SyncService(BaseService):
         dry_run: bool = False,
     ) -> bool:
         """Scope 2 (remote-user): Export remote user workspace over TLS and upload to Google Drive."""
-        cfg_remote = getattr(app_instance.services, "config_remote", None) or app_instance.services.config_svc
-        export_fn = getattr(cfg_remote, "export_user_backup", None) or getattr(
-            cfg_remote, "export_user_backup_bundle", None
+        config_dir = self._config_dir_or_none()
+        use_disk_locks = bool(
+            not dry_run
+            and config_dir
+            and not _is_mock_obj(self.config)
+            and os.path.isdir(config_dir)
         )
-        if not callable(export_fn):
-            raise InvalidConfigurationError("Remote backup export RPC is not available.")
-        bundle = export_fn(issue_restore_challenge=False)
-        archive_bytes = bundle.get("archive_bytes") or b""
-        config_yaml_text = str(bundle.get("config_yaml") or "")
-        keybag_json_text = str(bundle.get("keybag_json") or "")
-        username = str(bundle.get("username") or "")
-        if not archive_bytes:
-            if not config_yaml_text:
-                raise InvalidConfigurationError("Remote user export returned empty archive and config_yaml")
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                zf.writestr("config.yaml", config_yaml_text.encode("utf-8"))
-                if keybag_json_text:
-                    zf.writestr(PORTABLE_KEYBAG_FILENAME, keybag_json_text.encode("utf-8"))
-            archive_bytes = buf.getvalue()
-        if len(archive_bytes) > MAX_BACKUP_ZIP_BYTES:
-            raise InvalidConfigurationError("Remote user backup exceeds 16 MiB archive ceiling")
+        lock_ctx = (
+            RemoteSyncUploadLock(config_dir, timeout=30.0)
+            if (use_disk_locks and config_dir is not None)
+            else nullcontext()
+        )
+        with lock_ctx:
+            seq_before: int | str | None = None
+            if use_disk_locks and config_dir is not None:
+                with suppress(VaultLockBusyError, KeybagIntegrityError, OSError), RemoteSyncPendingLock(
+                    config_dir, timeout=1.0
+                ):
+                    seq_before, _ = _read_remote_pending_marker_raw(config_dir)
 
-        remote_host = str(getattr(app_instance.config, "config", {}).get("remote_host") or "")
-        eff_sync_inst = validate_sync_instance(sync_instance) if sync_instance else None
-        portable_kb = validate_portable_keybag_dict(json.loads(keybag_json_text)) if keybag_json_text else None
-        is_v2 = portable_kb is not None
-        timestamp = int(time.time() * 1000)
-        date_str = datetime.datetime.fromtimestamp(timestamp / 1000, tz=_UTC).strftime("%Y-%m-%d %H:%M:%S")
-        if dry_run:
-            return True
-
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            zip_path = os.path.join(tmp_dir, f"connpy-remote-user-{timestamp}.zip")
-            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(zip_path, open_flags, 0o600)
-            with os.fdopen(fd, "wb") as fp:
-                os.fchmod(fp.fileno(), 0o600)
-                fp.write(archive_bytes)
-
-            prev_props = getattr(self._upload_meta_tls, "pending_props", None)
-            self._upload_meta_tls.pending_props = _build_drive_app_properties(
-                timestamp=timestamp,
-                date_str=date_str,
-                is_v2=is_v2,
-                scope="remote-user",
-                sync_instance=eff_sync_inst,
-                username=username,
-                remote_host=remote_host,
-                keyset_public_id=portable_kb["keyset_public_id"] if portable_kb else None,
-                portable_revision=int(portable_kb["portable_revision"]) if portable_kb else None,
+            cfg_remote = getattr(app_instance.services, "config_remote", None) or app_instance.services.config_svc
+            export_fn = getattr(cfg_remote, "export_user_backup", None) or getattr(
+                cfg_remote, "export_user_backup_bundle", None
             )
-            try:
-                uploaded = bool(self.upload_file(zip_path, timestamp))
-                if uploaded and is_v2:
-                    cfg_dict = getattr(self.config, "config", None)
-                    keep_n = get_effective_sync_retention(cfg_dict if isinstance(cfg_dict, dict) else {})
-                    with suppress(Exception):
-                        existing = self._call_list_backups_compat(
-                            scope="remote-user",
-                            username=username,
-                            remote_host=remote_host or None,
-                        )
-                        if existing:
-                            self.prune_backups(
-                                scope="remote-user",
-                                username=username,
-                                remote_host=remote_host,
-                                keep_count=keep_n,
-                                dry_run=False,
-                                _existing_backups=existing,
-                            )
-                return uploaded
-            finally:
-                self._upload_meta_tls.pending_props = prev_props
+            if not callable(export_fn):
+                raise InvalidConfigurationError("Remote backup export RPC is not available.")
+            bundle = export_fn(issue_restore_challenge=False)
+            archive_bytes = bundle.get("archive_bytes") or b""
+            config_yaml_text = str(bundle.get("config_yaml") or "")
+            keybag_json_text = str(bundle.get("keybag_json") or "")
+            username = str(bundle.get("username") or "")
+            if not archive_bytes:
+                if not config_yaml_text:
+                    raise InvalidConfigurationError("Remote user export returned empty archive and config_yaml")
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr("config.yaml", config_yaml_text.encode("utf-8"))
+                    if keybag_json_text:
+                        zf.writestr(PORTABLE_KEYBAG_FILENAME, keybag_json_text.encode("utf-8"))
+                archive_bytes = buf.getvalue()
+            if len(archive_bytes) > MAX_BACKUP_ZIP_BYTES:
+                raise InvalidConfigurationError("Remote user backup exceeds 16 MiB archive ceiling")
+
+            remote_host = str(getattr(app_instance.config, "config", {}).get("remote_host") or "")
+            eff_sync_inst = validate_sync_instance(sync_instance) if sync_instance else None
+            portable_kb = validate_portable_keybag_dict(json.loads(keybag_json_text)) if keybag_json_text else None
+            is_v2 = portable_kb is not None
+            timestamp = int(time.time() * 1000)
+            date_str = datetime.datetime.fromtimestamp(timestamp / 1000, tz=_UTC).strftime("%Y-%m-%d %H:%M:%S")
+            if dry_run:
+                return True
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                zip_path = os.path.join(tmp_dir, f"connpy-remote-user-{timestamp}.zip")
+                open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(zip_path, open_flags, 0o600)
+                with os.fdopen(fd, "wb") as fp:
+                    os.fchmod(fp.fileno(), 0o600)
+                    fp.write(archive_bytes)
+
+                prev_props = getattr(self._upload_meta_tls, "pending_props", None)
+                self._upload_meta_tls.pending_props = _build_drive_app_properties(
+                    timestamp=timestamp,
+                    date_str=date_str,
+                    is_v2=is_v2,
+                    scope="remote-user",
+                    sync_instance=eff_sync_inst,
+                    username=username,
+                    remote_host=remote_host,
+                    keyset_public_id=portable_kb["keyset_public_id"] if portable_kb else None,
+                    portable_revision=int(portable_kb["portable_revision"]) if portable_kb else None,
+                )
+                try:
+                    with self._bg_upload_lock:
+                        uploaded = bool(self.upload_file(zip_path, timestamp))
+                        if uploaded and is_v2:
+                            cfg_dict = getattr(self.config, "config", None)
+                            keep_n = get_effective_sync_retention(cfg_dict if isinstance(cfg_dict, dict) else {})
+                            with suppress(Exception):
+                                existing = self._call_list_backups_compat(
+                                    scope="remote-user",
+                                    username=username,
+                                    remote_host=remote_host or None,
+                                )
+                                if existing:
+                                    self.prune_backups(
+                                        scope="remote-user",
+                                        username=username,
+                                        remote_host=remote_host,
+                                        keep_count=keep_n,
+                                        dry_run=False,
+                                        _existing_backups=existing,
+                                    )
+                    if uploaded and use_disk_locks and config_dir is not None and isinstance(seq_before, int):
+                        with suppress(VaultLockBusyError, KeybagIntegrityError, OSError), RemoteSyncPendingLock(
+                            config_dir, timeout=1.0
+                        ):
+                            _delete_remote_pending_marker_cas_raw(config_dir, expected_seq=seq_before)
+                    return uploaded
+                finally:
+                    self._upload_meta_tls.pending_props = prev_props
 
     def restore_remote_user_backup(
+        self,
+        app_instance,
+        *,
+        file_id: str | None = None,
+        from_user: str | None = None,
+        from_host: str | None = None,
+        force_rekey: bool = False,
+        passphrase: str | None = None,
+        recovery_key: str | None = None,
+        passphrase_provider=None,
+        interactive: bool = True,
+        allow_high_kdf_cost: bool = False,
+        adopt_vault: bool = False,
+        restore_config: bool = True,
+        restore_nodes: bool = True,
+        restore_ai: bool = False,
+        restore_mcp: bool = False,
+    ) -> bool:
+        """Scope 2 (remote-user): Verify JWT restore challenge & keybag locally, sanitize host keys, ship to server."""
+        with self.suppress_auto_sync():
+            return self._restore_remote_user_backup_impl(
+                app_instance,
+                file_id=file_id,
+                from_user=from_user,
+                from_host=from_host,
+                force_rekey=force_rekey,
+                passphrase=passphrase,
+                recovery_key=recovery_key,
+                passphrase_provider=passphrase_provider,
+                interactive=interactive,
+                allow_high_kdf_cost=allow_high_kdf_cost,
+                adopt_vault=adopt_vault,
+                restore_config=restore_config,
+                restore_nodes=restore_nodes,
+                restore_ai=restore_ai,
+                restore_mcp=restore_mcp,
+            )
+
+    def _restore_remote_user_backup_impl(
         self,
         app_instance,
         *,
@@ -3126,6 +3288,51 @@ class SyncService(BaseService):
         expected_remote_inventory_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Part C: Transfer local nodes & profiles to remote server workspace (0 local locks during TLS RPCs)."""
+        try:
+            with self.suppress_auto_sync():
+                res = self._transfer_local_to_remote_impl(
+                    app_instance,
+                    replace=replace,
+                    merge=merge,
+                    adopt_vault=adopt_vault,
+                    profile_collision=profile_collision,
+                    interactive=interactive,
+                    passphrase_provider=passphrase_provider,
+                    allow_high_kdf_cost=allow_high_kdf_cost,
+                    expected_remote_inventory_sha256=expected_remote_inventory_sha256,
+                )
+        except BaseException as exc:
+            grpc_code = getattr(exc, "grpc_code", None)
+            if grpc_code is not None and getattr(grpc_code, "name", "") in (
+                "DEADLINE_EXCEEDED",
+                "UNAVAILABLE",
+                "CANCELLED",
+            ):
+                with suppress(Exception):
+                    self.record_remote_mutation(
+                        app_instance,
+                        reason="transfer_local_to_remote_ambiguous",
+                        spawn=False,
+                    )
+            raise
+        if isinstance(res, dict) and res.get("ok"):
+            self.record_remote_mutation(app_instance, reason="transfer_local_to_remote")
+        return res
+
+    def _transfer_local_to_remote_impl(
+        self,
+        app_instance,
+        *,
+        replace: bool = False,
+        merge: bool = False,
+        adopt_vault: bool = False,
+        profile_collision: str = "fail",
+        interactive: bool = True,
+        passphrase_provider=None,
+        allow_high_kdf_cost: bool = False,
+        expected_remote_inventory_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Part C: Transfer local nodes & profiles to remote server workspace (0 local locks during TLS RPCs)."""
         if replace and merge:
             raise InvalidConfigurationError("Cannot combine --replace and --merge in --local-to-remote.")
         if not replace and not merge:
@@ -3317,51 +3524,336 @@ class SyncService(BaseService):
                 }
         return None
 
+    @staticmethod
+    def _is_drive_auth_error(exc: Exception) -> bool:
+        mro_names = {cls.__name__ for cls in type(exc).__mro__}
+        msg_low = str(exc).lower()
+        if "RefreshError" in mro_names or "invalid_grant" in msg_low or "expired or revoked" in msg_low:
+            return True
+        if "HttpError" in mro_names:
+            status = getattr(getattr(exc, "resp", None), "status", None)
+            if status == 401:
+                return True
+            if status == 403 and any(
+                k in msg_low for k in ("unauthorized", "invalid_token", "invalid_grant", "insufficient authentication")
+            ):
+                return True
+        return False
+
     def perform_sync(self, app_instance, *, blocking: bool = False):
-        """Background sync logic with transient vs permanent error classification."""
+        """Background sync logic for scope='local' with transient vs permanent error classification."""
+        del app_instance
+        if self.is_auto_sync_suppressed():
+            return None
         sync_enabled = self.config.config.get("sync", False)
-        sync_remote = self.config.config.get("sync_remote", False)
         config_dir = self._config_dir_or_none()
 
         if not sync_enabled:
             return None
 
-        if self.check_login_status() is not True:
+        if self.has_local_drive_token() is not True:
             self._write_sync_pending_marker(config_dir, reason="NotLoggedIn", retryable=True)
             self._bg_sync_pending = True
             self._emit_bg_warning_dedup("NotLoggedIn", "Auto-sync: Not logged in to Google Drive.")
             return None
 
-        remote_data = None
-        if sync_remote and app_instance and app_instance.services.mode == "remote":
-            try:
-                inventory = app_instance.services.nodes.get_inventory()
-                local_settings = app_instance.services.config_svc.get_settings()
-                local_settings.pop("configfolder", None)
-                remote_data = {
-                    "config": local_settings,
-                    "connections": inventory.get("connections", {}),
-                    "profiles": inventory.get("profiles", {}),
-                }
-            except _PERMANENT_SYNC_ERROR_TYPES as exc:
-                self._bg_sync_pending = False
-                self._emit_bg_warning_dedup(
-                    type(exc).__name__,
-                    f"Auto-sync skipped (permanent key/compatibility error): {exc}",
-                )
-                return None
-            except Exception as e:
-                printer.warning(f"Could not fetch remote inventory for sync: {e}")
-
         thread = threading.Thread(
             target=self._perform_sync_worker,
-            args=(remote_data,),
+            args=(None,),
             daemon=True,
         )
+        self._track_spawned_thread(thread)
         thread.start()
         if blocking:
             thread.join()
         return thread
+
+    def record_remote_mutation(
+        self,
+        app_instance,
+        *,
+        reason: str = "remote_mutation",
+        spawn: bool = True,
+        blocking: bool = False,
+    ) -> threading.Thread | None:
+        """Record a remote mutation write-ahead marker synchronously and trigger coalesced remote-user upload."""
+        if self.is_auto_sync_suppressed():
+            return None
+        cfg_dict = getattr(self.config, "config", None)
+        if not isinstance(cfg_dict, dict):
+            return None
+        if not cfg_dict.get("sync", False) or not cfg_dict.get("sync_remote", False):
+            return None
+        if getattr(getattr(app_instance, "services", None), "mode", "local") != "remote":
+            return None
+
+        config_dir = self._config_dir_or_none()
+        use_disk_locks = bool(
+            config_dir and not _is_mock_obj(self.config) and os.path.isdir(config_dir)
+        )
+        seq: int | None = None
+        if use_disk_locks and config_dir is not None:
+            try:
+                with RemoteSyncPendingLock(config_dir, timeout=1.0):
+                    seq = _bump_remote_pending_marker_raw(
+                        config_dir,
+                        reason=reason,
+                        retryable=True,
+                        auth_paused=False,
+                    )
+            except (VaultLockBusyError, KeybagIntegrityError, OSError) as exc:
+                printer.warning(f"Could not write .remote_sync.pending marker: {exc}")
+
+        if not spawn:
+            return None
+
+        if self.has_local_drive_token() is not True:
+            if use_disk_locks and config_dir is not None and isinstance(seq, int):
+                with suppress(VaultLockBusyError, KeybagIntegrityError, OSError), RemoteSyncPendingLock(
+                    config_dir, timeout=1.0
+                ):
+                    _update_remote_pending_marker_raw(
+                        config_dir,
+                        expected_seq=seq,
+                        reason="NotLoggedIn",
+                        retryable=True,
+                        auth_paused=True,
+                    )
+            self._emit_bg_warning_dedup(
+                "RemoteNotLoggedIn",
+                "Remote auto-sync deferred: Not logged in to Google Drive.",
+            )
+            return None
+
+        thread_to_join: threading.Thread | None = None
+        with self._remote_sf_lock:
+            self._remote_sf_app = app_instance
+            self._remote_sf_dirty = True
+            if self._remote_sf_active:
+                thread_to_join = self._remote_sf_thread
+            else:
+                self._remote_sf_active = True
+                thread = threading.Thread(
+                    target=self._remote_sync_singleflight_worker,
+                    args=(False,),
+                    daemon=True,
+                )
+                self._remote_sf_thread = thread
+                self._track_spawned_thread(thread)
+                thread.start()
+                thread_to_join = thread
+
+        if blocking and thread_to_join is not None:
+            thread_to_join.join()
+        return thread_to_join
+
+    def trigger_remote_startup_drain(self, app_instance) -> threading.Thread | None:
+        """Non-blocking background drain of retryable .remote_sync.pending (not joined on exit)."""
+        cfg_dict = getattr(self.config, "config", None)
+        if not isinstance(cfg_dict, dict):
+            return None
+        if not cfg_dict.get("sync", False) or not cfg_dict.get("sync_remote", False):
+            return None
+        if getattr(getattr(app_instance, "services", None), "mode", "local") != "remote":
+            return None
+        config_dir = self._config_dir_or_none()
+        if not config_dir or _is_mock_obj(self.config) or not os.path.isdir(config_dir):
+            return None
+        try:
+            with RemoteSyncPendingLock(config_dir, non_blocking=True):
+                seq, obj = _read_remote_pending_marker_raw(config_dir)
+        except (VaultLockBusyError, KeybagIntegrityError, OSError):
+            return None
+        if seq is None:
+            return None
+        if seq == "present_malformed":
+            self._emit_bg_warning_dedup(
+                "MalformedRemotePendingMarker",
+                "Malformed .remote_sync.pending marker ignored at startup; run "
+                "'connpy sync --once --scope remote-user' or 'connpy sync --clear-pending'.",
+            )
+            return None
+        if not isinstance(obj, dict) or obj.get("retryable") is not True or obj.get("auth_paused") is True:
+            return None
+        if self.has_local_drive_token() is not True:
+            return None
+
+        with self._remote_sf_lock:
+            self._remote_sf_app = app_instance
+            self._remote_sf_dirty = True
+            if self._remote_sf_active:
+                return self._remote_sf_thread
+            self._remote_sf_active = True
+            thread = threading.Thread(
+                target=self._remote_sync_singleflight_worker,
+                args=(True,),
+                daemon=True,
+            )
+            self._remote_sf_thread = thread
+            thread.start()
+            return thread
+
+    def _remote_sync_singleflight_worker(self, is_startup_drain: bool = False) -> None:
+        config_dir = self._config_dir_or_none()
+        use_disk_locks = bool(
+            config_dir and not _is_mock_obj(self.config) and os.path.isdir(config_dir)
+        )
+        completed_cleanly = False
+        try:
+            while True:
+                with self._remote_sf_lock:
+                    app_instance = self._remote_sf_app
+                    self._remote_sf_dirty = False
+
+                seq_before: int | str | None = None
+                obj_before: dict[str, Any] | None = None
+                can_retry_coalesced = False
+                try:
+                    lock_ctx = (
+                        RemoteSyncUploadLock(config_dir, timeout=30.0, non_blocking=is_startup_drain)
+                        if (use_disk_locks and config_dir is not None)
+                        else nullcontext()
+                    )
+                    with lock_ctx, self._bg_upload_lock:
+                        skip_upload = False
+                        if use_disk_locks and config_dir is not None:
+                            with RemoteSyncPendingLock(config_dir, timeout=1.0):
+                                seq_before, obj_before = _read_remote_pending_marker_raw(config_dir)
+                            if seq_before == "present_malformed":
+                                self._emit_bg_warning_dedup(
+                                    "MalformedRemotePendingMarker",
+                                    "Malformed .remote_sync.pending marker ignored; run "
+                                    "'connpy sync --once --scope remote-user' or 'connpy sync --clear-pending'.",
+                                )
+                                skip_upload = True
+                            elif seq_before is None:
+                                skip_upload = True
+                            elif is_startup_drain and isinstance(obj_before, dict) and (
+                                obj_before.get("auth_paused") is True
+                                or obj_before.get("retryable") is not True
+                            ):
+                                skip_upload = True
+
+                        if not skip_upload and app_instance is not None:
+                            uploaded = bool(self.sync_remote_user_backup(app_instance))
+                            if uploaded:
+                                self._clear_bg_warning_dedup()
+                                can_retry_coalesced = True
+                                if use_disk_locks and config_dir is not None and isinstance(seq_before, int):
+                                    with RemoteSyncPendingLock(config_dir, timeout=1.0):
+                                        seq_after, _ = _read_remote_pending_marker_raw(config_dir)
+                                        if seq_after == seq_before:
+                                            _delete_remote_pending_marker_cas_raw(
+                                                config_dir,
+                                                expected_seq=seq_before,
+                                            )
+                                        elif isinstance(seq_after, int):
+                                            with self._remote_sf_lock:
+                                                self._remote_sf_dirty = True
+                            else:
+                                auth_failed = bool(
+                                    getattr(self, "_last_creds_refresh_error", False)
+                                    or not self.has_local_drive_token()
+                                )
+                                reason = "DriveAuthRequired" if auth_failed else "UploadFailed"
+                                if use_disk_locks and config_dir is not None and isinstance(seq_before, int):
+                                    with RemoteSyncPendingLock(config_dir, timeout=1.0):
+                                        _update_remote_pending_marker_raw(
+                                            config_dir,
+                                            expected_seq=seq_before,
+                                            reason=reason,
+                                            retryable=True,
+                                            auth_paused=auth_failed,
+                                        )
+                                self._emit_bg_warning_dedup(
+                                    reason,
+                                    "Remote auto-sync paused until 'connpy sync --login' (Drive auth invalid/expired)."
+                                    if auth_failed
+                                    else "Remote auto-sync upload failed; marked .remote_sync.pending for retry.",
+                                )
+                except Exception as exc:  # noqa: BLE001
+                    if self._is_drive_auth_error(exc):
+                        if use_disk_locks and config_dir is not None and isinstance(seq_before, int):
+                            with suppress(Exception), RemoteSyncPendingLock(config_dir, timeout=1.0):
+                                _update_remote_pending_marker_raw(
+                                    config_dir,
+                                    expected_seq=seq_before,
+                                    reason="DriveAuthRequired",
+                                    retryable=True,
+                                    auth_paused=True,
+                                )
+                        self._emit_bg_warning_dedup(
+                            "DriveAuthRequired",
+                            f"Remote auto-sync paused due to Drive auth error ({type(exc).__name__}); "
+                            "run 'connpy sync --login' to resume.",
+                        )
+                    elif isinstance(exc, _PERMANENT_SYNC_ERROR_TYPES):
+                        if use_disk_locks and config_dir is not None and isinstance(seq_before, int):
+                            with suppress(Exception), RemoteSyncPendingLock(config_dir, timeout=1.0):
+                                _delete_remote_pending_marker_cas_raw(config_dir, expected_seq=seq_before)
+                        self._emit_bg_warning_dedup(
+                            type(exc).__name__,
+                            f"Remote auto-sync stopped without retry ({type(exc).__name__}): {exc}",
+                        )
+                    else:
+                        reason = type(exc).__name__
+                        if use_disk_locks and config_dir is not None and isinstance(seq_before, int):
+                            with suppress(Exception), RemoteSyncPendingLock(config_dir, timeout=1.0):
+                                _update_remote_pending_marker_raw(
+                                    config_dir,
+                                    expected_seq=seq_before,
+                                    reason=reason,
+                                    retryable=True,
+                                    auth_paused=False,
+                                )
+                        self._emit_bg_warning_dedup(
+                            reason,
+                            f"Remote auto-sync deferred ({reason}); .remote_sync.pending preserved: {exc}",
+                        )
+
+                with self._remote_sf_lock:
+                    if can_retry_coalesced and self._remote_sf_dirty:
+                        is_startup_drain = False
+                        continue
+                    self._remote_sf_active = False
+                    self._remote_sf_thread = None
+                    completed_cleanly = True
+                    break
+        finally:
+            if not completed_cleanly:
+                with self._remote_sf_lock:
+                    self._remote_sf_active = False
+                    self._remote_sf_thread = None
+
+    def flush_pending_sync(
+        self,
+        timeout: float = PENDING_SYNC_FLUSH_TIMEOUT_SECONDS,
+    ) -> bool:
+        """Wait up to a global deadline for mutation-spawned sync threads of this CLI invocation."""
+        with self._spawned_sync_threads_lock:
+            self._spawned_sync_threads = [t for t in self._spawned_sync_threads if t.is_alive()]
+            pending = list(self._spawned_sync_threads)
+        if not pending:
+            return True
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        for thread in pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            thread.join(timeout=remaining)
+
+        with self._spawned_sync_threads_lock:
+            self._spawned_sync_threads = [t for t in self._spawned_sync_threads if t.is_alive()]
+            still_running = bool(self._spawned_sync_threads)
+
+        if still_running:
+            msg = "Remote sync pending; se reintentará automáticamente en el próximo comando."
+            with suppress(Exception):
+                err_con = printer._get_err_console()
+                err_con.print(printer._format_multiline("!", msg, style="warning"))
+            return False
+        return True
 
     def _is_transient_sync_error(self, exc: Exception) -> bool:
         if isinstance(
@@ -3387,11 +3879,12 @@ class SyncService(BaseService):
         config_dir = self._config_dir_or_none()
         for attempt in range(1 + MAX_BG_LOCK_BUSY_RETRIES):
             try:
-                ok = self.compress_and_upload(
-                    remote_data=remote_data,
-                    background=True,
-                    heal_malformed_pending=False,
-                )
+                with self._bg_upload_lock:
+                    ok = self.compress_and_upload(
+                        remote_data=remote_data,
+                        background=True,
+                        heal_malformed_pending=False,
+                    )
                 if ok:
                     self._bg_sync_pending = False
                     self._clear_bg_warning_dedup()

@@ -100,15 +100,43 @@ def handle_errors(func):
 
 _BULK_ADDED_COUNT_META_KEY = "x-connpy-bulk-added-count"
 _BULK_ADDED_COUNT_RE = re.compile(r"^[0-9]{1,10}$", re.ASCII)
+_AMBIGUOUS_GRPC_STATUS_CODES = frozenset(
+    {
+        grpc.StatusCode.DEADLINE_EXCEEDED,
+        grpc.StatusCode.UNAVAILABLE,
+        grpc.StatusCode.CANCELLED,
+    }
+)
+
+
+def _run_remote_mutation_rpc(callback, op_name: str, rpc_callable):
+    """Execute a mutating gRPC RPC and record synchronous/async remote auto-sync safely."""
+    try:
+        result = rpc_callable()
+    except BaseException as exc:
+        code = (
+            exc.code()
+            if callable(getattr(exc, "code", None))
+            else getattr(exc, "grpc_code", None)
+        )
+        if callable(callback) and code in _AMBIGUOUS_GRPC_STATUS_CODES:
+            with suppress(Exception):
+                callback(reason=f"{op_name}_ambiguous", spawn=False)
+        raise
+    if callable(callback):
+        with suppress(Exception):
+            callback(reason=op_name, spawn=True)
+    return result
 
 
 class NodeStub:
-    def __init__(self, channel, remote_host, config=None):
+    def __init__(self, channel, remote_host, config=None, on_remote_mutation=None):
         self._channel = channel
         self.stub = connpy_pb2_grpc.NodeServiceStub(channel)
         self.remote_host = remote_host
         self.config = config
         self._last_observed_inventory_sha256: str | None = None
+        self._on_remote_mutation = on_remote_mutation
 
     def _get_context_service(self):
         if not getattr(self.config, "_enforce_context", True):
@@ -604,14 +632,16 @@ class NodeStub:
         if ctx_svc is not None:
             ctx_svc.validate_in_active_context(unique_id, is_folder=is_folder)
         req = connpy_pb2.NodeRequest(id=unique_id, data=to_struct(data), is_folder=is_folder)
-        self.stub.add_node(req)
+        _run_remote_mutation_rpc(self._on_remote_mutation, "add_node", lambda: self.stub.add_node(req))
         self._trigger_local_cache_sync()
 
     @handle_errors
     def update_node(self, unique_id, data, save=True):
         self._ensure_in_active_context(unique_id, is_folder=False)
         req = connpy_pb2.NodeRequest(id=unique_id, data=to_struct(data), is_folder=False)
-        self.stub.update_node(req)
+        _run_remote_mutation_rpc(
+            self._on_remote_mutation, "update_node", lambda: self.stub.update_node(req)
+        )
         if save:
             self._trigger_local_cache_sync()
 
@@ -619,7 +649,9 @@ class NodeStub:
     def delete_node(self, unique_id, is_folder=False, save=True):
         self._ensure_in_active_context(unique_id, is_folder=is_folder)
         req = connpy_pb2.DeleteRequest(id=unique_id, is_folder=is_folder)
-        self.stub.delete_node(req)
+        _run_remote_mutation_rpc(
+            self._on_remote_mutation, "delete_node", lambda: self.stub.delete_node(req)
+        )
         if save:
             self._trigger_local_cache_sync()
 
@@ -645,7 +677,9 @@ class NodeStub:
             copy=copy,
             strip_secrets=bool(strip_secrets) if copy else False,
         )
-        self.stub.move_node(req)
+        _run_remote_mutation_rpc(
+            self._on_remote_mutation, "move_node", lambda: self.stub.move_node(req)
+        )
         self._trigger_local_cache_sync()
 
     @staticmethod
@@ -680,14 +714,18 @@ class NodeStub:
                 ctx_svc.validate_in_active_context(uid, is_folder=False)
         req = connpy_pb2.BulkRequest(ids=ids, hosts=hosts, common_data=to_struct(common_data))
         bulk_rpc = self.stub.bulk_add
-        count: int | None = None
-        if isinstance(bulk_rpc, grpc.UnaryUnaryMultiCallable):
-            res = bulk_rpc.with_call(req)
-            if isinstance(res, tuple) and len(res) == 2:
-                _, call = res
-                count = self._extract_bulk_add_count(call)
-        else:
+
+        def _invoke_bulk() -> int | None:
+            if isinstance(bulk_rpc, grpc.UnaryUnaryMultiCallable):
+                res = bulk_rpc.with_call(req)
+                if isinstance(res, tuple) and len(res) == 2:
+                    _, call = res
+                    return self._extract_bulk_add_count(call)
+                return None
             bulk_rpc(req)
+            return None
+
+        count = _run_remote_mutation_rpc(self._on_remote_mutation, "bulk_add", _invoke_bulk)
         with suppress(Exception):
             self._trigger_local_cache_sync()
         return count
@@ -766,7 +804,9 @@ class NodeStub:
             raise InvalidConfigurationError(
                 f"full_replace payload ({req.ByteSize()} bytes) exceeds 3 MiB gRPC ceiling; split folders or use encrypted Drive backup"
             )
-        self.stub.full_replace(req)
+        _run_remote_mutation_rpc(
+            self._on_remote_mutation, "full_replace", lambda: self.stub.full_replace(req)
+        )
         self._last_observed_inventory_sha256 = None
         self._trigger_local_cache_sync()
 
@@ -785,10 +825,11 @@ class NodeStub:
 
 
 class ProfileStub:
-    def __init__(self, channel, remote_host, node_stub=None):
+    def __init__(self, channel, remote_host, node_stub=None, on_remote_mutation=None):
         self.stub = connpy_pb2_grpc.ProfileServiceStub(channel)
         self.remote_host = remote_host
         self.node_stub = node_stub
+        self._on_remote_mutation = on_remote_mutation
 
     @handle_errors
     def list_profiles(self, filter_str=None):
@@ -803,7 +844,9 @@ class ProfileStub:
     @handle_errors
     def add_profile(self, name, data):
         req = connpy_pb2.NodeRequest(id=name, data=to_struct(data))
-        self.stub.add_profile(req)
+        _run_remote_mutation_rpc(
+            self._on_remote_mutation, "add_profile", lambda: self.stub.add_profile(req)
+        )
         if self.node_stub:
             self.node_stub._trigger_local_cache_sync()
 
@@ -815,21 +858,26 @@ class ProfileStub:
     @handle_errors
     def delete_profile(self, name):
         req = connpy_pb2.IdRequest(id=name)
-        self.stub.delete_profile(req)
+        _run_remote_mutation_rpc(
+            self._on_remote_mutation, "delete_profile", lambda: self.stub.delete_profile(req)
+        )
         if self.node_stub:
             self.node_stub._trigger_local_cache_sync()
 
     @handle_errors
     def update_profile(self, name, data):
         req = connpy_pb2.NodeRequest(id=name, data=to_struct(data))
-        self.stub.update_profile(req)
+        _run_remote_mutation_rpc(
+            self._on_remote_mutation, "update_profile", lambda: self.stub.update_profile(req)
+        )
         if self.node_stub:
             self.node_stub._trigger_local_cache_sync()
 
 class ConfigStub:
-    def __init__(self, channel, remote_host):
+    def __init__(self, channel, remote_host, on_remote_mutation=None):
         self.stub = connpy_pb2_grpc.ConfigServiceStub(channel)
         self.remote_host = remote_host
+        self._on_remote_mutation = on_remote_mutation
 
     @handle_errors
     def get_settings(self):
@@ -837,7 +885,10 @@ class ConfigStub:
 
     @handle_errors
     def update_setting(self, key, value):
-        self.stub.update_setting(connpy_pb2.UpdateRequest(key=key, value=to_value(value)))
+        req = connpy_pb2.UpdateRequest(key=key, value=to_value(value))
+        _run_remote_mutation_rpc(
+            self._on_remote_mutation, "update_setting", lambda: self.stub.update_setting(req)
+        )
 
     @handle_errors
     def get_default_dir(self):
@@ -938,7 +989,11 @@ class ConfigStub:
             raise InvalidConfigurationError(
                 f"import_user_backup payload ({req.ByteSize()} bytes) exceeds 3 MiB gRPC ceiling"
             )
-        self.stub.import_user_backup(req)
+        _run_remote_mutation_rpc(
+            self._on_remote_mutation,
+            "import_user_backup",
+            lambda: self.stub.import_user_backup(req),
+        )
 
     @handle_errors
     def export_server_backup(
@@ -1137,9 +1192,10 @@ class ExecutionStub:
         return from_struct(self.stub.run_cli_script(req).data)
 
 class ImportExportStub:
-    def __init__(self, channel, remote_host):
+    def __init__(self, channel, remote_host, on_remote_mutation=None):
         self.stub = connpy_pb2_grpc.ImportExportServiceStub(channel)
         self.remote_host = remote_host
+        self._on_remote_mutation = on_remote_mutation
 
     @handle_errors
     def export_to_file(self, file_path, folders=None):
@@ -1152,7 +1208,12 @@ class ImportExportStub:
             content = f.read()
         # Marker to tell the server this is content, not a path
         marker_content = f"---YAML---\n{content}"
-        self.stub.import_from_file(connpy_pb2.StringRequest(value=marker_content))
+        req = connpy_pb2.StringRequest(value=marker_content)
+        _run_remote_mutation_rpc(
+            self._on_remote_mutation,
+            "import_from_file",
+            lambda: self.stub.import_from_file(req),
+        )
 
     @handle_errors
     def set_reserved_names(self, names):

@@ -52,6 +52,7 @@ class ServiceProvider:
         self._raw_channel = None
         self._endpoint = None
         self._token_store = None
+        self._on_remote_mutation = None
         self.set_enforce_context(self.enforce_context)
 
         if mode == "local":
@@ -128,12 +129,26 @@ class ServiceProvider:
         
         # Surgical fix: Keep ConfigService local for mode/theme management, 
         # but delegate encryption to the server stub.
-        config_remote = ConfigStub(channel, remote_host=self.remote_host)
+        config_remote = ConfigStub(
+            channel,
+            remote_host=self.remote_host,
+            on_remote_mutation=self._on_remote_mutation,
+        )
         self.config_remote = config_remote
         self.config_svc.encrypt_password = config_remote.encrypt_password
 
-        self.nodes = NodeStub(channel, remote_host=self.remote_host, config=self.config)
-        self.profiles = ProfileStub(channel, remote_host=self.remote_host, node_stub=self.nodes)
+        self.nodes = NodeStub(
+            channel,
+            remote_host=self.remote_host,
+            config=self.config,
+            on_remote_mutation=self._on_remote_mutation,
+        )
+        self.profiles = ProfileStub(
+            channel,
+            remote_host=self.remote_host,
+            node_stub=self.nodes,
+            on_remote_mutation=self._on_remote_mutation,
+        )
         self.plugins = PluginStub(channel, remote_host=self.remote_host)
         self.ai = AIStub(channel, remote_host=self.remote_host)
         self.system = SystemStub(channel, remote_host=self.remote_host)
@@ -143,8 +158,20 @@ class ServiceProvider:
             config=self.config,
             node_stub=self.nodes,
         )
-        self.import_export = ImportExportStub(channel, remote_host=self.remote_host)
+        self.import_export = ImportExportStub(
+            channel,
+            remote_host=self.remote_host,
+            on_remote_mutation=self._on_remote_mutation,
+        )
         self.auth = AuthStub(channel, remote_host=self.remote_host)
+
+    def set_remote_mutation_callback(self, callback) -> None:
+        """Attach or clear the post-mutation callback across remote gRPC stubs."""
+        self._on_remote_mutation = callback
+        for stub_attr in ("nodes", "profiles", "import_export", "config_remote"):
+            stub_obj = getattr(self, stub_attr, None)
+            if stub_obj is not None and hasattr(stub_obj, "_on_remote_mutation"):
+                stub_obj._on_remote_mutation = callback
 
     @property
     def system(self):

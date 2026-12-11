@@ -12,8 +12,10 @@ from ..auth_utils import sanitize_log_message
 from ..configfile import get_effective_sync_instance, get_effective_sync_retention
 from ..secret_store import (
     SERVER_CONFIG_FILENAME,
+    RemoteSyncPendingLock,
     SyncPendingLock,
     _read_pending_marker_raw,
+    _read_remote_pending_marker_raw,
     file_fp,
 )
 from ..services.exceptions import (
@@ -184,9 +186,9 @@ class SyncHandler:
         del args
         removed = self.app.services.sync.clear_pending_sync_marker()
         if removed:
-            printer.success("Cleared .sync.pending marker.")
+            printer.success("Cleared pending sync marker(s) (.sync.pending / .remote_sync.pending).")
         else:
-            printer.info("No .sync.pending marker present.")
+            printer.info("No pending sync marker (.sync.pending / .remote_sync.pending) present.")
         return removed
 
     def login(self, args):
@@ -212,10 +214,14 @@ class SyncHandler:
             printer.info(f"Effective sync_instance: {get_effective_sync_instance(cfg_dict)}")
             printer.info(f"Effective sync_retention: {get_effective_sync_retention(cfg_dict)}")
         if remote and svc_mode == "remote":
-            printer.warning(
-                "Remote Auto-Sync (SPEC-22): Use 'connpy sync --once --scope remote-user' for "
+            msg = (
+                "Remote Auto-Sync (SPEC-22): Enabled — CLI remote mutations auto-backup to "
+                "'--scope remote-user' (or run 'connpy sync --once --scope remote-user')."
+                if enabled
+                else "Remote Auto-Sync (SPEC-22): Use 'connpy sync --once --scope remote-user' for "
                 "remote workspace Drive backups or '--remote-to-local' / '--local-to-remote' for node transfer."
             )
+            printer.warning(msg)
 
         config_dir = getattr(cfg_obj, "defaultdir", None) if cfg_obj is not None else None
         if isinstance(config_dir, str) and not _is_mock_obj(cfg_obj) and os.path.isdir(config_dir):
@@ -224,27 +230,54 @@ class SyncHandler:
                     tok, obj = _read_pending_marker_raw(config_dir)
             except (VaultLockBusyError, KeybagIntegrityError, OSError) as exc:
                 printer.warning(f"Pending Sync Marker: Unavailable ({exc})")
-                return
-            if tok is None:
-                printer.info("Pending Sync Marker: None")
-            elif tok == "present_malformed":
-                printer.warning(
-                    "Pending Sync Marker: MALFORMED — run 'connpy sync --once' to heal "
-                    "and upload or 'connpy sync --clear-pending' to discard."
-                )
             else:
-                reason = obj.get("reason") if isinstance(obj, dict) else None
-                retryable = obj.get("retryable") if isinstance(obj, dict) else None
-                safe_tok = escape(sanitize_log_message(str(tok[:8])))
-                safe_reason = (
-                    escape(sanitize_log_message(str(reason)))
-                    if reason is not None
-                    else "None"
-                )
-                printer.info(
-                    f"Pending Sync Marker: Present (token={safe_tok}..., "
-                    f"retryable={retryable}, reason={safe_reason})"
-                )
+                if tok is None:
+                    printer.info("Pending Sync Marker: None")
+                elif tok == "present_malformed":
+                    printer.warning(
+                        "Pending Sync Marker: MALFORMED — run 'connpy sync --once' to heal "
+                        "and upload or 'connpy sync --clear-pending' to discard."
+                    )
+                else:
+                    reason = obj.get("reason") if isinstance(obj, dict) else None
+                    retryable = obj.get("retryable") if isinstance(obj, dict) else None
+                    safe_tok = escape(sanitize_log_message(str(tok[:8])))
+                    safe_reason = (
+                        escape(sanitize_log_message(str(reason)))
+                        if reason is not None
+                        else "None"
+                    )
+                    printer.info(
+                        f"Pending Sync Marker: Present (token={safe_tok}..., "
+                        f"retryable={retryable}, reason={safe_reason})"
+                    )
+
+            try:
+                with RemoteSyncPendingLock(config_dir, non_blocking=True):
+                    r_seq, r_obj = _read_remote_pending_marker_raw(config_dir)
+            except (VaultLockBusyError, KeybagIntegrityError, OSError) as exc:
+                printer.warning(f"Remote Pending Sync Marker: Unavailable ({exc})")
+            else:
+                if r_seq is None:
+                    printer.info("Remote Pending Sync Marker: None")
+                elif r_seq == "present_malformed":
+                    printer.warning(
+                        "Remote Pending Sync Marker: MALFORMED — run 'connpy sync --once --scope remote-user' "
+                        "or 'connpy sync --clear-pending' to discard."
+                    )
+                else:
+                    r_reason = r_obj.get("reason") if isinstance(r_obj, dict) else None
+                    r_retry = r_obj.get("retryable") if isinstance(r_obj, dict) else None
+                    r_paused = r_obj.get("auth_paused") if isinstance(r_obj, dict) else None
+                    safe_r_reason = (
+                        escape(sanitize_log_message(str(r_reason)))
+                        if r_reason is not None
+                        else "None"
+                    )
+                    printer.info(
+                        f"Remote Pending Sync Marker: Present (seq={r_seq}, retryable={r_retry}, "
+                        f"auth_paused={r_paused}, reason={safe_r_reason})"
+                    )
 
     def list_backups(self, args):
         list_fn = self.app.services.sync.list_backups

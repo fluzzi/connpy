@@ -1,4 +1,5 @@
 import datetime
+import os
 import re
 import sys
 
@@ -21,6 +22,7 @@ from ..auth_utils import (
 )
 from ..configfile import validate_sync_instance, validate_sync_retention
 from ..secret_store import is_enc_v2_blob, parse_unlock_ttl
+from ..server_config import ALLOWED_CLIENT_TLS_KEYS
 from ..services.exceptions import (
     ConnpyError,
     InvalidConfigurationError,
@@ -29,6 +31,7 @@ from ..services.exceptions import (
 from .help_text import get_instructions
 
 _UTC = datetime.timezone.utc  # noqa: UP017
+_PRIVATE_KEY_PEM_RE = re.compile(rb"-----BEGIN [^-]*PRIVATE KEY-----")
 
 
 class ConfigHandler:
@@ -66,6 +69,7 @@ class ConfigHandler:
             "disable_fallback_on_insecure_hostkey": self.set_disable_fallback_on_insecure_hostkey,
             "unlock_ttl_seconds": self.set_unlock_ttl,
             "auto_cache_interactive_unlock": self.set_auto_cache_unlock,
+            "tls_ca_cert": self.set_ca_cert,
         }
         handler = actions.get(getattr(args, "command", None))
         if handler:
@@ -435,4 +439,124 @@ class ConfigHandler:
             raise InvalidConfigurationError(msg)
         self.app.services.config_svc.update_setting("auto_cache_interactive_unlock", val)
         printer.success("Config saved")
+
+    def set_ca_cert(self, args):
+        """Set or unset client tls.ca_cert with fail-fast PEM validation and legacy tls key preservation."""
+        raw_val = args.data[0] if isinstance(args.data, list) else args.data
+        val = "" if raw_val is None else str(raw_val).strip()
+
+        cfg_obj = getattr(self.app, "config", None)
+        raw_cfg_dict = getattr(cfg_obj, "config", None) if (cfg_obj is not None and not _is_mock_obj(cfg_obj)) else None
+        if isinstance(raw_cfg_dict, dict) and isinstance(raw_cfg_dict.get("tls"), dict):
+            tls_cfg = dict(raw_cfg_dict["tls"])
+        else:
+            settings_tls = self.app.services.config_svc.get_settings().get("tls")
+            tls_cfg = dict(settings_tls) if isinstance(settings_tls, dict) else {}
+
+        if val.lower() in ("none", "clear", ""):
+            tls_cfg.pop("ca_cert", None)
+            if not tls_cfg:
+                if (
+                    cfg_obj is not None
+                    and not _is_mock_obj(cfg_obj)
+                    and callable(getattr(cfg_obj, "transactional_update", None))
+                ):
+                    cfg_obj.transactional_update(lambda c: c.config.pop("tls", None))
+                else:
+                    if isinstance(getattr(cfg_obj, "config", None), dict):
+                        cfg_obj.config.pop("tls", None)
+                    if callable(getattr(cfg_obj, "_saveconfig", None)):
+                        cfg_obj._saveconfig(cfg_obj.file)
+            elif (
+                any(k not in ALLOWED_CLIENT_TLS_KEYS for k in tls_cfg)
+                and cfg_obj is not None
+                and not _is_mock_obj(cfg_obj)
+                and callable(getattr(cfg_obj, "transactional_update", None))
+            ):
+                def _pop_ca_preserving(c):
+                    cur = c.config.get("tls")
+                    if isinstance(cur, dict):
+                        updated = dict(cur)
+                        updated.pop("ca_cert", None)
+                        if updated:
+                            c.config["tls"] = updated
+                        else:
+                            c.config.pop("tls", None)
+
+                cfg_obj.transactional_update(_pop_ca_preserving)
+            else:
+                self.app.services.config_svc.update_setting("tls", tls_cfg)
+            printer.success("Config saved")
+            return
+
+        abs_path = os.path.abspath(os.path.expanduser(val))
+        try:
+            from cryptography import x509
+
+            from ..grpc_layer.tls import (
+                _cert_valid_from,
+                _cert_valid_until,
+                _parse_pem_certificates,
+                _read_pem_file_follow_symlinks,
+            )
+
+            pem_bytes = _read_pem_file_follow_symlinks(
+                abs_path,
+                label="ca_cert",
+                is_private_key=False,
+            )
+            if _PRIVATE_KEY_PEM_RE.search(pem_bytes):
+                raise InvalidConfigurationError(
+                    "Refusing private key PEM as tls.ca_cert; pass the public CA certificate PEM."
+                )
+            certs = _parse_pem_certificates(pem_bytes, label="ca_cert")
+        except InvalidConfigurationError as exc:
+            printer.error(str(exc))
+            raise
+
+        now = datetime.datetime.now(_UTC)
+        has_valid_time = any(
+            _cert_valid_from(cert) <= now <= _cert_valid_until(cert) for cert in certs
+        )
+        if not has_valid_time:
+            printer.warning(
+                "Configured CA certificate is expired or not yet valid (saved anyway)."
+            )
+
+        has_ca_bc = False
+        for cert in certs:
+            try:
+                bc = cert.extensions.get_extension_for_class(x509.BasicConstraints)
+                if bc.value.ca:
+                    has_ca_bc = True
+                    break
+            except x509.ExtensionNotFound:
+                continue
+        if not has_ca_bc:
+            printer.warning(
+                "Configured certificate does not advertise BasicConstraints CA:TRUE (saved anyway)."
+            )
+
+        tls_cfg["ca_cert"] = abs_path
+        if (
+            any(k not in ALLOWED_CLIENT_TLS_KEYS for k in tls_cfg)
+            and cfg_obj is not None
+            and not _is_mock_obj(cfg_obj)
+            and callable(getattr(cfg_obj, "transactional_update", None))
+        ):
+            def _set_ca_preserving(c):
+                cur = c.config.get("tls")
+                updated = dict(cur) if isinstance(cur, dict) else {}
+                updated["ca_cert"] = abs_path
+                c.config["tls"] = updated
+
+            cfg_obj.transactional_update(_set_ca_preserving)
+        else:
+            self.app.services.config_svc.update_setting("tls", tls_cfg)
+
+        if os.environ.get("CONNPY_TLS_CA_CERT"):
+            printer.info(
+                "Note: CONNPY_TLS_CA_CERT is set in environment and takes precedence over tls.ca_cert while exported."
+            )
+        printer.success(f"Config saved (tls.ca_cert={abs_path})")
 

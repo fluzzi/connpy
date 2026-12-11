@@ -13,7 +13,11 @@ from . import printer
 from .auth_token_store import _is_mock_obj
 from .cli.help_text import get_help
 from .core import node, nodes
-from .secret_store import SyncPendingLock, _read_pending_marker_raw
+from .secret_store import (
+    PENDING_SYNC_FLUSH_TIMEOUT_SECONDS,
+    SyncPendingLock,
+    _read_pending_marker_raw,
+)
 from .services.exceptions import ConnpyError, KeybagIntegrityError, VaultLockBusyError
 
 _UTC = datetime.timezone.utc  # noqa: UP017
@@ -76,6 +80,7 @@ _ALLOW_INSECURE_SKIP_NEXT_FLAGS = frozenset(
         "--kek-dir",
         "--sync-instance",
         "--sync-retention",
+        "--ca-cert",
         "--server-instance",
         "--from-user",
         "--from-host",
@@ -239,12 +244,27 @@ class connapp:
 
         # Register auto-sync hook to trigger after config saves (disabled during recovery)
         if not self.recovery_mode:
+            self._register_remote_mutation_hook()
             from .configfile import configfile
             def auto_sync_hook(*args, **kwargs):
                 self.services.sync.perform_sync(self)
                 return kwargs.get("result")
 
             configfile._saveconfig.register_post_hook(auto_sync_hook)
+
+    def _register_remote_mutation_hook(self) -> None:
+        if (
+            not self.recovery_mode
+            and getattr(getattr(self, "services", None), "mode", None) == "remote"
+            and callable(getattr(self.services, "set_remote_mutation_callback", None))
+        ):
+            self.services.set_remote_mutation_callback(
+                lambda reason="remote_mutation", spawn=True: self.services.sync.record_remote_mutation(
+                    self,
+                    reason=reason,
+                    spawn=spawn,
+                )
+            )
 
     @staticmethod
     def _is_recovery_argv(argv_list) -> bool:
@@ -583,6 +603,7 @@ class connapp:
         configcrud.add_argument("--auto-cache-unlock", dest="auto_cache_interactive_unlock", nargs=1, action=self._store_type, help="Cache interactive passphrase unlock to session keyring", choices=["true", "false"])
         configcrud.add_argument("--sync-instance", dest="sync_instance", nargs=1, action=self._store_type, help="Set host-local named Drive sync instance", metavar="NAME")
         configcrud.add_argument("--sync-retention", dest="sync_retention", nargs=1, action=self._store_type, type=int, help="Set host-local per-bucket Drive backup retention count (1-500)", metavar="INT")
+        configcrud.add_argument("--ca-cert", dest="tls_ca_cert", nargs=1, action=self._store_type, help="Set client TLS CA certificate PEM path (or 'none'/'clear' to unset; use './none' for a literal file named none)", metavar="FILE")
         configparser.add_argument("--trusted-commands", dest="trusted_commands", nargs=1, action=self._store_type, help="Set custom trusted commands regexes (comma separated)", metavar="REGEX,REGEX")
         configparser.set_defaults(func=self._config.dispatch)
 
@@ -936,6 +957,7 @@ class connapp:
                         allow_insecure_legacy=True,
                     )
                     self._deferred_remote_init_error = None
+                    self._register_remote_mutation_hook()
                     self._register_context_hooks()
                     self._populate_initial_inventory(mode)
                 except ConnpyError as e:
@@ -980,8 +1002,38 @@ class connapp:
             subcmd = getattr(args, "subcommand", None)
             action = getattr(args, "action", None)
             clear_p = bool(getattr(args, "clear_pending", False))
-            if not (subcmd == "sync" and (clear_p or action in ("logout", "restore", "stop", "clear_pending", "prune", "remote_to_local"))):
+            mcp_arg = getattr(args, "mcp", None)
+            is_mcp_serve = subcmd == "ai" and (
+                mcp_arg == "serve"
+                or (isinstance(mcp_arg, (list, tuple)) and len(mcp_arg) > 0 and mcp_arg[0] == "serve")
+            )
+            drain_excluded_cmd = (
+                subcmd in ("shell", "login", "logout", "api")
+                or is_mcp_serve
+                or action == "version"
+            )
+            if not drain_excluded_cmd and not (
+                subcmd == "sync"
+                and (
+                    clear_p
+                    or action
+                    in (
+                        "logout",
+                        "restore",
+                        "stop",
+                        "clear_pending",
+                        "prune",
+                        "remote_to_local",
+                        "local_to_remote",
+                    )
+                )
+            ):
                 self._maybe_trigger_startup_sync_drain()
+                if (
+                    not self._deferred_remote_init_error
+                    and getattr(getattr(self, "services", None), "mode", None) == "remote"
+                ):
+                    self._maybe_trigger_remote_startup_sync_drain()
 
         try:
             if args.subcommand in getattr(self.plugins, "remote_plugins", {}):
@@ -1010,6 +1062,23 @@ class connapp:
             printer.warning("Operation cancelled by user.")
             sys.exit(130)
         finally:
+            services_obj = getattr(self, "services", None)
+            sync_svc_loaded = getattr(services_obj, "_sync", None)
+            if (
+                sync_svc_loaded is None
+                and services_obj is not None
+                and not hasattr(type(services_obj), "sync")
+            ):
+                sync_svc_loaded = getattr(services_obj, "sync", None)
+            if (
+                sync_svc_loaded is not None
+                and not _is_mock_obj(sync_svc_loaded)
+                and callable(getattr(sync_svc_loaded, "flush_pending_sync", None))
+            ):
+                with suppress(Exception):
+                    sync_svc_loaded.flush_pending_sync(
+                        timeout=PENDING_SYNC_FLUSH_TIMEOUT_SECONDS
+                    )
             # Safely cleanup AI sessions (litellm) if AI was loaded
             if "connpy.ai" in sys.modules:
                 try:
@@ -1047,7 +1116,11 @@ class connapp:
             return
         if not isinstance(obj, dict) or obj.get("retryable") is not True:
             return
-        if sync_svc.check_login_status() is not True:
+        has_token_fn = getattr(sync_svc, "has_local_drive_token", None)
+        if callable(has_token_fn) and not _is_mock_obj(has_token_fn):
+            if has_token_fn() is not True:
+                return
+        elif sync_svc.check_login_status() is not True:
             return
 
         def _drain_worker() -> None:
@@ -1059,6 +1132,15 @@ class connapp:
                 )
 
         threading.Thread(target=_drain_worker, daemon=True).start()
+
+    def _maybe_trigger_remote_startup_sync_drain(self) -> None:
+        """Non-blocking startup drain ONLY for valid retryable, non-auth-paused .remote_sync.pending."""
+        sync_svc = getattr(getattr(self, "services", None), "sync", None)
+        if sync_svc is None or _is_mock_obj(sync_svc):
+            return
+        drain_fn = getattr(sync_svc, "trigger_remote_startup_drain", None)
+        if callable(drain_fn) and not _is_mock_obj(drain_fn):
+            drain_fn(self)
 
     class _store_type(argparse.Action):
         #Custom store type for cli app.

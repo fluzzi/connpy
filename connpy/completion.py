@@ -466,7 +466,7 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
             config_dict[opt] = C(ch, config_dict)
     _vl(config_dict, "--keepalive", "--engineer-model", "--engineer-api-key", "--architect-model", "--architect-api-key", "--theme", "--remote", "--trusted-commands", "--shell-command", "--shell-prompt", "--shell-os", "--max-auth-prompts", "--max-total-auth-attempts", "--max-hop-host-attempts", "--max-global-user-attempts", "--unlock-ttl", "--sync-instance", "--sync-retention")
     _dl(config_dict, "--configfolder", folderonly=True)
-    _dl(config_dict, "--engineer-auth", "--architect-auth")
+    _dl(config_dict, "--engineer-auth", "--architect-auth", "--ca-cert")
 
     shell_dict = _loop([("--command", "-c"), ("--debug", "-d")])
     _vl(shell_dict, "--command", "-c")

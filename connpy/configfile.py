@@ -70,6 +70,7 @@ from .secret_store import (
     SecretStore,
     _assert_no_active_journals_locked,
     is_enc_v2_blob,
+    is_remote_sync_pending_lock_held,
     is_sync_pending_lock_held,
     parse_unlock_ttl,
     read_keybag_public_header,
@@ -291,7 +292,7 @@ class _GuardedRLock:
         self._lock = threading.RLock()
 
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
-        if is_sync_pending_lock_held():
+        if is_sync_pending_lock_held() or is_remote_sync_pending_lock_held():
             raise RuntimeError(
                 "Leaf SyncPendingLock held: acquiring VaultFileLock or _mutation_lock is forbidden"
             )

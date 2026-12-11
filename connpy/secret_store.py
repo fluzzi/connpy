@@ -68,6 +68,9 @@ MIGRATE_JOURNAL_FILENAME = ".migrate.journal.json"
 RESTORE_JOURNAL_FILENAME = ".restore.journal.json"
 SYNC_PENDING_FILENAME = ".sync.pending"
 SYNC_PENDING_LOCK_FILENAME = ".sync.pending.lock"
+REMOTE_SYNC_PENDING_FILENAME = ".remote_sync.pending"
+REMOTE_SYNC_PENDING_LOCK_FILENAME = ".remote_sync.pending.lock"
+REMOTE_SYNC_UPLOAD_LOCK_FILENAME = ".remote_sync.upload.lock"
 PORTABLE_KEYBAG_PENDING_FILENAME = ".keybag.portable.pending.json"
 SERVER_CONFIG_FILENAME = "server.yaml"
 SERVER_MIGRATED_FILENAME = ".server_migrated"
@@ -108,6 +111,9 @@ SERVER_BACKUP_BLOCKED_FILENAMES = frozenset({
     MIGRATE_JOURNAL_FILENAME,
     SYNC_PENDING_FILENAME,
     SYNC_PENDING_LOCK_FILENAME,
+    REMOTE_SYNC_PENDING_FILENAME,
+    REMOTE_SYNC_PENDING_LOCK_FILENAME,
+    REMOTE_SYNC_UPLOAD_LOCK_FILENAME,
 })
 RESERVED_USERS_DIR_NAMES_FOLDED = frozenset({
     "registry.yaml",
@@ -173,6 +179,7 @@ RESTORE_ARTIFACT_FILENAMES: tuple[tuple[str, str], ...] = (
 _SYNC_PENDING_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$", re.ASCII)
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _sync_pending_lock_held_tls = threading.local()
+_remote_sync_pending_lock_held_tls = threading.local()
 _vault_lock_depth_tls = threading.local()
 _server_recovery_write_scope: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
     "connpy_server_recovery_write_scope",
@@ -180,6 +187,10 @@ _server_recovery_write_scope: contextvars.ContextVar[frozenset[str]] = contextva
 )
 _SYNC_PENDING_LOCK_REGISTRY_LOCK = threading.Lock()
 _SYNC_PENDING_LOCK_REGISTRY: dict[str, _VaultLockEntry] = {}
+_REMOTE_SYNC_PENDING_LOCK_REGISTRY_LOCK = threading.Lock()
+_REMOTE_SYNC_PENDING_LOCK_REGISTRY: dict[str, _VaultLockEntry] = {}
+_REMOTE_SYNC_UPLOAD_LOCK_REGISTRY_LOCK = threading.Lock()
+_REMOTE_SYNC_UPLOAD_LOCK_REGISTRY: dict[str, _VaultLockEntry] = {}
 _REGISTRY_LOCK_REGISTRY_LOCK = threading.Lock()
 _REGISTRY_LOCK_REGISTRY: dict[str, _VaultLockEntry] = {}
 _PORTABLE_SLOT_UPDATED_HOOKS_LOCK = threading.Lock()
@@ -1257,7 +1268,7 @@ class VaultFileLock:
         self._reentrant = False
 
     def __enter__(self) -> VaultFileLock:  # noqa: PYI034
-        if is_sync_pending_lock_held():
+        if is_sync_pending_lock_held() or is_remote_sync_pending_lock_held():
             raise RuntimeError(
                 "Leaf SyncPendingLock held: acquiring VaultFileLock or _mutation_lock is forbidden"
             )
@@ -1450,7 +1461,7 @@ class RegistryFileLock:
         self._reentrant = False
 
     def __enter__(self) -> RegistryFileLock:  # noqa: PYI034
-        if is_sync_pending_lock_held():
+        if is_sync_pending_lock_held() or is_remote_sync_pending_lock_held():
             raise RuntimeError(
                 "Leaf SyncPendingLock held: acquiring RegistryFileLock is forbidden"
             )
@@ -1620,6 +1631,11 @@ def validate_registry_username_safe(username: Any, *, allow_legacy_reserved: boo
 def is_sync_pending_lock_held() -> bool:
     """Return True if the current thread currently holds leaf SyncPendingLock."""
     return int(getattr(_sync_pending_lock_held_tls, "depth", 0)) > 0
+
+
+def is_remote_sync_pending_lock_held() -> bool:
+    """Return True if the current thread currently holds leaf RemoteSyncPendingLock."""
+    return int(getattr(_remote_sync_pending_lock_held_tls, "depth", 0)) > 0
 
 
 class SyncPendingLock:
@@ -1886,6 +1902,384 @@ def _write_pending_token_raw(
 def _unlink_pending_raw(config_dir: str) -> bool:
     """Pure raw-I/O unlinker for .sync.pending (safe under SyncPendingLock)."""
     pending_path = _sync_pending_path(config_dir)
+    try:
+        os.unlink(pending_path)
+    except FileNotFoundError:
+        return False
+    _fsync_dir(os.path.dirname(pending_path))
+    return True
+
+
+class _BaseNamedDirFlock:
+    """Bounded-timeout, post-flock inode-verified, reentrant flock helper for named dir lockfiles."""
+
+    def __init__(
+        self,
+        config_dir: str,
+        *,
+        lock_filename: str,
+        registry: dict[str, _VaultLockEntry],
+        registry_lock: threading.Lock,
+        timeout: float = DEFAULT_SYNC_PENDING_LOCK_TIMEOUT_SECONDS,
+        non_blocking: bool = False,
+        max_reopen: int = 1,
+        tls_held_depth: threading.local | None = None,
+        forbid_if_leaf_held: bool = False,
+    ) -> None:
+        self.config_dir = os.path.abspath(config_dir)
+        self.lock_filename = lock_filename
+        self.timeout = float(timeout)
+        self.non_blocking = bool(non_blocking)
+        self.max_reopen = max(0, int(max_reopen))
+        self._registry = registry
+        self._registry_lock = registry_lock
+        self._tls_held_depth = tls_held_depth
+        self._forbid_if_leaf_held = bool(forbid_if_leaf_held)
+        self._lock_key = os.path.realpath(self.config_dir)
+        self._lock_path = os.path.join(self.config_dir, lock_filename)
+        self._entry: _VaultLockEntry | None = None
+        self._fd: int | None = None
+        self._reentrant = False
+
+    def __enter__(self) -> _BaseNamedDirFlock:  # noqa: PYI034
+        if self._forbid_if_leaf_held and (is_sync_pending_lock_held() or is_remote_sync_pending_lock_held()):
+            raise RuntimeError(
+                f"Leaf pending sync lock held: acquiring {self.lock_filename} is forbidden"
+            )
+        os.makedirs(self.config_dir, mode=0o700, exist_ok=True)
+        if os.path.islink(self._lock_path):
+            raise KeybagIntegrityError(
+                f"Refusing symlink {self.lock_filename} at {self._lock_path}"
+            )
+
+        deadline = time.monotonic() + (0.0 if self.non_blocking else max(0.0, self.timeout))
+        with self._registry_lock:
+            entry = self._registry.get(self._lock_key)
+            if entry is None:
+                entry = _VaultLockEntry(self._lock_path)
+                self._registry[self._lock_key] = entry
+            entry.refcount += 1
+            self._entry = entry
+
+        tid = threading.get_ident()
+        if entry.owner_tid == tid:
+            entry.depth += 1
+            self._reentrant = True
+            if self._tls_held_depth is not None:
+                self._tls_held_depth.depth = int(getattr(self._tls_held_depth, "depth", 0)) + 1
+            return self
+
+        acquired_thread_lock = False
+        try:
+            if self.non_blocking:
+                acquired_thread_lock = entry.thread_lock.acquire(blocking=False)
+            else:
+                remaining = max(0.0, deadline - time.monotonic())
+                acquired_thread_lock = entry.thread_lock.acquire(timeout=remaining)
+            if not acquired_thread_lock:
+                raise VaultLockBusyError(
+                    f"Timed out waiting for {self.lock_filename} on {self.config_dir}"
+                )
+
+            open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            reopens = 0
+            while True:
+                if os.path.islink(self._lock_path):
+                    raise KeybagIntegrityError(
+                        f"Refusing symlink {self.lock_filename} at {self._lock_path}"
+                    )
+                try:
+                    fd = os.open(self._lock_path, open_flags, 0o600)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise KeybagIntegrityError(
+                            f"Refusing symlink {self.lock_filename} at {self._lock_path}"
+                        ) from None
+                    raise
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode) or fst.st_uid != os.getuid():
+                        raise KeybagIntegrityError(
+                            f"Unsafe {self.lock_filename} file at {self._lock_path}"
+                        )
+                    if (fst.st_mode & 0o077) != 0:
+                        os.fchmod(fd, 0o600)
+
+                    while True:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except OSError as exc:
+                            if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                                raise
+                            if self.non_blocking or time.monotonic() >= deadline:
+                                raise VaultLockBusyError(
+                                    f"{self.lock_filename} is busy on {self.config_dir}"
+                                ) from None
+                            time.sleep(min(0.02, max(0.001, deadline - time.monotonic())))
+
+                    try:
+                        lst = os.lstat(self._lock_path)
+                    except FileNotFoundError:
+                        lst = None
+
+                    if lst is not None and stat.S_ISLNK(lst.st_mode):
+                        raise KeybagIntegrityError(
+                            f"Symlink replaced {self.lock_filename} at {self._lock_path}"
+                        )
+                    if (
+                        lst is not None
+                        and stat.S_ISREG(lst.st_mode)
+                        and (lst.st_dev, lst.st_ino) == (fst.st_dev, fst.st_ino)
+                    ):
+                        self._fd = fd
+                        entry.owner_tid = tid
+                        entry.depth = 1
+                        if self._tls_held_depth is not None:
+                            self._tls_held_depth.depth = (
+                                int(getattr(self._tls_held_depth, "depth", 0)) + 1
+                            )
+                        return self
+                except BaseException:
+                    with suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    with suppress(OSError):
+                        os.close(fd)
+                    raise
+
+                with suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                with suppress(OSError):
+                    os.close(fd)
+                if reopens < self.max_reopen:
+                    reopens += 1
+                    continue
+                raise KeybagIntegrityError(
+                    f"Persistent {self.lock_filename} inode mismatch after {self.max_reopen} reopen(s) on {self.config_dir}"
+                )
+        except BaseException:
+            if acquired_thread_lock:
+                entry.owner_tid = None
+                entry.depth = 0
+                entry.thread_lock.release()
+            self._release_registry_ref()
+            raise
+
+    def _release_registry_ref(self) -> None:
+        entry = self._entry
+        if entry is None:
+            return
+        with self._registry_lock:
+            entry.refcount = max(0, entry.refcount - 1)
+            if entry.refcount == 0 and self._registry.get(self._lock_key) is entry:
+                self._registry.pop(self._lock_key, None)
+        self._entry = None
+
+    def __exit__(self, *_exc: object) -> None:
+        entry = self._entry
+        if entry is None:
+            return
+        try:
+            if self._tls_held_depth is not None:
+                self._tls_held_depth.depth = max(
+                    0,
+                    int(getattr(self._tls_held_depth, "depth", 1)) - 1,
+                )
+            if self._reentrant:
+                entry.depth = max(0, entry.depth - 1)
+            else:
+                if self._fd is not None:
+                    with suppress(OSError):
+                        fcntl.flock(self._fd, fcntl.LOCK_UN)
+                    with suppress(OSError):
+                        os.close(self._fd)
+                    self._fd = None
+                entry.owner_tid = None
+                entry.depth = 0
+                entry.thread_lock.release()
+        finally:
+            self._release_registry_ref()
+
+
+class RemoteSyncPendingLock(_BaseNamedDirFlock):
+    """Strict leaf file lock (.remote_sync.pending.lock) guarding raw .remote_sync.pending I/O only."""
+
+    def __init__(
+        self,
+        config_dir: str,
+        *,
+        timeout: float = DEFAULT_SYNC_PENDING_LOCK_TIMEOUT_SECONDS,
+        non_blocking: bool = False,
+        max_reopen: int = 1,
+    ) -> None:
+        super().__init__(
+            config_dir,
+            lock_filename=REMOTE_SYNC_PENDING_LOCK_FILENAME,
+            registry=_REMOTE_SYNC_PENDING_LOCK_REGISTRY,
+            registry_lock=_REMOTE_SYNC_PENDING_LOCK_REGISTRY_LOCK,
+            timeout=timeout,
+            non_blocking=non_blocking,
+            max_reopen=max_reopen,
+            tls_held_depth=_remote_sync_pending_lock_held_tls,
+            forbid_if_leaf_held=False,
+        )
+
+
+class RemoteSyncUploadLock(_BaseNamedDirFlock):
+    """Inter-process file lock (.remote_sync.upload.lock) serializing remote-user export + upload."""
+
+    def __init__(
+        self,
+        config_dir: str,
+        *,
+        timeout: float = 30.0,
+        non_blocking: bool = False,
+        max_reopen: int = 1,
+    ) -> None:
+        super().__init__(
+            config_dir,
+            lock_filename=REMOTE_SYNC_UPLOAD_LOCK_FILENAME,
+            registry=_REMOTE_SYNC_UPLOAD_LOCK_REGISTRY,
+            registry_lock=_REMOTE_SYNC_UPLOAD_LOCK_REGISTRY_LOCK,
+            timeout=timeout,
+            non_blocking=non_blocking,
+            max_reopen=max_reopen,
+            tls_held_depth=None,
+            forbid_if_leaf_held=True,
+        )
+
+
+def _remote_sync_pending_path(config_dir: str) -> str:
+    return os.path.join(os.path.abspath(config_dir), REMOTE_SYNC_PENDING_FILENAME)
+
+
+def _read_remote_pending_marker_raw(
+    config_dir: str,
+) -> tuple[int | str | None, dict[str, Any] | None]:
+    """Pure raw-I/O .remote_sync.pending reader (safe under RemoteSyncPendingLock)."""
+    pending_path = _remote_sync_pending_path(config_dir)
+    if not os.path.lexists(pending_path):
+        return None, None
+    try:
+        st = os.lstat(pending_path)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return "present_malformed", None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        return "present_malformed", None
+    if st.st_size > 16384:
+        return "present_malformed", None
+    try:
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(pending_path, open_flags)
+    except OSError:
+        return "present_malformed", None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fp:
+            raw = fp.read(16385)
+    except (OSError, UnicodeDecodeError):
+        return "present_malformed", None
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return "present_malformed", None
+    if not isinstance(obj, dict):
+        return "present_malformed", None
+    seq = obj.get("seq")
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+        return "present_malformed", None
+    return seq, obj
+
+
+def _build_remote_pending_payload(
+    *,
+    seq: int,
+    reason: str,
+    retryable: bool,
+    auth_paused: bool,
+) -> dict[str, Any]:
+    return {
+        "seq": int(seq),
+        "ts": datetime.datetime.now(_UTC).isoformat(),
+        "pid": os.getpid(),
+        "reason": str(reason or "remote_mutation"),
+        "retryable": bool(retryable),
+        "auth_paused": bool(auth_paused),
+    }
+
+
+def _bump_remote_pending_marker_raw(
+    config_dir: str,
+    *,
+    reason: str = "remote_mutation",
+    retryable: bool = True,
+    auth_paused: bool = False,
+) -> int:
+    """Atomically increment monotonic seq in .remote_sync.pending (safe under RemoteSyncPendingLock)."""
+    pending_path = _remote_sync_pending_path(config_dir)
+    if os.path.islink(pending_path):
+        raise KeybagIntegrityError(f"Refusing symlink {REMOTE_SYNC_PENDING_FILENAME} at {pending_path}")
+    cur_seq, _obj = _read_remote_pending_marker_raw(config_dir)
+    next_seq = (cur_seq + 1) if isinstance(cur_seq, int) else 1
+    payload = _build_remote_pending_payload(
+        seq=next_seq,
+        reason=reason,
+        retryable=retryable,
+        auth_paused=auth_paused,
+    )
+    _atomic_write_0600_bytes(pending_path, json.dumps(payload, sort_keys=False).encode("utf-8"))
+    return next_seq
+
+
+def _update_remote_pending_marker_raw(
+    config_dir: str,
+    *,
+    expected_seq: int,
+    reason: str,
+    retryable: bool,
+    auth_paused: bool = False,
+) -> bool:
+    """Update .remote_sync.pending metadata only if current disk seq matches expected_seq."""
+    pending_path = _remote_sync_pending_path(config_dir)
+    if os.path.islink(pending_path):
+        raise KeybagIntegrityError(f"Refusing symlink {REMOTE_SYNC_PENDING_FILENAME} at {pending_path}")
+    cur_seq, _obj = _read_remote_pending_marker_raw(config_dir)
+    if cur_seq != expected_seq:
+        return False
+    payload = _build_remote_pending_payload(
+        seq=expected_seq,
+        reason=reason,
+        retryable=retryable,
+        auth_paused=auth_paused,
+    )
+    _atomic_write_0600_bytes(pending_path, json.dumps(payload, sort_keys=False).encode("utf-8"))
+    return True
+
+
+def _delete_remote_pending_marker_cas_raw(
+    config_dir: str,
+    expected_seq: int | None = None,
+) -> bool:
+    """CAS-delete .remote_sync.pending when expected_seq matches, or unconditionally if None."""
+    pending_path = _remote_sync_pending_path(config_dir)
+    if not os.path.lexists(pending_path):
+        return False
+    if os.path.islink(pending_path):
+        if expected_seq is not None:
+            raise KeybagIntegrityError(
+                f"Refusing symlink {REMOTE_SYNC_PENDING_FILENAME} at {pending_path}"
+            )
+        try:
+            os.unlink(pending_path)
+        except FileNotFoundError:
+            return False
+        _fsync_dir(os.path.dirname(pending_path))
+        return True
+    if expected_seq is not None:
+        cur_seq, _obj = _read_remote_pending_marker_raw(config_dir)
+        if cur_seq != expected_seq:
+            return False
     try:
         os.unlink(pending_path)
     except FileNotFoundError:
