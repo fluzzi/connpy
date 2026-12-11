@@ -830,7 +830,7 @@ class configfile:
         )
         no_wipe = bool(getattr(self, "_recovery_mode", False) or has_keybag or has_journal)
 
-        if no_wipe or not cache_exists or yaml_time > cache_time:
+        if no_wipe or not cache_exists or yaml_time >= cache_time:
             with open(conf, 'r') as f:
                 data = yaml.safe_load(f)
             if not self._validate_config(data):
@@ -1766,6 +1766,8 @@ class configfile:
         unique_id='',
         ignore_coord=None,
     ):
+        if "secret_store" not in self.__dict__:
+            self._is_v2_security_active()
         target_coord = (folder, subfolder, id)
         existing_entry = self._get_coord_entry_unlocked(target_coord)
         existing_uid = existing_entry.get("unique_id", "") if isinstance(existing_entry, dict) else ""
@@ -1914,6 +1916,8 @@ class configfile:
             self._folder_del_unlocked(folder=folder, subfolder=subfolder)
 
     def _profiles_add_unlocked(self, *, id, host='', options='', logs='', password='', port='', protocol='', user='', tags='', jumphost='', fallback=''):
+        if "secret_store" not in self.__dict__:
+            self._is_v2_security_active()
         self.profiles[id] = {
             "host": host,
             "options": options,

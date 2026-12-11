@@ -260,7 +260,14 @@ class NodeHandler:
         def _seal_deferred_for_target(payload: dict, target_details: dict) -> dict:
             out = dict(payload)
             deferred = bool(out.pop("_deferred_secrets", False))
-            target_uid = str(target_details.get("unique_id") or out.get("unique_id") or "")
+            raw_t_uid = target_details.get("unique_id") if isinstance(target_details, dict) else None
+            raw_o_uid = out.get("unique_id")
+            if isinstance(raw_t_uid, str) and raw_t_uid:
+                target_uid = raw_t_uid
+            elif isinstance(raw_o_uid, str) and raw_o_uid:
+                target_uid = raw_o_uid
+            else:
+                target_uid = ""
             v2_active = _is_v2_active()
             if v2_active and not target_uid:
                 target_uid = generate_node_unique_id()

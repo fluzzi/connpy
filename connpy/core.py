@@ -20,6 +20,7 @@ from time import sleep, time
 import pexpect
 
 from . import printer
+from .auth_token_store import _is_mock_obj
 from .auth_utils import (
     DEFAULT_MAX_AUTH_PROMPTS,
     DEFAULT_MAX_HOP_HOST_ATTEMPTS,
@@ -1403,13 +1404,12 @@ class node:
 
     def _is_v2_vault_active(self) -> bool:
         cfg = getattr(self, "config", None)
-        if cfg in ("", None) or not hasattr(cfg, "_is_v2_security_active"):
-            return False
-        # Avoid false truthiness on MagicMock
-        if "MagicMock" in type(cfg).__name__ or "Mock" in type(cfg).__name__:
+        if cfg in ("", None) or _is_mock_obj(cfg):
             return False
         fn = getattr(cfg, "_is_v2_security_active", None)
-        return bool(fn()) if callable(fn) else False
+        if not callable(fn) or _is_mock_obj(fn):
+            return False
+        return fn() is True
 
     def _decrypt_enc_v2_scalar(self, passwd: str) -> str:
         store = getattr(self.config, "secret_store", None) if self.config not in ("", None) else None

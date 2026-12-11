@@ -167,6 +167,7 @@ class ProfileService(BaseService):
                 _visited=_visited | {name},
                 _depth=_depth + 1,
                 _profiles_snapshot=profiles,
+                _current_profile=name,
             )
         return profile
 
@@ -282,6 +283,17 @@ class ProfileService(BaseService):
                 _current_profile=prof_name,
             )
 
+        wrap_fb_fn = (
+            getattr(self.config, "_wrap_fallback_provenance_unlocked", None)
+            if (self.config is not None and not _is_mock_obj(self.config))
+            else None
+        )
+        if own_scope and callable(wrap_fb_fn) and not _is_mock_obj(wrap_fb_fn):
+            if resolved.get("fallback") not in (None, "", []):
+                resolved["fallback"] = wrap_fb_fn(resolved["fallback"], owner_scope=own_scope)
+            if isinstance(resolved.get("tags"), dict) and resolved["tags"].get("fallback") not in (None, "", []):
+                resolved["tags"]["fallback"] = wrap_fb_fn(resolved["tags"]["fallback"], owner_scope=own_scope)
+
         for key, value in list(resolved.items()):
             if key in ("fallback", "unique_id"):
                 continue
@@ -338,6 +350,19 @@ class ProfileService(BaseService):
             with suppress(ProfileNotFoundError):
                 base_profile = _get_resolved_ref(base_profile_name)
                 for key in ("user", "password", "fallback"):
+                    if key == "fallback":
+                        has_direct_fb = resolved.get("fallback") not in ("", [], None) or (
+                            isinstance(resolved.get("tags"), dict)
+                            and resolved["tags"].get("fallback") not in ("", [], None)
+                        )
+                        if has_direct_fb:
+                            continue
+                        val = base_profile.get("fallback")
+                        if val in ("", [], None) and isinstance(base_profile.get("tags"), dict):
+                            val = base_profile["tags"].get("fallback")
+                        if val not in ("", [], None):
+                            resolved["fallback"] = deepcopy(val)
+                        continue
                     val = base_profile.get(key)
                     if (
                         key not in resolved or resolved[key] in ("", [], None)

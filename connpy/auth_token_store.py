@@ -522,7 +522,7 @@ def mask_cli_display_data(obj: Any) -> Any:
                         if v in (None, "", {}, []) or (isinstance(v, str) and _is_preserved_ref(v)):
                             out[k] = v
                         elif isinstance(v, dict):
-                            out[k] = _recurse(v, under_secret_key=False, in_fallback=False)
+                            out[k] = _recurse(v, under_secret_key=True, in_fallback=False)
                         else:
                             out[k] = "********"
                     elif _mask_secret_key(k_lower) or k_lower in _EXTRA_MASKED_EXACT_KEYS:

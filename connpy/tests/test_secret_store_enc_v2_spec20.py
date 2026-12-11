@@ -502,3 +502,273 @@ def test_rec2_vault_keyset_drift_repair_and_rec6_reentrant_tx(tmp_path):
     assert cfg._tx_v2_active_depth == 0
     assert cfg._tx_v2_active_val is None
     assert parse_unlock_ttl("24h") == DEFAULT_UNLOCK_TTL_SECONDS
+
+
+def test_mask_cli_display_data_fail_closed_ai_auth_dicts():
+    """Counterexample (a): engineer_auth/architect_auth dicts mask arbitrary secrets fail-closed while preserving refs/empty/bools."""
+    payload = {
+        "ai": {
+            "engineer_auth": {
+                "aws_secret_access_key": "AKIA_ENGINEER_REAL_SECRET",
+                "vertex_credentials": '{"type": "service_account", "private_key": "-----BEGIN PRIVATE KEY-----"}',
+                "headers": {
+                    "Authorization": "Bearer super-secret-eng-token",
+                    "X-Env-Header": "$ENG_HDR_ENV",
+                    "X-Prof-Header": "@eng-hdr-prof",
+                    "Enabled": True,
+                    "Empty": "",
+                    "Null": None,
+                },
+                "enc_token": "enc:v2:1:kid01:iv01:tag01:ct01",
+                "env_ref": "$ENGINEER_SECRET_ENV",
+                "profile_ref": "@corp-engineer",
+                "empty_str": "",
+                "none_val": None,
+                "use_adc": True,
+                "skip_verify": False,
+            },
+            "architect_auth": {
+                "aws_secret_access_key": "AKIA_ARCHITECT_REAL_SECRET",
+                "vertex_credentials": '{"private_key": "arch-priv-key"}',
+                "headers": {
+                    "Authorization": "enc:v2:1:kid02:iv02:tag02:ct02",
+                    "X-Trace-Ref": "$ARCH_TRACE_ENV",
+                },
+                "custom_secret": "plain-arch-secret",
+                "enabled": True,
+                "empty_str": "",
+                "none_val": None,
+            },
+        }
+    }
+    masked = mask_cli_display_data(payload)
+    eng = masked["ai"]["engineer_auth"]
+    assert eng["aws_secret_access_key"] == "********"
+    assert eng["vertex_credentials"] == "********"
+    assert eng["headers"]["Authorization"] == "********"
+    assert eng["headers"]["X-Env-Header"] == "$ENG_HDR_ENV"
+    assert eng["headers"]["X-Prof-Header"] == "@eng-hdr-prof"
+    assert eng["headers"]["Enabled"] is True
+    assert eng["headers"]["Empty"] == ""
+    assert eng["headers"]["Null"] is None
+    assert eng["enc_token"] == "********"
+    assert eng["env_ref"] == "$ENGINEER_SECRET_ENV"
+    assert eng["profile_ref"] == "@corp-engineer"
+    assert eng["empty_str"] == ""
+    assert eng["none_val"] is None
+    assert eng["use_adc"] is True
+    assert eng["skip_verify"] is False
+
+    arch = masked["ai"]["architect_auth"]
+    assert arch["aws_secret_access_key"] == "********"
+    assert arch["vertex_credentials"] == "********"
+    assert arch["headers"]["Authorization"] == "********"
+    assert arch["headers"]["X-Trace-Ref"] == "$ARCH_TRACE_ENV"
+    assert arch["custom_secret"] == "********"
+    assert arch["enabled"] is True
+    assert arch["empty_str"] == ""
+    assert arch["none_val"] is None
+
+    # Non-dict leaves obey the same fail-closed vs ref rules
+    refs_preserved = mask_cli_display_data(
+        {"engineer_auth": "$ENG_AUTH_ENV", "architect_auth": "@arch-prof"}
+    )
+    assert refs_preserved == {"engineer_auth": "$ENG_AUTH_ENV", "architect_auth": "@arch-prof"}
+    assert mask_cli_display_data({"engineer_auth": "raw-scalar-secret"}) == {
+        "engineer_auth": "********"
+    }
+    assert mask_cli_display_data({"engineer_auth": None, "architect_auth": ""}) == {
+        "engineer_auth": None,
+        "architect_auth": "",
+    }
+
+
+def test_profile_inherited_fallback_and_tags_fallback_resolve_runtime_credentials(tmp_path):
+    """Counterexample (b): ProfileService.resolve_node_data + core.node resolve @profile-inherited enc:v2 fallback & tags['fallback']."""
+    from connpy.secret_store import is_enc_v2_blob
+    from connpy.services.profile_service import ProfileService
+
+    cfg, store, _ = _init_v2_vault(tmp_path / "vault_fb_inherit")
+    psvc = ProfileService(cfg)
+
+    psvc.add_profile(
+        "p_fb",
+        {
+            "user": "p1_user",
+            "password": "p1-password",
+            "fallback": [{"user": "fb1_user", "password": "fb1-password"}],
+        },
+    )
+    tag_fb_ct = store.encrypt(
+        "fb2-tag-password", owner_scope="profile:p_tag_fb", field_type="node.fallback"
+    )
+    psvc.add_profile(
+        "p_tag_fb",
+        {
+            "user": "p2_user",
+            "password": "p2-password",
+            "tags": {"fallback": [{"user": "fb2_user", "password": tag_fb_ct}]},
+        },
+    )
+
+    assert is_enc_v2_blob(cfg.profiles["p_fb"]["fallback"][0]["password"])
+    assert is_enc_v2_blob(cfg.profiles["p_tag_fb"]["tags"]["fallback"][0]["password"])
+
+    nsvc = NodeService(cfg)
+    nsvc.add_node("r1", {"host": "10.0.1.1", "user": "@p_fb", "protocol": "ssh"})
+    nsvc.add_node("r2", {"host": "10.0.1.2", "user": "@p_tag_fb", "protocol": "ssh"})
+    nsvc.add_node(
+        "r3",
+        {
+            "host": "10.0.1.3",
+            "user": "u3",
+            "password": "p3-password",
+            "protocol": "ssh",
+            "tags": {"fallback": [{"user": "own_fb", "password": "own-tag-fb-password"}]},
+        },
+    )
+
+    cfg_reloaded = configfile(conf=cfg.file)
+    cfg_reloaded.secret_store.unlock_with_passphrase(_TEST_PW, cache_session=False)
+    psvc_reloaded = ProfileService(cfg_reloaded)
+
+    prof_direct = psvc_reloaded.get_profile("p_fb", resolve=True)
+    assert getattr(prof_direct["fallback"][0]["password"], "owner_scope", "") == "profile:p_fb"
+    prof_tag = psvc_reloaded.get_profile("p_tag_fb", resolve=True)
+    assert getattr(prof_tag["tags"]["fallback"][0]["password"], "owner_scope", "") == "profile:p_tag_fb"
+
+    for nid, expected_fb_pw in (
+        ("r1", "fb1-password"),
+        ("r2", "fb2-tag-password"),
+        ("r3", "own-tag-fb-password"),
+    ):
+        raw_entry = deepcopy(cfg_reloaded.connections[nid])
+        resolved = psvc_reloaded.resolve_node_data(raw_entry)
+        rt_node = node(
+            unique=nid,
+            host=resolved["host"],
+            port=resolved.get("port", ""),
+            protocol=resolved.get("protocol", "ssh"),
+            user=resolved.get("user", ""),
+            password=resolved.get("password", ""),
+            options=resolved.get("options", ""),
+            logs=resolved.get("logs", ""),
+            tags=resolved.get("tags", ""),
+            jumphost=resolved.get("jumphost", ""),
+            fallback=resolved.get("fallback"),
+            unique_id=resolved.get("unique_id", ""),
+            config=cfg_reloaded,
+        )
+        cands, _, _ = rt_node._resolve_runtime_credentials(allow_fallback=True, unattended=True)
+        fb_cands = [c for c in cands if c.is_fallback]
+        assert fb_cands and fb_cands[0].password == expected_fb_pw
+
+    # Counterexample: mismatched AAD on inherited profile fallback must still raise AADOwnerMismatchError
+    cfg_reloaded.profiles["p_fb"]["fallback"][0]["password"] = cfg_reloaded.secret_store.encrypt(
+        "forged-owner-secret", owner_scope="profile:forged_other_profile", field_type="node.fallback"
+    )
+    resolved_bad = psvc_reloaded.resolve_node_data(
+        deepcopy(cfg_reloaded.connections["r1"])
+    )
+    rt_bad = node(
+        unique="r1",
+        host=resolved_bad["host"],
+        protocol="ssh",
+        user=resolved_bad.get("user", ""),
+        password=resolved_bad.get("password", ""),
+        fallback=resolved_bad.get("fallback"),
+        unique_id=resolved_bad.get("unique_id", ""),
+        config=cfg_reloaded,
+    )
+    with pytest.raises(AADOwnerMismatchError):
+        rt_bad._resolve_runtime_credentials(allow_fallback=True, unattended=True)
+
+
+def test_bare_object_new_unlocked_add_methods_fail_closed_on_v2_and_pass_on_v1(tmp_path):
+    """Counterexample (c): bare raw_cls.__new__(raw_cls) _connections_add_unlocked and _profiles_add_unlocked fail closed on v2."""
+    from Crypto.PublicKey import RSA
+
+    raw_cls = getattr(configfile, "cls", configfile)
+
+    cfg_v2, _, _ = _init_v2_vault(tmp_path / "bare_v2")
+    bare_v2 = raw_cls.__new__(raw_cls)
+    bare_v2.file = None
+    bare_v2.defaultdir = cfg_v2.defaultdir
+    bare_v2.key = cfg_v2.key
+    bare_v2.config = deepcopy(cfg_v2.config)
+    bare_v2.connections = deepcopy(cfg_v2.connections)
+    bare_v2.profiles = deepcopy(cfg_v2.profiles)
+    assert "secret_store" not in bare_v2.__dict__
+
+    with pytest.raises(KeybagIntegrityError):
+        bare_v2._connections_add_unlocked(id="new_node", host="10.0.0.1", password="p")
+    with pytest.raises(KeybagIntegrityError):
+        bare_v2._profiles_add_unlocked(id="new_prof", user="u", password="p")
+    assert "new_node" not in bare_v2.connections
+    assert "new_prof" not in bare_v2.profiles
+
+    v1_dir = tmp_path / "bare_v1"
+    v1_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    osk_path = v1_dir / ".osk"
+    osk_path.write_bytes(RSA.generate(2048).export_key("PEM"))
+    os.chmod(osk_path, 0o600)
+    cfg_v1 = configfile(conf=str(v1_dir / "config.yaml"))
+
+    bare_v1 = raw_cls.__new__(raw_cls)
+    bare_v1.file = None
+    bare_v1.defaultdir = cfg_v1.defaultdir
+    bare_v1.key = cfg_v1.key
+    bare_v1.config = deepcopy(cfg_v1.config)
+    bare_v1.connections = deepcopy(cfg_v1.connections)
+    bare_v1.profiles = deepcopy(cfg_v1.profiles)
+    assert "secret_store" not in bare_v1.__dict__
+
+    bare_v1._connections_add_unlocked(id="v1_node", host="10.0.0.5", password="")
+    bare_v1._profiles_add_unlocked(id="v1_prof", user="u", password="")
+    assert "v1_node" in bare_v1.connections
+    assert "v1_prof" in bare_v1.profiles
+
+
+def test_decrypt_ai_secret_jit_negative_matrix(tmp_path):
+    """Counterexample (e): _decrypt_ai_secret_jit enforces locked vault, cross-role AAD, and legacy RSA rejection."""
+    from connpy.ai import _decrypt_ai_secret_jit
+    from connpy.services.exceptions import KeybagLockedError
+
+    cfg, store, _ = _init_v2_vault(tmp_path / "ai_jit_neg")
+    eng_ct = store.encrypt(
+        "sk-eng-secret", owner_scope="global:ai", field_type="ai.engineer.api_key"
+    )
+    arch_ct = store.encrypt(
+        "sk-arch-secret", owner_scope="global:ai", field_type="ai.architect.api_key"
+    )
+
+    assert (
+        _decrypt_ai_secret_jit(
+            cfg, eng_ct, field_group="engineer", field_type="ai.engineer.api_key"
+        )
+        == "sk-eng-secret"
+    )
+
+    # Cross-role AAD swap must fail closed
+    with pytest.raises(AADOwnerMismatchError):
+        _decrypt_ai_secret_jit(
+            cfg, eng_ct, field_group="architect", field_type="ai.architect.api_key"
+        )
+    with pytest.raises(AADOwnerMismatchError):
+        _decrypt_ai_secret_jit(
+            cfg, arch_ct, field_group="engineer", field_type="ai.engineer.api_key"
+        )
+
+    # Legacy RSA ciphertext string must be rejected when enc:v2 is active
+    legacy_rsa_blob = repr(b"\xde\xad\xbe\xef" * 16)
+    with pytest.raises(LegacyCiphertextRejectedError):
+        _decrypt_ai_secret_jit(
+            cfg, legacy_rsa_blob, field_group="engineer", field_type="ai.engineer.api_key"
+        )
+
+    # Locked vault must fail closed with KeybagLockedError
+    store.lock()
+    with pytest.raises(KeybagLockedError):
+        _decrypt_ai_secret_jit(
+            cfg, eng_ct, field_group="engineer", field_type="ai.engineer.api_key"
+        )

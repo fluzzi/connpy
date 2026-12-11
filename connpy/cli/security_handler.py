@@ -1158,6 +1158,22 @@ class SecurityHandler:
                 while new_uid in seen_uids:
                     new_uid = generate_node_unique_id()
 
+                def _fb_needs_node_rekey(val: Any) -> bool:
+                    if val in (None, "", []):
+                        return False
+                    if isinstance(val, str):
+                        s = val.strip()
+                        if is_enc_v2_blob(s) or is_compose_expression(s):
+                            return True
+                        if _is_profile_ref_token(s):
+                            return False
+                        if s.startswith("@") and not s.startswith("@@") and "," in s:
+                            parts = [p.strip() for p in s.split(",") if p.strip()]
+                            if parts and all(_is_profile_ref_token(p) for p in parts):
+                                return False
+                        return True
+                    return True
+
                 has_node_cipher = False
                 pw = entry.get("password")
                 if (
@@ -1172,27 +1188,27 @@ class SecurityHandler:
                     )
                 ):
                     has_node_cipher = True
-                if entry.get("fallback") not in (None, "", []):
-                    fb = entry["fallback"]
-                    if not (isinstance(fb, str) and _is_profile_ref_token(fb.strip())):
+                if _fb_needs_node_rekey(entry.get("fallback")):
+                    has_node_cipher = True
+                elif isinstance(entry.get("tags"), dict):
+                    tags_d = entry["tags"]
+                    if _fb_needs_node_rekey(tags_d.get("fallback")) or _fb_needs_node_rekey(
+                        tags_d.get("_fallback")
+                    ):
                         has_node_cipher = True
 
                 if has_node_cipher:
                     if unlocked and cfg.secret_store is not None:
-                        old_scope = f"node:{uid}"
-                        new_scope = f"node:{new_uid}"
-                        if isinstance(pw, list):
-                            new_list = []
-                            for item in pw:
-                                if is_enc_v2_blob(item):
-                                    pt = cfg.secret_store.decrypt(item, owner_scope=old_scope, field_type="node.password")
-                                    new_list.append(cfg.secret_store.encrypt(pt, owner_scope=new_scope, field_type="node.password"))
-                                else:
-                                    new_list.append(item)
-                            entry["password"] = new_list
-                        elif is_enc_v2_blob(pw):
-                            pt = cfg.secret_store.decrypt(pw, owner_scope=old_scope, field_type="node.password")
-                            entry["password"] = cfg.secret_store.encrypt(pt, owner_scope=new_scope, field_type="node.password")
+                        from ..services.node_service import NodeService
+
+                        rekeyed = NodeService._rekey_cloned_entry_for_new_uid(
+                            cfg,
+                            entry,
+                            src_uid=uid,
+                            new_uid=new_uid,
+                        )
+                        entry.clear()
+                        entry.update(rekeyed)
                     elif strip_secrets:
                         if not yes:
                             raise InvalidConfigurationError(

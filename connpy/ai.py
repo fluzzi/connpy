@@ -33,10 +33,11 @@ def _decrypt_ai_secret_jit(config_obj, raw_val, *, field_group: str, field_type:
     """Decrypt enc:v2 AI API keys JIT without mutating cached config dictionaries."""
     if not isinstance(raw_val, str) or raw_val == "" or raw_val.startswith("$"):
         return raw_val
+    from .auth_token_store import _is_mock_obj
+
     owner_cfg = _resolve_ai_secret_owner_config(config_obj, field_group)
-    is_mock_owner = "Mock" in type(owner_cfg).__name__
-    v2_fn = None if is_mock_owner else getattr(owner_cfg, "_is_v2_security_active", None)
-    v2_active = bool(v2_fn()) if callable(v2_fn) else False
+    v2_fn = None if _is_mock_obj(owner_cfg) else getattr(owner_cfg, "_is_v2_security_active", None)
+    v2_active = (v2_fn() is True) if (callable(v2_fn) and not _is_mock_obj(v2_fn)) else False
 
     from .auth_utils import is_rsa_blob
     from .secret_store import is_enc_v2_blob

@@ -413,3 +413,175 @@ def test_repair_ids_retire_legacy_negative_matrix_and_config_dir_downgrade_warni
         owner_scope=f"node:{new_b_uid}",
         field_type="node.password",
     ) == "dup-pw"
+
+
+def test_repair_ids_rekeys_compose_and_fallback_and_tags_fallback_and_verifies(tmp_path):
+    """Counterexample (d): SecurityHandler.repair_ids re-keys compose:, fallback, and tags['fallback'] on duplicate UIDs and verifies cleanly."""
+    import json
+
+    from connpy.secret_store import SecretStore
+    from connpy.services.exceptions import AADOwnerMismatchError
+
+    cfg_dir = tmp_path / "vault_repair_fb"
+    cfg_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cfg_path = cfg_dir / "config.yaml"
+    base_doc = {
+        "config": {"case": False, "idletime": 30, "fzf": False, "min_security_version": 2},
+        "connections": {},
+        "profiles": {
+            "default": {
+                "host": "",
+                "protocol": "ssh",
+                "port": "",
+                "user": "",
+                "password": "",
+                "options": "",
+                "logs": "",
+                "tags": "",
+                "jumphost": "",
+                "fallback": "",
+            }
+        },
+    }
+    cfg_path.write_text(yaml.safe_dump(base_doc, sort_keys=False))
+    os.chmod(cfg_path, 0o600)
+
+    bundle = SecretStore.build_initial_migration_bundle(
+        dir_hash16="0" * 16,
+        passphrase=_TEST_PW,
+        kdf_params=_FAST_KDF,
+        include_keyring_slot=False,
+    )
+    kb_path = cfg_dir / KEYBAG_FILENAME
+    kb_path.write_text(json.dumps(bundle["keybag_dict"], indent=2))
+    os.chmod(kb_path, 0o600)
+    ks_path = cfg_dir / VAULT_KEYSET_FILENAME
+    ks_path.write_text(bundle["keyset_public_id"] + "\n")
+    os.chmod(ks_path, 0o600)
+
+    cfg_init = configfile(conf=str(cfg_path))
+    store = cfg_init.secret_store
+    store.unlock_with_passphrase(_TEST_PW, cache_session=False)
+
+    dup_uid = generate_node_unique_id()
+    dup_scope = f"node:{dup_uid}"
+    orig_pw_ct = store.encrypt("orig-pw-secret", owner_scope=dup_scope, field_type="node.password")
+    comp_a_ct = store.encrypt("comp-left", owner_scope=dup_scope, field_type="compose")
+    comp_b_ct = store.encrypt("comp-right", owner_scope=dup_scope, field_type="compose")
+    fb_ct = store.encrypt("fb-list-secret", owner_scope=dup_scope, field_type="node.fallback")
+    tag_fb_ct = store.encrypt("tag-fb-compose-secret", owner_scope=dup_scope, field_type="compose")
+
+    doc = {
+        "config": {"case": False, "idletime": 30, "fzf": False, "min_security_version": 2},
+        "connections": {
+            "orig": {
+                "host": "10.0.0.1",
+                "protocol": "ssh",
+                "port": "",
+                "user": "u0",
+                "password": orig_pw_ct,
+                "options": "",
+                "logs": "",
+                "tags": "",
+                "jumphost": "",
+                "fallback": "",
+                "type": "connection",
+                "unique_id": dup_uid,
+            },
+            "dup_compose_fb": {
+                "host": "10.0.0.2",
+                "protocol": "ssh",
+                "port": "",
+                "user": "u1",
+                "password": f"compose:{comp_a_ct}+':'+{comp_b_ct}",
+                "options": "",
+                "logs": "",
+                "tags": "",
+                "jumphost": "",
+                "fallback": [{"user": "fb_u", "password": fb_ct}],
+                "type": "connection",
+                "unique_id": dup_uid,
+            },
+            "dup_tag_fb": {
+                "host": "10.0.0.3",
+                "protocol": "ssh",
+                "port": "",
+                "user": "u2",
+                "password": orig_pw_ct,
+                "options": "",
+                "logs": "",
+                "tags": {"fallback": f"compose:{tag_fb_ct}+'-sfx'"},
+                "jumphost": "",
+                "fallback": "",
+                "type": "connection",
+                "unique_id": dup_uid,
+            },
+        },
+        "profiles": base_doc["profiles"],
+    }
+    cfg_path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    os.chmod(cfg_path, 0o600)
+
+    # Locked vault: must refuse repair-ids and keep config.yaml intact on disk
+    cfg_locked = configfile(conf=str(cfg_path), recovery_mode=True)
+    assert any(item[0] == dup_uid for item in cfg_locked._diagnostic_duplicate_uids)
+    before_bytes = cfg_path.read_bytes()
+    with pytest.raises(KeybagLockedError):
+        _make_handler(cfg_locked).repair_ids()
+    assert cfg_path.read_bytes() == before_bytes
+
+    # Unlock and repair_ids: must re-key compose:, fallback list, and tags['fallback']
+    cfg_locked.secret_store.unlock_with_passphrase(_TEST_PW, cache_session=False)
+    res_repair = _make_handler(cfg_locked).repair_ids()
+    assert res_repair["reassigned_duplicates"] == 2
+
+    cfg_after = configfile(conf=str(cfg_path))
+    assert cfg_after._diagnostic_duplicate_uids == []
+    cfg_after.secret_store.unlock_with_passphrase(_TEST_PW, cache_session=False)
+
+    nodes_after = cfg_after.connections
+    uids = {name: entry["unique_id"] for name, entry in nodes_after.items()}
+    assert len(set(uids.values())) == 3
+    assert uids["orig"] == dup_uid
+
+    # Check re-keyed compose: password & list fallback on dup_compose_fb
+    from connpy.auth_utils import parse_compose_expression
+
+    dup1_uid = uids["dup_compose_fb"]
+    dup1_scope = f"node:{dup1_uid}"
+    dup1_pw = nodes_after["dup_compose_fb"]["password"]
+    assert parse_compose_expression(
+        dup1_pw,
+        profiles={},
+        decrypt_fn=lambda tok: cfg_after.secret_store.decrypt(
+            tok, owner_scope=dup1_scope, field_type="compose"
+        ),
+    ) == ["comp-left:comp-right"]
+    rekeyed_fb_ct = nodes_after["dup_compose_fb"]["fallback"][0]["password"]
+    assert (
+        cfg_after.secret_store.decrypt(
+            rekeyed_fb_ct, owner_scope=dup1_scope, field_type="node.fallback"
+        )
+        == "fb-list-secret"
+    )
+    with pytest.raises(AADOwnerMismatchError):
+        cfg_after.secret_store.decrypt(
+            rekeyed_fb_ct, owner_scope=dup_scope, field_type="node.fallback"
+        )
+
+    # Check re-keyed tags['fallback'] compose: expression on dup_tag_fb
+    dup2_uid = uids["dup_tag_fb"]
+    dup2_scope = f"node:{dup2_uid}"
+    rekeyed_tag_fb = nodes_after["dup_tag_fb"]["tags"]["fallback"]
+    assert parse_compose_expression(
+        rekeyed_tag_fb,
+        profiles={},
+        decrypt_fn=lambda tok: cfg_after.secret_store.decrypt(
+            tok, owner_scope=dup2_scope, field_type="compose"
+        ),
+    ) == ["tag-fb-compose-secret-sfx"]
+
+    # Full AEAD verification must pass cleanly after repair-ids
+    res_verify = _make_handler(cfg_after).verify(interactive=False)
+    assert res_verify["status"] == "verified"
+    assert res_verify["verified_envelopes"] >= 5
