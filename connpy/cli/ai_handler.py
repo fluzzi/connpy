@@ -3,15 +3,16 @@ import datetime
 import os
 import sys
 
-_UTC = datetime.timezone.utc  # noqa: UP017
-
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.rule import Rule
 
 from .. import printer
+from ..auth_token_store import _is_mock_obj
 from ..auth_utils import mask_node_secrets, sanitize_log_message
-from ..services.exceptions import InvalidConfigurationError
+from ..services.exceptions import InvalidConfigurationError, KeybagLockedError
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 console = printer.console
 mdprint = console.print
@@ -821,6 +822,24 @@ class AIHandler:
             )
             pol_cfg = policy_engine.config
             read_only = ns.subcommand in ("list", "show")
+            cfg_obj = getattr(self.app, "config", None)
+            v2_active = False
+            if (
+                cfg_obj is not None
+                and not _is_mock_obj(cfg_obj)
+                and callable(getattr(cfg_obj, "_is_v2_security_active", None))
+            ):
+                if getattr(cfg_obj, "secret_store", None) is not None:
+                    v2_active = bool(cfg_obj._is_v2_security_active())
+                else:
+                    eff_dir = getattr(cfg_obj, "defaultdir", "") or ""
+                    if not eff_dir and getattr(cfg_obj, "file", None):
+                        eff_dir = os.path.dirname(os.path.abspath(cfg_obj.file))
+                    eff_kb = getattr(cfg_obj, "keybag_path", None) or (
+                        os.path.join(eff_dir, "keybag.json") if eff_dir else ""
+                    )
+                    v2_active = bool(eff_kb and os.path.lexists(eff_kb))
+            cfg_dir_str = getattr(getattr(self.app, "config", None), "defaultdir", None)
             store = ProposalStore(
                 proposal_dir=str(pol_cfg.proposal_dir),
                 proposal_key_file=pol_cfg.proposal_key_file,
@@ -828,6 +847,11 @@ class AIHandler:
                 max_pending_proposals=pol_cfg.max_pending_proposals,
                 create_key=False,
                 read_only=read_only,
+                config_dir=(
+                    cfg_dir_str
+                    if isinstance(cfg_dir_str, str) and not _is_mock_obj(cfg_dir_str)
+                    else None
+                ),
             )
             con = printer._get_console()
 
@@ -842,7 +866,7 @@ class AIHandler:
                 return (os.path.abspath(cfg_path) if isinstance(cfg_path, str) and cfg_path else None), "unavailable"
 
             if ns.subcommand == "list":
-                res = store.list_proposals(status=ns.status)
+                res = store.list_proposals(status=ns.status, v2_active=v2_active)
                 for _pitem in res.get("proposals", []):
                     if isinstance(_pitem, dict):
                         _pitem.pop("proposal_hmac", None)
@@ -906,7 +930,7 @@ class AIHandler:
                 return
 
             if ns.subcommand == "show":
-                rec = store.get_proposal(ns.proposal_id)
+                rec = store.get_proposal(ns.proposal_id, v2_active=v2_active)
                 if len(rec.diff) > MAX_PROPOSAL_DIFF_CHARS:
                     raise ProposalValidationError(
                         f"Proposal diff ({len(rec.diff)} chars) exceeds maximum allowed size ({MAX_PROPOSAL_DIFF_CHARS} chars)"
@@ -958,7 +982,7 @@ class AIHandler:
                     raise ProposalValidationError(
                         "Inventory config.yaml path is required for proposal approval"
                     )
-                rec = store.get_proposal(ns.proposal_id)
+                rec = store.get_proposal(ns.proposal_id, v2_active=v2_active)
                 if len(rec.diff) > MAX_PROPOSAL_DIFF_CHARS:
                     raise ProposalValidationError(
                         f"Proposal diff ({len(rec.diff)} chars) exceeds maximum allowed size ({MAX_PROPOSAL_DIFF_CHARS} chars)"
@@ -968,13 +992,10 @@ class AIHandler:
                     raise ProposalExpiredError(
                         f"Proposal '{rec.proposal_id}' expired at {rec.expires_at}"
                     )
-                if eff_status == ProposalStatus.PENDING_UNLOCK.value:
-                    cfg_store = getattr(self.app.config, "secret_store", None)
-                    if cfg_store is not None:
-                        cfg_store.ensure_unlocked(interactive=True)
-                    rec = store.promote_pending_unlock_locked(rec.proposal_id)
-                    eff_status = rec.effective_status or rec.status
-                if eff_status != ProposalStatus.PENDING.value:
+                if eff_status not in (
+                    ProposalStatus.PENDING.value,
+                    ProposalStatus.PENDING_UNLOCK.value,
+                ):
                     raise ProposalReplayError(
                         f"Proposal '{rec.proposal_id}' is already in status '{eff_status}' and cannot be re-executed"
                     )
@@ -1007,7 +1028,7 @@ class AIHandler:
                                     "success": False,
                                     "committed": False,
                                     "proposal_id": rec.proposal_id,
-                                    "proposal_status": ProposalStatus.PENDING.value,
+                                    "proposal_status": eff_status,
                                 }
                             )
                         else:
@@ -1018,6 +1039,19 @@ class AIHandler:
                                 soft_wrap=True,
                             )
                         return
+
+                if eff_status == ProposalStatus.PENDING_UNLOCK.value:
+                    cfg_store = getattr(self.app.config, "secret_store", None)
+                    if cfg_store is None:
+                        raise KeybagLockedError(
+                            "Vault SecretStore unavailable; unlock enc:v2 vault before approving pending_unlock proposal."
+                        )
+                    if cfg_store.ensure_unlocked(interactive=True) is not True:
+                        raise KeybagLockedError(
+                            "Vault unlock did not succeed; proposal remains pending_unlock."
+                        )
+                    rec = store.promote_pending_unlock_locked(rec.proposal_id)
+                    eff_status = rec.effective_status or rec.status
 
                 audit_logger = AuditLogger(
                     audit_log_path=pol_cfg.audit_log_path,

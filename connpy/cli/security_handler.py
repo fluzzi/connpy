@@ -260,8 +260,13 @@ class SecurityHandler:
             if not (os.path.isdir(pdir) and os.path.exists(hmac_key_path)):
                 continue
             ro_store = ProposalStore(pdir, create_key=False, read_only=True)
-            pending_res = ro_store.list_proposals(status=ProposalStatus.PENDING.value)
-            pending_items = pending_res.get("proposals", [])
+            all_res = ro_store.list_proposals()
+            pending_items = [
+                p
+                for p in all_res.get("proposals", [])
+                if p.get("status")
+                in (ProposalStatus.PENDING.value, ProposalStatus.PENDING_UNLOCK.value)
+            ]
             if not pending_items:
                 continue
             if not reject_pending:
@@ -576,6 +581,7 @@ class SecurityHandler:
         keyring_acc = journal.get("keyring_account")
 
         with cfg._mutation_lock, VaultFileLock(config_dir, non_blocking=True):
+            _assert_no_active_journals_locked(config_dir, allow_migrate_journal=True)
             if state == "staging":
                 if keyring_acc:
                     kr = TokenStore._get_secure_keyring_backend()
@@ -665,6 +671,7 @@ class SecurityHandler:
         keyring_acc = journal.get("keyring_account")
 
         with cfg._mutation_lock, VaultFileLock(config_dir, non_blocking=True):
+            _assert_no_active_journals_locked(config_dir, allow_migrate_journal=True)
             if os.path.lexists(bak_cfg):
                 bak_cfg_bytes = read_regular_0600_text(bak_cfg, strict_mode=True, max_bytes=16 * 1048576).encode("utf-8")
                 if hashlib.sha256(bak_cfg_bytes).hexdigest() != src_cfg_sha:
@@ -769,6 +776,7 @@ class SecurityHandler:
 
         # Phase A: brief lock to snapshot v1 files, validate profile names & proposals, verify 100% RSA decrypt
         with cfg._mutation_lock, VaultFileLock(config_dir, non_blocking=True):
+            _assert_no_active_journals_locked(config_dir, allow_migrate_journal=True)
             if os.path.lexists(cfg.keybag_path) or cfg.config.get("min_security_version", 1) >= 2:
                 raise InvalidConfigurationError("Vault is already upgraded to enc:v2")
 
@@ -1039,6 +1047,7 @@ class SecurityHandler:
 
         # Phase C: CAS verification -> crash journal -> keyring -> atomic commit
         with cfg._mutation_lock, VaultFileLock(config_dir, non_blocking=True):
+            _assert_no_active_journals_locked(config_dir, allow_migrate_journal=True)
             cur_cfg_bytes = read_regular_0600_text(cfg.file, strict_mode=True, max_bytes=16 * 1048576).encode("utf-8")
             cur_osk_bytes = read_regular_0600_text(cfg.key, strict_mode=True, max_bytes=1048576).encode("utf-8")
             if hashlib.sha256(cur_cfg_bytes).hexdigest() != src_cfg_sha:
@@ -1327,9 +1336,10 @@ class SecurityHandler:
         migrate_j = os.path.join(cfg.defaultdir, MIGRATE_JOURNAL_FILENAME)
         restore_j = os.path.join(cfg.defaultdir, RESTORE_JOURNAL_FILENAME)
         has_any_journal = os.path.lexists(migrate_j) or os.path.lexists(restore_j)
-        allow_repair = (not has_any_journal) and (not getattr(cfg, "_recovery_mode", False))
         try:
-            st = cfg.secret_store.get_status(repair_keyset=allow_repair)
+            st = cfg.secret_store.get_status(
+                repair_keyset=(not has_any_journal and not bool(getattr(cfg, "_recovery_mode", False)))
+            )
         except Exception as exc:  # noqa: BLE001
             st = {
                 "v2_active": os.path.lexists(cfg.keybag_path),
@@ -1341,7 +1351,7 @@ class SecurityHandler:
                 "keybag_error": str(exc),
             }
         st = dict(st)
-        st["read_only_mode"] = "lockless"
+        st["read_only_mode"] = "repaired_under_vault_lock" if st.get("vault_keyset_repaired") else "lockless"
         st["lockless_warning"] = (
             "Read-only lockless snapshot; may observe transient files during a concurrent restore or migration."
         )

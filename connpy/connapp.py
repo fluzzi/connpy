@@ -636,6 +636,8 @@ class connapp:
                 if opt_act not in (None, "status"):
                     syncparser.error(f"Cannot combine positional 'status' with --{opt_act}")
                 ns.action = "status"
+            elif clr and opt_act not in (None, "status"):
+                syncparser.error(f"Cannot combine --clear-pending with --{opt_act}")
             elif opt_act is None and not clr:
                 syncparser.error(
                     "one of the arguments --login --logout --status status --list --once --restore --start --stop --clear-pending is required"

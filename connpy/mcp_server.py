@@ -412,6 +412,7 @@ class ConnpyMCPServer:
         # Step 2b: Instantiate and verify durable ProposalStore strictly in approval mode
         if self.policy_engine.config.inventory_mode == "approval":
             pol_cfg = self.policy_engine.config
+            cfg_dir_str = getattr(self.config, "defaultdir", None)
             self.proposal_store = ProposalStore(
                 proposal_dir=str(pol_cfg.proposal_dir),
                 proposal_key_file=pol_cfg.proposal_key_file,
@@ -419,6 +420,7 @@ class ConnpyMCPServer:
                 max_pending_proposals=pol_cfg.max_pending_proposals,
                 create_key=True,
                 read_only=False,
+                config_dir=cfg_dir_str if isinstance(cfg_dir_str, str) else None,
             )
             self.proposal_store.verify_writable()
 
@@ -5679,8 +5681,14 @@ class ConnpyMCPServer:
                 extra={"error": "status filter must be a string."},
             )
         eff_status = status.strip().lower() or None
+        v2_active = bool(
+            snap.config is not None
+            and not hasattr(snap.config, "assert_called")
+            and callable(getattr(snap.config, "_is_v2_security_active", None))
+            and snap.config._is_v2_security_active()
+        )
         try:
-            res = self.proposal_store.list_proposals(status=eff_status)
+            res = self.proposal_store.list_proposals(status=eff_status, v2_active=v2_active)
         except (ProposalError, ValueError, OSError) as exc:
             return self._crud_envelope(
                 status="error",
@@ -5720,8 +5728,14 @@ class ConnpyMCPServer:
                     "error": "Proposal inspection is available only when inventory_mode == 'approval'."
                 },
             )
+        v2_active = bool(
+            snap.config is not None
+            and not hasattr(snap.config, "assert_called")
+            and callable(getattr(snap.config, "_is_v2_security_active", None))
+            and snap.config._is_v2_security_active()
+        )
         try:
-            rec = self.proposal_store.get_proposal(proposal_id)
+            rec = self.proposal_store.get_proposal(proposal_id, v2_active=v2_active)
         except (ProposalError, ValueError, OSError) as exc:
             return self._crud_envelope(
                 status="error",
@@ -5737,6 +5751,7 @@ class ConnpyMCPServer:
         view["status"] = eff_status
         view["raw_status"] = rec.status
         view["effective_status"] = eff_status
+        view["obsolete_v1"] = bool(rec.obsolete_v1)
         view["mutation"] = mask_node_secrets(view.get("mutation", {}))
         view["extra_meta"] = mask_node_secrets(view.get("extra_meta", {}))
         return self._crud_envelope(

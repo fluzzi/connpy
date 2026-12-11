@@ -394,6 +394,7 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
     proposals_list_dict.update({
         "--status": {
             "pending": proposals_list_dict,
+            "pending_unlock": proposals_list_dict,
             "applying": proposals_list_dict,
             "approved": proposals_list_dict,
             "rejected": proposals_list_dict,
@@ -655,7 +656,7 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
         "shell": shell_dict,
         "sync": {
             "--login": None, "--logout": None,
-            "--status": None, "--list": None,
+            "--status": None, "status": None, "--list": None,
             "--once": None, "--restore": None,
             "--start": None, "--stop": None,
             "--clear-pending": None, "--force-rekey": None,

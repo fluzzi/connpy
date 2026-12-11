@@ -20,7 +20,7 @@ from connpy import completion as completion_mod
 from connpy.auth_token_store import TokenStore
 from connpy.cli.security_handler import SecurityHandler
 from connpy.cli.sync_handler import SyncHandler
-from connpy.configfile import configfile
+from connpy.configfile import _GuardedRLock, configfile
 from connpy.connapp import connapp
 from connpy.secret_store import (
     KEYBAG_FILENAME,
@@ -802,3 +802,231 @@ def test_rec7_completion_cache_sha256_1000_nodes_and_zero_unlink(tmp_path, monke
     os.chmod(cfg_dir / ".config.cache.json", 0o600)
     out_legacy = _run_completion_once()
     assert "from_yaml" in out_legacy
+
+
+# ---------------------------------------------------------------------------
+# Post-Flight & Sign-Off Counterexamples (id=205 / id=206)
+# ---------------------------------------------------------------------------
+
+
+def test_loadconfig_concurrent_mutation_sha_and_recovery_skip_harden(tmp_path):
+    """(b) Single-read _loadconfig prevents (sha(A), data_B) poisoning; refresh_cache refuses dirty RAM; recovery_mode skips chmod."""
+    import hashlib
+
+    cdir = tmp_path / "single_read"
+    cdir.mkdir(mode=0o700)
+    cfg_path = cdir / "config.yaml"
+    doc_a = {
+        "config": {"case": False, "idletime": 30, "fzf": False, "marker": "doc_A"},
+        "connections": {},
+        "profiles": {"default": {"host": "", "protocol": "ssh", "port": "", "user": "", "password": "", "options": "", "logs": "", "tags": "", "jumphost": "", "fallback": ""}},
+    }
+    doc_b = {
+        "config": {"case": False, "idletime": 99, "fzf": False, "marker": "doc_B"},
+        "connections": {},
+        "profiles": {"default": {"host": "", "protocol": "ssh", "port": "", "user": "", "password": "", "options": "", "logs": "", "tags": "", "jumphost": "", "fallback": ""}},
+    }
+    raw_a = yaml.safe_dump(doc_a, sort_keys=False).encode("utf-8")
+    raw_b = yaml.safe_dump(doc_b, sort_keys=False).encode("utf-8")
+    sha_a = hashlib.sha256(raw_a).hexdigest()
+    cfg_path.write_bytes(raw_a)
+    os.chmod(cfg_path, 0o600)
+    (cdir / ".osk").write_bytes(RSA.generate(1024).export_key("PEM"))
+    os.chmod(cdir / ".osk", 0o600)
+
+    orig_safe_load = yaml.safe_load
+    injected = False
+
+    def _interleave_on_parse(stream):
+        nonlocal injected
+        res = orig_safe_load(stream)
+        if not injected and isinstance(stream, str) and "doc_A" in stream:
+            injected = True
+            tmp_b = cdir / "config.yaml.race.tmp"
+            tmp_b.write_bytes(raw_b)
+            os.chmod(tmp_b, 0o600)
+            os.replace(tmp_b, cfg_path)
+        return res
+
+    with patch("connpy.configfile.yaml.safe_load", side_effect=_interleave_on_parse):
+        cfg = configfile(conf=str(cfg_path), key=str(cdir / ".osk"))
+
+    assert injected is True
+    assert cfg.config["marker"] == "doc_A"
+    assert cfg._loaded_config_sha256 == sha_a
+    cache_obj = json.loads((cdir / ".config.cache.json").read_text(encoding="utf-8"))
+    assert cache_obj["config_sha256"] == sha_a
+    assert cache_obj["config"]["marker"] == "doc_A"
+
+    # refresh_cache refuses writing mismatched .config.cache.json when RAM differs from disk
+    cfg.config["marker"] = "dirty_ram_unsaved"
+    assert cfg.refresh_cache() is False
+    cache_after = json.loads((cdir / ".config.cache.json").read_text(encoding="utf-8"))
+    assert cache_after["config_sha256"] == sha_a
+    assert cache_after["config"]["marker"] == "doc_A"
+
+    # recovery_mode=True skips _harden_existing_config_files_0600()
+    os.chmod(cfg_path, 0o644)
+    with patch.object(
+        configfile,
+        "_harden_existing_config_files_0600",
+        side_effect=AssertionError("recovery_mode must not harden/chmod"),
+    ):
+        cfg_rec = configfile(conf=str(cfg_path), key=str(cdir / ".osk"), recovery_mode=True)
+    assert (os.lstat(cfg_path).st_mode & 0o777) == 0o644
+    assert cfg_rec._recovery_mode is True
+
+
+def test_migrate_and_unlock_blocked_by_restore_journal_and_status_no_writes_and_sync_conflicts(tmp_path):
+    """(c) migrate & unlock fail closed on .restore.journal.json (even without sidecar); status repair_keyset=False; --clear-pending conflicts."""
+    # v1 vault with .restore.journal.json blocks SecurityHandler.migrate
+    v1_dir = tmp_path / "v1_mig_block"
+    v1_dir.mkdir(mode=0o700)
+    v1_cfg_p = v1_dir / "config.yaml"
+    v1_cfg_p.write_text(
+        yaml.safe_dump(
+            {
+                "config": {"case": False, "idletime": 30, "fzf": False},
+                "connections": {},
+                "profiles": {"default": {"host": "", "protocol": "ssh", "port": "", "user": "", "password": "", "options": "", "logs": "", "tags": "", "jumphost": ""}},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(v1_cfg_p, 0o600)
+    (v1_dir / ".osk").write_bytes(RSA.generate(1024).export_key("PEM"))
+    os.chmod(v1_dir / ".osk", 0o600)
+    (v1_dir / RESTORE_JOURNAL_FILENAME).write_text("{}", encoding="utf-8")
+    os.chmod(v1_dir / RESTORE_JOURNAL_FILENAME, 0o600)
+
+    rec_v1 = configfile(conf=str(v1_cfg_p), key=str(v1_dir / ".osk"), recovery_mode=True)
+    sec_v1 = SecurityHandler(SimpleNamespace(config=rec_v1, services=SimpleNamespace(mode="local")))
+    with pytest.raises(InvalidConfigurationError, match="restore.journal"):
+        sec_v1.migrate(
+            passphrase_provider=lambda _: _PW,
+            confirm_passphrase_provider=lambda _: _PW,
+            confirm_recovery_provider=lambda _: "rk",
+        )
+
+    # v2 vault WITHOUT .keybag.portable.pending.json still blocks unlock_with_passphrase & unlock_with_recovery on .restore.journal.json
+    cfg_v2, _, bundle_v2 = _init_v2_vault(tmp_path / "v2_unlock_block")
+    rk = bundle_v2["recovery_key"]
+    cfg_v2.secret_store.lock(local_only=True)
+    assert not os.path.lexists(os.path.join(cfg_v2.defaultdir, PORTABLE_KEYBAG_PENDING_FILENAME))
+    rj_v2 = os.path.join(cfg_v2.defaultdir, RESTORE_JOURNAL_FILENAME)
+    with open(rj_v2, "w", encoding="utf-8") as fp:
+        fp.write("{}")
+    os.chmod(rj_v2, 0o600)
+
+    with pytest.raises(InvalidConfigurationError):
+        cfg_v2.secret_store.unlock_with_passphrase(_PW, cache_session=False)
+    assert cfg_v2.secret_store.is_unlocked() is False
+    with pytest.raises(InvalidConfigurationError):
+        cfg_v2.secret_store.unlock_with_recovery(rk, cache_session=False)
+    assert cfg_v2.secret_store.is_unlocked() is False
+
+    # CLI / recovery_mode=True status() performs 0 disk writes even with NO journals on disk
+    os.unlink(rj_v2)
+    ks_path = os.path.join(cfg_v2.defaultdir, VAULT_KEYSET_FILENAME)
+    with open(ks_path, "w", encoding="utf-8") as fp:
+        fp.write("drifted_pub_no_journal\n")
+    rec_status_cfg = configfile(conf=cfg_v2.file, key=cfg_v2.key, recovery_mode=True)
+    sec_ro = SecurityHandler(SimpleNamespace(config=rec_status_cfg, services=SimpleNamespace(mode="local")))
+    st_ro = sec_ro.status()
+    assert st_ro["vault_keyset_repaired"] is False
+    assert st_ro["read_only_mode"] == "lockless"
+    with open(ks_path, encoding="utf-8") as fp:
+        assert fp.read() == "drifted_pub_no_journal\n"
+
+    # VaultLockBusyError or concurrent journal TOCTOU inside VaultFileLock skips repair cleanly
+    with patch("connpy.secret_store.VaultFileLock.__enter__", side_effect=VaultLockBusyError("busy")):
+        st_busy = cfg_v2.secret_store.get_status(repair_keyset=True)
+    assert st_busy["vault_keyset_repaired"] is False
+    with open(ks_path, encoding="utf-8") as fp:
+        assert fp.read() == "drifted_pub_no_journal\n"
+
+    orig_vfl_enter = VaultFileLock.__enter__
+
+    def _create_journal_on_lock(lock_self):
+        res = orig_vfl_enter(lock_self)
+        with open(rj_v2, "w", encoding="utf-8") as fp:
+            fp.write("{}")
+        os.chmod(rj_v2, 0o600)
+        return res
+
+    with patch.object(VaultFileLock, "__enter__", _create_journal_on_lock):
+        st_toctou = cfg_v2.secret_store.get_status(repair_keyset=True)
+    assert st_toctou["vault_keyset_repaired"] is False
+    assert st_toctou["restore_journal_present"] is True
+    with open(ks_path, encoding="utf-8") as fp:
+        assert fp.read() == "drifted_pub_no_journal\n"
+    os.unlink(rj_v2)
+
+    # Programmatic non-recovery status() safely repairs .vault.keyset under VaultFileLock
+    sec_v2 = SecurityHandler(SimpleNamespace(config=cfg_v2, services=SimpleNamespace(mode="local")))
+    st = sec_v2.status()
+    assert st["vault_keyset_repaired"] is True
+    assert st["read_only_mode"] == "repaired_under_vault_lock"
+    with open(ks_path, encoding="utf-8") as fp:
+        assert fp.read().strip() == bundle_v2["keyset_public_id"]
+
+    # --clear-pending combined with --once, --restore, or --list fails via syncparser.error / SyncHandler.dispatch
+    app_cli = connapp(cfg_v2, recovery_mode=False)
+    app_cli.services.sync.check_login_status = lambda: False
+    for conflict_flag in ("--once", "--restore", "--list"):
+        with pytest.raises(SystemExit):
+            app_cli.start(["sync", "--clear-pending", conflict_flag])
+        with pytest.raises(InvalidConfigurationError):
+            SyncHandler(app_cli).dispatch(SimpleNamespace(action=conflict_flag[2:], clear_pending=True))
+
+
+def test_concurrent_transactional_update_and_unlock_no_deadlock(tmp_path):
+    """(d) 2-thread interleaving of transactional_update vs unlock_with_passphrase (_config_settings_getter) completes without AB-BA deadlock."""
+    cfg, _, _ = _init_v2_vault(tmp_path / "abba_race")
+    store = cfg.secret_store
+    store.lock(local_only=True)
+    orig_getter = store._config_settings_getter
+    lock_free_checks: list[bool] = []
+
+    def _checked_getter() -> dict:
+        acquired = store._state_lock.acquire(blocking=False)
+        lock_free_checks.append(bool(acquired))
+        if acquired:
+            store._state_lock.release()
+        return orig_getter() if orig_getter else {}
+
+    store._config_settings_getter = _checked_getter
+    errors: list[BaseException] = []
+    start_barrier = threading.Barrier(2)
+
+    def _tx_worker() -> None:
+        try:
+            start_barrier.wait(timeout=5.0)
+            for i in range(12):
+                cfg.transactional_update(
+                    lambda c, idx=i: c.config.__setitem__("idletime", 30 + (idx % 5)),
+                    _run_post_hooks=False,
+                )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _unlock_worker() -> None:
+        try:
+            start_barrier.wait(timeout=5.0)
+            for _ in range(12):
+                assert store.unlock_with_passphrase(_PW, cache_session=False) is True
+                store.lock(local_only=True)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    assert isinstance(cfg._mutation_lock, _GuardedRLock)
+    t1 = threading.Thread(target=_tx_worker)
+    t2 = threading.Thread(target=_unlock_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=20.0)
+    t2.join(timeout=20.0)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert errors == []
+    assert lock_free_checks and all(lock_free_checks)

@@ -62,9 +62,50 @@ from .services.exceptions import (
 )
 
 _UTC = datetime.timezone.utc  # noqa: UP017
+_MAX_CONFIG_BYTES = 16 * 1024 * 1024
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _RSA_KEY_CACHE_LOCK = threading.Lock()
 _VALIDATED_RSA_KEY_CACHE: dict[bytes, tuple[int, int, int, int, int, int]] = {}
 _VALIDATED_RSA_KEY_CACHE_MAX = 256
+
+
+def _safe_read_regular_file_bytes(
+    path: str,
+    *,
+    max_bytes: int = _MAX_CONFIG_BYTES,
+    allow_symlink: bool = False,
+) -> bytes:
+    """Read regular file bytes with O_NONBLOCK, UID/type verification, optional O_NOFOLLOW, and size cap."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    if not allow_symlink:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing non-regular file: {path}")
+        if st.st_uid not in (os.getuid(), 0):
+            raise OSError(f"Refusing untrusted file uid {st.st_uid}: {path}")
+        if st.st_size > max_bytes:
+            raise InvalidConfigurationError(
+                f"Configuration file exceeds {max_bytes} byte limit: {path}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise InvalidConfigurationError(
+                    f"Configuration file exceeds {max_bytes} byte limit: {path}"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        with suppress(OSError):
+            os.close(fd)
 
 
 def _import_rsa_key_cached(pem_bytes: bytes):
@@ -218,17 +259,20 @@ class configfile:
             # Standard path: use ~/.config/conn and respect .folder redirection
             self.anchor_path = defaultdir
             self.defaultdir = defaultdir
-            Path(defaultdir).mkdir(mode=0o700, parents=True, exist_ok=True)
-            
+            if not recovery_mode:
+                Path(defaultdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+
             pathfile = defaultdir + '/.folder'
             if os.path.lexists(pathfile):
                 configdir = read_safe_folder_pointer(defaultdir, fallback_to_default=True)
-            else:
+            elif not recovery_mode:
                 try:
                     configdir = write_safe_folder_pointer(defaultdir, defaultdir)
                 except ConnpyError as exc:
                     printer.warning(f"Failed to create .folder pointer safely: {exc}")
                     configdir = defaultdir
+            else:
+                configdir = defaultdir
 
             self.defaultdir = configdir
             self.file = configdir + '/config.yaml'
@@ -242,8 +286,9 @@ class configfile:
             self._init_security_state(recovery_mode=recovery_mode)
 
             # Ensure redirected directories exist
-            Path(configdir).mkdir(mode=0o700, parents=True, exist_ok=True)
-            Path(f"{configdir}/plugins").mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not recovery_mode:
+                Path(configdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+                Path(f"{configdir}/plugins").mkdir(mode=0o700, parents=True, exist_ok=True)
 
             # Backwards compatibility: Migrate from JSON to YAML only for default path
             legacy_json = configdir + '/config.json'
@@ -252,30 +297,35 @@ class configfile:
             if os.path.exists(legacy_json): legacy_file = legacy_json
             elif os.path.exists(legacy_noext): legacy_file = legacy_noext
 
-            if not os.path.exists(self.file) and legacy_file and not self._recovery_readonly:
+            if not os.path.exists(self.file) and legacy_file and not recovery_mode and not self._recovery_readonly:
                 try:
                     with open(legacy_file, 'r') as f:
                         old_data = json.load(f)
                     if not self._validate_config(old_data):
                         printer.warning(f"Legacy config {legacy_file} has invalid structure, skipping migration.")
                     else:
+                        mig_yaml_text = yaml.dump(
+                            old_data,
+                            Dumper=NoAliasDumper,
+                            default_flow_style=False,
+                            sort_keys=False,
+                        )
+                        mig_yaml_sha = hashlib.sha256(mig_yaml_text.encode("utf-8")).hexdigest()
                         self._atomic_write_text_unlocked(
                             self.file,
-                            lambda f: yaml.dump(old_data, f, Dumper=NoAliasDumper, default_flow_style=False, sort_keys=False),
+                            lambda f, _txt=mig_yaml_text: f.write(_txt),
                         )
                         # Verify the written YAML can be read back correctly
-                        with open(self.file, 'r') as f:
-                            verify = yaml.safe_load(f)
+                        verify = yaml.safe_load(
+                            _safe_read_regular_file_bytes(self.file).decode("utf-8")
+                        )
                         if not self._validate_config(verify):
                             os.remove(self.file)
                             printer.warning("YAML verification failed after migration, keeping legacy config.")
                         else:
                             # Note: cachefile is derived later, we use temp one for migration sync
                             temp_cache = configdir + '/.config.cache.json'
-                            yaml_sha = ""
-                            with suppress(OSError), open(self.file, "rb") as _yfp:
-                                yaml_sha = hashlib.sha256(_yfp.read()).hexdigest()
-                            env_obj = _build_cache_envelope(old_data, config_sha256=yaml_sha)
+                            env_obj = _build_cache_envelope(old_data, config_sha256=mig_yaml_sha)
                             self._atomic_write_text_unlocked(
                                 temp_cache,
                                 lambda f, _obj=env_obj: json.dump(_obj, f),
@@ -303,25 +353,27 @@ class configfile:
             self._init_security_state(recovery_mode=recovery_mode)
 
         # Upgrade migration: tighten legacy 0o775/0o755 dirs to 0o700 and 0o644 files to 0o600 first
-        if not getattr(self, "_readonly_snapshot", False):
+        if not getattr(self, "_recovery_mode", False) and not getattr(self, "_readonly_snapshot", False):
             self._harden_existing_config_files_0600()
 
         if self._recovery_mode:
-            if os.path.exists(self.file):
+            loaded = None
+            if os.path.lexists(self.file):
                 try:
-                    with open(self.file, "r", encoding="utf-8") as _rfp:
-                        loaded = yaml.safe_load(_rfp)
-                    if not isinstance(loaded, dict) or not all(
-                        isinstance(loaded.get(k), dict)
+                    rec_bytes = _safe_read_regular_file_bytes(self.file)
+                    self._loaded_config_sha256 = hashlib.sha256(rec_bytes).hexdigest()
+                    parsed_rec = yaml.safe_load(rec_bytes.decode("utf-8"))
+                    if isinstance(parsed_rec, dict) and all(
+                        isinstance(parsed_rec.get(k), dict)
                         for k in ("config", "connections", "profiles")
                     ):
-                        loaded = None
+                        loaded = parsed_rec
+                    else:
                         self._recovery_readonly = True
-                except (OSError, UnicodeDecodeError, yaml.YAMLError):
+                except (OSError, UnicodeDecodeError, yaml.YAMLError, InvalidConfigurationError):
                     loaded = None
                     self._recovery_readonly = True
             else:
-                loaded = None
                 self._recovery_readonly = True
             config = loaded or {
                 "config": {"case": False, "idletime": 30, "fzf": False},
@@ -336,11 +388,6 @@ class configfile:
         self._config_dict = config["config"]
         self._connections_dict = config["connections"]
         self._profiles_dict = config["profiles"]
-
-        # Track loaded digest for post-CAS divergence detection and build UID index
-        if os.path.exists(self.file):
-            with suppress(OSError), open(self.file, "rb") as fp:
-                self._loaded_config_sha256 = hashlib.sha256(fp.read()).hexdigest()
 
         if self._recovery_mode:
             with suppress(Exception):
@@ -396,15 +443,27 @@ class configfile:
         eff_dir = getattr(self, "defaultdir", "") or ""
         if eff_dir:
             self.keybag_path = os.path.join(eff_dir, KEYBAG_FILENAME)
+
+            def _lockfree_config_settings() -> dict:
+                for _ in range(3):
+                    raw_cfg = self.__dict__.get("_config_dict")
+                    if not isinstance(raw_cfg, dict):
+                        return {}
+                    try:
+                        return dict(raw_cfg)
+                    except RuntimeError:
+                        continue
+                return {}
+
             self.secret_store = SecretStore(
                 eff_dir,
                 keybag_path=self.keybag_path,
-                config_settings_getter=lambda: getattr(self, "config", {}),
+                config_settings_getter=_lockfree_config_settings,
             )
             migrate_journal_path = os.path.join(eff_dir, MIGRATE_JOURNAL_FILENAME)
             restore_journal_path = os.path.join(eff_dir, RESTORE_JOURNAL_FILENAME)
             if os.path.lexists(migrate_journal_path) or os.path.lexists(restore_journal_path):
-                if not self._recovery_mode:
+                if not self._recovery_mode and not getattr(self, "_readonly_snapshot", False):
                     _assert_no_active_journals_locked(eff_dir, allow_migrate_journal=False)
                 self._recovery_readonly = True
         else:
@@ -426,8 +485,7 @@ class configfile:
         """Build an isolated read-only snapshot without invoking __init__ or write side effects."""
         abs_conf = os.path.abspath(conf_path)
         if raw_bytes is None:
-            with open(abs_conf, "rb") as fp:
-                raw_bytes = fp.read()
+            raw_bytes = _safe_read_regular_file_bytes(abs_conf, allow_symlink=not recovery_mode)
         raw_bytes_obj = raw_bytes if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes).encode("utf-8")
         try:
             text = raw_bytes_obj.decode("utf-8")
@@ -997,7 +1055,7 @@ class configfile:
                 os.close(dir_fd)
 
     def _loadconfig(self, conf):
-        # Loads config file using dual cache (never silently wipes v2/recovery vaults)
+        # Loads config file using single-read SHA-256 verification (never silently wipes v2/recovery vaults)
         if getattr(self, "defaultdir", None) and not getattr(self, "_recovery_mode", False):
             _assert_no_active_journals_locked(self.defaultdir)
         cache_exists = os.path.exists(self.cachefile)
@@ -1013,23 +1071,25 @@ class configfile:
         )
         no_wipe = bool(getattr(self, "_recovery_mode", False) or has_keybag or has_journal)
 
-        raw_yaml_bytes = b""
-        yaml_sha = ""
-        if os.path.exists(conf):
-            with suppress(OSError), open(conf, "rb") as _rfp:
-                raw_yaml_bytes = _rfp.read()
-                yaml_sha = hashlib.sha256(raw_yaml_bytes).hexdigest()
+        raw_yaml_bytes = _safe_read_regular_file_bytes(
+            conf,
+            allow_symlink=not getattr(self, "_recovery_mode", False),
+        )
+        yaml_sha = hashlib.sha256(raw_yaml_bytes).hexdigest()
 
         if not no_wipe and cache_exists and cache_time > yaml_time and yaml_sha:
-            with suppress(OSError, ValueError, TypeError):
-                with open(self.cachefile, "r", encoding="utf-8") as _cfp:
-                    raw_cache_obj = json.load(_cfp)
+            with suppress(OSError, ValueError, TypeError, UnicodeDecodeError, InvalidConfigurationError):
+                raw_cache_bytes = _safe_read_regular_file_bytes(self.cachefile)
+                raw_cache_obj = json.loads(raw_cache_bytes.decode("utf-8"))
                 unwrapped_fast = _unwrap_cache_envelope(raw_cache_obj, expected_sha256=yaml_sha)
                 if unwrapped_fast is not None and self._validate_config(unwrapped_fast):
+                    self._loaded_config_sha256 = yaml_sha
                     return unwrapped_fast
 
-        with open(conf, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f)
+        try:
+            data = yaml.safe_load(raw_yaml_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, yaml.YAMLError):
+            data = None
         if not self._validate_config(data):
             if no_wipe:
                 raise InvalidConfigurationError(
@@ -1038,27 +1098,35 @@ class configfile:
             # YAML is broken, try to recover from cache (v2 envelope or legacy v1 cache)
             if cache_exists:
                 printer.warning("Config file appears corrupt, recovering from cache...")
-                with suppress(OSError, ValueError, TypeError):
-                    with open(self.cachefile, "r", encoding="utf-8") as f:
-                        raw_cache_obj = json.load(f)
+                with suppress(OSError, ValueError, TypeError, UnicodeDecodeError, InvalidConfigurationError):
+                    raw_cache_bytes = _safe_read_regular_file_bytes(self.cachefile)
+                    raw_cache_obj = json.loads(raw_cache_bytes.decode("utf-8"))
                     recovered = _unwrap_cache_envelope(raw_cache_obj)
                     if recovered is not None and self._validate_config(recovered):
+                        rec_text = yaml.dump(
+                            recovered,
+                            Dumper=NoAliasDumper,
+                            default_flow_style=False,
+                            sort_keys=False,
+                        )
                         with suppress(OSError):
                             self._atomic_write_text_unlocked(
                                 conf,
-                                lambda fp: yaml.dump(
-                                    recovered,
-                                    fp,
-                                    Dumper=NoAliasDumper,
-                                    default_flow_style=False,
-                                    sort_keys=False,
-                                ),
+                                lambda fp, _txt=rec_text: fp.write(_txt),
                             )
+                            self._loaded_config_sha256 = hashlib.sha256(
+                                rec_text.encode("utf-8")
+                            ).hexdigest()
                         return recovered
             # Both broken or no cache - create fresh
             printer.error("Config file is corrupt and no valid cache exists. Creating default config.")
             return self._createconfig(conf)
-        if not getattr(self, "_recovery_readonly", False) and not getattr(self, "_readonly_snapshot", False):
+        self._loaded_config_sha256 = yaml_sha
+        if (
+            not getattr(self, "_recovery_readonly", False)
+            and not getattr(self, "_readonly_snapshot", False)
+            and _SHA256_HEX_RE.fullmatch(yaml_sha)
+        ):
             cache_env = _build_cache_envelope(data, config_sha256=yaml_sha)
             with suppress(OSError, TypeError, ValueError):
                 self._atomic_write_text_unlocked(
@@ -1083,13 +1151,18 @@ class configfile:
             )
         # Create config file (always writes defaults, safe for recovery)
         defaultconfig = {'config': {'case': False, 'idletime': 30, 'fzf': False}, 'connections': {}, 'profiles': { "default": { "host":"", "protocol":"ssh", "port":"", "user":"", "password":"", "options":"", "logs":"", "tags": "", "jumphost":"", "fallback": ""}}}
+        yaml_text = yaml.dump(
+            defaultconfig,
+            Dumper=NoAliasDumper,
+            default_flow_style=False,
+            sort_keys=False,
+        )
         self._atomic_write_text_unlocked(
             conf,
-            lambda f: yaml.dump(defaultconfig, f, Dumper=NoAliasDumper, default_flow_style=False, sort_keys=False),
+            lambda f, _txt=yaml_text: f.write(_txt),
         )
-        yaml_sha = ""
-        with suppress(OSError), open(conf, "rb") as _fp:
-            yaml_sha = hashlib.sha256(_fp.read()).hexdigest()
+        yaml_sha = hashlib.sha256(yaml_text.encode("utf-8")).hexdigest()
+        self._loaded_config_sha256 = yaml_sha
         cache_env = _build_cache_envelope(defaultconfig, config_sha256=yaml_sha)
         with suppress(OSError, TypeError, ValueError):
             self._atomic_write_text_unlocked(
@@ -1117,9 +1190,12 @@ class configfile:
         if not os.path.exists(conf_path):
             return False
         try:
-            with open(conf_path, "rb") as fp:
-                disk_sha = hashlib.sha256(fp.read()).hexdigest()
-        except OSError:
+            disk_bytes = _safe_read_regular_file_bytes(
+                conf_path,
+                allow_symlink=not getattr(self, "_recovery_mode", False),
+            )
+            disk_sha = hashlib.sha256(disk_bytes).hexdigest()
+        except (OSError, InvalidConfigurationError):
             return False
         return disk_sha != loaded_sha
 
@@ -1140,9 +1216,11 @@ class configfile:
             if not os.path.exists(conf_path):
                 return False
             try:
-                with open(conf_path, "rb") as fp:
-                    disk_bytes = fp.read()
-            except OSError:
+                disk_bytes = _safe_read_regular_file_bytes(
+                    conf_path,
+                    allow_symlink=not getattr(self, "_recovery_mode", False),
+                )
+            except (OSError, InvalidConfigurationError):
                 return False
             disk_sha = hashlib.sha256(disk_bytes).hexdigest()
             if disk_sha == loaded_sha and not getattr(self, "_in_memory_stale", False):
@@ -1207,15 +1285,16 @@ class configfile:
             "profiles": self.profiles,
         }
         try:
+            yaml_text = yaml.dump(
+                newconfig,
+                Dumper=NoAliasDumper,
+                default_flow_style=False,
+                sort_keys=False,
+            )
+            yaml_sha = hashlib.sha256(yaml_text.encode("utf-8")).hexdigest()
             self._atomic_write_text_unlocked(
                 conf,
-                lambda f: yaml.dump(
-                    newconfig,
-                    f,
-                    Dumper=NoAliasDumper,
-                    default_flow_style=False,
-                    sort_keys=False,
-                ),
+                lambda f, _txt=yaml_text: f.write(_txt),
                 expected_fingerprint=expected_fingerprint,
             )
         except (OSError, TypeError, yaml.YAMLError) as e:
@@ -1223,10 +1302,7 @@ class configfile:
                 raise
             return 1, f"Failed to save config: {e}"
 
-        yaml_sha = ""
-        with suppress(OSError), open(conf, "rb") as fp:
-            yaml_sha = hashlib.sha256(fp.read()).hexdigest()
-            self._loaded_config_sha256 = yaml_sha
+        self._loaded_config_sha256 = yaml_sha
 
         # YAML is safely committed on disk (fsync(tmp) -> os.replace -> fsync_dir) BEFORE sidecar caches & post-hooks
         self._fsync_dir_nonfatal(conf)
@@ -1346,13 +1422,24 @@ class configfile:
                 "connections": self.connections,
                 "profiles": self.profiles,
             }
-            yaml_sha = getattr(self, "_loaded_config_sha256", None) or ""
             conf_path = getattr(self, "file", None)
-            if conf_path and os.path.exists(conf_path):
-                with suppress(OSError), open(conf_path, "rb") as _fp:
-                    yaml_sha = hashlib.sha256(_fp.read()).hexdigest()
-            cache_env = _build_cache_envelope(snapshot, config_sha256=yaml_sha)
+            if not conf_path or not os.path.lexists(conf_path):
+                self._cache_dirty = True
+                return False
             try:
+                disk_bytes = _safe_read_regular_file_bytes(
+                    conf_path,
+                    allow_symlink=not getattr(self, "_recovery_mode", False),
+                )
+                yaml_sha = hashlib.sha256(disk_bytes).hexdigest()
+                if not _SHA256_HEX_RE.fullmatch(yaml_sha):
+                    self._cache_dirty = True
+                    return False
+                disk_obj = yaml.safe_load(disk_bytes.decode("utf-8"))
+                if disk_obj != snapshot:
+                    self._cache_dirty = True
+                    return False
+                cache_env = _build_cache_envelope(snapshot, config_sha256=yaml_sha)
                 self._atomic_write_text_unlocked(
                     self.cachefile,
                     lambda f, _env=cache_env: json.dump(_env, f),
@@ -1361,7 +1448,7 @@ class configfile:
                 self._generate_nodes_cache_unlocked(_raise_on_error=True)
                 self._cache_dirty = False
                 return True
-            except (OSError, TypeError, ValueError):
+            except (OSError, TypeError, ValueError, UnicodeDecodeError, yaml.YAMLError, InvalidConfigurationError):
                 self._cache_dirty = True
                 return False
 

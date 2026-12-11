@@ -30,6 +30,7 @@ from connpy.auth_utils import (
     validate_compose_syntax,
 )
 from connpy.secret_store import (
+    KEYBAG_FILENAME,
     SecretStore,
     is_enc_v2_blob,
     parse_enc_v2_header,
@@ -44,8 +45,6 @@ from connpy.services.exceptions import (
     NodeNotFoundError,
     ReservedNameError,
 )
-
-_UTC = datetime.timezone.utc  # noqa: UP017
 
 from . import policy as _policy_mod
 from .audit import AuditLogger, _reject_symlink_ancestors
@@ -65,6 +64,8 @@ from .reloader import (
     _is_trusted_config_target,
     _read_trusted_file_bytes,
 )
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 MAX_PROPOSAL_DIFF_CHARS: int = 32_768
 MAX_PROPOSAL_FILE_BYTES: int = 262_144
@@ -625,12 +626,12 @@ def create_mandatory_backup(
 
 def _clone_config_in_memory(cfg: Any) -> Any:
     """Create a lock-free isolated in-memory configfile clone for dry-run diffs."""
-    from connpy.configfile import configfile
+    from connpy.configfile import _GuardedRLock, configfile
 
     raw_cls = getattr(configfile, "cls", configfile)
     clone = raw_cls.__new__(raw_cls)
     clone._readonly_snapshot = True
-    clone._mutation_lock = threading.RLock()
+    clone._mutation_lock = _GuardedRLock()
     clone._cache_dirty = False
     clone._enforce_context = getattr(cfg, "_enforce_context", True)
     clone._shared_config = getattr(cfg, "_shared_config", None)
@@ -1299,6 +1300,7 @@ class ProposalStore:
         read_only: bool = False,
         lock_timeout: float = 30.0,
         now_fn: Callable[[], float] | None = None,
+        config_dir: str | None = None,
     ) -> None:
         if not isinstance(proposal_dir, str) or not proposal_dir.strip():
             raise ProposalValidationError("proposal_dir must be a non-empty string")
@@ -1328,6 +1330,22 @@ class ProposalStore:
         self._now_fn: Callable[[], float] = now_fn if now_fn is not None else time.time
         self._thread_lock = threading.Lock()
         self._hmac_key_cache: bytes | None = None
+        self._vault_config_dir: str | None = (
+            os.path.abspath(config_dir.strip())
+            if isinstance(config_dir, str) and config_dir.strip()
+            else None
+        )
+
+    def _resolve_v2_active(self, v2_active: bool | None = None) -> bool:
+        if v2_active is not None:
+            return bool(v2_active)
+        candidates: list[str] = []
+        if self._vault_config_dir:
+            candidates.append(self._vault_config_dir)
+        parent = os.path.dirname(self.proposal_dir)
+        if parent:
+            candidates.append(parent)
+        return any(os.path.lexists(os.path.join(cdir, KEYBAG_FILENAME)) for cdir in candidates)
 
     @property
     def hmac_key(self) -> bytes:
@@ -1605,7 +1623,10 @@ class ProposalStore:
                     stale_rec = self._read_and_verify_proposal_from_dir_fd(
                         dir_fd, f"{stale_pid}.json", hmac_key
                     )
-                    if stale_rec.status == ProposalStatus.PENDING.value:
+                    if stale_rec.status in (
+                        ProposalStatus.PENDING.value,
+                        ProposalStatus.PENDING_UNLOCK.value,
+                    ):
                         locked_rec = ProposalRecord(
                             **{
                                 **stale_rec.to_dict(),
@@ -2022,7 +2043,12 @@ class ProposalStore:
                 f"Failed to allocate unique proposal_id after 5 attempts: {last_collision}"
             )
 
-    def get_proposal(self, proposal_id: str) -> ProposalRecord:
+    def get_proposal(
+        self,
+        proposal_id: str,
+        *,
+        v2_active: bool | None = None,
+    ) -> ProposalRecord:
         """Load, verify HMAC/ledger, and return a ProposalRecord without mutating disk."""
         pid = validate_proposal_id(proposal_id)
         if not os.path.lexists(self.proposal_dir):
@@ -2057,9 +2083,16 @@ class ProposalStore:
             rec.effective_status = self._effective_status(
                 rec, ledger["entries"], float(self._now_fn())
             )
+            if int(rec.version) < 2 and self._resolve_v2_active(v2_active):
+                rec.obsolete_v1 = True
             return rec
 
-    def list_proposals(self, status: str | None = None) -> dict[str, Any]:
+    def list_proposals(
+        self,
+        status: str | None = None,
+        *,
+        v2_active: bool | None = None,
+    ) -> dict[str, Any]:
         """List verified proposals lock-free without creating files or mutating store."""
         if status is not None and status not in {s.value for s in ProposalStatus}:
             raise ProposalValidationError(f"Invalid proposal status filter: {status!r}")
@@ -2071,6 +2104,7 @@ class ProposalStore:
                 "store_initialized": False,
                 "pending_count": 0,
             }
+        eff_v2 = self._resolve_v2_active(v2_active)
 
         with self._open_verified_dir_fd_ro() as dir_fd:
             prop_files: list[str] = []
@@ -2124,7 +2158,9 @@ class ProposalStore:
                     continue
                 eff_st = self._effective_status(rec, ledger_entries, now_epoch)
                 rec.effective_status = eff_st
-                if eff_st == ProposalStatus.PENDING.value:
+                if int(rec.version) < 2 and eff_v2:
+                    rec.obsolete_v1 = True
+                if eff_st in (ProposalStatus.PENDING.value, ProposalStatus.PENDING_UNLOCK.value):
                     pending_count += 1
                 if status is None or eff_st == status:
                     summaries.append(rec.to_summary_dict())
@@ -2140,7 +2176,7 @@ class ProposalStore:
 
     def count_pending_proposals(self) -> int:
         """Return count of active unexpired pending proposals without mutating disk."""
-        res = self.list_proposals(status=ProposalStatus.PENDING.value)
+        res = self.list_proposals()
         return int(res.get("pending_count", 0))
 
     def _load_and_verify_proposal_for_decision_locked(
@@ -2550,6 +2586,7 @@ class ProposalExecutor:
             )
             if v2_active:
                 if int(record.version) < 2:
+                    record.obsolete_v1 = True
                     raise LegacyCiphertextRejectedError(
                         "Rejected legacy v1 proposal on enc:v2 vault (version downgrade prohibited)"
                     )

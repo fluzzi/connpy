@@ -2411,6 +2411,9 @@ class SecretStore:
     ) -> bool:
         if not isinstance(passphrase, str) or not passphrase:
             raise KeybagLockedError("Passphrase cannot be empty")
+        if merge_sidecar:
+            with VaultFileLock(self.config_dir):
+                _assert_no_active_journals_locked(self.config_dir)
         hdr = read_keybag_public_header(self.keybag_path)
         slots = [s for s in hdr["slots"] if s.get("type") == "passphrase"]
         if not slots:
@@ -2418,6 +2421,7 @@ class SecretStore:
 
         last_err: Exception | None = None
         matched_vmk: bytes | None = None
+        matched_deks: dict[str, bytes] | None = None
         for slot in slots:
             try:
                 kdf = slot.get("kdf") or {}
@@ -2429,36 +2433,44 @@ class SecretStore:
                     memory_cost=int(kdf.get("memory_cost", DEFAULT_ARGON2_MEMORY_COST)),
                     parallelism=int(kdf.get("parallelism", DEFAULT_ARGON2_PARALLELISM)),
                 )
-                vmk, deks = self._try_unlock_from_slot_kek(hdr, slot, kek32)
-                with self._state_lock:
-                    self._unlocked_deks = deks
-                    self._vmk = vmk
-                    self._sync_public_fields_locked(hdr)
-                    self._unlock_source = "passphrase"
-                    self._k8s_stat = None
-                    self._loaded_keybag_stat = self._stat_tuple(self.keybag_path)
-                    cfg_dict = self._config_settings_getter() if self._config_settings_getter else {}
-                    eff_ttl = (
-                        parse_unlock_ttl(ttl_seconds)
-                        if ttl_seconds is not None
-                        else resolve_effective_unlock_ttl(cfg_dict)
-                    )
-                    self._unlock_deadline_monotonic = (
-                        time.monotonic() + eff_ttl if eff_ttl > 0 else None
-                    )
-                    if cache_session and eff_ttl > 0:
-                        self._cache_deks_to_keyutils_locked(eff_ttl)
-                matched_vmk = vmk
+                matched_vmk, matched_deks = self._try_unlock_from_slot_kek(hdr, slot, kek32)
                 break
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
-        if matched_vmk is None:
+        if matched_vmk is None or matched_deks is None:
             if isinstance(last_err, SecretStoreDependencyError):
                 raise last_err
             raise KeybagLockedError("Invalid vault passphrase")
-        if merge_sidecar and os.path.lexists(self.pending_sidecar_path):
+
+        cfg_dict = self._config_settings_getter() if self._config_settings_getter else {}
+        eff_ttl = (
+            parse_unlock_ttl(ttl_seconds)
+            if ttl_seconds is not None
+            else resolve_effective_unlock_ttl(cfg_dict)
+        )
+
+        def _commit_unlock_state() -> None:
+            with self._state_lock:
+                self._unlocked_deks = matched_deks
+                self._vmk = matched_vmk
+                self._sync_public_fields_locked(hdr)
+                self._unlock_source = "passphrase"
+                self._k8s_stat = None
+                self._loaded_keybag_stat = self._stat_tuple(self.keybag_path)
+                self._unlock_deadline_monotonic = (
+                    time.monotonic() + eff_ttl if eff_ttl > 0 else None
+                )
+                if cache_session and eff_ttl > 0:
+                    self._cache_deks_to_keyutils_locked(eff_ttl)
+
+        if merge_sidecar:
             with VaultFileLock(self.config_dir):
-                self._merge_pending_portable_sidecar_locked(matched_vmk)
+                _assert_no_active_journals_locked(self.config_dir)
+                _commit_unlock_state()
+                if os.path.lexists(self.pending_sidecar_path):
+                    self._merge_pending_portable_sidecar_locked(matched_vmk)
+        else:
+            _commit_unlock_state()
         return True
 
     def unlock_with_recovery(
@@ -2472,12 +2484,16 @@ class SecretStore:
         norm = _normalize_recovery_key(recovery_key)
         if not norm:
             raise KeybagLockedError("Recovery key cannot be empty")
+        if merge_sidecar:
+            with VaultFileLock(self.config_dir):
+                _assert_no_active_journals_locked(self.config_dir)
         hdr = read_keybag_public_header(self.keybag_path)
         slots = [s for s in hdr["slots"] if s.get("type") == "recovery"]
         if not slots:
             raise KeybagLockedError("No recovery slot configured in keybag.json")
 
         matched_vmk: bytes | None = None
+        matched_deks: dict[str, bytes] | None = None
         for slot in slots:
             try:
                 kdf = slot.get("kdf") or {}
@@ -2489,36 +2505,44 @@ class SecretStore:
                     memory_cost=int(kdf.get("memory_cost", DEFAULT_ARGON2_MEMORY_COST)),
                     parallelism=int(kdf.get("parallelism", DEFAULT_ARGON2_PARALLELISM)),
                 )
-                vmk, deks = self._try_unlock_from_slot_kek(hdr, slot, kek32)
-                with self._state_lock:
-                    self._unlocked_deks = deks
-                    self._vmk = vmk
-                    self._sync_public_fields_locked(hdr)
-                    self._unlock_source = "recovery"
-                    self._k8s_stat = None
-                    self._loaded_keybag_stat = self._stat_tuple(self.keybag_path)
-                    cfg_dict = self._config_settings_getter() if self._config_settings_getter else {}
-                    eff_ttl = (
-                        parse_unlock_ttl(ttl_seconds)
-                        if ttl_seconds is not None
-                        else resolve_effective_unlock_ttl(cfg_dict)
-                    )
-                    self._unlock_deadline_monotonic = (
-                        time.monotonic() + eff_ttl if eff_ttl > 0 else None
-                    )
-                    if cache_session and eff_ttl > 0:
-                        self._cache_deks_to_keyutils_locked(eff_ttl)
-                matched_vmk = vmk
+                matched_vmk, matched_deks = self._try_unlock_from_slot_kek(hdr, slot, kek32)
                 break
             except SecretStoreDependencyError:
                 raise
             except Exception:  # noqa: BLE001, S112
                 continue
-        if matched_vmk is None:
+        if matched_vmk is None or matched_deks is None:
             raise KeybagLockedError("Invalid recovery key")
-        if merge_sidecar and os.path.lexists(self.pending_sidecar_path):
+
+        cfg_dict = self._config_settings_getter() if self._config_settings_getter else {}
+        eff_ttl = (
+            parse_unlock_ttl(ttl_seconds)
+            if ttl_seconds is not None
+            else resolve_effective_unlock_ttl(cfg_dict)
+        )
+
+        def _commit_unlock_state() -> None:
+            with self._state_lock:
+                self._unlocked_deks = matched_deks
+                self._vmk = matched_vmk
+                self._sync_public_fields_locked(hdr)
+                self._unlock_source = "recovery"
+                self._k8s_stat = None
+                self._loaded_keybag_stat = self._stat_tuple(self.keybag_path)
+                self._unlock_deadline_monotonic = (
+                    time.monotonic() + eff_ttl if eff_ttl > 0 else None
+                )
+                if cache_session and eff_ttl > 0:
+                    self._cache_deks_to_keyutils_locked(eff_ttl)
+
+        if merge_sidecar:
             with VaultFileLock(self.config_dir):
-                self._merge_pending_portable_sidecar_locked(matched_vmk)
+                _assert_no_active_journals_locked(self.config_dir)
+                _commit_unlock_state()
+                if os.path.lexists(self.pending_sidecar_path):
+                    self._merge_pending_portable_sidecar_locked(matched_vmk)
+        else:
+            _commit_unlock_state()
         return True
 
     def ensure_unlocked(
@@ -3016,6 +3040,8 @@ class SecretStore:
         passphrase_provider: Callable[[str], str] | None = None,
     ) -> tuple[str | None, str | None, int, int]:
         """Phase 1 lock-free unlock guaranteeing VMK is loaded (never holds locks during prompt)."""
+        with VaultFileLock(self.config_dir):
+            _assert_no_active_journals_locked(self.config_dir)
         self.ensure_unlocked(interactive=interactive, passphrase_provider=passphrase_provider)
         with self._state_lock:
             has_vmk = self._vmk is not None
@@ -3403,10 +3429,15 @@ class SecretStore:
         consistency = self.check_vault_keyset_consistency()
         repaired = False
         if repair_keyset and not has_journal and not consistency["consistent"]:
-            with VaultFileLock(self.config_dir):
-                self.sync_vault_keyset_locked()
+            with suppress(VaultLockBusyError), VaultFileLock(self.config_dir):
+                has_migrate_journal = os.path.lexists(migrate_journal_path)
+                has_restore_journal = os.path.lexists(restore_journal_path)
+                has_journal = has_migrate_journal or has_restore_journal
                 consistency = self.check_vault_keyset_consistency()
-                repaired = True
+                if not has_journal and not consistency["consistent"]:
+                    self.sync_vault_keyset_locked()
+                    consistency = self.check_vault_keyset_consistency()
+                    repaired = True
 
         unlocked = False
         unlock_source: str | None = None

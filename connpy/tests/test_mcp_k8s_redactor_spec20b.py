@@ -14,14 +14,16 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
-from connpy.cli.ai_handler import _render_proposal_wysiwyg
-from connpy.configfile import configfile
+from connpy.cli.ai_handler import AIHandler, _render_proposal_wysiwyg
+from connpy.cli.security_handler import SecurityHandler
+from connpy.configfile import _GuardedRLock, configfile
 from connpy.mcp_core.policy import PolicyConfig, PolicyEngine
 from connpy.mcp_core.proposals import (
     ProposalExecutor,
     ProposalIntegrityError,
     ProposalRecord,
     ProposalStatus,
+    ProposalStore,
     _clone_config_in_memory,
     _compute_proposal_digest,
     _compute_state_digest,
@@ -364,3 +366,167 @@ def test_reloader_3state_cooldown_and_30_iter_restore_stress(tmp_path):
         assert sync_svc.perform_restore(zip_path, passphrase=_PW, interactive=False) is True
         res = srv.reload_inventory(force=(i % 3 == 0))
         assert res["stale"] is False
+
+
+def test_ai_handler_pending_unlock_guard_ordering(tmp_path):
+    """(a) AIHandler PENDING_UNLOCK approve enforces non-TTY, WYSIWYS 'n' abort, missing secret_store, and ensure_unlocked is True BEFORE promote."""
+    import sys
+
+    cfg, _uid, _ct = _init_mcp_v2_vault(tmp_path / "ai_pu", unlock=False)
+    prop_dir = tmp_path / "ai_props"
+    bak_dir = tmp_path / "ai_baks"
+    srv = ConnpyMCPServer(
+        config=cfg,
+        policy={
+            "inventory_mode": "approval",
+            "approval_mode": "hybrid",
+            "proposal_dir": str(prop_dir),
+            "backup_dir": str(bak_dir),
+            "audit_log_path": "stderr",
+        },
+    )
+    pu_res = srv.clone_node("edge1", "edge1_pu", copy_secrets=True)
+    pid = pu_res["proposal_id"]
+    assert pu_res["proposal_status"] == ProposalStatus.PENDING_UNLOCK.value
+
+    cfg.config.setdefault("mcp", {}).setdefault("policy", {})["audit_log_path"] = "stderr"
+    handler = AIHandler(SimpleNamespace(config=cfg, services=SimpleNamespace(mode="local")))
+    base_args = [
+        "proposals",
+        "approve",
+        pid,
+        "--proposal-dir",
+        str(prop_dir),
+        "--backup-dir",
+        str(bak_dir),
+    ]
+
+    # Non-TTY without --yes -> fails closed before unlock/promote
+    with (
+        patch.object(sys.stdin, "isatty", return_value=False),
+        patch.object(cfg.secret_store, "ensure_unlocked", side_effect=AssertionError("must not unlock")),
+        pytest.raises(SystemExit),
+    ):
+        handler.configure_mcp(SimpleNamespace(mcp=base_args, trust=False))
+    assert srv.proposal_store.get_proposal(pid).status == ProposalStatus.PENDING_UNLOCK.value
+
+    # Operator answers 'n' at WYSIWYS prompt -> aborts cleanly leaving pending_unlock on disk
+    with (
+        patch.object(sys.stdin, "isatty", return_value=True),
+        patch("connpy.cli.ai_handler.Prompt.ask", return_value="n"),
+        patch.object(cfg.secret_store, "ensure_unlocked", side_effect=AssertionError("must not unlock on 'n'")),
+    ):
+        handler.configure_mcp(SimpleNamespace(mcp=base_args, trust=False))
+    assert srv.proposal_store.get_proposal(pid).status == ProposalStatus.PENDING_UNLOCK.value
+
+    # secret_store is None with --yes -> raises KeybagLockedError leaving pending_unlock on disk
+    orig_store = cfg.secret_store
+    cfg.secret_store = None
+    try:
+        with pytest.raises(KeybagLockedError):
+            handler.configure_mcp(SimpleNamespace(mcp=[*base_args, "--yes"], trust=False))
+    finally:
+        cfg.secret_store = orig_store
+    assert srv.proposal_store.get_proposal(pid).status == ProposalStatus.PENDING_UNLOCK.value
+
+    # ensure_unlocked returning False or raising -> raises KeybagLockedError leaving pending_unlock on disk
+    with (
+        patch.object(cfg.secret_store, "ensure_unlocked", return_value=False),
+        pytest.raises(KeybagLockedError),
+    ):
+        handler.configure_mcp(SimpleNamespace(mcp=[*base_args, "--yes"], trust=False))
+    assert srv.proposal_store.get_proposal(pid).status == ProposalStatus.PENDING_UNLOCK.value
+
+    with (
+        patch.object(cfg.secret_store, "ensure_unlocked", side_effect=KeybagLockedError("locked")),
+        pytest.raises(KeybagLockedError),
+    ):
+        handler.configure_mcp(SimpleNamespace(mcp=[*base_args, "--yes"], trust=False))
+    assert srv.proposal_store.get_proposal(pid).status == ProposalStatus.PENDING_UNLOCK.value
+
+
+def test_clone_in_memory_during_restore_journal_and_obsolete_v1_and_pending_unlock_counts(tmp_path):
+    """(d) _clone_config_in_memory works on published snapshot during .restore.journal.json; (e) obsolete_v1=True & PENDING_UNLOCK counts."""
+    cfg_dir = tmp_path / "obsolete_vault"
+    cfg, _uid, _ct = _init_mcp_v2_vault(cfg_dir, unlock=True)
+    # Place proposal_dir inside cfg_dir so standalone ProposalStore also discovers keybag.json
+    prop_dir = cfg_dir / ".proposals"
+    bak_dir = cfg_dir / ".backups"
+    srv = ConnpyMCPServer(
+        config=cfg,
+        policy={
+            "inventory_mode": "approval",
+            "approval_mode": "hybrid",
+            "proposal_dir": str(prop_dir),
+            "backup_dir": str(bak_dir),
+            "audit_log_path": "stderr",
+        },
+    )
+
+    # (d) CoW snapshot clone succeeds with _GuardedRLock even when .restore.journal.json exists on disk
+    rj = cfg_dir / RESTORE_JOURNAL_FILENAME
+    rj.write_text("{}", encoding="utf-8")
+    os.chmod(rj, 0o600)
+    try:
+        clone = _clone_config_in_memory(cfg)
+        assert isinstance(clone._mutation_lock, _GuardedRLock)
+        assert clone.secret_store is not None
+    finally:
+        rj.unlink()
+
+    # (e) Stage a PENDING_UNLOCK proposal and a legacy v1 proposal on disk
+    cfg.secret_store.lock(local_only=True)
+    pu = srv.clone_node("edge1", "edge1_pu2", copy_secrets=True)
+    assert pu["proposal_status"] == ProposalStatus.PENDING_UNLOCK.value
+
+    hmac_key = (prop_dir / ".proposal_hmac.key").read_bytes()
+    with open(cfg.file, "rb") as _fp:
+        inv_hash = f"file:sha256:{__import__('hashlib').sha256(_fp.read()).hexdigest()}"
+    v1_mut = {"unique_id": "v1_old", "is_folder": False, "data": {"host": "1.2.3.4", "protocol": "ssh"}}
+    sim_v1 = build_simulated_proposal_diff(cfg, "add_node", "v1_old", v1_mut)
+    v1_rec = ProposalRecord(
+        version=1,
+        proposal_id="prop_20260101T000001Z_abcdef01",
+        nonce="a" * 32,
+        created_at="2026-01-01T00:00:01Z",
+        created_epoch=time.time(),
+        ttl_seconds=3600,
+        expires_epoch=time.time() + 3600,
+        expires_at="2026-01-01T01:00:01Z",
+        status=ProposalStatus.PENDING.value,
+        action="add_node",
+        target="v1_old",
+        before_inventory_hash=inv_hash,
+        before_osk_hash=None,
+        policy_hash="ph",
+        semantic_policy_hash="sph",
+        enforce_context=True,
+        mutation_fingerprint="mf",
+        mutation=v1_mut,
+        diff=sim_v1["diff"],
+        diff_sha256="sha256:" + __import__("hashlib").sha256(sim_v1["diff"].encode()).hexdigest(),
+        warnings=[],
+        extra_meta={"secret_fields_changed": []},
+        proposal_digest="",
+    )
+    v1_rec.proposal_digest = _compute_proposal_digest(hmac_key, v1_rec)
+    with srv.proposal_store._store_lock() as dir_fd:
+        srv.proposal_store._write_proposal_record_locked(dir_fd, v1_rec, exclusive=True)
+
+    # ProposalStore + ConnpyMCPServer both populate obsolete_v1=True & count PENDING_UNLOCK in pending_count
+    assert srv.proposal_store.get_proposal(v1_rec.proposal_id).obsolete_v1 is True
+    ro_store = ProposalStore(str(prop_dir), create_key=False, read_only=True)
+    assert ro_store.get_proposal(v1_rec.proposal_id).obsolete_v1 is True
+    ro_list = ro_store.list_proposals()
+    assert ro_list["pending_count"] == 2  # 1 pending + 1 pending_unlock
+    assert ro_store.count_pending_proposals() == 2
+    by_id = {p["proposal_id"]: p for p in ro_list["proposals"]}
+    assert by_id[v1_rec.proposal_id]["obsolete_v1"] is True
+
+    mcp_view = srv.get_proposal(v1_rec.proposal_id)
+    assert mcp_view["proposal"]["obsolete_v1"] is True
+
+    # SecurityHandler._check_or_reject_pending_proposals blocks on PENDING_UNLOCK too
+    sec_h = SecurityHandler(SimpleNamespace(config=cfg, services=SimpleNamespace(mode="local")))
+    with patch.object(sec_h, "_candidate_proposal_dirs", return_value=[str(prop_dir)]):
+        assert sec_h._check_or_reject_pending_proposals(cfg, reject_pending=True) == 2

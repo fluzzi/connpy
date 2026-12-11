@@ -1,5 +1,4 @@
 import datetime
-import inspect
 import os
 
 import yaml
@@ -22,6 +21,12 @@ class SyncHandler:
     def dispatch(self, args):
         action = getattr(args, "action", None)
         clear_pending = bool(getattr(args, "clear_pending", False))
+        if clear_pending and action not in (None, "status", "clear_pending"):
+            sync_parser = getattr(self.app, "sync_parser", None)
+            msg = f"Cannot combine --clear-pending with --{action}"
+            if sync_parser is not None and callable(getattr(sync_parser, "error", None)):
+                sync_parser.error(msg)
+            raise InvalidConfigurationError(msg)
         if clear_pending and action in (None, "status", "clear_pending"):
             self.clear_pending(args)
             if action != "status":
@@ -143,19 +148,10 @@ class SyncHandler:
                 "RSA Key (.osk): Excluded (local .osk preserved; Zero-Knowledge key sync arrives in SPEC-20)"
             )
 
-        upload_fn = self.app.services.sync.compress_and_upload
-        kwargs: dict = {}
-        try:
-            sig = inspect.signature(upload_fn)
-            params = sig.parameters
-            if "heal_malformed_pending" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            ):
-                kwargs["heal_malformed_pending"] = True
-        except (TypeError, ValueError):
-            pass
-
-        if upload_fn(remote_data, **kwargs):
+        if self.app.services.sync.compress_and_upload(
+            remote_data,
+            heal_malformed_pending=True,
+        ):
             printer.success("Manual backup completed.")
 
     def restore(self, args):
