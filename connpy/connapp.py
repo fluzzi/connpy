@@ -739,7 +739,7 @@ class connapp:
         logoutparser.set_defaults(func=self._login.dispatch, action="logout")
 
         #SYNCPARSER
-        syncparser = subparsers.add_parser("sync", help="Sync config with Google Drive", description=get_help("sync"), formatter_class=RichHelpFormatter)
+        syncparser = subparsers.add_parser("sync", help="Sync config with Google Drive", description=get_help("sync"), formatter_class=RichHelpFormatter, allow_abbrev=False)
         syncparser.error = self._custom_error
         synccrud = syncparser.add_mutually_exclusive_group(required=False)
         synccrud.add_argument("--login", dest="action", action="store_const", const="login", help="Login to Google to enable synchronization")
@@ -761,6 +761,8 @@ class connapp:
         syncparser.add_argument("--config", dest="restore_config", action="store_true", help="Restore only local settings")
         syncparser.add_argument("--ai", dest="restore_ai", action="store_true", help="Restore enc:v2 AI settings")
         syncparser.add_argument("--mcp", dest="restore_mcp", action="store_true", help="Restore enc:v2 MCP server definitions and headers")
+        syncparser.add_argument("--full", dest="restore_full", action="store_true", help="Restore all enc:v2 sections (config, nodes, AI, MCP, plus host tools locally after preview)")
+        syncparser.add_argument("--include-host-tools", dest="include_host_tools", action="store_true", help="Opt-in to restoring host-specific tool paths (wireshark_path, command_center_path, shell) locally")
         syncparser.add_argument("--scope", dest="scope", choices=["local", "remote-user", "server-admin"], default=None, help="Backup/restore scope")
         syncparser.add_argument("--sync-instance", dest="sync_instance", default=None, help="Override named sync_instance")
         syncparser.add_argument("--server-instance", dest="server_instance", default=None, help="Override named server_instance")
@@ -802,6 +804,8 @@ class connapp:
                 syncparser.error("--dry-run can only be used with --prune or --once")
             if (getattr(ns, "restore_ai", False) or getattr(ns, "restore_mcp", False)) and eff_act != "restore":
                 syncparser.error("--ai / --mcp can only be used with --restore")
+            if (getattr(ns, "restore_full", False) or getattr(ns, "include_host_tools", False)) and eff_act != "restore":
+                syncparser.error("--full / --include-host-tools can only be used with --restore")
             if getattr(ns, "replace", False) and getattr(ns, "merge", False):
                 syncparser.error("Cannot combine --replace and --merge")
             return ns, rest

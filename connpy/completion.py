@@ -589,6 +589,7 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
 
     sync_dict = _loop([("--status", "status")])
     _bl(sync_dict, "--login", "--logout", "--status", "status", "--list", "--once", "--restore", "--prune", "--remote-to-local", "--local-to-remote", "--start", "--stop", "--clear-pending", "--force-rekey", "--nodes", "--config", "--ai", "--mcp", "--allow-high-kdf-cost", "--dry-run", "--adopt-vault", "--replace", "--merge", "--yes")
+    sync_dict["--full"] = sync_dict["--include-host-tools"] = sync_dict
     sync_dict["--scope"] = C(["local", "remote-user", "server-admin"], sync_dict)
     sync_dict["--profile-collision"] = C(["fail", "keep-local", "take-remote"], sync_dict)
     _vl(sync_dict, "--id", "--sync-instance", "--server-instance", "--from-user", "--from-host", "--keep")

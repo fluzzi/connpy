@@ -14,14 +14,40 @@ from ..secret_store import (
     SERVER_CONFIG_FILENAME,
     SyncPendingLock,
     _read_pending_marker_raw,
+    file_fp,
 )
 from ..services.exceptions import (
     InvalidConfigurationError,
     KeybagIntegrityError,
+    LegacyCiphertextRejectedError,
     VaultLockBusyError,
 )
 
 _UTC = datetime.timezone.utc  # noqa: UP017
+_STD_HT_PFXS = ("/usr/", "/bin/", "/opt/", "/mnt/", "/home/")
+
+def _fmt_preview(v) -> str:
+    s = v if isinstance(v, str) else repr(v)
+    return escape("".join(f"\\x{ord(c):02x}" if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in (f"{s[:4096]}...(len={len(s)})" if len(s) > 4096 else s)))
+
+def _print_security_preview(info: dict, *, eff_ht: bool, restore_cfg: bool, yes: bool, up: dict) -> None:
+    printer.info("[SECURITY PREVIEW]")
+    if eff_ht:
+        ht = info.get("host_tools") if isinstance(info.get("host_tools"), dict) else {}
+        if not ht:
+            printer.info("    - Host Tools: (none)")
+        for hk, hv in sorted(ht.items()):
+            rows = [(f"shell.{_fmt_preview(str(k))}", v, k == "command" and isinstance(v, str) and os.path.isabs(v)) for k, v in sorted(hv.items())] if (hk == "shell" and isinstance(hv, dict)) else [(_fmt_preview(str(hk)), hv, hk in ("wireshark_path", "command_center_path"))]
+            for lbl, val, chk in rows:
+                printer.info(f"    - {lbl}: {_fmt_preview(val)}")
+                if chk and (not isinstance(val, str) or not val.startswith(_STD_HT_PFXS)):
+                    printer.warning(f"Non-standard directory for {lbl}: {_fmt_preview(val)}")
+    if restore_cfg and up:
+        for lbl, pf, u in (("unlock_ttl_seconds", "ttl", "s"), ("auto_cache_interactive_unlock", "auto_cache", "")):
+            if up.get(f"{pf}_delta"):
+                lv, bv, rx = up.get(f"local_{lbl}"), up.get(f"backup_{lbl}"), up.get(f"{pf}_relaxes")
+                (printer.warning if (rx and not yes) else printer.info)(f"    - {lbl}: local={lv}{u}, backup={bv}{u} (preserved under --yes)" if (rx and yes) else f"    - {lbl}: {lv}{u} -> {bv}{u}" + (" (relaxes)" if rx else ""))
+    printer.info("    - Omit host tools via: connpy sync --restore --config --nodes --ai --mcp")
 
 class SyncHandler:
     def __init__(self, app):
@@ -35,6 +61,8 @@ class SyncHandler:
         restore_nodes = bool(getattr(args, "restore_nodes", False))
         restore_ai = bool(getattr(args, "restore_ai", False))
         restore_mcp = bool(getattr(args, "restore_mcp", False))
+        restore_full = bool(getattr(args, "restore_full", False))
+        include_host_tools = bool(getattr(args, "include_host_tools", False))
         force_rekey = bool(getattr(args, "force_rekey", False))
         adopt_vault = bool(getattr(args, "adopt_vault", False))
         replace_mode = bool(getattr(args, "replace", False))
@@ -54,6 +82,14 @@ class SyncHandler:
             raise InvalidConfigurationError(
                 "--ai / --mcp are only permitted with --restore."
             )
+        if (restore_full or include_host_tools) and action != "restore":
+            raise InvalidConfigurationError("--full/--include-host-tools require --restore.")
+        if scope == "remote-user" and include_host_tools:
+            raise InvalidConfigurationError("--include-host-tools forbidden with --scope remote-user.")
+        if restore_full and (restore_nodes or restore_config or restore_ai or restore_mcp):
+            raise InvalidConfigurationError("Cannot combine --full with --nodes/--config/--ai/--mcp.")
+        if not restore_full and include_host_tools and (restore_nodes or restore_ai or restore_mcp) and not restore_config:
+            raise InvalidConfigurationError("--include-host-tools requires --config with --nodes/--ai/--mcp.")
         if adopt_vault and action not in ("remote_to_local", "local_to_remote", "restore"):
             raise InvalidConfigurationError(
                 "--adopt-vault requires --remote-to-local, --local-to-remote, or --restore --scope remote-user."
@@ -65,10 +101,10 @@ class SyncHandler:
         if (
             action == "restore"
             and scope == "server-admin"
-            and (restore_ai or restore_mcp or restore_config or restore_nodes or force_rekey)
+            and (restore_full or include_host_tools or restore_ai or restore_mcp or restore_config or restore_nodes or force_rekey)
         ):
             raise InvalidConfigurationError(
-                "--ai, --mcp, --config, --nodes, and --force-rekey are not permitted with --restore --scope server-admin."
+                "--full, --include-host-tools, --ai, --mcp, --config, --nodes, and --force-rekey are not permitted with --restore --scope server-admin."
             )
         if replace_mode and merge_mode:
             raise InvalidConfigurationError("Cannot combine --replace and --merge.")
@@ -390,35 +426,30 @@ class SyncHandler:
             printer.success(f"Server restore completed ({res.get('status')}). Restart the connpy server process.")
             return res
 
-        # Segmented flags
+        # Segmented / full flags
         restore_config = bool(getattr(args, "restore_config", False))
         restore_nodes = bool(getattr(args, "restore_nodes", False))
         restore_ai = bool(getattr(args, "restore_ai", False))
         restore_mcp = bool(getattr(args, "restore_mcp", False))
+        restore_full = bool(getattr(args, "restore_full", False))
+        include_host_tools = bool(getattr(args, "include_host_tools", False))
 
-        # If none is specified, restore ALL (backwards compatibility)
-        if not (restore_config or restore_nodes or restore_ai or restore_mcp):
-            restore_config = True
-            restore_nodes = True
-            eff_restore_ai = None
-            eff_restore_mcp = None
+        if restore_full:
+            restore_nodes = restore_config = restore_ai = restore_mcp = eff_restore_ai = eff_restore_mcp = True
+        elif not (restore_config or restore_nodes or restore_ai or restore_mcp):
+            restore_config = restore_nodes = True
+            eff_restore_ai = eff_restore_mcp = None
         else:
-            eff_restore_ai = restore_ai
-            eff_restore_mcp = restore_mcp
+            eff_restore_ai, eff_restore_mcp = restore_ai, restore_mcp
 
         if scope == "remote-user":
             if getattr(self.app.services, "mode", "local") != "remote":
                 raise InvalidConfigurationError("--scope remote-user restore requires remote mode.")
+            if restore_full:
+                printer.info("Scope 'remote-user': --full excludes host-local tools and stdio MCP servers.")
             if not yes:
-                answers = inquirer.prompt(
-                    [
-                        inquirer.Confirm(
-                            "confirm",
-                            message="[DESTRUCTIVE] Restore Drive backup into your remote server user workspace?",
-                            default=False,
-                        )
-                    ]
-                )
+                msg = "[DESTRUCTIVE] Restore Drive backup (incl. AI/HTTP-MCP) into remote workspace?" if (restore_full or eff_restore_ai or eff_restore_mcp) else "[DESTRUCTIVE] Restore Drive backup into remote server user workspace?"
+                answers = inquirer.prompt([inquirer.Confirm("confirm", message=msg, default=False)])
                 if not answers or not answers["confirm"]:
                     printer.info("Restore cancelled.")
                     return False
@@ -439,22 +470,43 @@ class SyncHandler:
                 printer.success("Remote-user restore completed successfully.")
             return ok
 
-        # 1. Analyze what we are about to restore
-        info = self.app.services.sync.analyze_backup_content(file_id)
+        eff_ht = (not yes or include_host_tools) if restore_full else include_host_tools
+        if restore_full and yes and not include_host_tools:
+            printer.warning("Non-interactive '--full --yes' skips host tools; pass '--include-host-tools'.")
+        cfg = getattr(self.app, "config", None)
+        cf = getattr(cfg, "file", None) if (cfg is not None and not _is_mock_obj(cfg)) else None
+        loc_ex, pre_fp = isinstance(cf, str) and os.path.lexists(cf), None
+        if loc_ex:
+            try:
+                pre_fp = file_fp(cf)
+            except (OSError, KeybagIntegrityError):
+                pass
+        az = self.app.services.sync.analyze_backup_content
+        az_kw = self._resolve_supported_kwargs(az, optional_kwargs={k: v for k, v in (("scope", scope), ("sync_instance", sync_instance)) if v is not None})
+        info = az(file_id, **az_kw) if az_kw else az(file_id)
         if not info:
             printer.error("Could not analyze backup content.")
             return
+        if restore_full and info.get("has_portable_keybag") is False:
+            raise LegacyCiphertextRejectedError("--full requires enc:v2 backup with keybag.portable.json")
+        z_ok, ht_ok, fp_ok = bool(info.get("backup_zip_sha256")), bool(info.get("host_tools_sha256")), (not loc_ex or pre_fp is not None)
+        up = info.get("unlock_posture") if isinstance(info.get("unlock_posture"), dict) else {}
+        if eff_ht and not (z_ok and ht_ok and fp_ok):
+            raise InvalidConfigurationError("Host-tool restore requires SHA-256 and fp pins.")
+        if not yes and up.get("relaxes_posture") and not (z_ok and fp_ok):
+            raise InvalidConfigurationError("Relaxed unlock requires SHA-256 and fp pins.")
 
         # 2. Show detailed info
+        pkb = bool(info.get("has_portable_keybag", False))
         printer.info("Restoration Details:")
         if restore_config:
             print("    - Local Settings: Yes (safe scalar/theme/context allowlist)")
-            print(
-                "    - RSA Key (.osk): Excluded (local .osk preserved; Zero-Knowledge key sync arrives in SPEC-20)"
-            )
+            if not pkb:
+                print("    - RSA Key (.osk): Excluded (local .osk preserved; Zero-Knowledge key sync arrives in SPEC-20)")
             if info.get("has_key"):
                 printer.warning(
-                    "Backup archive contains a legacy .osk key, which will be ignored (local .osk preserved; Zero-Knowledge key sync arrives in SPEC-20)."
+                    "Backup archive contains a legacy .osk key, which will be ignored ("
+                    + ("local .osk preserved; Zero-Knowledge key sync arrives in SPEC-20)." if not pkb else "local enc:v2 vault preserved).")
                 )
         if restore_ai:
             print("    - AI Config (enc:v2 only): Yes")
@@ -466,30 +518,27 @@ class SyncHandler:
             print(f"    - Folders: {info['folders']}")
             print(f"    - Profiles: {info['profiles']}")
             print(f"    - Destination: {target}")
-            printer.warning(
-                "Encrypted node/profile passwords from another machine's backup cannot be "
-                "decrypted with a different local .osk until SPEC-20 (Zero-Knowledge key sync)."
-            )
+            if not pkb:
+                printer.warning(
+                    "Encrypted node/profile passwords from another machine's backup cannot be decrypted with a different local .osk until SPEC-20 (Zero-Knowledge key sync)."
+                )
         print("")
 
-        if not yes:
-            questions = [
-                inquirer.Confirm(
-                    "confirm",
-                    message="Do you want to proceed with the restoration?",
-                    default=False,
-                )
-            ]
-            answers = inquirer.prompt(questions)
+        if eff_ht or restore_full or (restore_config and (up.get("ttl_delta") or up.get("auto_cache_delta"))):
+            _print_security_preview(info, eff_ht=eff_ht, restore_cfg=restore_config, yes=yes, up=up)
 
+        if not yes:
+            cmsg = "Proceed with restore (including host tools; use '--restore --config --nodes --ai --mcp' to omit)?" if eff_ht else "Do you want to proceed with the restoration?"
+            answers = inquirer.prompt([inquirer.Confirm("confirm", message=cmsg, default=False)])
             if not answers or not answers["confirm"]:
                 printer.info("Restore cancelled.")
                 return
 
         # 3. Perform the actual restore
+        eff_rel = bool(not yes and info.get("backup_zip_sha256") and fp_ok)
         restore_fn = self.app.services.sync.restore_backup
         r_kwargs: dict = {
-            "file_id": file_id,
+            "file_id": file_id or info.get("selected_id"),
             "restore_config": restore_config,
             "restore_nodes": restore_nodes,
             "app_instance": self.app,
@@ -506,6 +555,17 @@ class SyncHandler:
             req_kwargs["restore_mcp"] = True
         elif eff_restore_mcp is not None:
             opt_kwargs["restore_mcp"] = eff_restore_mcp
+        if yes:
+            req_kwargs["allow_relaxed_unlock"] = False
+        elif eff_rel:
+            req_kwargs["allow_relaxed_unlock"] = True
+        if info.get("backup_zip_sha256") is not None:
+            req_kwargs["expected_backup_zip_sha256"] = info["backup_zip_sha256"]
+        if pre_fp is not None:
+            req_kwargs["_expected_local_fp"] = pre_fp
+        if eff_ht:
+            req_kwargs["include_host_tools"] = True
+            req_kwargs["expected_host_tools_sha256"] = info["host_tools_sha256"]
         if allow_high_kdf_cost:
             req_kwargs["allow_high_kdf_cost"] = True
         if scope is not None:

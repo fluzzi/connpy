@@ -9,19 +9,23 @@ import json
 import os
 import re
 import secrets
+import shlex
 import socket
 import stat
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import warnings
 import zipfile
 from contextlib import suppress
 from copy import deepcopy
+from pathlib import PurePosixPath
 from typing import Any
 
 import yaml
+from rich.markup import escape
 
 _UTC = datetime.timezone.utc  # noqa: UP017
 
@@ -110,6 +114,7 @@ from ..secret_store import (
     DEFAULT_ARGON2_MEMORY_COST,
     DEFAULT_ARGON2_PARALLELISM,
     DEFAULT_ARGON2_TIME_COST,
+    DEFAULT_UNLOCK_TTL_SECONDS,
     KEYBAG_FILENAME,
     MAX_ARGON2_MEMORY_KIB,
     MAX_ARGON2_PARALLELISM,
@@ -138,6 +143,7 @@ from ..secret_store import (
     generate_node_unique_id,
     is_enc_v2_blob,
     parse_enc_v2_header,
+    parse_unlock_ttl,
     purge_configdir_session_caches,
     read_keybag_public_header,
     sha256_or_none,
@@ -210,8 +216,82 @@ _RESTORABLE_CONFIG_SCALAR_KEYS = frozenset(
         "max_hop_host_attempts",
         "max_global_user_attempts",
         "disable_fallback_on_insecure_hostkey",
+        "unlock_ttl_seconds",
+        "auto_cache_interactive_unlock",
     }
 )
+_HOST_TOOL_CONFIG_KEYS = frozenset({"wireshark_path", "command_center_path", "shell"})
+_PATH_BAD_META = frozenset(";|&$`><\\~*?\"'!")
+_CMD_BAD_META = frozenset(";|&$`><()\\~*?\"'!")
+_SHELL_BASENAMES = frozenset({"bash", "zsh", "sh", "fish", "dash", "ksh", "ash", "tcsh"})
+_HOST_TOOL_MAX_LEN = 4096
+
+def _ht_fail(f: str, r: str) -> InvalidConfigurationError:
+    return InvalidConfigurationError(f"Host-tool validation failed ({f}): {r}. Re-run without --include-host-tools to restore nodes/config safely, or fix the backup.")
+
+def _esc_warn(val: Any) -> str:
+    s = val if isinstance(val, str) else repr(val)
+    return escape("".join(f"\\x{ord(c):02x}" if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in (f"{s[:512]}..." if len(s) > 512 else s)))
+
+def _compute_host_tools_sha256(raw: Any) -> str:
+    sub = {k: raw[k] for k in sorted(_HOST_TOOL_CONFIG_KEYS) if k in raw} if isinstance(raw, dict) else {}
+    return hashlib.sha256(json.dumps(sub, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")).hexdigest()
+
+def _bad_ht_str(v: Any, m: frozenset[str] = frozenset()) -> bool:
+    return not isinstance(v, str) or not v.strip() or len(v) > _HOST_TOOL_MAX_LEN or any(ord(c) < 0x20 or ord(c) == 0x7F or c in m for c in v)
+
+def _check_ht_path(f: str, v: Any, *, meta: frozenset[str], bn: frozenset[str] = frozenset()) -> str:
+    if _bad_ht_str(v, meta):
+        raise _ht_fail(f, "invalid")
+    if f == "shell.command":
+        try:
+            ps = shlex.split(v)
+        except ValueError as exc:
+            raise _ht_fail(f, f"bad quoting ({exc})") from None
+        if len(ps) != 1:
+            raise _ht_fail(f, "single exec")
+        v = ps[0]
+    if v.startswith("-") or ".." in PurePosixPath(v).parts or PurePosixPath(v).name == "-" or not (os.path.isabs(v) or v in bn):
+        raise _ht_fail(f, "unsafe path")
+    return v
+
+def _validate_host_shell(raw: Any) -> tuple[dict[str, str], list[str]]:
+    if not isinstance(raw, dict):
+        raise _ht_fail("shell", "mapping")
+    cl, unk = {}, []
+    for k, v in raw.items():
+        if k == "command":
+            cl[k] = _check_ht_path("shell.command", v, meta=_CMD_BAD_META, bn=_SHELL_BASENAMES)
+        elif k in ("os", "prompt"):
+            if _bad_ht_str(v):
+                raise _ht_fail(f"shell.{k}", "invalid")
+            cl[k] = v
+        else:
+            unk.append(str(k))
+    return cl, unk
+
+def _parse_valid_ttl(raw: Any, *, auth: bool = False) -> int | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        return None
+    try:
+        t = parse_unlock_ttl(raw)
+        if auth:
+            validate_config_auth_settings({"unlock_ttl_seconds": t})
+        return t
+    except Exception:  # noqa: BLE001
+        return None
+
+def _is_http_mcp_srv(sc: Any) -> bool:
+    return isinstance(sc, dict) and not any(k in sc for k in ("command", "args", "env")) and isinstance(sc.get("url"), str) and sc["url"].strip().lower().startswith(("http://", "https://")) and bool(urllib.parse.urlsplit(sc["url"].strip()).netloc)
+
+def _compute_unlock_posture(lc: Any, rb: Any) -> dict[str, Any]:
+    ld, bd = (lc if isinstance(lc, dict) else {}), (rb if isinstance(rb, dict) else {})
+    tl = _parse_valid_ttl(ld.get("unlock_ttl_seconds"))
+    lt, la = (DEFAULT_UNLOCK_TTL_SECONDS if tl is None else tl), (ld.get("auto_cache_interactive_unlock") is True)
+    bt = _parse_valid_ttl(bd["unlock_ttl_seconds"], auth=True) if "unlock_ttl_seconds" in bd else None
+    ba = bd.get("auto_cache_interactive_unlock") if isinstance(bd.get("auto_cache_interactive_unlock"), bool) else None
+    tr, ar = bool(bt is not None and bt > lt), bool(ba is True and not la)
+    return {"local_unlock_ttl_seconds": lt, "backup_unlock_ttl_seconds": bt, "local_auto_cache_interactive_unlock": la, "backup_auto_cache_interactive_unlock": ba, "ttl_relaxes": tr, "auto_cache_relaxes": ar, "ttl_delta": bool(bt is not None and bt != lt), "auto_cache_delta": bool(ba is not None and ba != la), "relaxes_posture": bool(tr or ar)}
 
 
 def _utf8_truncate_with_hash(value: str, max_bytes: int) -> str:
@@ -333,6 +413,7 @@ def _sanitize_ai_section(
     *,
     include_ai_core: bool,
     include_mcp: bool,
+    strip_host_local: bool = False,
 ) -> dict[str, Any]:
     """Safely restore AI core fields and/or mcp_servers from verified enc:v2 backup."""
     out = deepcopy(local_ai) if isinstance(local_ai, dict) else {}
@@ -347,7 +428,16 @@ def _sanitize_ai_section(
     if include_mcp:
         raw_mcp = raw_ai.get("mcp_servers")
         if isinstance(raw_mcp, dict):
-            out["mcp_servers"] = deepcopy(raw_mcp)
+            if strip_host_local:
+                filtered_mcp = {}
+                for sn, sc in raw_mcp.items():
+                    if _is_http_mcp_srv(sc):
+                        filtered_mcp[sn] = deepcopy(sc)
+                    else:
+                        printer.warning(f"Skipping non-HTTP MCP server '{_esc_warn(sn)}' in remote-user scope.")
+                out["mcp_servers"] = filtered_mcp
+            else:
+                out["mcp_servers"] = deepcopy(raw_mcp)
         elif "mcp_servers" in raw_ai and raw_mcp is None:
             out.pop("mcp_servers", None)
     return out
@@ -1334,6 +1424,43 @@ class SyncService(BaseService):
             "preserved_legacy": preserved_legacy,
         }
 
+    @staticmethod
+    def _pins(ih, ru, zs, hs, fp, sl=False, zk=False) -> dict[str, Any]:
+        return {"include_host_tools": ih, "allow_relaxed_unlock": ru, "expected_backup_zip_sha256": zs, "expected_host_tools_sha256": hs, "_expected_local_fp": fp, "_strip_host_local": sl, "_allow_zk_server_commit": zk}
+
+    @staticmethod
+    def _strip_srv_unlock(rc: Any, zk: bool) -> Any:
+        return {k: v for k, v in rc.items() if k not in ("unlock_ttl_seconds", "auto_cache_interactive_unlock")} if (zk and isinstance(rc, dict)) else rc
+
+    def _validate_restore_pins(self, **kw) -> None:
+        mk = _is_mock_obj(self.config)
+        ir = False if mk else bool(getattr(self.config, "_is_remote_user_workspace", False))
+        ih, ru, zs, hs, fp = bool(kw.get("include_host_tools")), bool(kw.get("allow_relaxed_unlock")), kw.get("expected_backup_zip_sha256"), kw.get("expected_host_tools_sha256"), kw.get("_expected_local_fp")
+        if ih and (kw.get("_strip_host_local") or kw.get("_allow_zk_server_commit") or ir):
+            raise InvalidConfigurationError("Host-tool restore forbidden here.")
+        if ih and not (isinstance(zs, str) and zs and isinstance(hs, str) and hs):
+            raise InvalidConfigurationError("Missing zip/host-tool SHA-256.")
+        if ru and not (isinstance(zs, str) and zs):
+            raise InvalidConfigurationError("allow_relaxed_unlock requires zip SHA-256.")
+        le = kw.get("local_cfg_exists")
+        if le is None:
+            cf = None if mk else getattr(self.config, "file", None)
+            le = isinstance(cf, str) and os.path.lexists(cf)
+        if le and not mk and (ih or ru) and fp is None:
+            raise InvalidConfigurationError("_expected_local_fp required.")
+
+    @staticmethod
+    def _verify_restore_digests(zp: str, zs: str | None, rc: Any = None, hs: str | None = None, *, check_zip: bool = False) -> None:
+        if check_zip and zs is not None:
+            try:
+                act = sha256_or_none(zp)
+            except (OSError, KeybagIntegrityError) as exc:
+                raise InvalidConfigurationError(f"Zip SHA-256 failed: {exc}") from None
+            if not act or act != zs:
+                raise InvalidConfigurationError("Backup archive SHA-256 mismatch.")
+        if not check_zip and hs is not None and _compute_host_tools_sha256(rc) != hs:
+            raise InvalidConfigurationError("Backup host-tool SHA-256 mismatch.")
+
     def restore_backup(
         self,
         file_id=None,
@@ -1351,8 +1478,15 @@ class SyncService(BaseService):
         allow_high_kdf_cost: bool = False,
         scope: str | None = None,
         sync_instance: str | None = None,
+        include_host_tools: bool = False,
+        allow_relaxed_unlock: bool = False,
+        expected_backup_zip_sha256: str | None = None,
+        expected_host_tools_sha256: str | None = None,
+        _expected_local_fp: tuple[Any, ...] | None = None,
     ):
         """Download and restore a Drive backup atomically."""
+        pin_kw = self._pins(include_host_tools, allow_relaxed_unlock, expected_backup_zip_sha256, expected_host_tools_sha256, _expected_local_fp)
+        self._validate_restore_pins(**{k: v for k, v in pin_kw.items() if k[:1] != "_" or k == "_expected_local_fp"})
         config_dir = self._config_dir_or_none()
         if config_dir and not _is_mock_obj(self.config):
             with VaultFileLock(config_dir):
@@ -1389,7 +1523,7 @@ class SyncService(BaseService):
                     interactive=interactive,
                     restore_ai=restore_ai,
                     restore_mcp=restore_mcp,
-                    allow_high_kdf_cost=allow_high_kdf_cost,
+                    allow_high_kdf_cost=allow_high_kdf_cost, include_host_tools=include_host_tools, allow_relaxed_unlock=allow_relaxed_unlock, expected_backup_zip_sha256=expected_backup_zip_sha256, expected_host_tools_sha256=expected_host_tools_sha256, _expected_local_fp=_expected_local_fp,
                 )
         return False
 
@@ -1531,11 +1665,30 @@ class SyncService(BaseService):
         restore_mcp: bool = False,
         strip_host_local: bool = False,
         include_scalars: bool = True,
+        include_host_tools: bool = False,
+        allow_relaxed_unlock: bool = False,
     ) -> dict:
         if not isinstance(raw_cfg, dict):
             return local_config
 
-        src_cfg = _strip_host_local_config_keys(raw_cfg) if strip_host_local else raw_cfg
+        ir = False if _is_mock_obj(self.config) else bool(getattr(self.config, "_is_remote_user_workspace", False))
+        esl = bool(strip_host_local or ir)
+        if include_host_tools and esl:
+            raise InvalidConfigurationError("Host-tool restore forbidden here.")
+
+        vht, usk = {}, []
+        if include_host_tools and include_scalars:
+            for hk in ("wireshark_path", "command_center_path"):
+                if hk in raw_cfg:
+                    vht[hk] = _check_ht_path(hk, raw_cfg[hk], meta=_PATH_BAD_META)
+            if "shell" in raw_cfg:
+                vht["shell"], usk = _validate_host_shell(raw_cfg["shell"])
+
+        ol = deepcopy(local_config) if isinstance(local_config, dict) else {}
+        tl = _parse_valid_ttl(ol.get("unlock_ttl_seconds"))
+        ottl, oac = (DEFAULT_UNLOCK_TTL_SECONDS if tl is None else tl), (ol.get("auto_cache_interactive_unlock") is True)
+
+        src_cfg = _strip_host_local_config_keys(raw_cfg) if esl else raw_cfg
         current_mode = local_config.get("service_mode", "local")
         current_remote = local_config.get("remote_host")
         current_sync_instance = local_config.get("sync_instance")
@@ -1544,7 +1697,7 @@ class SyncService(BaseService):
         current_cfgfolder = local_config.get("configfolder")
 
         for k, v in src_cfg.items():
-            if k in _HOST_LOCAL_CONFIG_STRIP_KEYS:
+            if k in _HOST_LOCAL_CONFIG_STRIP_KEYS or k == "min_security_version":
                 continue
             if k == "ai":
                 if (restore_ai or restore_mcp) and isinstance(v, dict):
@@ -1553,11 +1706,12 @@ class SyncService(BaseService):
                         local_config.get("ai"),
                         include_ai_core=restore_ai,
                         include_mcp=restore_mcp,
+                        strip_host_local=esl,
                     )
                 elif include_scalars and not (restore_ai or restore_mcp):
                     printer.warning(f"Ignoring non-restorable config key '{k}' from Drive backup for security.")
                 continue
-            if not include_scalars:
+            if not include_scalars or (k in _HOST_TOOL_CONFIG_KEYS and include_host_tools) or (k in ("unlock_ttl_seconds", "auto_cache_interactive_unlock") and esl):
                 continue
             if k in _RESTORABLE_CONFIG_SCALAR_KEYS:
                 if k in ("case", "fzf", "sync", "sync_remote", "disable_fallback_on_insecure_hostkey"):
@@ -1569,6 +1723,21 @@ class SyncService(BaseService):
                 elif k == "current_context":
                     if isinstance(v, str) and v.strip():
                         local_config[k] = v.strip()
+                elif k == "auto_cache_interactive_unlock":
+                    if not isinstance(v, bool):
+                        printer.warning(f"Skipping invalid {k} ({_esc_warn(v)}).")
+                    elif not allow_relaxed_unlock and v and not oac:
+                        printer.warning(f"Preserving {k} under --yes.")
+                    else:
+                        local_config[k] = v
+                elif k == "unlock_ttl_seconds":
+                    pt = _parse_valid_ttl(v, auth=True)
+                    if pt is None:
+                        printer.warning(f"Skipping invalid {k} ({_esc_warn(v)}).")
+                    elif not allow_relaxed_unlock and pt > ottl:
+                        printer.warning(f"Preserving {k} ({ottl}s<{pt}s).")
+                    else:
+                        local_config[k] = pt
                 else:
                     if type(v) is int:
                         local_config[k] = v
@@ -1590,7 +1759,17 @@ class SyncService(BaseService):
             else:
                 printer.warning(f"Ignoring non-restorable config key '{k}' from Drive backup for security.")
 
-        if strip_host_local:
+        if include_host_tools and include_scalars and vht:
+            local_config.update({k: vht[k] for k in ("wireshark_path", "command_center_path") if k in vht})
+            if "shell" in vht:
+                for u in usk:
+                    printer.warning(f"Ignoring unknown shell subkey '{_esc_warn(u)}'.")
+                ms = dict(local_config.get("shell") or {}) if isinstance(local_config.get("shell"), dict) else {}
+                ms.update(vht["shell"])
+                if ms:
+                    local_config["shell"] = ms
+
+        if esl:
             for hk in _HOST_LOCAL_CONFIG_STRIP_KEYS:
                 local_config.pop(hk, None)
         else:
@@ -1625,6 +1804,10 @@ class SyncService(BaseService):
         restore_mcp: bool | None = None,
         allow_high_kdf_cost: bool = False,
         adopt_vault: bool = False,
+        include_host_tools: bool = False,
+        allow_relaxed_unlock: bool = False,
+        expected_backup_zip_sha256: str | None = None,
+        expected_host_tools_sha256: str | None = None,
         _strip_host_local: bool = False,
         _skip_sync_pending_lock: bool = False,
         _expected_local_fp: tuple[Any, ...] | None = None,
@@ -1635,15 +1818,9 @@ class SyncService(BaseService):
     ):
         """Execute bounded, Zero-Knowledge, 5-file CAS transactional restoration."""
         del _skip_sync_pending_lock
-        is_mock = _is_mock_obj(self.config)
-        config_dir = self._config_dir_or_none()
-        if is_mock or not config_dir:
-            return self._perform_restore_legacy_mocked(
-                zip_path,
-                restore_config=restore_config,
-                restore_nodes=restore_nodes,
-                app_instance=app_instance,
-            )
+        self._validate_restore_pins(**(pins := self._pins(include_host_tools, allow_relaxed_unlock, expected_backup_zip_sha256, expected_host_tools_sha256, _expected_local_fp, _strip_host_local, _allow_zk_server_commit)))
+        if _is_mock_obj(self.config) or not (config_dir := self._config_dir_or_none()):
+            return self._perform_restore_legacy_mocked(zip_path, restore_config=restore_config, restore_nodes=restore_nodes, app_instance=app_instance, restore_ai=restore_ai, restore_mcp=restore_mcp, **pins)
 
         eff_force_rekey = bool(force_rekey or adopt_vault)
         is_remote_ws = bool(getattr(self.config, "_is_remote_user_workspace", False))
@@ -1661,6 +1838,8 @@ class SyncService(BaseService):
         with VaultFileLock(config_dir):
             _assert_no_active_journals_locked(config_dir)
 
+        self._verify_restore_digests(zip_path, expected_backup_zip_sha256, check_zip=True)
+
         try:
             backup_data, names, portable_kb = self._load_backup_zip_with_portable_keybag(
                 zip_path,
@@ -1670,12 +1849,15 @@ class SyncService(BaseService):
             printer.error(f"Restoration failed: {exc}")
             return False
 
+        self._verify_restore_digests(zip_path, expected_backup_zip_sha256, backup_data.get("config") if isinstance(backup_data, dict) else None, expected_host_tools_sha256)
+
         # Read local pre-state under brief lock, then release before prompts/KDF
         with VaultFileLock(config_dir):
             _assert_no_active_journals_locked(config_dir)
             pre_cfg_path = os.path.join(config_dir, "config.yaml")
             pre_kb_path = os.path.join(config_dir, KEYBAG_FILENAME)
             local_cfg_exists = os.path.lexists(pre_cfg_path)
+            self._validate_restore_pins(local_cfg_exists=local_cfg_exists or (isinstance(getattr(self.config, "file", None), str) and os.path.lexists(self.config.file)), **pins)
             local_kb_exists = os.path.lexists(pre_kb_path)
             local_kb_hdr = read_keybag_public_header(pre_kb_path) if local_kb_exists else None
             local_disk_data = None
@@ -1864,12 +2046,14 @@ class SyncService(BaseService):
         eff_strip_local = bool(_strip_host_local or is_remote_ws)
         if (restore_config or eff_restore_ai or eff_restore_mcp) and "config" in backup_data:
             base_doc["config"] = self._sanitize_restored_config(
-                backup_data.get("config"),
+                self._strip_srv_unlock(backup_data.get("config"), _allow_zk_server_commit),
                 deepcopy(base_doc["config"]),
                 restore_ai=eff_restore_ai,
                 restore_mcp=eff_restore_mcp,
                 strip_host_local=eff_strip_local,
                 include_scalars=bool(restore_config),
+                include_host_tools=bool(include_host_tools),
+                allow_relaxed_unlock=bool(allow_relaxed_unlock),
             )
         elif eff_strip_local:
             for hk in ("sync_instance", "sync_retention"):
@@ -2097,9 +2281,23 @@ class SyncService(BaseService):
         restore_config=True,
         restore_nodes=True,
         app_instance=None,
+        restore_ai: bool | None = None,
+        restore_mcp: bool | None = None,
+        include_host_tools: bool = False,
+        allow_relaxed_unlock: bool = False,
+        expected_backup_zip_sha256: str | None = None,
+        expected_host_tools_sha256: str | None = None,
+        _strip_host_local: bool = False,
+        _allow_zk_server_commit: bool = False,
+        _expected_local_fp: Any = None,
     ):
         try:
+            self._validate_restore_pins(**self._pins(include_host_tools, allow_relaxed_unlock, expected_backup_zip_sha256, expected_host_tools_sha256, _expected_local_fp, _strip_host_local, _allow_zk_server_commit))
+            self._verify_restore_digests(zip_path, expected_backup_zip_sha256, check_zip=True)
             backup_data, names = self._load_backup_zip_safe(zip_path)
+            if (restore_ai is True or restore_mcp is True) and PORTABLE_KEYBAG_FILENAME not in names:
+                raise LegacyCiphertextRejectedError("Restoring AI/MCP requires enc:v2 backup with keybag.portable.json")
+            self._verify_restore_digests(zip_path, expected_backup_zip_sha256, backup_data.get("config") if isinstance(backup_data, dict) else None, expected_host_tools_sha256)
             if ".osk" in names:
                 printer.warning(
                     "RSA key (.osk) in Drive backup was skipped (local .osk preserved; Zero-Knowledge key sync arrives in SPEC-20)."
@@ -2114,10 +2312,9 @@ class SyncService(BaseService):
             if restore_config and backup_data:
                 local_config = self.config.config.copy()
                 if "config" in backup_data:
-                    local_config = self._sanitize_restored_config(
-                        backup_data.get("config"),
-                        local_config,
-                    )
+                    local_config = self._sanitize_restored_config(self._strip_srv_unlock(backup_data.get("config"), _allow_zk_server_commit), local_config, strip_host_local=bool(_strip_host_local), include_host_tools=bool(include_host_tools), allow_relaxed_unlock=bool(allow_relaxed_unlock))
+                if restore_nodes and any(s in backup_data and not isinstance(backup_data[s], dict) for s in ("connections", "profiles")):
+                    raise ValueError("Backup 'connections'/'profiles' section must be a mapping")
                 self.config.config = local_config
                 self.config._saveconfig(self.config.file)
 
@@ -2150,6 +2347,8 @@ class SyncService(BaseService):
                 if os.path.exists(f):
                     os.remove(f)
             return True
+        except (InvalidConfigurationError, LegacyCiphertextRejectedError):
+            raise
         except Exception as e:
             printer.error(f"Restoration failed: {e}")
             return False
@@ -2326,6 +2525,10 @@ class SyncService(BaseService):
                 zip_path,
                 allow_high_kdf_cost=allow_high_kdf_cost,
             )
+            if portable_kb is None and (restore_ai or restore_mcp):
+                raise LegacyCiphertextRejectedError(
+                    "Restoring AI/MCP configuration requires an enc:v2 Zero-Knowledge backup with keybag.portable.json"
+                )
             if portable_kb is not None:
                 _prove_portable_keybag_unlockability(
                     portable_kb,
@@ -2338,7 +2541,14 @@ class SyncService(BaseService):
                 )
             sanitized_doc = deepcopy(backup_data) if isinstance(backup_data, dict) else {}
             if isinstance(sanitized_doc.get("config"), dict):
-                sanitized_doc["config"] = _strip_host_local_config_keys(sanitized_doc["config"])
+                cs = _strip_host_local_config_keys(sanitized_doc["config"])
+                for sk in _HOST_TOOL_CONFIG_KEYS | {"unlock_ttl_seconds", "auto_cache_interactive_unlock"}:
+                    cs.pop(sk, None)
+                if (restore_ai or restore_mcp) and isinstance(cs.get("ai"), dict):
+                    cs["ai"] = _sanitize_ai_section(cs["ai"], None, include_ai_core=bool(restore_ai), include_mcp=bool(restore_mcp), strip_host_local=True)
+                else:
+                    cs.pop("ai", None)
+                sanitized_doc["config"] = cs
             clean_zip_buf = io.BytesIO()
             with zipfile.ZipFile(clean_zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr(
@@ -3048,9 +3258,9 @@ class SyncService(BaseService):
         )
         return {"status": "transferred", "mode": "push_replace" if replace else "push_merge", "ok": True}
 
-    def analyze_backup_content(self, file_id=None):
+    def analyze_backup_content(self, file_id=None, *, scope: str | None = None, sync_instance: str | None = None):
         """Analyze a backup without restoring to provide info for confirmation."""
-        backups = self.list_backups()
+        backups = self._call_list_backups_compat(scope=scope, sync_instance=sync_instance) if (scope is not None or sync_instance is not None) else self.list_backups()
         if not backups:
             return None
         selected = (
@@ -3064,9 +3274,14 @@ class SyncService(BaseService):
         with tempfile.TemporaryDirectory() as tmp_dir:
             zip_path = os.path.join(tmp_dir, 'analyze.zip')
             if self.download_file(selected['id'], zip_path):
+                bzs = None
+                if os.path.lexists(zip_path):
+                    with suppress(OSError, KeybagIntegrityError):
+                        bzs = sha256_or_none(zip_path)
                 data, names = self._load_backup_zip_safe(zip_path)
                 connections = data.get("connections", {}) if isinstance(data.get("connections"), dict) else {}
                 profiles = data.get("profiles", {}) if isinstance(data.get("profiles"), dict) else {}
+                rcfg = data.get("config") if isinstance(data.get("config"), dict) else {}
 
                 nodes_count = 0
                 folders_count = 0
@@ -3088,11 +3303,17 @@ class SyncService(BaseService):
                                                 nodes_count += 1
 
                 return {
+                    "selected_id": selected.get("id"),
                     "nodes": nodes_count,
                     "folders": folders_count,
                     "profiles": len(profiles),
                     "has_config": "config" in data,
                     "has_key": ".osk" in names,
+                    "has_portable_keybag": PORTABLE_KEYBAG_FILENAME in names,
+                    "host_tools": {k: deepcopy(rcfg[k]) for k in sorted(_HOST_TOOL_CONFIG_KEYS) if k in rcfg},
+                    "host_tools_sha256": _compute_host_tools_sha256(rcfg),
+                    "backup_zip_sha256": bzs,
+                    "unlock_posture": _compute_unlock_posture(getattr(self.config, "config", None), rcfg),
                 }
         return None
 

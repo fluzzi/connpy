@@ -528,6 +528,7 @@ class TestStatefulMultiFlagLoops:
             ("plugin --sync", "--remote --help", "--shared"), ("plugin --enable p", "--remote --shared --help", ""),
             ("copy --strip-secrets r1", "r2 @office", "--strip-secrets r1"), ("copy r1 r2", "--strip-secrets --help", ""),
             ("move r1", "r2 @office", "r1"), ("sync --once --scope remote-user --sync-instance w --dry-run", "--yes --from-user", "!"),
+            ("sync --restore", "--full --include-host-tools --config", "--restore"), ("sync --restore --full", "--include-host-tools --yes", "--full"),
             ("ai --list --all --session s --debug", "--delete --help", "!"), ("ai --mcp serve --host 0.0.0.0 -p 8080", "--sse --help", "! --port"),
             ("api --start", "--help", ""), ("api --restart", "--help", ""), ("shell --command u --debug", "--capture --help", "!"),
             ("list --json nodes --filter r.*", "--format --help", "!"), ("list nodes --filter router.*", "--format --json --help", "!"),
@@ -543,6 +544,7 @@ class TestCompletionCounterexamplesAndInvariants:
     def test_opt_eq_val_positive_and_fail_closed_counterexamples(self):
         rc = resolve_completion
         _chk_cases([("config __extra__", "", ""), ("ai __extra__", "", ""), ("--debug=x", "", ""), ("security --server=x", "", ""), ("server --json=x", "", ""), ("sync --yes=1", "", ""), ("sync --scope=bogus", "", ""), ("sync --scope=local", "--once", "!"), ("--config-dir=/x node", "--debug", ""), ("config --sync-instance=w", "--theme", "!"), ("run r1 ls --color=auto", "--help", "")])
+        _chk_cases([("sync --full=1", "", ""), ("sync --include-host-tools=1", "", "")])
         pt = {"p": {"__exclude_used__": True, "--mode": ["fast", "safe"], "--path": lambda w: ["/tmp"], "start": None}}
         assert rc(["p", "--mode=bogus", ""], pt) == []
         m_ok, p_ok = rc(["p", "--mode=fast", ""], pt), rc(["p", "--path=/tmp", ""], pt)
