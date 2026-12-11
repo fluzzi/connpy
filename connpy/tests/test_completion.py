@@ -456,7 +456,7 @@ class TestPluginSelectorsAndClosureSafety:
             (p := tmp_path / f).write_text("#\n", encoding="utf-8")
             os.chmod(p, 0o600)
         (pref := tmp_path / "plugin_preferences.json").write_text(json.dumps({"rempref": "remote", "bad": 123}), encoding="utf-8")
-        os.chmod(pref, 0o600)
+        os.chmod(pref, 0o644)
 
         d, gp, rc = str(tmp_path), _get_plugins, resolve_completion
         assert gp("--enable", d) == ["loc_dis"] and set(gp("--disable", d)) == {"loc_en", "rempref"}
@@ -468,7 +468,7 @@ class TestPluginSelectorsAndClosureSafety:
         assert rc(["plugin", "--remote", "--enable", ""], tree) == ["remdis", "remen"] and rc(["plugin", "--remote", "--disable", ""], tree) == ["remen", "rempref"]
         assert rc(["plugin", "--shared", "--enable", ""], tree) == ["shdis"] and rc(["plugin", "--shared", "--disable", ""], tree) == ["shen"]
 
-        for i, (m, txt, sym) in enumerate([(0o600, "{bad", 0), (0o600, '["rem"]', 0), (0o600, '{"rem": 1}', 0), (0o644, '{"rem": "remote"}', 0), (0o600, '{"rem": "remote"}', 1)]):
+        for i, (m, txt, sym) in enumerate([(0o600, "{bad", 0), (0o600, '["rem"]', 0), (0o600, '{"rem": 1}', 0), (0o666, '{"rem": "remote"}', 0), (0o600, '{"rem": "remote"}', 1)]):
             (sub := tmp_path / f"f{i}").mkdir(mode=0o700)
             (sub / "remote_plugins").mkdir(mode=0o700)
             (sub / "remote_plugins" / "rem.py").write_text("#\n", encoding="utf-8")

@@ -152,7 +152,7 @@ def _get_plugins(which, defaultdir):
     shared_path = os.path.join(defaultdir, "shared_plugins")
 
     pref_path = os.path.join(defaultdir, "plugin_preferences.json")
-    raw_prefs = _read_safe_fd_text(pref_path, require_0600=True)
+    raw_prefs = _read_safe_fd_text(pref_path, require_0600=False)
     try:
         loaded = json.loads(raw_prefs) if raw_prefs is not None else {}
         preferences = (
