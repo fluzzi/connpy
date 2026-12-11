@@ -24,6 +24,7 @@ from connpy.secret_store import (
     RESTORE_JOURNAL_FILENAME,
     VAULT_KEYSET_FILENAME,
     read_keybag_public_header,
+    validate_k8s_kek_path_containment,
 )
 from connpy.services.exceptions import (
     InvalidConfigurationError,
@@ -164,6 +165,71 @@ def _read_trusted_file_bytes(path: str) -> tuple[FileFingerprint, bytes]:
             st_mtime_ns=int(st.st_mtime_ns),
             st_size=int(st.st_size),
             sha256_hex=sha256_hex,
+        )
+        return fp_obj, raw_bytes
+    finally:
+        if fd_owned:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _open_trusted_k8s_ro_fd(kpath: str, base_dir: str) -> tuple[int, os.stat_result]:
+    """Resolve Kubelet KEK path strictly inside base_dir and open real target with O_NOFOLLOW."""
+    real_target = validate_k8s_kek_path_containment(kpath, base_dir)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(real_target, flags)
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"K8s KEK target is not a regular file: {kpath}")
+        if (st.st_mode & 0o027) != 0:
+            raise PermissionError(f"K8s KEK target has unsafe permissions: {kpath}")
+        if not _is_trusted_config_target(real_target, fd):
+            raise PermissionError(f"Untrusted K8s KEK target: {kpath}")
+        fd_owned = False
+        return fd, st
+    finally:
+        if fd_owned:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _read_trusted_k8s_file_bytes(
+    kpath: str,
+    base_dir: str,
+) -> tuple[FileFingerprint, bytes | None]:
+    """Read Kubelet KEK target inside base_dir; return missing fingerprint for dangling intra-dir links."""
+    if not os.path.lexists(kpath):
+        return _missing_fingerprint(kpath), None
+    real_target = validate_k8s_kek_path_containment(kpath, base_dir)
+    if not os.path.exists(real_target):
+        return _missing_fingerprint(kpath), None
+    fd, st = _open_trusted_k8s_ro_fd(kpath, base_dir)
+    fd_owned = True
+    try:
+        if st.st_size > 4096:
+            raise InvalidConfigurationError(
+                f"K8s KEK file exceeds maximum allowed size of 4096 bytes: {kpath}"
+            )
+        fd_owned = False
+        with os.fdopen(fd, "rb") as fp:
+            raw_bytes = fp.read(4097)
+        if len(raw_bytes) > 4096:
+            raise InvalidConfigurationError(
+                f"K8s KEK file exceeds maximum allowed size of 4096 bytes: {kpath}"
+            )
+        fp_obj = FileFingerprint(
+            path=os.path.abspath(kpath),
+            st_ino=int(st.st_ino),
+            st_mtime_ns=int(st.st_mtime_ns),
+            st_size=int(st.st_size),
+            sha256_hex=hashlib.sha256(raw_bytes).hexdigest(),
         )
         return fp_obj, raw_bytes
     finally:
@@ -407,24 +473,50 @@ class InventoryReloader:
         return "locked"
 
     @staticmethod
-    def _security_tracked_paths(conf_path: str) -> tuple[str, str, str, str, list[str]]:
+    def _security_tracked_paths(
+        conf_path: str,
+    ) -> tuple[str, str, str, str, list[tuple[str, str]]]:
         conf_dir = os.path.dirname(os.path.abspath(conf_path))
         kb_path = os.path.join(conf_dir, KEYBAG_FILENAME)
         ks_path = os.path.join(conf_dir, VAULT_KEYSET_FILENAME)
         mig_j = os.path.join(conf_dir, MIGRATE_JOURNAL_FILENAME)
         rst_j = os.path.join(conf_dir, RESTORE_JOURNAL_FILENAME)
-        k8s_paths: list[str] = []
+        k8s_items: list[tuple[str, str]] = []
+        seen_paths: set[str] = set()
+
+        def _add_k8s_pair(primary_path: str, base_dir: str) -> None:
+            abs_base = os.path.abspath(base_dir)
+            abs_primary = os.path.abspath(primary_path)
+            abs_prev = os.path.join(abs_base, "kek.prev.key")
+            for p in (abs_primary, abs_prev):
+                if p not in seen_paths:
+                    seen_paths.add(p)
+                    k8s_items.append((p, abs_base))
+
         if os.path.lexists(kb_path):
+            has_k8s_slot = False
+            slot_dirs: list[str] = []
             with contextlib.suppress(Exception):
                 hdr = read_keybag_public_header(kb_path)
                 for slot in hdr.get("slots", []):
                     if isinstance(slot, dict) and slot.get("type") == "k8s":
+                        has_k8s_slot = True
                         kdir = slot.get("kek_dir") or os.path.join(conf_dir, "k8s_kek")
-                        if isinstance(kdir, str) and kdir:
-                            kpath = os.path.join(os.path.abspath(kdir), "kek.key")
-                            if kpath not in k8s_paths:
-                                k8s_paths.append(kpath)
-        return kb_path, ks_path, mig_j, rst_j, k8s_paths
+                        if isinstance(kdir, str) and kdir.strip():
+                            slot_dirs.append(kdir.strip())
+            if has_k8s_slot:
+                env_kek_path = os.environ.get("CONNPY_KEK_PATH", "").strip()
+                if env_kek_path:
+                    abs_env = os.path.abspath(env_kek_path)
+                    _add_k8s_pair(abs_env, os.path.dirname(abs_env))
+                env_kek_dir = os.environ.get("CONNPY_K8S_KEK_DIR", "").strip()
+                if env_kek_dir:
+                    abs_env_dir = os.path.abspath(env_kek_dir)
+                    _add_k8s_pair(os.path.join(abs_env_dir, "kek.key"), abs_env_dir)
+                for sdir in slot_dirs:
+                    abs_sdir = os.path.abspath(sdir)
+                    _add_k8s_pair(os.path.join(abs_sdir, "kek.key"), abs_sdir)
+        return kb_path, ks_path, mig_j, rst_j, k8s_items
 
     def _has_active_journal(self, conf_path: str) -> bool:
         conf_dir = os.path.dirname(os.path.abspath(conf_path))
@@ -468,7 +560,7 @@ class InventoryReloader:
         self, cfg: Any, conf_path: str
     ) -> tuple[tuple[FileFingerprint, ...], dict[str, bytes]]:
         conf_path, shared_path, osk_path, folder_path = self._tracked_paths(cfg, conf_path)
-        kb_path, ks_path, _mig_j, _rst_j, k8s_paths = self._security_tracked_paths(conf_path)
+        kb_path, ks_path, _mig_j, _rst_j, k8s_items = self._security_tracked_paths(conf_path)
         raw_map: dict[str, bytes] = {}
         fps: list[FileFingerprint] = []
 
@@ -476,7 +568,7 @@ class InventoryReloader:
         raw_map[conf_path] = conf_bytes
         fps.append(conf_fp)
 
-        for opt_path in (shared_path, osk_path, folder_path, kb_path, ks_path, *k8s_paths):
+        for opt_path in (shared_path, osk_path, folder_path, kb_path, ks_path):
             if not opt_path:
                 continue
             if os.path.lexists(opt_path):
@@ -485,6 +577,12 @@ class InventoryReloader:
                 fps.append(o_fp)
             else:
                 fps.append(_missing_fingerprint(opt_path))
+
+        for kpath, base_dir in k8s_items:
+            k_fp, k_bytes = _read_trusted_k8s_file_bytes(kpath, base_dir)
+            if k_bytes is not None:
+                raw_map[kpath] = k_bytes
+            fps.append(k_fp)
         return tuple(fps), raw_map
 
     @property
@@ -514,6 +612,8 @@ class InventoryReloader:
         self,
         paths: list[str],
         prev_map: dict[str, FileFingerprint],
+        *,
+        k8s_items: list[tuple[str, str]] = (),
     ) -> bool:
         for p in paths:
             prev_fp = prev_map.get(p)
@@ -526,6 +626,38 @@ class InventoryReloader:
             try:
                 fd, st = _open_trusted_ro_fd(p)
             except OSError:
+                return False
+            try:
+                if not prev_fp.exists:
+                    return False
+                if (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)) != (
+                    prev_fp.st_ino,
+                    prev_fp.st_mtime_ns,
+                    prev_fp.st_size,
+                ):
+                    return False
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        for kpath, base_dir in k8s_items:
+            prev_fp = prev_map.get(kpath)
+            if prev_fp is None:
+                return False
+            if not os.path.lexists(kpath):
+                if prev_fp.exists:
+                    return False
+                continue
+            try:
+                real_target = validate_k8s_kek_path_containment(kpath, base_dir)
+            except (OSError, InvalidConfigurationError):
+                return False
+            if not os.path.exists(real_target):
+                if prev_fp.exists:
+                    return False
+                continue
+            try:
+                fd, st = _open_trusted_k8s_ro_fd(kpath, base_dir)
+            except (OSError, InvalidConfigurationError, PermissionError):
                 return False
             try:
                 if not prev_fp.exists:
@@ -579,7 +711,7 @@ class InventoryReloader:
     ) -> InventorySnapshot:
         """Read tracked files outside lock (Phase 1) and swap CoW snapshot under lock (Phase 2)."""
         prev_map = {fp.path: fp for fp in prev_fps}
-        kb_path, ks_path, _mig_j, _rst_j, k8s_paths = self._security_tracked_paths(conf_path)
+        kb_path, ks_path, _mig_j, _rst_j, k8s_items = self._security_tracked_paths(conf_path)
         raw_map: dict[str, bytes] = {}
         new_fps: list[FileFingerprint] = []
         try:
@@ -599,7 +731,7 @@ class InventoryReloader:
                 else:
                     new_fps.append(_missing_fingerprint(shared_path))
 
-            for opt_path in (osk_path, folder_path, kb_path, ks_path, *k8s_paths):
+            for opt_path in (osk_path, folder_path, kb_path, ks_path):
                 if not opt_path:
                     continue
                 prev_opt = prev_map.get(opt_path)
@@ -623,6 +755,34 @@ class InventoryReloader:
                     o_fp, o_bytes = _read_trusted_file_bytes(opt_path)
                     raw_map[opt_path] = o_bytes
                     new_fps.append(o_fp)
+
+            for kpath, base_dir in k8s_items:
+                prev_k = prev_map.get(kpath)
+                if not os.path.lexists(kpath):
+                    new_fps.append(_missing_fingerprint(kpath))
+                    continue
+                real_k = validate_k8s_kek_path_containment(kpath, base_dir)
+                if not os.path.exists(real_k):
+                    new_fps.append(_missing_fingerprint(kpath))
+                    continue
+                st_k = os.stat(real_k)
+                if (
+                    not force
+                    and not snap.stale
+                    and not self._initial_disk_mismatch
+                    and self._startup_trusted
+                    and (st_k.st_mode & 0o027) == 0
+                    and prev_k is not None
+                    and prev_k.exists
+                    and (int(st_k.st_ino), int(st_k.st_mtime_ns), int(st_k.st_size))
+                    == (prev_k.st_ino, prev_k.st_mtime_ns, prev_k.st_size)
+                ):
+                    new_fps.append(prev_k)
+                else:
+                    k_fp, k_bytes = _read_trusted_k8s_file_bytes(kpath, base_dir)
+                    if k_bytes is not None:
+                        raw_map[kpath] = k_bytes
+                    new_fps.append(k_fp)
         except Exception as exc:  # noqa: BLE001
             return self._record_reload_error(
                 exc, timeout=30.0 if (force or not allow_busy_fallback) else 0.05
@@ -746,6 +906,7 @@ class InventoryReloader:
                 kb_hdr = read_keybag_public_header(kb_path)
                 new_pub = kb_hdr["keyset_public_id"]
                 new_kid = kb_hdr["active_kid"]
+                new_rev = int(kb_hdr["revision"])
                 if os.path.lexists(ks_path):
                     ks_actual = raw_map.get(ks_path)
                     if ks_actual is None:
@@ -757,17 +918,26 @@ class InventoryReloader:
                 if cur_store is not None and (
                     (cur_store.keyset_public_id is not None and cur_store.keyset_public_id != new_pub)
                     or (cur_store.active_kid is not None and cur_store.active_kid != new_kid)
+                    or (cur_store.revision is not None and cur_store.revision != new_rev)
                 ):
                     with contextlib.suppress(Exception):
                         cur_store.lock(local_only=True)
                 if new_store is not None:
-                    try:
-                        if new_store.ensure_unlocked(interactive=False, merge_sidecar=False):
-                            new_vault_state = "unlocked"
-                        else:
+                    transferred = (
+                        cur_store is not None
+                        and not hasattr(cur_store, "assert_called")
+                        and new_store.copy_session_unlock_from(cur_store)
+                    )
+                    if transferred:
+                        new_vault_state = "unlocked"
+                    else:
+                        try:
+                            if new_store.ensure_unlocked(interactive=False, merge_sidecar=False):
+                                new_vault_state = "unlocked"
+                            else:
+                                new_vault_state = "locked"
+                        except KeybagLockedError:
                             new_vault_state = "locked"
-                    except KeybagLockedError:
-                        new_vault_state = "locked"
                 else:
                     new_vault_state = "locked"
 
@@ -818,9 +988,9 @@ class InventoryReloader:
         conf_path, shared_path, osk_path, folder_path = self._tracked_paths(
             snap.config, os.path.abspath(snap.config.file)
         )
-        kb_path, ks_path, _mig_j, _rst_j, k8s_paths = self._security_tracked_paths(conf_path)
+        kb_path, ks_path, _mig_j, _rst_j, k8s_items = self._security_tracked_paths(conf_path)
         prev_map = {fp.path: fp for fp in prev_fps}
-        tracked = [p for p in (conf_path, shared_path, osk_path, folder_path, kb_path, ks_path, *k8s_paths) if p]
+        tracked = [p for p in (conf_path, shared_path, osk_path, folder_path, kb_path, ks_path) if p]
         can_skip_read = (
             not force
             and not snap.stale
@@ -833,7 +1003,7 @@ class InventoryReloader:
             if (
                 prev_conf is not None
                 and prev_conf.st_size > _LARGE_CONFIG_STAT_THRESHOLD
-                and self._stat_and_trust_all_unchanged(tracked, prev_map)
+                and self._stat_and_trust_all_unchanged(tracked, prev_map, k8s_items=k8s_items)
             ):
                 return snap
             if bypass_throttle:
@@ -842,7 +1012,7 @@ class InventoryReloader:
                 if (
                     last_bypass_mono > 0.0
                     and (time.monotonic() - last_bypass_mono) < self._bypass_cooldown_window()
-                    and self._stat_and_trust_all_unchanged(tracked, prev_map)
+                    and self._stat_and_trust_all_unchanged(tracked, prev_map, k8s_items=k8s_items)
                 ):
                     return snap
 
@@ -895,9 +1065,9 @@ class InventoryReloader:
         conf_path, shared_path, osk_path, folder_path = self._tracked_paths(
             snap.config, os.path.abspath(snap.config.file)
         )
-        kb_path, ks_path, _mig_j, _rst_j, k8s_paths = self._security_tracked_paths(conf_path)
+        kb_path, ks_path, _mig_j, _rst_j, k8s_items = self._security_tracked_paths(conf_path)
         prev_map = {fp.path: fp for fp in prev_fps}
-        tracked = [p for p in (conf_path, shared_path, osk_path, folder_path, kb_path, ks_path, *k8s_paths) if p]
+        tracked = [p for p in (conf_path, shared_path, osk_path, folder_path, kb_path, ks_path) if p]
 
         # Cooldown gate ONLY while persistent active journal remains on disk (liveness wakes up on unlink!)
         if (
@@ -916,7 +1086,7 @@ class InventoryReloader:
             if (
                 prev_conf is not None
                 and prev_conf.st_size > _LARGE_CONFIG_STAT_THRESHOLD
-                and self._stat_and_trust_all_unchanged(tracked, prev_map)
+                and self._stat_and_trust_all_unchanged(tracked, prev_map, k8s_items=k8s_items)
             ):
                 return snap
 
@@ -927,7 +1097,7 @@ class InventoryReloader:
             if (
                 last_bypass_mono > 0.0
                 and (time.monotonic() - last_bypass_mono) < self._bypass_cooldown_window()
-                and self._stat_and_trust_all_unchanged(tracked, prev_map)
+                and self._stat_and_trust_all_unchanged(tracked, prev_map, k8s_items=k8s_items)
             ):
                 return snap
 

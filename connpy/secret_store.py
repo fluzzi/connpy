@@ -2047,6 +2047,96 @@ def _normalize_recovery_key(raw: str) -> str:
     return re.sub(r"[\s-]+", "", str(raw or "")).upper()
 
 
+class _K8sEscapeError(InvalidConfigurationError):
+    """Internal marker subclass so K8s symlink-escape fails closed across unlock fallback."""
+
+
+def validate_k8s_kek_path_containment(kpath: str, base_dir: str) -> str:
+    """Resolve kpath across bounded Kubelet symlinks, rejecting any escape from base_dir fail-closed."""
+    abs_base = os.path.abspath(base_dir)
+    abs_kpath = os.path.abspath(kpath)
+    if not os.path.isdir(abs_base):
+        raise FileNotFoundError(f"K8s KEK base directory not found: {abs_base}")
+    real_dir = os.path.realpath(abs_base)
+    if not os.path.isdir(real_dir):
+        raise FileNotFoundError(f"K8s KEK base directory not found: {real_dir}")
+    try:
+        if os.path.commonpath([abs_base, abs_kpath]) != abs_base or abs_kpath == abs_base:
+            raise _K8sEscapeError(f"K8s KEK path outside allowed directory {abs_base}: {kpath}")
+    except ValueError as exc:
+        raise _K8sEscapeError(f"K8s KEK path outside allowed directory {abs_base}: {kpath}") from exc
+
+    cur_base = abs_base
+    rel = os.path.relpath(abs_kpath, abs_base)
+    for part in rel.split(os.sep):
+        if not part or part == ".":
+            continue
+        cur_base = os.path.join(cur_base, part)
+        if os.path.islink(cur_base):
+            step_real = os.path.realpath(cur_base)
+            try:
+                if os.path.commonpath([real_dir, step_real]) != real_dir:
+                    raise _K8sEscapeError(
+                        f"K8s KEK symlink escapes allowed directory {real_dir}: {cur_base} -> {step_real}"
+                    )
+            except ValueError as exc:
+                raise _K8sEscapeError(
+                    f"K8s KEK symlink escapes allowed directory {real_dir}: {cur_base}"
+                ) from exc
+
+    cur_path = abs_kpath
+    for _ in range(16):
+        if not os.path.islink(cur_path):
+            break
+        link_raw = os.readlink(cur_path)
+        if not os.path.isabs(link_raw):
+            step = os.path.dirname(cur_path)
+            for part in link_raw.split(os.sep)[:-1]:
+                if not part or part == ".":
+                    continue
+                step = os.path.realpath(os.path.join(step, part))
+                try:
+                    if os.path.commonpath([real_dir, step]) != real_dir:
+                        raise _K8sEscapeError(
+                            f"K8s KEK symlink component escapes {real_dir}: {cur_path} -> {link_raw}"
+                        )
+                except ValueError as exc:
+                    raise _K8sEscapeError(
+                        f"K8s KEK symlink component escapes {real_dir}: {cur_path}"
+                    ) from exc
+        next_abs = os.path.abspath(os.path.join(os.path.dirname(cur_path), link_raw))
+        next_parent_real = os.path.realpath(os.path.dirname(next_abs))
+        next_real = os.path.realpath(next_abs)
+        try:
+            if (
+                os.path.commonpath([real_dir, next_parent_real]) != real_dir
+                or os.path.commonpath([real_dir, next_real]) != real_dir
+            ):
+                raise _K8sEscapeError(
+                    f"K8s KEK symlink escapes allowed directory {real_dir}: {cur_path} -> {next_abs}"
+                )
+        except ValueError as exc:
+            raise _K8sEscapeError(
+                f"K8s KEK symlink escapes allowed directory {real_dir}: {cur_path}"
+            ) from exc
+        cur_path = os.path.join(next_parent_real, os.path.basename(next_abs))
+    else:
+        raise _K8sEscapeError(f"Too many symlink levels resolving K8s KEK path: {kpath}")
+
+    real_target = os.path.realpath(abs_kpath)
+    try:
+        common = os.path.commonpath([real_dir, real_target])
+    except ValueError as exc:
+        raise _K8sEscapeError(
+            f"K8s KEK target resolves outside allowed directory {real_dir}: {kpath}"
+        ) from exc
+    if common != real_dir or real_target == real_dir:
+        raise _K8sEscapeError(
+            f"K8s KEK target escapes allowed directory {real_dir}: {kpath} -> {real_target}"
+        )
+    return real_target
+
+
 def generate_recovery_key_string() -> str:
     """Generate a 200-bit (25-byte -> 40 base32 chars) formatted recovery key."""
     raw = secrets.token_bytes(25)
@@ -2087,7 +2177,7 @@ class SecretStore:
         self._portable_rekey_pending: bool = False
         self._unlock_source: str | None = None
         self._unlock_deadline_monotonic: float | None = None
-        self._k8s_stat: tuple[str, tuple[int, int, int, int]] | None = None
+        self._k8s_stat: tuple[str, str, tuple[int, int, int, int]] | tuple[str, tuple[int, int, int, int]] | None = None
         self._loaded_keybag_stat: tuple[int, int, int, int] | None = None
         self._config_settings_getter: Callable[[], dict[str, Any]] | None = config_settings_getter
 
@@ -2258,35 +2348,76 @@ class SecretStore:
         self._unlock_deadline_monotonic = None
         return True
 
-    def _resolve_k8s_kek_paths(self, slot: dict[str, Any]) -> list[str]:
+    @staticmethod
+    def _open_verified_k8s_kek_fd(kpath: str, base_dir: str) -> tuple[int, tuple[int, int, int, int]]:
+        real_target = validate_k8s_kek_path_containment(kpath, base_dir)
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(real_target, open_flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise InvalidConfigurationError(f"K8s KEK target is not a regular file: {kpath}")
+            if (st.st_mode & 0o027) != 0:
+                raise InvalidConfigurationError(f"K8s KEK target has unsafe permissions: {kpath}")
+            if st.st_size <= 0 or st.st_size > 4096:
+                raise InvalidConfigurationError(f"K8s KEK target has invalid size {st.st_size}: {kpath}")
+            st_tup = (int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+            return fd, st_tup
+        except BaseException:
+            with suppress(OSError):
+                os.close(fd)
+            raise
+
+    @classmethod
+    def _read_k8s_kek_bytes_and_stat(
+        cls, kpath: str, base_dir: str
+    ) -> tuple[bytes, tuple[int, int, int, int]]:
+        fd, st_tup = cls._open_verified_k8s_kek_fd(kpath, base_dir)
+        try:
+            raw = os.read(fd, 4097)
+        finally:
+            with suppress(OSError):
+                os.close(fd)
+        if not raw or len(raw) > 4096:
+            raise InvalidConfigurationError(f"K8s KEK target size exceeds bounds: {kpath}")
+        return raw, st_tup
+
+    @classmethod
+    def _stat_k8s_kek_target(cls, kpath: str, base_dir: str) -> tuple[int, int, int, int] | None:
+        try:
+            fd, st_tup = cls._open_verified_k8s_kek_fd(kpath, base_dir)
+        except (OSError, InvalidConfigurationError, ValueError):
+            return None
+        with suppress(OSError):
+            os.close(fd)
+        return st_tup
+
+    def _resolve_k8s_kek_paths_with_base(self, slot: dict[str, Any]) -> list[tuple[str, str]]:
         env_path = os.environ.get("CONNPY_KEK_PATH", "").strip()
         if env_path:
-            parent = os.path.dirname(os.path.abspath(env_path))
-            return [os.path.abspath(env_path), os.path.join(parent, "kek.prev.key")]
+            abs_env = os.path.abspath(env_path)
+            parent = os.path.dirname(abs_env)
+            return [(abs_env, parent), (os.path.join(parent, "kek.prev.key"), parent)]
         env_dir = os.environ.get("CONNPY_K8S_KEK_DIR", "").strip()
         kek_dir = env_dir or str(slot.get("kek_dir") or "").strip() or os.path.join(self.config_dir, "k8s_kek")
         abs_dir = os.path.abspath(kek_dir)
-        return [os.path.join(abs_dir, "kek.key"), os.path.join(abs_dir, "kek.prev.key")]
+        return [(os.path.join(abs_dir, "kek.key"), abs_dir), (os.path.join(abs_dir, "kek.prev.key"), abs_dir)]
+
+    def _resolve_k8s_kek_paths(self, slot: dict[str, Any]) -> list[str]:
+        return [kpath for kpath, _ in self._resolve_k8s_kek_paths_with_base(slot)]
 
     def _try_k8s_unlock_locked(self, header: dict[str, Any]) -> bool:
         k8s_slots = [s for s in header["slots"] if s.get("type") == "k8s"]
         for slot in k8s_slots:
-            for kpath in self._resolve_k8s_kek_paths(slot):
+            for kpath, base_dir in self._resolve_k8s_kek_paths_with_base(slot):
                 if not os.path.lexists(kpath):
                     continue
                 try:
-                    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-                    fd = os.open(kpath, open_flags)
-                    try:
-                        st = os.fstat(fd)
-                        if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o027) != 0:
-                            continue
-                        raw = os.read(fd, 4096)
-                    finally:
-                        with suppress(OSError):
-                            os.close(fd)
+                    raw, st_tup = self._read_k8s_kek_bytes_and_stat(kpath, base_dir)
                     kek32 = _decode_raw_kek_material(raw)
                     vmk, deks = self._try_unlock_from_slot_kek(header, slot, kek32)
+                except _K8sEscapeError:
+                    raise
                 except Exception:  # noqa: BLE001, S112
                     continue
 
@@ -2295,8 +2426,7 @@ class SecretStore:
                 self._sync_public_fields_locked(header)
                 self._unlock_source = "k8s"
                 self._unlock_deadline_monotonic = None
-                st_tup = self._stat_tuple(kpath)
-                self._k8s_stat = (kpath, st_tup) if st_tup is not None else None
+                self._k8s_stat = (kpath, base_dir, st_tup)
                 self._loaded_keybag_stat = self._stat_tuple(self.keybag_path)
                 return True
         return False
@@ -2370,8 +2500,12 @@ class SecretStore:
                 if self._k8s_stat is None:
                     self._clear_ram_state_locked()
                     return False
-                kpath, prev_st = self._k8s_stat
-                if self._stat_tuple(kpath) != prev_st:
+                if len(self._k8s_stat) == 3:
+                    kpath, base_dir, prev_st = self._k8s_stat
+                else:
+                    kpath, prev_st = self._k8s_stat
+                    base_dir = os.path.dirname(os.path.abspath(kpath))
+                if self._stat_k8s_kek_target(kpath, base_dir) != prev_st:
                     self._clear_ram_state_locked()
                     return False
 
@@ -2386,6 +2520,60 @@ class SecretStore:
 
     def is_unlocked(self) -> bool:
         return self.revalidate_session_unlock()
+
+    def copy_session_unlock_from(self, other: SecretStore) -> bool:
+        """Clone validated RAM unlock session and TTL from another SecretStore in canonical lock order."""
+        if self is other:
+            return self.revalidate_session_unlock()
+        if not isinstance(other, SecretStore):
+            return False
+        if not other.revalidate_session_unlock():
+            return False
+        if not os.path.lexists(self.keybag_path):
+            return False
+        try:
+            self_hdr = self.read_keybag_public_header()
+            other_pub = other.keyset_public_id
+            other_kid = other.active_kid
+            other_rev = other.revision
+        except Exception:  # noqa: BLE001
+            return False
+        if (
+            other_pub is None
+            or str(self_hdr["keyset_public_id"]) != other_pub
+            or str(self_hdr["active_kid"]) != other_kid
+            or int(self_hdr["revision"]) != int(other_rev)
+        ):
+            return False
+
+        first, second = (other, self) if id(other) < id(self) else (self, other)
+        with first._state_lock, second._state_lock:
+            if not other._unlocked_deks:
+                return False
+            if (
+                other._unlock_deadline_monotonic is not None
+                and time.monotonic() >= other._unlock_deadline_monotonic
+            ):
+                return False
+            if (
+                other._keyset_public_id is None
+                or (self._keyset_public_id, self._active_kid, self._revision)
+                != (other._keyset_public_id, other._active_kid, other._revision)
+            ):
+                return False
+            self._unlocked_deks = dict(other._unlocked_deks)
+            self._vmk = other._vmk
+            self._unlock_source = other._unlock_source
+            self._unlock_deadline_monotonic = other._unlock_deadline_monotonic
+            self._k8s_stat = other._k8s_stat
+            self._loaded_keybag_stat = other._loaded_keybag_stat
+            self._keyset_public_id = other._keyset_public_id
+            self._active_kid = other._active_kid
+            self._kek_kid = other._kek_kid
+            self._revision = other._revision
+            self._portable_revision = other._portable_revision
+            self._portable_rekey_pending = other._portable_rekey_pending
+            return True
 
     def _cache_deks_to_keyutils_locked(self, ttl_seconds: int) -> bool:
         if ttl_seconds <= 0 or not self._unlocked_deks or not self._keyset_public_id:
@@ -3187,8 +3375,13 @@ class SecretStore:
         kek_file = os.path.join(eff_dir, "kek.key")
         if not os.path.lexists(kek_file):
             raise InvalidConfigurationError(f"K8s KEK file not found: {kek_file}")
-        raw_text = _read_regular_0600_text(kek_file, strict_mode=True, allow_group_read=True, max_bytes=4096)
-        kek32 = _decode_raw_kek_material(raw_text.encode("utf-8"))
+        try:
+            raw_bytes, _ = self._read_k8s_kek_bytes_and_stat(kek_file, eff_dir)
+            kek32 = _decode_raw_kek_material(raw_bytes)
+        except InvalidConfigurationError:
+            raise
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            raise InvalidConfigurationError(f"Invalid K8s KEK file '{kek_file}': {exc}") from exc
 
         pre_stamp = self._require_maintenance_vmk_phase1(
             interactive=interactive,

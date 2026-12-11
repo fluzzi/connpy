@@ -43,6 +43,7 @@ from connpy.secret_store import (
 )
 from connpy.services.exceptions import (
     AADOwnerMismatchError,
+    InvalidConfigurationError,
     KeybagLockedError,
     LegacyCiphertextRejectedError,
     SecretKeyMismatchError,
@@ -530,3 +531,248 @@ def test_clone_in_memory_during_restore_journal_and_obsolete_v1_and_pending_unlo
     sec_h = SecurityHandler(SimpleNamespace(config=cfg, services=SimpleNamespace(mode="local")))
     with patch.object(sec_h, "_candidate_proposal_dirs", return_value=[str(prop_dir)]):
         assert sec_h._check_or_reject_pending_proposals(cfg, reject_pending=True) == 2
+
+
+def test_k8s_dotdata_symlink_mount_rotation_and_escape_rejection(tmp_path):
+    """Test 1: Kubelet ..data symlink mount, atomic dual-KEK rotation, empty dangling handling, and escape rejection."""
+    cfg_dir = tmp_path / "k8s_dotdata_vault"
+    cfg, uid, _ct = _init_mcp_v2_vault(cfg_dir, unlock=True, secret_pw="kube-secret-01")
+
+    kek_dir = tmp_path / "k8s_kek"
+    kek_dir.mkdir(mode=0o755)
+    d1 = kek_dir / "..2026_01_01_00_00"
+    d1.mkdir(mode=0o755)
+    old_kek = "11" * 32
+    new_kek = "22" * 32
+    (d1 / "kek.key").write_text(old_kek, encoding="utf-8")
+    os.chmod(d1 / "kek.key", 0o440)
+
+    data_link = str(kek_dir / "..data")
+    tmp_link = str(kek_dir / "..data_tmp")
+    os.symlink("..2026_01_01_00_00", data_link)
+    os.symlink("..data/kek.key", str(kek_dir / "kek.key"))
+    os.symlink("..data/kek.prev.key", str(kek_dir / "kek.prev.key"))
+
+    res_en = cfg.secret_store.enroll_k8s(str(kek_dir), config_obj=cfg, interactive=False)
+    assert res_en["revision"] == 2
+    cfg.secret_store.lock(local_only=True)
+    assert cfg.secret_store.ensure_unlocked(interactive=False) is True
+
+    cfg.secret_store.lock(local_only=True)
+    srv = ConnpyMCPServer(config=cfg, policy={"inventory_mode": "readonly", "audit_log_path": "stderr"})
+    rel0 = srv.reloader.reload_inventory(force=True)
+    assert rel0["success"] is True
+    assert srv.reloader.vault_state == "unlocked"
+
+    # Kubelet ..data atomic swap: new kek.key + old kek.prev.key -> reloader detects rotation & keeps unlocked via kek.prev.key
+    d2 = kek_dir / "..2026_01_02_00_00"
+    d2.mkdir(mode=0o755)
+    (d2 / "kek.key").write_text(new_kek, encoding="utf-8")
+    (d2 / "kek.prev.key").write_text(old_kek, encoding="utf-8")
+    os.chmod(d2 / "kek.key", 0o440)
+    os.chmod(d2 / "kek.prev.key", 0o440)
+    os.symlink("..2026_01_02_00_00", tmp_link)
+    os.replace(tmp_link, data_link)
+
+    rel_rot = srv.reloader.reload_inventory(force=False)
+    assert rel_rot["success"] is True
+    assert rel_rot["reloaded"] is True
+    assert srv.reloader.vault_state == "unlocked"
+    snap_store = srv.reloader.current_snapshot.config.secret_store
+    assert snap_store.decrypt(
+        srv.reloader.current_snapshot.config.connections["edge1"]["password"],
+        owner_scope=f"node:{uid}",
+        field_type="node.password",
+    ) == "kube-secret-01"
+
+    # Dangling intra-dir symlinks (no kek.key & no kek.prev.key inside d3) -> fail-closed to locked state cleanly
+    d3 = kek_dir / "..2026_01_03_00_00"
+    d3.mkdir(mode=0o755)
+    os.symlink("..2026_01_03_00_00", tmp_link)
+    os.replace(tmp_link, data_link)
+    rel_empty = srv.reloader.reload_inventory(force=False)
+    assert rel_empty["success"] is True
+    assert srv.reloader.vault_state == "locked"
+
+    # Symlink escaping kek_dir must be rejected fail-closed by SecretStore, enroll_k8s, and InventoryReloader
+    outside_key = tmp_path / "outside_evil.key"
+    outside_key.write_text(old_kek, encoding="utf-8")
+    os.chmod(outside_key, 0o600)
+    os.unlink(str(kek_dir / "kek.key"))
+    os.symlink(str(outside_key), str(kek_dir / "kek.key"))
+
+    with pytest.raises(InvalidConfigurationError):
+        cfg.secret_store.enroll_k8s(str(kek_dir), config_obj=cfg, interactive=False)
+    cfg.secret_store.lock(local_only=True)
+    with pytest.raises(InvalidConfigurationError):
+        cfg.secret_store.ensure_unlocked(interactive=False)
+    rel_esc = srv.reloader.reload_inventory(force=True)
+    assert rel_esc["success"] is False
+    assert rel_esc["stale"] is True
+
+
+def test_hybrid_ram_only_executor_and_locked_clone_precommit_gate(tmp_path):
+    """Test 2: RAM-only unlocked _make_proposal_executor / hybrid elicitation succeeds; locked PENDING clone fails before backup/ledger."""
+    import asyncio
+    import hashlib
+    import threading
+    from pathlib import Path
+
+    from connpy.mcp_core.proposals import compute_mutation_fingerprint
+
+    cfg_dir = tmp_path / "hyb_ram_vault"
+    cfg, _uid, _ct = _init_mcp_v2_vault(cfg_dir, unlock=False, secret_pw="ram-secret-11")
+    assert cfg.secret_store.unlock_with_passphrase(_PW, cache_session=False) is True
+
+    prop_dir = tmp_path / "hyb_ram_props"
+    bak_dir = tmp_path / "hyb_ram_baks"
+    srv = ConnpyMCPServer(
+        config=cfg,
+        policy={
+            "inventory_mode": "approval",
+            "approval_mode": "hybrid",
+            "proposal_dir": str(prop_dir),
+            "backup_dir": str(bak_dir),
+            "audit_log_path": "stderr",
+        },
+    )
+
+    ex = srv._make_proposal_executor(srv.reloader.current_snapshot, decided_by="mcp-elicitation")
+    assert ex.secret_store is srv.reloader.current_snapshot.config.secret_store
+
+    # End-to-end hybrid elicitation on RAM-only-unlocked enc:v2 vault commits cleanly
+    staged = srv.clone_node("edge1", "edge1_ram_clone", copy_secrets=True)
+    assert staged["proposal_status"] == ProposalStatus.PENDING.value
+    fake_ctx = SimpleNamespace(session=object())
+    with (
+        patch.object(srv, "_client_supports_elicitation", return_value=True),
+        patch.object(
+            srv,
+            "_acquire_elicit_slots",
+            return_value=(threading.Semaphore(1), threading.Semaphore(1)),
+        ),
+        patch.object(
+            srv,
+            "_send_form_elicitation",
+            return_value=SimpleNamespace(action="accept", data={"reason": "ram-ok"}),
+        ),
+    ):
+        elicit_out = asyncio.run(
+            srv._maybe_resolve_hybrid_elicitation(
+                ctx=fake_ctx,
+                staged_response=staged,
+                tool_name="clone_node",
+                target="edge1_ram_clone",
+                payload=None,
+                is_folder=False,
+                source_node="edge1",
+                raw_args={"source_node": "edge1", "new_unique_id": "edge1_ram_clone", "copy_secrets": True},
+                known_secrets=(),
+            )
+        )
+    assert elicit_out["status"] == "success"
+    assert elicit_out["committed"] is True
+    assert srv.proposal_store.get_proposal(staged["proposal_id"]).status == ProposalStatus.APPROVED.value
+
+    # Locked enc:v2 vault with a PENDING clone_node(copy_secrets=True) on a source with direct enc:v2: password
+    # must fail with KeybagLockedError BEFORE backup, APPLYING write, or ledger consume!
+    baks_before = set(os.listdir(bak_dir))
+    ledger_before = json.loads((prop_dir / ".consumed_nonces.json").read_text(encoding="utf-8"))
+
+    cfg_locked = configfile(conf=cfg.file, key=cfg.key)
+    cfg_locked.secret_store.lock(local_only=True)
+    assert cfg_locked.secret_store.is_unlocked() is False
+
+    mut_locked = {
+        "source_node": "edge1",
+        "new_unique_id": "edge1_locked_pending",
+        "overrides": {},
+        "copy_secrets": True,
+    }
+    sim_locked = build_simulated_proposal_diff(cfg_locked, "clone_node", "edge1_locked_pending", mut_locked)
+    inv_hash = "file:sha256:" + hashlib.sha256(Path(cfg.file).read_bytes()).hexdigest()
+    hmac_key = (prop_dir / ".proposal_hmac.key").read_bytes()
+    rec_pending_clone = srv.proposal_store.create_proposal(
+        version=2,
+        action="clone_node",
+        target="edge1_locked_pending",
+        before_inventory_hash=inv_hash,
+        policy_hash=srv.policy_engine.policy_hash,
+        semantic_policy_hash=srv.policy_engine.config.semantic_proposal_policy_hash(),
+        mutation_fingerprint=compute_mutation_fingerprint(hmac_key, {"action": "clone_node", "target": "edge1_locked_pending", "mutation": mut_locked}),
+        mutation=mut_locked,
+        diff=sim_locked["diff"],
+        extra_meta={"secret_fields_changed": list(sim_locked["secret_fields_changed"])},
+        before_keyset_public_id=cfg_locked.secret_store.keyset_public_id,
+        before_active_kid=cfg_locked.secret_store.active_kid,
+        initial_status=ProposalStatus.PENDING.value,
+    )
+    ex_locked = ProposalExecutor(
+        srv.proposal_store,
+        config_path=cfg_locked.file,
+        backup_dir=str(bak_dir),
+        policy_engine=srv.policy_engine,
+        audit_logger=srv.audit_logger,
+        secret_store=cfg_locked.secret_store,
+    )
+    with pytest.raises(KeybagLockedError):
+        ex_locked.approve_proposal(rec_pending_clone.proposal_id)
+
+    assert srv.proposal_store.get_proposal(rec_pending_clone.proposal_id).status == ProposalStatus.PENDING.value
+    assert set(os.listdir(bak_dir)) == baks_before
+    ledger_after = json.loads((prop_dir / ".consumed_nonces.json").read_text(encoding="utf-8"))
+    assert ledger_after == ledger_before
+
+
+def test_cow_session_transfer_preserves_ttl_and_ram_unlock_on_reload(tmp_path):
+    """Test 3: CoW mutation & reload preserve RAM-only unlock and finite TTL expiry instead of becoming immortal."""
+    cfg_dir = tmp_path / "cow_ttl_vault"
+    cfg, _uid, _ct = _init_mcp_v2_vault(cfg_dir, unlock=False, secret_pw="ttl-secret-1")
+    assert cfg.secret_store.unlock_with_passphrase(_PW, ttl_seconds=60, cache_session=False) is True
+    orig_deadline = cfg.secret_store._unlock_deadline_monotonic
+    assert orig_deadline is not None
+
+    srv = ConnpyMCPServer(
+        config=cfg,
+        policy={
+            "inventory_mode": "readwrite",
+            "backup_dir": str(tmp_path / "cow_ttl_baks"),
+            "audit_log_path": "stderr",
+        },
+    )
+    add_res = srv.add_node("rw_ttl_node", host="10.9.9.9", password="pw-ttl")
+    assert add_res["status"] == "success"
+    snap_store = srv.reloader.current_snapshot.config.secret_store
+    assert snap_store._unlock_deadline_monotonic == orig_deadline
+    assert snap_store.is_unlocked() is True
+
+    # Reload config.yaml when keybag (keyset_public_id, active_kid, revision) is unchanged -> preserves RAM-only unlock + finite TTL
+    with open(cfg.file, encoding="utf-8") as fp:
+        disk_doc = yaml.safe_load(fp.read())
+    disk_doc["config"]["idletime"] = 45
+    with open(cfg.file, "w", encoding="utf-8") as fp:
+        yaml.safe_dump(disk_doc, fp, sort_keys=False)
+    rel = srv.reloader.reload_inventory(force=False)
+    assert rel["success"] is True
+    assert rel["reloaded"] is True
+    assert srv.reloader.vault_state == "unlocked"
+    reloaded_store = srv.reloader.current_snapshot.config.secret_store
+    assert reloaded_store._unlock_deadline_monotonic == orig_deadline
+    assert reloaded_store.is_unlocked() is True
+
+    # Finite TTL expires properly on clock advance (never immortal)
+    with patch("connpy.secret_store.time.monotonic", return_value=float(orig_deadline) + 5.0):
+        assert reloaded_store.is_unlocked() is False
+        assert snap_store.is_unlocked() is False
+
+    # Re-unlock with finite TTL then bump keybag revision -> reloader detects revision change & locks
+    assert reloaded_store.unlock_with_passphrase(_PW, ttl_seconds=60, cache_session=False) is True
+    kb_path = cfg_dir / KEYBAG_FILENAME
+    kb_doc = json.loads(kb_path.read_text(encoding="utf-8"))
+    kb_doc["revision"] = int(kb_doc["revision"]) + 1
+    kb_path.write_text(json.dumps(kb_doc, indent=2), encoding="utf-8")
+    os.chmod(kb_path, 0o600)
+    rel_rev = srv.reloader.reload_inventory(force=True)
+    assert rel_rev["success"] is True
+    assert srv.reloader.vault_state == "locked"
+    assert reloaded_store.is_unlocked() is False

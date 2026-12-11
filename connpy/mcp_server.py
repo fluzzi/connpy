@@ -6888,6 +6888,7 @@ class ConnpyMCPServer:
             audit_logger=self.audit_logger,
             remote_mode=remote_mode,
             decided_by=decided_by,
+            secret_store=getattr(cfg, "secret_store", None),
         )
 
     @staticmethod
@@ -7898,17 +7899,10 @@ class ConnpyMCPServer:
             if (
                 src_store is not None
                 and wk_store is not None
+                and src_store is not wk_store
                 and not hasattr(snap.config, "assert_called")
-                and src_store.is_unlocked()
-                and src_store.keyset_public_id == wk_store.keyset_public_id
-                and src_store.revision == wk_store.revision
             ):
-                with src_store._state_lock, wk_store._state_lock:
-                    wk_store._unlocked_deks = dict(src_store._unlocked_deks)
-                    wk_store._vmk = src_store._vmk
-                    wk_store._active_kid = src_store._active_kid
-                    wk_store._unlock_source = src_store._unlock_source
-                    wk_store._loaded_keybag_stat = src_store._loaded_keybag_stat
+                wk_store.copy_session_unlock_from(src_store)
             out_meta = mutator_fn(
                 working_cfg,
                 is_cow=True,

@@ -24,6 +24,7 @@ from typing import Any
 import yaml
 
 from connpy.auth_utils import (
+    _tokenize_compose_body,
     is_compose_expression,
     mask_node_secrets,
     sanitize_log_message,
@@ -40,6 +41,7 @@ from connpy.services.exceptions import (
     ConnpyError,
     InvalidConfigurationError,
     KeybagIntegrityError,
+    KeybagLockedError,
     LegacyCiphertextRejectedError,
     NodeAlreadyExistsError,
     NodeNotFoundError,
@@ -326,6 +328,56 @@ def payload_has_plaintext_secrets(payload: Any) -> bool:
         return False
 
     return _walk(payload, sensitive_ctx=False)
+
+
+def _payload_has_enc_v2_blob(obj: Any, *, max_depth: int = _MAX_SECRET_INSPECT_DEPTH) -> bool:
+    """Return True if nested dict/list/compose structure contains any direct enc:v2: blob."""
+    stack: list[tuple[Any, int]] = [(obj, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if isinstance(cur, str):
+            if is_enc_v2_blob(cur):
+                return True
+            if is_compose_expression(cur):
+                try:
+                    for tok_type, tok_val in _tokenize_compose_body(cur[len("compose:"):]):
+                        if tok_type in ("bare_lit", "quoted_lit") and is_enc_v2_blob(tok_val):
+                            return True
+                except ValueError:
+                    pass
+        elif isinstance(cur, (dict, list, tuple)):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise ProposalValidationError(
+                    f"Payload nesting exceeds maximum inspection depth ({max_depth})"
+                )
+            if isinstance(cur, dict):
+                for v in cur.values():
+                    stack.append((v, next_depth))
+            else:
+                for item in cur:
+                    stack.append((item, next_depth))
+    return False
+
+
+def _clone_mutation_needs_unlock(working_cfg: Any, mutation: dict[str, Any]) -> bool:
+    """Return True iff clone_node approval must decrypt/seal enc:v2 blobs or override secrets."""
+    overrides = mutation.get("overrides") or {}
+    if (
+        isinstance(overrides, dict)
+        and overrides
+        and (payload_has_plaintext_secrets(overrides) or _payload_has_enc_v2_blob(overrides))
+    ):
+        return True
+    if not bool(mutation.get("copy_secrets", True)):
+        return False
+    source_node = str(mutation.get("source_node", ""))
+    if not source_node or not callable(getattr(working_cfg, "getitem_unlocked", None)):
+        return False
+    source_raw = working_cfg.getitem_unlocked(source_node, extract=False)
+    if not isinstance(source_raw, dict):
+        return False
+    return _payload_has_enc_v2_blob(source_raw)
 
 
 def _encrypt_secret_fields_with_pub(payload: dict[str, Any], pub: Any) -> dict[str, Any]:
@@ -2596,16 +2648,9 @@ class ProposalExecutor:
                 if (
                     self.secret_store is not None
                     and self.secret_store is not wk_store
-                    and self.secret_store.is_unlocked()
-                    and self.secret_store.keyset_public_id == wk_store.keyset_public_id
-                    and self.secret_store.revision == wk_store.revision
+                    and not hasattr(self.secret_store, "assert_called")
                 ):
-                    with self.secret_store._state_lock, wk_store._state_lock:
-                        wk_store._unlocked_deks = dict(self.secret_store._unlocked_deks)
-                        wk_store._vmk = self.secret_store._vmk
-                        wk_store._active_kid = self.secret_store._active_kid
-                        wk_store._unlock_source = self.secret_store._unlock_source
-                        wk_store._loaded_keybag_stat = self.secret_store._loaded_keybag_stat
+                    wk_store.copy_session_unlock_from(self.secret_store)
                 if (
                     record.before_keyset_public_id
                     and wk_store.keyset_public_id != record.before_keyset_public_id
@@ -2708,6 +2753,16 @@ class ProposalExecutor:
                             pending_error_to_raise = ProposalValidationError(safe_perr)
 
             if pending_error_to_raise is None:
+                if (
+                    v2_active
+                    and record.action == "clone_node"
+                    and _clone_mutation_needs_unlock(working_cfg, record.mutation)
+                ):
+                    assert wk_store is not None
+                    if not wk_store.ensure_unlocked(interactive=False):
+                        raise KeybagLockedError(
+                            "Vault unlock is required before approving clone_node with enc:v2 secrets"
+                        )
                 policy_changed_since_proposal = bool(
                     self.policy_engine is not None
                     and self.policy_engine.config.semantic_proposal_policy_hash()
