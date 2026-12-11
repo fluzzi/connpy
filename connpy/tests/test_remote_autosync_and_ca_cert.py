@@ -13,6 +13,7 @@ import stat
 import sys
 import threading
 import time
+import warnings
 import zipfile
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -38,6 +39,8 @@ from connpy.core import node
 from connpy.grpc_layer import connpy_pb2
 from connpy.grpc_layer.stubs import ConfigStub, ImportExportStub, NodeStub, ProfileStub
 from connpy.grpc_layer.tls import (
+    _cert_valid_from,
+    _cert_valid_until,
     _resolve_client_ca_bundle,
     build_client_channel,
     parse_grpc_endpoint,
@@ -869,3 +872,23 @@ def test_shell_copilot_lazy_uses_tls_ca_cert_and_restore_full_preserves_local_tl
         interactive=False,
     )
     assert cfg.config["tls"]["ca_cert"] == str(ca_path)
+
+
+def test_cert_validity_helpers_emit_no_deprecation_warnings() -> None:
+    ca_pem, _ = _make_pem_cert(is_ca=True)
+    cert = x509.load_pem_x509_certificate(ca_pem)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        dt_from = _cert_valid_from(cert)
+        dt_until = _cert_valid_until(cert)
+    assert caught == []
+    assert dt_from.tzinfo == _UTC
+    assert dt_until.tzinfo == _UTC
+    assert dt_from < dt_until
+
+    legacy_cert = SimpleNamespace(
+        not_valid_before=datetime.datetime(2026, 1, 1),
+        not_valid_after=datetime.datetime(2027, 1, 1),
+    )
+    assert _cert_valid_from(legacy_cert) == datetime.datetime(2026, 1, 1, tzinfo=_UTC)
+    assert _cert_valid_until(legacy_cert) == datetime.datetime(2027, 1, 1, tzinfo=_UTC)

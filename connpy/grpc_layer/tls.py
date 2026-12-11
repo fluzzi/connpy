@@ -256,18 +256,22 @@ def parse_extra_sans(raw_env: str | None) -> list[tuple[str, str]]:
 
 
 def _cert_valid_from(cert: x509.Certificate) -> datetime.datetime:
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        dt = cert.not_valid_before
+    dt = getattr(cert, "not_valid_before_utc", None)
+    if dt is None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            dt = cert.not_valid_before
     if dt.tzinfo is None:
         return dt.replace(tzinfo=_UTC)
     return dt.astimezone(_UTC)
 
 
 def _cert_valid_until(cert: x509.Certificate) -> datetime.datetime:
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        dt = cert.not_valid_after
+    dt = getattr(cert, "not_valid_after_utc", None)
+    if dt is None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            dt = cert.not_valid_after
     if dt.tzinfo is None:
         return dt.replace(tzinfo=_UTC)
     return dt.astimezone(_UTC)
