@@ -1,10 +1,16 @@
 """Tests for connpy.configfile module."""
+import datetime
+import hashlib
 import json
 import os
 import re
+import time
+from copy import deepcopy
+
 import pytest
 import yaml
-from copy import deepcopy
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 
 class TestConfigfileInit:
@@ -416,6 +422,11 @@ class TestCorruptionRecovery:
         conf._saveconfig(conf.file)
         cachefile_path = conf.cachefile
         assert os.path.exists(cachefile_path)
+        with open(cachefile_path, encoding="utf-8") as _cfp:
+            cache_env = json.loads(_cfp.read())
+        assert cache_env["schema_version"] == 2
+        with open(conf.file, "rb") as _yfp:
+            assert cache_env["config_sha256"] == hashlib.sha256(_yfp.read()).hexdigest()
 
         # Now corrupt the YAML
         config_file.write_text("")
@@ -476,6 +487,29 @@ class TestCorruptionRecovery:
         assert conf2.config is not None
         assert "default" in conf2.profiles
         assert isinstance(conf2.connections, dict)
+
+    def test_stale_cache_mtime_ignored_when_sha256_mismatches(self, tmp_config_dir):
+        """Even when cache mtime > config.yaml mtime, v2 config_sha256 mismatch forces YAML load."""
+        config_file = tmp_config_dir / "config.yaml"
+        key_file = tmp_config_dir / ".osk"
+        data_a = {
+            "config": {"case": False, "idletime": 30, "fzf": False},
+            "connections": {"router_a": {"host": "1.1.1.1", "type": "connection", "protocol": "ssh", "port": "", "user": "", "password": "", "options": "", "logs": "", "tags": "", "jumphost": ""}},
+            "profiles": {"default": {"host": "", "protocol": "ssh", "port": "", "user": "", "password": "", "options": "", "logs": "", "tags": "", "jumphost": ""}},
+        }
+        config_file.write_text(yaml.dump(data_a, default_flow_style=False, sort_keys=False))
+        from connpy.configfile import configfile
+        conf = configfile(conf=str(config_file), key=str(key_file))
+        conf._saveconfig(conf.file)
+
+        data_b = deepcopy(data_a)
+        data_b["connections"]["router_a"]["host"] = "2.2.2.2"
+        config_file.write_text(yaml.dump(data_b, default_flow_style=False, sort_keys=False))
+        time.sleep(0.05)
+        os.utime(conf.cachefile, None)  # Force cache mtime > YAML mtime
+
+        conf2 = configfile(conf=str(config_file), key=str(key_file))
+        assert conf2.connections["router_a"]["host"] == "2.2.2.2"
 
 
 class TestAtomicSave:

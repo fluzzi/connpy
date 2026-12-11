@@ -39,11 +39,17 @@ from .hooks import ClassHook, MethodHook
 from .secret_store import (
     KEYBAG_FILENAME,
     MIGRATE_JOURNAL_FILENAME,
+    PORTABLE_KEYBAG_PENDING_FILENAME,
+    RESTORE_JOURNAL_FILENAME,
+    SYNC_PENDING_FILENAME,
+    SYNC_PENDING_LOCK_FILENAME,
     VAULT_KEYSET_FILENAME,
     VAULT_LOCK_FILENAME,
     ScopedSecretStr,
     SecretStore,
+    _assert_no_active_journals_locked,
     is_enc_v2_blob,
+    is_sync_pending_lock_held,
     parse_unlock_ttl,
     read_keybag_public_header,
     wrap_scoped_secret,
@@ -86,6 +92,75 @@ class ConcurrentModificationError(OSError):
     """Raised when on-disk config.yaml fails compare-and-swap verification."""
 
 
+class _GuardedRLock:
+    """Reentrant lock enforcing runtime leaf-lock invariant against SyncPendingLock."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if is_sync_pending_lock_held():
+            raise RuntimeError(
+                "Leaf SyncPendingLock held: acquiring VaultFileLock or _mutation_lock is forbidden"
+            )
+        if timeout == -1:
+            return self._lock.acquire(blocking=blocking)
+        return self._lock.acquire(blocking=blocking, timeout=timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> "_GuardedRLock":  # noqa: PYI034
+        self.acquire()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.release()
+
+
+def _build_cache_envelope(data_dict: dict, *, config_sha256: str) -> dict:
+    return {
+        "schema_version": 2,
+        "config_sha256": str(config_sha256),
+        "config": data_dict.get("config", {}),
+        "connections": data_dict.get("connections", {}),
+        "profiles": data_dict.get("profiles", {}),
+    }
+
+
+def _unwrap_cache_envelope(cache_obj: object, *, expected_sha256: str | None = None) -> dict | None:
+    if not isinstance(cache_obj, dict):
+        return None
+    if cache_obj.get("schema_version") == 2:
+        cached_sha = cache_obj.get("config_sha256")
+        if expected_sha256 is not None and cached_sha != expected_sha256:
+            return None
+        if (
+            not isinstance(cache_obj.get("config"), dict)
+            or not isinstance(cache_obj.get("connections"), dict)
+            or not isinstance(cache_obj.get("profiles"), dict)
+        ):
+            return None
+        return {
+            "config": cache_obj["config"],
+            "connections": cache_obj["connections"],
+            "profiles": cache_obj["profiles"],
+        }
+    if expected_sha256 is not None:
+        return None
+    if (
+        isinstance(cache_obj.get("config"), dict)
+        and isinstance(cache_obj.get("connections"), dict)
+        and isinstance(cache_obj.get("profiles"), dict)
+    ):
+        return {
+            "config": cache_obj["config"],
+            "connections": cache_obj["connections"],
+            "profiles": cache_obj["profiles"],
+        }
+    return None
+
+
 class NoAliasDumper(yaml.SafeDumper):
     def ignore_aliases(self, data):
         return True
@@ -120,7 +195,7 @@ class configfile:
         '''
 
     def __init__(self, conf = None, key = None, shared_config = None, *, recovery_mode = False):
-        self._mutation_lock = threading.RLock()
+        self._mutation_lock = _GuardedRLock()
         self._cache_dirty = False
         self._enforce_context = True
         self._shared_config = shared_config
@@ -197,9 +272,13 @@ class configfile:
                         else:
                             # Note: cachefile is derived later, we use temp one for migration sync
                             temp_cache = configdir + '/.config.cache.json'
+                            yaml_sha = ""
+                            with suppress(OSError), open(self.file, "rb") as _yfp:
+                                yaml_sha = hashlib.sha256(_yfp.read()).hexdigest()
+                            env_obj = _build_cache_envelope(old_data, config_sha256=yaml_sha)
                             self._atomic_write_text_unlocked(
                                 temp_cache,
-                                lambda f: json.dump(old_data, f),
+                                lambda f, _obj=env_obj: json.dump(_obj, f),
                             )
                             backup_path = legacy_file + ".backup"
                             shutil.move(legacy_file, backup_path)
@@ -227,14 +306,36 @@ class configfile:
         if not getattr(self, "_readonly_snapshot", False):
             self._harden_existing_config_files_0600()
 
-        if os.path.exists(self.file):
+        if self._recovery_mode:
+            if os.path.exists(self.file):
+                try:
+                    with open(self.file, "r", encoding="utf-8") as _rfp:
+                        loaded = yaml.safe_load(_rfp)
+                    if not isinstance(loaded, dict) or not all(
+                        isinstance(loaded.get(k), dict)
+                        for k in ("config", "connections", "profiles")
+                    ):
+                        loaded = None
+                        self._recovery_readonly = True
+                except (OSError, UnicodeDecodeError, yaml.YAMLError):
+                    loaded = None
+                    self._recovery_readonly = True
+            else:
+                loaded = None
+                self._recovery_readonly = True
+            config = loaded or {
+                "config": {"case": False, "idletime": 30, "fzf": False},
+                "connections": {},
+                "profiles": {},
+            }
+        elif os.path.exists(self.file):
             config = self._loadconfig(self.file)
         else:
             config = self._createconfig(self.file)
 
-        self.config = config["config"]
-        self.connections = config["connections"]
-        self.profiles = config["profiles"]
+        self._config_dict = config["config"]
+        self._connections_dict = config["connections"]
+        self._profiles_dict = config["profiles"]
 
         # Track loaded digest for post-CAS divergence detection and build UID index
         if os.path.exists(self.file):
@@ -281,6 +382,9 @@ class configfile:
         self._recovery_write_scope = None
         self._diagnostic_duplicate_uids = []
         self._loaded_config_sha256 = None
+        self._restore_txn_owner: int | None = None
+        self._reloading_owner_tid: int | None = None
+        self._in_memory_stale = False
         self._uid_to_coord_index = None
         self._uid_index_gen = -1
         if not hasattr(self, "_connections_mutation_gen"):
@@ -297,13 +401,11 @@ class configfile:
                 keybag_path=self.keybag_path,
                 config_settings_getter=lambda: getattr(self, "config", {}),
             )
-            journal_path = os.path.join(eff_dir, MIGRATE_JOURNAL_FILENAME)
-            if os.path.lexists(journal_path):
+            migrate_journal_path = os.path.join(eff_dir, MIGRATE_JOURNAL_FILENAME)
+            restore_journal_path = os.path.join(eff_dir, RESTORE_JOURNAL_FILENAME)
+            if os.path.lexists(migrate_journal_path) or os.path.lexists(restore_journal_path):
                 if not self._recovery_mode:
-                    raise InvalidConfigurationError(
-                        f"Interrupted vault migration detected ({journal_path}). "
-                        "Run 'connpy security migrate --resume' or 'connpy security migrate --rollback'."
-                    )
+                    _assert_no_active_journals_locked(eff_dir, allow_migrate_journal=False)
                 self._recovery_readonly = True
         else:
             self.keybag_path = None
@@ -338,11 +440,13 @@ class configfile:
 
         inst = cls.__new__(cls)
         inst._readonly_snapshot = True
-        inst._mutation_lock = threading.RLock()
+        inst._mutation_lock = _GuardedRLock()
         inst._cache_dirty = False
         inst._enforce_context = True
         inst._shared_config = shared_config
+        inst._config_dict = {}
         inst._connections_dict = {}
+        inst._profiles_dict = {}
         inst.file = abs_conf
         configdir = os.path.dirname(abs_conf)
         inst.defaultdir = configdir
@@ -355,6 +459,8 @@ class configfile:
         inst._publickey_obj = None
 
         inst._init_security_state(recovery_mode=recovery_mode)
+        if not recovery_mode and inst.defaultdir:
+            _assert_no_active_journals_locked(inst.defaultdir)
         inst._validate_config_strict(data, allow_dup_diag=bool(recovery_mode))
 
         if key_bytes is not None:
@@ -378,16 +484,88 @@ class configfile:
         return inst
 
     @property
+    def config(self):
+        lock = self.__dict__.get("_mutation_lock")
+        if lock is not None:
+            with lock:
+                return self.__dict__.get("_config_dict", {})
+        return self.__dict__.get("_config_dict", {})
+
+    @config.setter
+    def config(self, value):
+        lock = self.__dict__.get("_mutation_lock")
+
+        def _apply():
+            existing = self.__dict__.get("_config_dict")
+            if isinstance(existing, dict) and isinstance(value, dict) and value is not existing:
+                existing.clear()
+                existing.update(value)
+            else:
+                self._config_dict = value
+            self._v2_active_cache = None
+
+        if lock is not None:
+            with lock:
+                _apply()
+        else:
+            _apply()
+
+    @property
     def connections(self):
+        lock = self.__dict__.get("_mutation_lock")
+        if lock is not None:
+            with lock:
+                return self.__dict__.get("_connections_dict", {})
         return self.__dict__.get("_connections_dict", {})
 
     @connections.setter
     def connections(self, value):
-        self._connections_dict = value
-        self._connections_mutation_gen = int(self.__dict__.get("_connections_mutation_gen", 0)) + 1
-        self._uid_to_coord_index = None
-        self._uid_index_gen = -1
-        self._v2_active_cache = None
+        lock = self.__dict__.get("_mutation_lock")
+
+        def _apply():
+            existing = self.__dict__.get("_connections_dict")
+            if isinstance(existing, dict) and isinstance(value, dict) and value is not existing:
+                existing.clear()
+                existing.update(value)
+            else:
+                self._connections_dict = value
+            self._connections_mutation_gen = int(self.__dict__.get("_connections_mutation_gen", 0)) + 1
+            self._uid_to_coord_index = None
+            self._uid_index_gen = -1
+            self._v2_active_cache = None
+
+        if lock is not None:
+            with lock:
+                _apply()
+        else:
+            _apply()
+
+    @property
+    def profiles(self):
+        lock = self.__dict__.get("_mutation_lock")
+        if lock is not None:
+            with lock:
+                return self.__dict__.get("_profiles_dict", {})
+        return self.__dict__.get("_profiles_dict", {})
+
+    @profiles.setter
+    def profiles(self, value):
+        lock = self.__dict__.get("_mutation_lock")
+
+        def _apply():
+            existing = self.__dict__.get("_profiles_dict")
+            if isinstance(existing, dict) and isinstance(value, dict) and value is not existing:
+                existing.clear()
+                existing.update(value)
+            else:
+                self._profiles_dict = value
+            self._v2_active_cache = None
+
+        if lock is not None:
+            with lock:
+                _apply()
+        else:
+            _apply()
 
     def _invalidate_connections_index_unlocked(self):
         """Mark _uid_to_coord_index and v2 status cache stale after out-of-band/in-place mutation."""
@@ -820,73 +998,88 @@ class configfile:
 
     def _loadconfig(self, conf):
         # Loads config file using dual cache (never silently wipes v2/recovery vaults)
+        if getattr(self, "defaultdir", None) and not getattr(self, "_recovery_mode", False):
+            _assert_no_active_journals_locked(self.defaultdir)
         cache_exists = os.path.exists(self.cachefile)
         yaml_time = os.path.getmtime(conf) if os.path.exists(conf) else 0
         cache_time = os.path.getmtime(self.cachefile) if cache_exists else 0
         has_keybag = bool(getattr(self, "keybag_path", None) and os.path.lexists(self.keybag_path))
         has_journal = bool(
             getattr(self, "defaultdir", None)
-            and os.path.lexists(os.path.join(self.defaultdir, MIGRATE_JOURNAL_FILENAME))
+            and (
+                os.path.lexists(os.path.join(self.defaultdir, MIGRATE_JOURNAL_FILENAME))
+                or os.path.lexists(os.path.join(self.defaultdir, RESTORE_JOURNAL_FILENAME))
+            )
         )
         no_wipe = bool(getattr(self, "_recovery_mode", False) or has_keybag or has_journal)
 
-        if no_wipe or not cache_exists or yaml_time >= cache_time:
-            with open(conf, 'r') as f:
-                data = yaml.safe_load(f)
-            if not self._validate_config(data):
-                if no_wipe:
-                    raise InvalidConfigurationError(
-                        f"Refusing to overwrite protected or recovery configuration {conf}"
-                    )
-                # YAML is broken, try to recover from cache
-                if cache_exists:
-                    printer.warning("Config file appears corrupt, recovering from cache...")
-                    with open(self.cachefile, 'r') as f:
-                        data = json.load(f)
-                    if self._validate_config(data):
-                        # Re-write the YAML from good cache
+        raw_yaml_bytes = b""
+        yaml_sha = ""
+        if os.path.exists(conf):
+            with suppress(OSError), open(conf, "rb") as _rfp:
+                raw_yaml_bytes = _rfp.read()
+                yaml_sha = hashlib.sha256(raw_yaml_bytes).hexdigest()
+
+        if not no_wipe and cache_exists and cache_time > yaml_time and yaml_sha:
+            with suppress(OSError, ValueError, TypeError):
+                with open(self.cachefile, "r", encoding="utf-8") as _cfp:
+                    raw_cache_obj = json.load(_cfp)
+                unwrapped_fast = _unwrap_cache_envelope(raw_cache_obj, expected_sha256=yaml_sha)
+                if unwrapped_fast is not None and self._validate_config(unwrapped_fast):
+                    return unwrapped_fast
+
+        with open(conf, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        if not self._validate_config(data):
+            if no_wipe:
+                raise InvalidConfigurationError(
+                    f"Refusing to overwrite protected or recovery configuration {conf}"
+                )
+            # YAML is broken, try to recover from cache (v2 envelope or legacy v1 cache)
+            if cache_exists:
+                printer.warning("Config file appears corrupt, recovering from cache...")
+                with suppress(OSError, ValueError, TypeError):
+                    with open(self.cachefile, "r", encoding="utf-8") as f:
+                        raw_cache_obj = json.load(f)
+                    recovered = _unwrap_cache_envelope(raw_cache_obj)
+                    if recovered is not None and self._validate_config(recovered):
                         with suppress(OSError):
                             self._atomic_write_text_unlocked(
                                 conf,
                                 lambda fp: yaml.dump(
-                                    data,
+                                    recovered,
                                     fp,
                                     Dumper=NoAliasDumper,
                                     default_flow_style=False,
                                     sort_keys=False,
                                 ),
                             )
-                        return data
-                # Both broken or no cache - create fresh
-                printer.error("Config file is corrupt and no valid cache exists. Creating default config.")
-                return self._createconfig(conf)
-            if not getattr(self, "_recovery_readonly", False) and not getattr(self, "_readonly_snapshot", False):
-                with suppress(OSError, TypeError, ValueError):
-                    self._atomic_write_text_unlocked(self.cachefile, lambda fp: json.dump(data, fp), fsync_file=False)
-            return data
-        else:
-            with open(self.cachefile, 'r') as f:
-                data = json.load(f)
-            if not self._validate_config(data):
-                # Cache broken, try yaml
-                with open(conf, 'r') as f:
-                    data = yaml.safe_load(f)
-                if self._validate_config(data):
-                    return data
-                # Both broken
-                printer.error("Both config and cache are corrupt. Creating default config.")
-                return self._createconfig(conf)
-            return data
+                        return recovered
+            # Both broken or no cache - create fresh
+            printer.error("Config file is corrupt and no valid cache exists. Creating default config.")
+            return self._createconfig(conf)
+        if not getattr(self, "_recovery_readonly", False) and not getattr(self, "_readonly_snapshot", False):
+            cache_env = _build_cache_envelope(data, config_sha256=yaml_sha)
+            with suppress(OSError, TypeError, ValueError):
+                self._atomic_write_text_unlocked(
+                    self.cachefile,
+                    lambda fp, _env=cache_env: json.dump(_env, fp),
+                    fsync_file=False,
+                )
+        return data
 
     def _createconfig(self, conf):
         has_keybag = bool(getattr(self, "keybag_path", None) and os.path.lexists(self.keybag_path))
         has_journal = bool(
             getattr(self, "defaultdir", None)
-            and os.path.lexists(os.path.join(self.defaultdir, MIGRATE_JOURNAL_FILENAME))
+            and (
+                os.path.lexists(os.path.join(self.defaultdir, MIGRATE_JOURNAL_FILENAME))
+                or os.path.lexists(os.path.join(self.defaultdir, RESTORE_JOURNAL_FILENAME))
+            )
         )
         if getattr(self, "_recovery_readonly", False) or has_keybag or has_journal:
             raise InvalidConfigurationError(
-                f"Refusing to recreate config.yaml in presence of v2 keybag or migration journal: {conf}"
+                f"Refusing to recreate config.yaml in presence of v2 keybag or migration/restore journal: {conf}"
             )
         # Create config file (always writes defaults, safe for recovery)
         defaultconfig = {'config': {'case': False, 'idletime': 30, 'fzf': False}, 'connections': {}, 'profiles': { "default": { "host":"", "protocol":"ssh", "port":"", "user":"", "password":"", "options":"", "logs":"", "tags": "", "jumphost":"", "fallback": ""}}}
@@ -894,38 +1087,106 @@ class configfile:
             conf,
             lambda f: yaml.dump(defaultconfig, f, Dumper=NoAliasDumper, default_flow_style=False, sort_keys=False),
         )
+        yaml_sha = ""
+        with suppress(OSError), open(conf, "rb") as _fp:
+            yaml_sha = hashlib.sha256(_fp.read()).hexdigest()
+        cache_env = _build_cache_envelope(defaultconfig, config_sha256=yaml_sha)
         with suppress(OSError, TypeError, ValueError):
-            self._atomic_write_text_unlocked(self.cachefile, lambda f: json.dump(defaultconfig, f), fsync_file=False)
+            self._atomic_write_text_unlocked(
+                self.cachefile,
+                lambda f, _env=cache_env: json.dump(_env, f),
+                fsync_file=False,
+            )
         return defaultconfig
 
-    def _reload_from_disk_if_stale_unlocked(self) -> bool:
-        """Reload RAM state from disk if config.yaml digest changed out-of-band; returns True if reloaded."""
+    def _should_reload_stale(self) -> bool:
+        """Return True if RAM config differs from disk and current thread is not owner-exempt."""
         conf_path = getattr(self, "file", None)
         loaded_sha = getattr(self, "_loaded_config_sha256", None)
-        if not conf_path or loaded_sha is None or not os.path.exists(conf_path):
+        if not conf_path or loaded_sha is None:
+            return False
+        tid = threading.get_ident()
+        if getattr(self, "_restore_txn_owner", None) == tid:
+            return False
+        if getattr(self, "_reloading_owner_tid", None) == tid:
+            return False
+        if int(getattr(self, "_tx_v2_active_depth", 0)) > 0:
+            return False
+        if getattr(self, "_in_memory_stale", False):
+            return True
+        if not os.path.exists(conf_path):
             return False
         try:
             with open(conf_path, "rb") as fp:
-                disk_bytes = fp.read()
+                disk_sha = hashlib.sha256(fp.read()).hexdigest()
         except OSError:
             return False
-        disk_sha = hashlib.sha256(disk_bytes).hexdigest()
-        if disk_sha == loaded_sha:
-            return False
-        data = yaml.safe_load(disk_bytes.decode("utf-8"))
-        self._validate_config_strict(
-            data,
-            allow_dup_diag=bool(getattr(self, "_recovery_mode", False)),
-        )
-        self.config.clear()
-        self.config.update(deepcopy(data["config"]))
-        self.connections.clear()
-        self.connections.update(deepcopy(data["connections"]))
-        self.profiles.clear()
-        self.profiles.update(deepcopy(data["profiles"]))
-        self._loaded_config_sha256 = disk_sha
-        self._invalidate_connections_index_unlocked()
-        return True
+        return disk_sha != loaded_sha
+
+    def _ensure_in_memory_fresh_unlocked(self) -> bool:
+        """Reload RAM state in-place from disk if stale; enforces journal gate and validate-before-mutate."""
+        with self._mutation_lock:
+            conf_path = getattr(self, "file", None)
+            loaded_sha = getattr(self, "_loaded_config_sha256", None)
+            if not conf_path or loaded_sha is None:
+                return False
+            tid = threading.get_ident()
+            if getattr(self, "_restore_txn_owner", None) == tid or getattr(self, "_reloading_owner_tid", None) == tid:
+                return False
+            if getattr(self, "defaultdir", None):
+                _assert_no_active_journals_locked(self.defaultdir)
+            if not self._should_reload_stale():
+                return False
+            if not os.path.exists(conf_path):
+                return False
+            try:
+                with open(conf_path, "rb") as fp:
+                    disk_bytes = fp.read()
+            except OSError:
+                return False
+            disk_sha = hashlib.sha256(disk_bytes).hexdigest()
+            if disk_sha == loaded_sha and not getattr(self, "_in_memory_stale", False):
+                return False
+
+            self._reloading_owner_tid = tid
+            try:
+                data = yaml.safe_load(disk_bytes.decode("utf-8"))
+                self._validate_config_strict(
+                    data,
+                    allow_dup_diag=bool(getattr(self, "_recovery_mode", False)),
+                )
+                new_cfg = deepcopy(data["config"])
+                new_conns = deepcopy(data["connections"])
+                new_profs = deepcopy(data["profiles"])
+
+                self.config.clear()
+                self.config.update(new_cfg)
+                self.connections.clear()
+                self.connections.update(new_conns)
+                self.profiles.clear()
+                self.profiles.update(new_profs)
+                self._loaded_config_sha256 = disk_sha
+                self._in_memory_stale = False
+                self._invalidate_connections_index_unlocked()
+                with suppress(Exception):
+                    self._rebuild_uid_index_unlocked(
+                        allow_dup_diag=bool(getattr(self, "_recovery_mode", False)),
+                    )
+                store = getattr(self, "secret_store", None)
+                if (
+                    store is not None
+                    and not getattr(self, "_recovery_mode", False)
+                    and os.path.lexists(getattr(store, "keybag_path", ""))
+                ):
+                    with suppress(Exception):
+                        store.reload_metadata_unlocked()
+                return True
+            finally:
+                self._reloading_owner_tid = None
+
+    def _reload_from_disk_if_stale_unlocked(self) -> bool:
+        """Reload RAM state from disk if config.yaml digest changed out-of-band; returns True if reloaded."""
+        return self._ensure_in_memory_fresh_unlocked()
 
     def _saveconfig_unlocked(self, conf, *, _raise_on_error=False, expected_fingerprint=None):
         if getattr(self, "_readonly_snapshot", False) and not getattr(self, "file", None):
@@ -933,6 +1194,11 @@ class configfile:
         if getattr(self, "_recovery_readonly", False) and not getattr(self, "_allow_recovery_write", False):
             raise InvalidConfigurationError(
                 "Configuration is in recovery read-only mode; complete migration recovery or repair first."
+            )
+        if getattr(self, "defaultdir", None):
+            _assert_no_active_journals_locked(
+                self.defaultdir,
+                allow_migrate_journal=(getattr(self, "_recovery_write_scope", None) == "migrate"),
             )
         # Save config file atomically inside _mutation_lock without invoking hooks or printer
         newconfig = {
@@ -957,13 +1223,20 @@ class configfile:
                 raise
             return 1, f"Failed to save config: {e}"
 
+        yaml_sha = ""
         with suppress(OSError), open(conf, "rb") as fp:
-            self._loaded_config_sha256 = hashlib.sha256(fp.read()).hexdigest()
+            yaml_sha = hashlib.sha256(fp.read()).hexdigest()
+            self._loaded_config_sha256 = yaml_sha
 
-        # YAML is safely committed on disk; fsync dir and sidecar caches are non-fatal
+        # YAML is safely committed on disk (fsync(tmp) -> os.replace -> fsync_dir) BEFORE sidecar caches & post-hooks
         self._fsync_dir_nonfatal(conf)
         try:
-            self._atomic_write_text_unlocked(self.cachefile, lambda f: json.dump(newconfig, f), fsync_file=False)
+            cache_env = _build_cache_envelope(newconfig, config_sha256=yaml_sha)
+            self._atomic_write_text_unlocked(
+                self.cachefile,
+                lambda f, _env=cache_env: json.dump(_env, f),
+                fsync_file=False,
+            )
             self._cache_dirty = False
             if self._is_context_filtering_enabled_unlocked():
                 self._generate_nodes_cache_unlocked(_raise_on_error=True)
@@ -1009,6 +1282,11 @@ class configfile:
         save_desc = type(self).__dict__.get("_saveconfig")
         mocked_save = "_saveconfig" in self.__dict__ or not isinstance(save_desc, MethodHook)
         with self._mutation_lock:
+            if getattr(self, "defaultdir", None):
+                _assert_no_active_journals_locked(
+                    self.defaultdir,
+                    allow_migrate_journal=(getattr(self, "_recovery_write_scope", None) == "migrate"),
+                )
             tx_depth = int(getattr(self, "_tx_v2_active_depth", 0))
             if tx_depth == 0:
                 if not mocked_save and expected_fingerprint is None:
@@ -1061,13 +1339,25 @@ class configfile:
     def refresh_cache(self):
         """Rebuild JSON and fzf sidecar caches atomically; returns True on success."""
         with self._mutation_lock:
+            if getattr(self, "defaultdir", None) and not getattr(self, "_recovery_mode", False):
+                _assert_no_active_journals_locked(self.defaultdir)
             snapshot = {
                 "config": self.config,
                 "connections": self.connections,
                 "profiles": self.profiles,
             }
+            yaml_sha = getattr(self, "_loaded_config_sha256", None) or ""
+            conf_path = getattr(self, "file", None)
+            if conf_path and os.path.exists(conf_path):
+                with suppress(OSError), open(conf_path, "rb") as _fp:
+                    yaml_sha = hashlib.sha256(_fp.read()).hexdigest()
+            cache_env = _build_cache_envelope(snapshot, config_sha256=yaml_sha)
             try:
-                self._atomic_write_text_unlocked(self.cachefile, lambda f: json.dump(snapshot, f), fsync_file=False)
+                self._atomic_write_text_unlocked(
+                    self.cachefile,
+                    lambda f, _env=cache_env: json.dump(_env, f),
+                    fsync_file=False,
+                )
                 self._generate_nodes_cache_unlocked(_raise_on_error=True)
                 self._cache_dirty = False
                 return True
@@ -1225,6 +1515,10 @@ class configfile:
                     os.path.join(base, VAULT_KEYSET_FILENAME),
                     os.path.join(base, VAULT_LOCK_FILENAME),
                     os.path.join(base, MIGRATE_JOURNAL_FILENAME),
+                    os.path.join(base, RESTORE_JOURNAL_FILENAME),
+                    os.path.join(base, SYNC_PENDING_FILENAME),
+                    os.path.join(base, SYNC_PENDING_LOCK_FILENAME),
+                    os.path.join(base, PORTABLE_KEYBAG_PENDING_FILENAME),
                     os.path.join(base, "users", "registry.yaml"),
                     os.path.join(base, "users", ".registry_initialized"),
                     os.path.join(base, "users", ".registry.lock"),
@@ -1319,6 +1613,8 @@ class configfile:
 
     def _createkey(self, keyfile):
         # Create key file atomically with 0o600 mode without overwriting any concurrent winner
+        if getattr(self, "defaultdir", None):
+            _assert_no_active_journals_locked(self.defaultdir)
         from Crypto.PublicKey import RSA
 
         if os.path.lexists(keyfile):

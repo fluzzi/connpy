@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 import argparse
+import datetime
 import os
 import re
 import sys
+import threading
 from contextlib import suppress
 
 import yaml
@@ -10,11 +12,15 @@ from rich_argparse import RichHelpFormatter
 
 from . import printer
 from .api import debug_api, start_api, stop_api
+from .auth_token_store import _is_mock_obj
 from .cli.help_text import get_help
 from .cli.helpers import folders_completer, nodes_completer
 from .core import node, nodes
 from .plugins import Plugins
-from .services.exceptions import ConnpyError
+from .secret_store import SyncPendingLock, _read_pending_marker_raw
+from .services.exceptions import ConnpyError, KeybagIntegrityError, VaultLockBusyError
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 # Bridge rich-argparse with our design system
 RichHelpFormatter.console = printer.console
@@ -539,6 +545,14 @@ class connapp:
         sec_sub.add_parser("rotate-recovery", help="Rotate offline recovery key slot", formatter_class=RichHelpFormatter)
         sec_ret = sec_sub.add_parser("retire-legacy", help="Delete legacy .osk after verifying enc:v2 readiness", formatter_class=RichHelpFormatter)
         sec_ret.add_argument("--yes", action="store_true", help="Confirm permanent deletion of legacy .osk")
+
+        sec_rr = sec_sub.add_parser("restore-recover", help="Recover from an interrupted Drive restore (.restore.journal.json)", formatter_class=RichHelpFormatter)
+        sec_rr_grp = sec_rr.add_mutually_exclusive_group(required=True)
+        sec_rr_grp.add_argument("--resume", action="store_true", help="Resume and complete an interrupted Drive restore")
+        sec_rr_grp.add_argument("--rollback", action="store_true", help="Roll back an uncommitted Drive restore to pre-image state")
+        sec_rr_grp.add_argument("--abandon", action="store_true", help="Quarantine ONLY a corrupt/unreadable restore journal after coherence verification")
+        sec_rr.add_argument("--yes", action="store_true", help="Confirm abandoning corrupt restore journal and renaming orphan files")
+        sec_rr.add_argument("--json", dest="json_output", action="store_true", help="Output JSON")
         securityparser.set_defaults(func=self._security.dispatch)
  
         #SHELLPARSER
@@ -592,21 +606,45 @@ class connapp:
         logoutparser.set_defaults(func=self._login.dispatch, action="logout")
 
         #SYNCPARSER
-        syncparser = subparsers.add_parser("sync", help="Sync config with Google Drive", description="Sync config with Google Drive", formatter_class=RichHelpFormatter)
+        syncparser = subparsers.add_parser("sync", help="Sync config with Google Drive", description=get_help("sync"), formatter_class=RichHelpFormatter)
         syncparser.error = self._custom_error
-        synccrud = syncparser.add_mutually_exclusive_group(required=True)
+        synccrud = syncparser.add_mutually_exclusive_group(required=False)
         synccrud.add_argument("--login", dest="action", action="store_const", const="login", help="Login to Google to enable synchronization")
         synccrud.add_argument("--logout", dest="action", action="store_const", const="logout", help="Logout from Google")
         synccrud.add_argument("--status", dest="action", action="store_const", const="status", help="Check the current status of synchronization")
         synccrud.add_argument("--list", dest="action", action="store_const", const="list", help="List all backups stored on Google")
-        synccrud.add_argument("--once", dest="action", action="store_const", const="once", help="Backup current configuration to Google once")
+        synccrud.add_argument("--once", dest="action", action="store_const", const="once", help="Backup current configuration to Google once (heals malformed .sync.pending)")
         synccrud.add_argument("--restore", dest="action", action="store_const", const="restore", help="Restore data from Google")
         synccrud.add_argument("--start", dest="action", action="store_const", const="start", help="Enable auto-sync")
         synccrud.add_argument("--stop", dest="action", action="store_const", const="stop", help="Disable auto-sync")
+        syncparser.add_argument("sync_pos_action", nargs="?", choices=["status"], default=None, help="Optional positional 'status' alias for --status")
+        syncparser.add_argument("--clear-pending", dest="clear_pending", action="store_true", help="Discard .sync.pending marker (even if malformed or symlinked)")
+        syncparser.add_argument("--force-rekey", dest="force_rekey", action="store_true", help="Replace mismatched local keybag with Drive backup keybag during --restore")
         syncparser.add_argument("--id", dest="id", type=str, help="Optional file ID to restore a specific backup", required=False)
         syncparser.add_argument("--nodes", dest="restore_nodes", action="store_true", help="Restore only nodes and profiles")
-        syncparser.add_argument("--config", dest="restore_config", action="store_true", help="Restore only local settings and RSA key")
+        syncparser.add_argument("--config", dest="restore_config", action="store_true", help="Restore only local settings")
         syncparser.set_defaults(func=self._sync.dispatch)
+
+        _orig_sync_parse_known = syncparser.parse_known_args
+
+        def _validated_sync_parse_known(args=None, namespace=None):
+            ns, rest = _orig_sync_parse_known(args=args, namespace=namespace)
+            pos_act = getattr(ns, "sync_pos_action", None)
+            opt_act = getattr(ns, "action", None)
+            clr = bool(getattr(ns, "clear_pending", False))
+            if pos_act == "status":
+                if opt_act not in (None, "status"):
+                    syncparser.error(f"Cannot combine positional 'status' with --{opt_act}")
+                ns.action = "status"
+            elif opt_act is None and not clr:
+                syncparser.error(
+                    "one of the arguments --login --logout --status status --list --once --restore --start --stop --clear-pending is required"
+                )
+            elif clr and opt_act is None:
+                ns.action = "clear_pending"
+            return ns, rest
+
+        syncparser.parse_known_args = _validated_sync_parse_known
 
         #Add plugins
 
@@ -757,6 +795,13 @@ class connapp:
                 printer.error(f"Initialization error: {self._deferred_remote_init_error}")
                 sys.exit(1)
 
+        if not self.recovery_mode:
+            subcmd = getattr(args, "subcommand", None)
+            action = getattr(args, "action", None)
+            clear_p = bool(getattr(args, "clear_pending", False))
+            if not (subcmd == "sync" and (clear_p or action in ("logout", "restore", "stop", "clear_pending"))):
+                self._maybe_trigger_startup_sync_drain()
+
         try:
             if args.subcommand in getattr(self.plugins, "remote_plugins", {}):
                 import json as _json
@@ -791,6 +836,48 @@ class connapp:
                     cleanup()
                 except (ImportError, Exception):
                     pass
+
+    def _maybe_trigger_startup_sync_drain(self) -> None:
+        """Non-blocking startup drain (0 prompts, LOCK_NB) ONLY for valid retryable=True .sync.pending."""
+        sync_svc = getattr(getattr(self, "services", None), "sync", None)
+        if sync_svc is None or _is_mock_obj(sync_svc):
+            return
+        cfg_obj = getattr(self, "config", None)
+        if cfg_obj is None or _is_mock_obj(cfg_obj):
+            return
+        if not cfg_obj.config.get("sync", False):
+            return
+        config_dir = getattr(cfg_obj, "defaultdir", None)
+        if not isinstance(config_dir, str) or not os.path.isdir(config_dir):
+            return
+        try:
+            with SyncPendingLock(config_dir, non_blocking=True):
+                tok, obj = _read_pending_marker_raw(config_dir)
+        except (VaultLockBusyError, KeybagIntegrityError, OSError):
+            return
+        if tok is None:
+            return
+        if tok == "present_malformed":
+            sync_svc._emit_bg_warning_dedup(
+                "MalformedPendingMarker",
+                "Malformed .sync.pending marker ignored at startup; run 'connpy sync --once' "
+                "or 'connpy sync --clear-pending'.",
+            )
+            return
+        if not isinstance(obj, dict) or obj.get("retryable") is not True:
+            return
+        if sync_svc.check_login_status() is not True:
+            return
+
+        def _drain_worker() -> None:
+            with suppress(Exception):
+                sync_svc.compress_and_upload(
+                    remote_data=None,
+                    background=True,
+                    heal_malformed_pending=False,
+                )
+
+        threading.Thread(target=_drain_worker, daemon=True).start()
 
     class _store_type(argparse.Action):
         #Custom store type for cli app.

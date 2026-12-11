@@ -1,3 +1,8 @@
+import datetime
+
+_UTC = datetime.timezone.utc  # noqa: UP017
+
+
 def get_help(type, parsers=None):
     if type == "export":
         return "Export /path/to/file.yml \[@subfolder1]\[@folder1] \[@subfolderN]\[@folderN]"
@@ -10,8 +15,19 @@ def get_help(type, parsers=None):
     if type == "security":
         return (
             "Manage enc:v2 vault encryption, crash-journaled v1->v2 migration (--config-dir supported), "
-            "slot enrollment (keyring, k8s), recovery keys, and verification. "
+            "restore recovery ('restore-recover --resume | --rollback | --abandon --yes'), "
+            "slot enrollment (keyring, k8s), recovery keys, lockless read-only 'status', and read-only 'verify'. "
+            "If a corrupt .restore.journal.json blocks operations, verify vault health with 'connpy security verify', "
+            "then run 'connpy security restore-recover --abandon --yes'. "
             "Note: once migrated to enc:v2, legacy v1 CLI/gRPC clients cannot decrypt enc:v2 secrets and must be upgraded."
+        )
+    if type == "sync":
+        return (
+            "Zero-Knowledge Google Drive synchronization & 5-file CAS transactional restore. "
+            "Supports '--once' (heals malformed .sync.pending), '--clear-pending' / 'sync status --clear-pending', "
+            "and '--restore [--force-rekey]' (local mode only for --force-rekey). "
+            "Note: in service_mode == 'remote', sync_remote auto-sync is intentionally inactive (fail-closed) "
+            "until SPEC-22 because remote enc:v2 keysets differ from the local machine keybag."
         )
     if type == "node":
         return "node\[@subfolder]\[@folder]\nConnect to specific node or show all matching nodes\n\[@subfolder]\[@folder]\nShow all available connections globally or in specified path"

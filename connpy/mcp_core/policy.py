@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import ipaddress
 import json
@@ -29,9 +30,12 @@ from connpy.auth_utils import (
     validate_fallback_entries,
     validate_json_depth_and_size,
 )
+from connpy.secret_store import is_enc_v2_blob
 from connpy.services.exceptions import InvalidConfigurationError
 
 from .models import is_sensitive_key, validate_safe_regex
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 OS_FAMILIES: dict[str, frozenset[str]] = {
     "nos_6wind": frozenset({"6wind", "vrouter", "6wind_vrouter", "nos_6wind"}),
@@ -77,7 +81,8 @@ SAFE_PIPE_FILTERS: tuple[str, ...] = (
 ENDPOINT_IDENTITY_FIELDS: tuple[str, ...] = ("host", "port", "protocol", "jumphost", "user")
 
 # Synchronized invariant with NodeService._CONNECTION_FIELDS:
-# NodeService._CONNECTION_FIELDS - {"id", "folder", "subfolder", "type"} == ALLOWED_MCP_NODE_FIELDS.
+# NodeService._CONNECTION_FIELDS - {"id", "folder", "subfolder", "type"} == ALLOWED_MCP_NODE_FIELDS
+# (enc:v2 unique_id is managed server-side / via assigned_crypto_uid rather than raw MCP node updates).
 ALLOWED_MCP_NODE_FIELDS: frozenset[str] = frozenset({
     "host",
     "port",
@@ -2469,6 +2474,9 @@ def _is_literal_secret_replacement(
     fb_present = "fallback" in updates
     fb = updates.get("fallback")
 
+    def _is_sealed_blob(val: str) -> bool:
+        return is_rsa_blob(val) or is_enc_v2_blob(val)
+
     def _fb_is_cleared(val: Any) -> bool:
         return val in ("", None, [])
 
@@ -2478,16 +2486,16 @@ def _is_literal_secret_replacement(
         if extract_profile_refs_from_value(val):
             return False
         if isinstance(val, str):
-            return not is_compose_expression(val) and not is_rsa_blob(val)
+            return not is_compose_expression(val) and not _is_sealed_blob(val)
         if isinstance(val, (list, tuple)):
             for item in val:
                 if isinstance(item, str):
-                    if item.startswith("@") or is_compose_expression(item) or is_rsa_blob(item):
+                    if item.startswith("@") or is_compose_expression(item) or _is_sealed_blob(item):
                         return False
                 elif isinstance(item, dict):
                     p_val = item.get("password", "")
                     if isinstance(p_val, str) and (
-                        p_val.startswith("@") or is_compose_expression(p_val) or is_rsa_blob(p_val)
+                        p_val.startswith("@") or is_compose_expression(p_val) or _is_sealed_blob(p_val)
                     ):
                         return False
                     if isinstance(p_val, (list, tuple)) and not _fb_is_literal_only(p_val):
@@ -2511,7 +2519,7 @@ def _is_literal_secret_replacement(
         or pw == ""
         or pw.startswith("@")
         or is_compose_expression(pw)
-        or is_rsa_blob(pw)
+        or _is_sealed_blob(pw)
     ):
         return False
     if existing_has_fb and not fb_present:

@@ -1,6 +1,9 @@
 import argparse
+import datetime
 import os
 import sys
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 from rich.panel import Panel
 from rich.prompt import Prompt
@@ -307,7 +310,15 @@ class _ProposalsArgumentParser(argparse.ArgumentParser):
         self.add_argument("proposal_id", nargs="?", default=None)
         self.add_argument(
             "--status",
-            choices=["pending", "applying", "approved", "rejected", "expired", "failed"],
+            choices=[
+                "pending",
+                "pending_unlock",
+                "applying",
+                "approved",
+                "rejected",
+                "expired",
+                "failed",
+            ],
             default=None,
             dest="status",
         )
@@ -390,6 +401,10 @@ def _render_proposal_wysiwyg(
     )
     if rec.before_osk_hash:
         _p(f"Before .osk Hash:      {sanitize_fn(rec.before_osk_hash, single_line=True)}")
+    if getattr(rec, "before_keyset_public_id", None):
+        _p(
+            f"Keyset ID:             {sanitize_fn(rec.before_keyset_public_id, single_line=True)}"
+        )
     if rec.applied_inventory_hash:
         _p(
             f"Applied Inv Hash:      {sanitize_fn(rec.applied_inventory_hash, single_line=True)}"
@@ -407,6 +422,16 @@ def _render_proposal_wysiwyg(
     _p(f"Proposal Digest:       {sanitize_fn(rec.proposal_digest, single_line=True)}")
     _p(f"Semantic Policy Hash:  {sanitize_fn(rec.semantic_policy_hash, single_line=True)}")
 
+    if getattr(rec, "obsolete_v1", False):
+        _p(
+            "WARNING [OBSOLETE V1 PROPOSAL]: Proposal was created under legacy v1 (.osk); "
+            "cannot execute against enc:v2 vault and must be re-proposed."
+        )
+    if eff_status == "pending_unlock":
+        _p(
+            "WARNING [PENDING UNLOCK]: Proposal requires unlocking the local enc:v2 vault "
+            "before final promotion and approval."
+        )
     if eff_status == "applying":
         _p(
             "WARNING [APPLYING RECOVERY]: Proposal is in 'applying' state; verify live vs "
@@ -818,6 +843,9 @@ class AIHandler:
 
             if ns.subcommand == "list":
                 res = store.list_proposals(status=ns.status)
+                for _pitem in res.get("proposals", []):
+                    if isinstance(_pitem, dict):
+                        _pitem.pop("proposal_hmac", None)
                 status_counts: dict[str, int] = {}
                 for item in res["proposals"]:
                     st = str(item.get("status", "unknown"))
@@ -893,6 +921,7 @@ class AIHandler:
                     eff_status = rec.effective_status or rec.status
                     view = rec.to_dict()
                     view.pop("nonce", None)
+                    view.pop("proposal_hmac", None)
                     view["status"] = eff_status
                     view["raw_status"] = rec.status
                     view["effective_status"] = eff_status
@@ -939,6 +968,12 @@ class AIHandler:
                     raise ProposalExpiredError(
                         f"Proposal '{rec.proposal_id}' expired at {rec.expires_at}"
                     )
+                if eff_status == ProposalStatus.PENDING_UNLOCK.value:
+                    cfg_store = getattr(self.app.config, "secret_store", None)
+                    if cfg_store is not None:
+                        cfg_store.ensure_unlocked(interactive=True)
+                    rec = store.promote_pending_unlock_locked(rec.proposal_id)
+                    eff_status = rec.effective_status or rec.status
                 if eff_status != ProposalStatus.PENDING.value:
                     raise ProposalReplayError(
                         f"Proposal '{rec.proposal_id}' is already in status '{eff_status}' and cannot be re-executed"
@@ -999,6 +1034,7 @@ class AIHandler:
                     policy_engine=policy_engine,
                     audit_logger=audit_logger,
                     remote_mode=False,
+                    secret_store=getattr(self.app.config, "secret_store", None),
                 )
                 result = executor.approve_proposal(rec.proposal_id, reason=ns.reason)
                 if ns.json_output:

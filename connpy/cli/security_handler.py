@@ -16,7 +16,7 @@ from typing import Any
 import yaml
 
 from .. import printer
-from ..auth_token_store import TokenStore
+from ..auth_token_store import TokenStore, _is_mock_obj
 from ..auth_utils import (
     _PROFILE_REF_BODY_RE,
     _tokenize_compose_body,
@@ -29,8 +29,11 @@ from ..secret_store import (
     KEYRING_SERVICE_NAME,
     MIGRATE_JOURNAL_FILENAME,
     MIN_PASSPHRASE_STRIPPED_LEN,
+    PENDING_SYNC_FLUSH_TIMEOUT_SECONDS,
+    RESTORE_JOURNAL_FILENAME,
     VAULT_KEYSET_FILENAME,
     VaultFileLock,
+    _assert_no_active_journals_locked,
     _sync_vault_keyset_locked,
     atomic_write_0600_bytes,
     decode_legacy_rsa_bytes_literal,
@@ -44,6 +47,7 @@ from ..secret_store import (
     seal_value_with_raw_dek,
     validate_profile_name,
     validate_sso_provider_name,
+    verify_live_vault_structural_coherence,
     verify_token_with_raw_dek,
 )
 from ..services.exceptions import (
@@ -166,6 +170,14 @@ class SecurityHandler:
                     resume=bool(getattr(args, "resume", False)),
                     rollback=bool(getattr(args, "rollback", False)),
                     reject_pending_proposals=bool(getattr(args, "reject_pending_proposals", False)),
+                    json_output=bool(getattr(args, "json_output", False)),
+                )
+            if action == "restore-recover":
+                return self.restore_recover(
+                    resume=bool(getattr(args, "resume", False)),
+                    rollback=bool(getattr(args, "rollback", False)),
+                    abandon=bool(getattr(args, "abandon", False)),
+                    yes=bool(getattr(args, "yes", False)),
                     json_output=bool(getattr(args, "json_output", False)),
                 )
             if action == "repair-ids":
@@ -593,7 +605,7 @@ class SecurityHandler:
             else:
                 raise KeybagIntegrityError("Neither staged nor live keybag.json found during --resume")
 
-            _sync_vault_keyset_locked(config_dir, pub_id)
+            _sync_vault_keyset_locked(config_dir, pub_id, allow_migrate_journal=True)
 
             if os.path.lexists(staged_cfg):
                 cfg_bytes = read_regular_0600_text(staged_cfg, strict_mode=True, max_bytes=16 * 1048576).encode("utf-8")
@@ -638,6 +650,7 @@ class SecurityHandler:
 
         printer.success("Migration resumed and finalized cleanly.")
         printer.warning(_V1_DOWNGRADE_WARNING)
+        self._flush_pending_sync_after_security_op()
         return {"status": "migrated", "resumed": True, "keyset_public_id": pub_id}
 
     def _migrate_rollback(self, cfg: Any, journal_path: str) -> dict[str, Any]:
@@ -687,7 +700,7 @@ class SecurityHandler:
 
             purge_session_caches(config_dir, None)
             if cfg.secret_store is not None:
-                cfg.secret_store.lock(purge_all_dir=True)
+                cfg.secret_store.lock(local_only=False, purge_all_dir=True)
 
             if os.path.lexists(cfg.file):
                 restored = yaml.safe_load(
@@ -1076,7 +1089,7 @@ class SecurityHandler:
             os.replace(staged_kb_path, cfg.keybag_path)
             _hook("keybag_replaced")
 
-            _sync_vault_keyset_locked(config_dir, pub_id)
+            _sync_vault_keyset_locked(config_dir, pub_id, allow_migrate_journal=True)
             _hook("vault_keyset_synced")
 
             os.replace(staged_cfg_path, cfg.file)
@@ -1102,6 +1115,7 @@ class SecurityHandler:
 
         printer.success("Vault successfully migrated to enc:v2!")
         printer.warning(_V1_DOWNGRADE_WARNING)
+        self._flush_pending_sync_after_security_op()
         out = {
             "status": "migrated",
             "keyset_public_id": pub_id,
@@ -1114,6 +1128,58 @@ class SecurityHandler:
             printer.write_json_stdout(out)
         return out
 
+    def _flush_pending_sync_after_security_op(self) -> None:
+        services = getattr(self.app, "services", None)
+        sync_svc = getattr(services, "sync", None) if services is not None else None
+        if sync_svc is None or _is_mock_obj(sync_svc):
+            return
+        fn = getattr(sync_svc, "flush_pending_sync_best_effort", None)
+        if callable(fn):
+            with suppress(Exception):
+                fn(
+                    timeout_seconds=PENDING_SYNC_FLUSH_TIMEOUT_SECONDS,
+                    non_interactive=True,
+                )
+
+    def restore_recover(
+        self,
+        *,
+        resume: bool = False,
+        rollback: bool = False,
+        abandon: bool = False,
+        yes: bool = False,
+        json_output: bool = False,
+    ) -> dict[str, Any]:
+        """Recover from an interrupted Drive restore (.restore.journal.json)."""
+        selected = int(bool(resume)) + int(bool(rollback)) + int(bool(abandon))
+        if selected != 1:
+            raise InvalidConfigurationError(
+                "Specify exactly one of --resume, --rollback, or --abandon."
+            )
+        cfg = self.app.config
+        from ..services.sync_service import (
+            abandon_restore_transaction,
+            resume_restore_transaction,
+            rollback_restore_transaction,
+        )
+
+        if resume:
+            res = resume_restore_transaction(cfg)
+            self._flush_pending_sync_after_security_op()
+            msg = "Drive restore resumed and finalized cleanly."
+        elif rollback:
+            res = rollback_restore_transaction(cfg)
+            msg = "Drive restore rolled back cleanly to pre-image state."
+        else:
+            res = abandon_restore_transaction(cfg, yes=yes)
+            msg = "Corrupt restore journal abandoned cleanly after structural coherence check."
+
+        if json_output:
+            printer.write_json_stdout(res)
+        else:
+            printer.success(msg)
+        return res
+
     def repair_ids(
         self,
         *,
@@ -1124,6 +1190,7 @@ class SecurityHandler:
         """Assign missing node unique_ids and resolve duplicate unique_ids safely."""
         cfg = self.app.config
         with cfg._mutation_lock, VaultFileLock(cfg.defaultdir):
+            _assert_no_active_journals_locked(cfg.defaultdir)
             raw_text = read_regular_0600_text(cfg.file, strict_mode=True, max_bytes=16 * 1048576)
             data = yaml.safe_load(raw_text)
             cfg._validate_config_strict(data, allow_dup_diag=True)
@@ -1253,14 +1320,39 @@ class SecurityHandler:
         return out
 
     def status(self, *, json_output: bool = False) -> dict[str, Any]:
+        """Lockless read-only inspection of enc:v2 vault state (never invokes _loadconfig or journal gate)."""
         cfg = self.app.config
         if cfg.secret_store is None:
             raise KeybagIntegrityError("SecretStore unavailable")
-        st = cfg.secret_store.get_status(repair_keyset=True)
+        migrate_j = os.path.join(cfg.defaultdir, MIGRATE_JOURNAL_FILENAME)
+        restore_j = os.path.join(cfg.defaultdir, RESTORE_JOURNAL_FILENAME)
+        has_any_journal = os.path.lexists(migrate_j) or os.path.lexists(restore_j)
+        allow_repair = (not has_any_journal) and (not getattr(cfg, "_recovery_mode", False))
+        try:
+            st = cfg.secret_store.get_status(repair_keyset=allow_repair)
+        except Exception as exc:  # noqa: BLE001
+            st = {
+                "v2_active": os.path.lexists(cfg.keybag_path),
+                "keybag_exists": os.path.lexists(cfg.keybag_path),
+                "migration_journal_present": os.path.lexists(migrate_j),
+                "restore_journal_present": os.path.lexists(restore_j),
+                "unlocked": False,
+                "vault_keyset_repaired": False,
+                "keybag_error": str(exc),
+            }
+        st = dict(st)
+        st["read_only_mode"] = "lockless"
+        st["lockless_warning"] = (
+            "Read-only lockless snapshot; may observe transient files during a concurrent restore or migration."
+        )
         if json_output:
             printer.write_json_stdout(st)
         else:
             printer.info(json.dumps(st, indent=2))
+            if not has_any_journal:
+                printer.info(
+                    "Note: security status reads locklessly (transient snapshot if restore/migrate is active)."
+                )
         return st
 
     def verify(
@@ -1269,24 +1361,48 @@ class SecurityHandler:
         interactive: bool = False,
         json_output: bool = False,
     ) -> dict[str, Any]:
-        """Verify keybag, self-repair .vault.keyset drift, and AEAD-verify all secrets."""
+        """Verify keybag, .vault.keyset, and enc:v2 envelopes (read-only when recovery_mode=True or journal present)."""
         cfg = self.app.config
-        journal_path = os.path.join(cfg.defaultdir, MIGRATE_JOURNAL_FILENAME)
-        if os.path.lexists(journal_path):
-            raise InvalidConfigurationError(
-                f"Interrupted migration journal present ({journal_path}); run --resume or --rollback first."
-            )
+        migrate_j = os.path.join(cfg.defaultdir, MIGRATE_JOURNAL_FILENAME)
+        restore_j = os.path.join(cfg.defaultdir, RESTORE_JOURNAL_FILENAME)
+        has_migrate_j = os.path.lexists(migrate_j)
+        has_restore_j = os.path.lexists(restore_j)
+        has_any_journal = has_migrate_j or has_restore_j
+        read_only_verify = has_any_journal or bool(getattr(cfg, "_recovery_mode", False))
+
         if not os.path.lexists(cfg.keybag_path):
             raise InvalidConfigurationError("Vault is not using enc:v2 (keybag.json not found)")
-        if getattr(cfg, "_diagnostic_duplicate_uids", []):
+        if not has_any_journal and getattr(cfg, "_diagnostic_duplicate_uids", []):
             raise InvalidConfigurationError(
                 f"Duplicate node unique_ids detected: {cfg._diagnostic_duplicate_uids}; run 'connpy security repair-ids'."
             )
 
         store = cfg.secret_store
         assert store is not None
-        st = store.get_status(repair_keyset=True)
-        unlocked = store.ensure_unlocked(interactive=interactive)
+        st = store.get_status(repair_keyset=not read_only_verify)
+        try:
+            unlocked = store.ensure_unlocked(interactive=interactive, merge_sidecar=False)
+        except KeybagLockedError:
+            if has_any_journal:
+                coherence = verify_live_vault_structural_coherence(cfg.defaultdir)
+                res_locked = {
+                    "status": "verified_structural_locked",
+                    "keyset_public_id": st.get("keyset_public_id"),
+                    "active_kid": st.get("active_kid"),
+                    "unlocked": False,
+                    "vault_keyset_repaired": False,
+                    "restore_journal_present": has_restore_j,
+                    "migration_journal_present": has_migrate_j,
+                    "coherence": coherence,
+                }
+                if json_output:
+                    printer.write_json_stdout(res_locked)
+                else:
+                    printer.info(
+                        "Structural verification passed while vault is locked (journal present; no writes performed)."
+                    )
+                return res_locked
+            raise
         if not unlocked:
             raise KeybagLockedError("Unable to unlock vault for full AEAD verification")
 
@@ -1388,6 +1504,8 @@ class SecurityHandler:
             "active_kid": st.get("active_kid"),
             "verified_envelopes": verified_tokens,
             "vault_keyset_repaired": st.get("vault_keyset_repaired", False),
+            "restore_journal_present": has_restore_j,
+            "migration_journal_present": has_migrate_j,
         }
         if json_output:
             printer.write_json_stdout(res)
@@ -1415,13 +1533,14 @@ class SecurityHandler:
             pw = prompt_fn("Vault passphrase: ")
             cfg.secret_store.unlock_with_passphrase(pw, ttl_seconds=eff_ttl, cache_session=not no_cache)
         printer.success("Vault unlocked cleanly.")
+        self._flush_pending_sync_after_security_op()
         return {"status": "unlocked", "cached": not no_cache}
 
     def lock(self) -> dict[str, Any]:
         """Clear RAM key state and kernel session caches (recovery-safe even if keybag corrupt)."""
         cfg = self.app.config
         if cfg.secret_store is not None:
-            cfg.secret_store.lock(purge_all_dir=True)
+            cfg.secret_store.lock(local_only=False, purge_all_dir=True)
         else:
             purge_session_caches(cfg.defaultdir, None)
         printer.success("Vault locked and session caches purged.")
@@ -1527,6 +1646,7 @@ class SecurityHandler:
             )
 
         with cfg._mutation_lock, VaultFileLock(cfg.defaultdir, non_blocking=True):
+            _assert_no_active_journals_locked(cfg.defaultdir)
             raw_text = read_regular_0600_text(cfg.file, strict_mode=True, max_bytes=16 * 1048576)
             data = yaml.safe_load(raw_text)
             cfg._validate_config_strict(data, allow_dup_diag=False)

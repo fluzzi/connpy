@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import difflib
 import fcntl
 import hashlib
@@ -17,7 +18,6 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
@@ -29,13 +29,23 @@ from connpy.auth_utils import (
     sanitize_log_message,
     validate_compose_syntax,
 )
+from connpy.secret_store import (
+    SecretStore,
+    is_enc_v2_blob,
+    parse_enc_v2_header,
+)
 from connpy.services.exceptions import (
+    ActiveKeyMismatchError,
     ConnpyError,
     InvalidConfigurationError,
+    KeybagIntegrityError,
+    LegacyCiphertextRejectedError,
     NodeAlreadyExistsError,
     NodeNotFoundError,
     ReservedNameError,
 )
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 from . import policy as _policy_mod
 from .audit import AuditLogger, _reject_symlink_ancestors
@@ -71,6 +81,7 @@ _REDACTION_PLACEHOLDERS: frozenset[str] = frozenset({
     "[REDACTED]",
     "[REDACTED_TOKEN]",
     "[REDACTED_KEY]",
+    "[REDACTED_ENC_BLOB]",
 })
 _INLINE_KV_SECRET_RE = re.compile(
     r"(?i)\b(?:password|passphrase|secret|token|api_key|apikey)[ \t]*=[ \t]*([^\s,;]+)"
@@ -109,6 +120,7 @@ class ProposalStatus(str, Enum):
     """Closed state machine statuses for durable MCP proposals."""
 
     PENDING = "pending"
+    PENDING_UNLOCK = "pending_unlock"
     APPLYING = "applying"
     APPROVED = "approved"
     REJECTED = "rejected"
@@ -156,7 +168,7 @@ def validate_proposal_id(proposal_id: Any) -> str:
 
 
 def _utc_iso_from_epoch(epoch: float) -> str:
-    return datetime.fromtimestamp(float(epoch), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.datetime.fromtimestamp(float(epoch), tz=_UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _canonical_json_bytes(obj: Any) -> bytes:
@@ -258,6 +270,12 @@ def _is_non_plaintext_secret_str(val: str) -> bool:
         return True
     if _policy_mod._PROFILE_REF_RE.fullmatch(val):
         return True
+    if is_enc_v2_blob(val):
+        try:
+            parse_enc_v2_header(val)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
     if is_compose_expression(val):
         try:
             validate_compose_syntax(val)
@@ -357,10 +375,98 @@ def _encrypt_secret_fields_with_pub(payload: dict[str, Any], pub: Any) -> dict[s
     return out
 
 
-def encrypt_payload_plaintext_secrets(payload: dict[str, Any], cfg: Any) -> dict[str, Any]:
-    """Encrypt plaintext password/fallback leaves using cfg.publickey."""
+def _encrypt_secret_fields_with_fn(
+    payload: dict[str, Any],
+    encrypt_fn: Callable[[str, str], str],
+) -> dict[str, Any]:
+    def _is_plain(val: Any) -> bool:
+        return isinstance(val, str) and not _is_non_plaintext_secret_str(val)
+
+    out = deepcopy(payload)
+    pw = out.get("password")
+    if _is_plain(pw):
+        out["password"] = encrypt_fn(pw, "node.password")
+    elif isinstance(pw, list):
+        out["password"] = [
+            encrypt_fn(item, "node.password") if _is_plain(item) else item
+            for item in pw
+        ]
+
+    fb = out.get("fallback")
+    if _is_plain(fb):
+        out["fallback"] = encrypt_fn(fb, "node.fallback")
+    elif isinstance(fb, dict):
+        fb_copy = deepcopy(fb)
+        epw = fb_copy.get("password")
+        if _is_plain(epw):
+            fb_copy["password"] = encrypt_fn(epw, "node.fallback")
+        elif isinstance(epw, list):
+            fb_copy["password"] = [
+                encrypt_fn(x, "node.fallback") if _is_plain(x) else x
+                for x in epw
+            ]
+        out["fallback"] = fb_copy
+    elif isinstance(fb, list):
+        new_fb: list[Any] = []
+        for entry in fb:
+            if isinstance(entry, dict):
+                ecopy = deepcopy(entry)
+                epw = ecopy.get("password")
+                if _is_plain(epw):
+                    ecopy["password"] = encrypt_fn(epw, "node.fallback")
+                elif isinstance(epw, list):
+                    ecopy["password"] = [
+                        encrypt_fn(x, "node.fallback") if _is_plain(x) else x
+                        for x in epw
+                    ]
+                new_fb.append(ecopy)
+            elif _is_plain(entry):
+                new_fb.append(encrypt_fn(entry, "node.fallback"))
+            else:
+                new_fb.append(entry)
+        out["fallback"] = new_fb
+    return out
+
+
+def encrypt_payload_plaintext_secrets_with_store(
+    payload: dict[str, Any],
+    store: SecretStore,
+    *,
+    owner_scope: str,
+) -> dict[str, Any]:
+    """Seal plaintext password/fallback leaves using enc:v2 SecretStore bound to owner_scope."""
     if not payload_has_plaintext_secrets(payload):
         return deepcopy(payload)
+    store.ensure_unlocked(interactive=False)
+    return _encrypt_secret_fields_with_fn(
+        payload,
+        lambda plain, ftype: store.encrypt(plain, owner_scope=owner_scope, field_type=ftype),
+    )
+
+
+def encrypt_payload_plaintext_secrets(
+    payload: dict[str, Any],
+    cfg: Any,
+    *,
+    owner_scope: str | None = None,
+) -> dict[str, Any]:
+    """Encrypt plaintext password/fallback leaves using v2 SecretStore (when v2 active) or cfg.publickey."""
+    if not payload_has_plaintext_secrets(payload):
+        return deepcopy(payload)
+
+    is_v2_fn = getattr(cfg, "_is_v2_security_active", None)
+    if callable(is_v2_fn) and not hasattr(cfg, "assert_called") and bool(is_v2_fn()):
+        store = getattr(cfg, "secret_store", None)
+        if store is None:
+            raise KeybagIntegrityError("enc:v2 is active without SecretStore")
+        eff_scope = owner_scope
+        if not eff_scope:
+            uid = payload.get("unique_id")
+            if isinstance(uid, str) and uid.strip():
+                eff_scope = f"node:{uid.strip()}"
+            else:
+                raise InvalidConfigurationError("owner_scope is required for enc:v2 proposal encryption")
+        return encrypt_payload_plaintext_secrets_with_store(payload, store, owner_scope=eff_scope)
 
     if getattr(cfg, "_readonly_snapshot", False) and getattr(cfg, "_privatekey_obj", None) is None:
         raise FileNotFoundError("Cannot encrypt password: RSA key file (.osk) not found")
@@ -374,11 +480,17 @@ def encrypt_payload_plaintext_secrets(payload: dict[str, Any], cfg: Any) -> dict
 
 
 def encrypt_payload_plaintext_secrets_with_key_bytes(
-    payload: dict[str, Any], key_bytes: bytes | None
+    payload: dict[str, Any],
+    key_bytes: bytes | None,
+    *,
+    store: SecretStore | None = None,
+    owner_scope: str | None = None,
 ) -> dict[str, Any]:
-    """Encrypt plaintext password/fallback leaves using raw PEM key bytes."""
+    """Encrypt plaintext password/fallback leaves using v2 SecretStore (preferred) or raw PEM key bytes."""
     if not payload_has_plaintext_secrets(payload):
         return deepcopy(payload)
+    if store is not None and owner_scope:
+        return encrypt_payload_plaintext_secrets_with_store(payload, store, owner_scope=owner_scope)
     if not key_bytes:
         raise FileNotFoundError("Cannot encrypt password: RSA key file (.osk) not found")
     from Crypto.PublicKey import RSA
@@ -404,7 +516,7 @@ def _scan_proposal_non_sensitive_strings(
     """Verify non-RSA-blob strings carry no unredacted secret patterns or inline user:pass@ creds."""
 
     def _check_str(s: str, *, key_hint: str = "") -> None:
-        if s in _REDACTION_PLACEHOLDERS or _is_valid_encrypted_rsa_blob(s):
+        if s in _REDACTION_PLACEHOLDERS or _is_valid_encrypted_rsa_blob(s) or is_enc_v2_blob(s):
             return
         if key_hint in _HOST_INLINE_CRED_KEYS and _USER_PASS_AT_RE.search(s):
             raise ProposalValidationError(
@@ -469,7 +581,7 @@ def create_mandatory_backup(
             except (AttributeError, OSError):
                 os.chmod(abs_dir, 0o700)
 
-        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        ts = datetime.datetime.now(_UTC).strftime("%Y%m%dT%H%M%SZ")
         bak_name = f"config.yaml.bak.{ts}.{secrets.token_hex(3)}"
         part_name = f"{bak_name}.part.{secrets.token_hex(4)}"
         open_part_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -532,6 +644,22 @@ def _clone_config_in_memory(cfg: Any) -> Any:
     clone.profiles_cachefile = ""
     clone._privatekey_obj = None
     clone._publickey_obj = None
+    if hasattr(clone, "_init_security_state"):
+        clone._init_security_state(recovery_mode=bool(getattr(cfg, "_recovery_mode", False)))
+        src_store = getattr(cfg, "secret_store", None)
+        if src_store is not None and getattr(clone, "secret_store", None) is not None:
+            with contextlib.suppress(Exception), src_store._state_lock:
+                clone.secret_store._unlocked_deks = dict(src_store._unlocked_deks)
+                clone.secret_store._vmk = src_store._vmk
+                clone.secret_store._keyset_public_id = src_store._keyset_public_id
+                clone.secret_store._active_kid = src_store._active_kid
+                clone.secret_store._kek_kid = src_store._kek_kid
+                clone.secret_store._revision = src_store._revision
+                clone.secret_store._portable_revision = src_store._portable_revision
+                clone.secret_store._unlock_source = src_store._unlock_source
+                clone.secret_store._unlock_deadline_monotonic = src_store._unlock_deadline_monotonic
+                clone.secret_store._k8s_stat = src_store._k8s_stat
+                clone.secret_store._loaded_keybag_stat = src_store._loaded_keybag_stat
     lock = getattr(cfg, "_mutation_lock", None)
     with lock if (lock is not None and not hasattr(cfg, "assert_called")) else contextlib.nullcontext():
         clone.config = deepcopy(getattr(cfg, "config", {}))
@@ -714,6 +842,7 @@ def build_simulated_proposal_diff(
         cloned["subfolder"] = actual_subfolder
         cloned["id"] = new_uniques["id"]
         cloned["type"] = "connection"
+        cloned.pop("unique_id", None)
         filtered = {k: v for k, v in cloned.items() if k in sim_svc._CONNECTION_FIELDS}
         sim_svc._validate_node_payload(filtered)
         tmp_cfg._connections_add_unlocked(**filtered)
@@ -827,16 +956,24 @@ class ProposalRecord:
     applied_inventory_hash: str | None = None
     backup_path: str | None = None
     decision_digest: str | None = None
+    before_keyset_public_id: str | None = None
+    before_active_kid: str | None = None
+    mutation_digest: str | None = None
+    state_digest: str | None = None
+    assigned_crypto_uid: str | None = None
+    obsolete_v1: bool = field(default=False, repr=False)
     effective_status: str = field(default="", repr=False)
     deduplicated: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.effective_status:
             self.effective_status = self.status
+        if int(self.version) >= 2 and self.mutation_digest is None and isinstance(self.mutation, dict):
+            self.mutation_digest = _compute_mutation_digest(self.mutation)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize persisted fields for JSON storage."""
-        return {
+        out: dict[str, Any] = {
             "version": int(self.version),
             "proposal_id": self.proposal_id,
             "nonce": self.nonce,
@@ -867,10 +1004,27 @@ class ProposalRecord:
             "backup_path": self.backup_path,
             "decision_digest": self.decision_digest,
         }
+        if (
+            self.version >= 2
+            or self.before_keyset_public_id is not None
+            or self.state_digest is not None
+        ):
+            out["before_keyset_public_id"] = self.before_keyset_public_id
+            out["before_active_kid"] = self.before_active_kid
+            out["mutation_digest"] = self.mutation_digest or _compute_mutation_digest(self.mutation)
+            out["state_digest"] = self.state_digest
+            if self.assigned_crypto_uid is not None:
+                out["assigned_crypto_uid"] = self.assigned_crypto_uid
+        elif self.mutation_digest is not None:
+            out["mutation_digest"] = self.mutation_digest
+        if self.state_digest is not None and "state_digest" not in out:
+            out["state_digest"] = self.state_digest
+        return out
 
     def to_summary_dict(self) -> dict[str, Any]:
         """Serialize non-secret summary view for CLI/MCP listing."""
         return {
+            "version": int(self.version),
             "proposal_id": self.proposal_id,
             "status": self.effective_status or self.status,
             "raw_status": self.status,
@@ -884,12 +1038,17 @@ class ProposalRecord:
             "expires_epoch": float(self.expires_epoch),
             "before_inventory_hash": self.before_inventory_hash,
             "before_osk_hash": self.before_osk_hash,
+            "before_keyset_public_id": self.before_keyset_public_id,
+            "before_active_kid": self.before_active_kid,
             "applied_inventory_hash": self.applied_inventory_hash,
             "semantic_policy_hash": self.semantic_policy_hash,
             "warnings": list(self.warnings),
             "extra_meta": deepcopy(self.extra_meta),
             "diff_sha256": self.diff_sha256,
             "proposal_digest": self.proposal_digest,
+            "mutation_digest": self.mutation_digest,
+            "state_digest": self.state_digest,
+            "obsolete_v1": bool(self.obsolete_v1),
             "decided_at": self.decided_at,
             "decided_by": self.decided_by,
             "decision_reason": self.decision_reason,
@@ -901,8 +1060,16 @@ class ProposalRecord:
         """Construct ProposalRecord from parsed JSON dict with strict type checks."""
         if not isinstance(data, dict):
             raise ProposalIntegrityError("Proposal record must be a JSON object")
-        if data.get("version") != 1:
-            raise ProposalIntegrityError(f"Unsupported proposal version: {data.get('version')!r}")
+        ver = data.get("version")
+        if type(ver) is not int or ver not in (1, 2):
+            raise ProposalIntegrityError(f"Unsupported proposal version: {ver!r}")
+        if ver == 1 and (
+            data.get("before_keyset_public_id") is not None
+            or data.get("before_active_kid") is not None
+        ):
+            raise LegacyCiphertextRejectedError(
+                "Rejected tampered version 2 -> 1 downgrade in ProposalRecord"
+            )
         pid = validate_proposal_id(data.get("proposal_id"))
         nonce = data.get("nonce")
         if not isinstance(nonce, str) or not nonce:
@@ -958,8 +1125,15 @@ class ProposalRecord:
         before_osk = data.get("before_osk_hash")
         if before_osk is not None and not isinstance(before_osk, str):
             raise ProposalIntegrityError("Invalid proposal field: before_osk_hash")
+        mut_digest = data.get("mutation_digest")
+        state_digest = data.get("state_digest")
+        if ver == 2:
+            if not isinstance(mut_digest, str) or not mut_digest:
+                raise ProposalIntegrityError("Missing mutation_digest on v2 ProposalRecord")
+            if not isinstance(state_digest, str) or not state_digest:
+                raise ProposalIntegrityError("Missing state_digest on v2 ProposalRecord")
         return cls(
-            version=1,
+            version=ver,
             proposal_id=pid,
             nonce=nonce,
             created_at=data["created_at"],
@@ -988,12 +1162,46 @@ class ProposalRecord:
             applied_inventory_hash=data.get("applied_inventory_hash"),
             backup_path=data.get("backup_path"),
             decision_digest=data.get("decision_digest"),
+            before_keyset_public_id=data.get("before_keyset_public_id"),
+            before_active_kid=data.get("before_active_kid"),
+            mutation_digest=mut_digest if isinstance(mut_digest, str) else None,
+            state_digest=state_digest if isinstance(state_digest, str) else None,
+            assigned_crypto_uid=data.get("assigned_crypto_uid")
+            if isinstance(data.get("assigned_crypto_uid"), str)
+            else mutation.get("assigned_crypto_uid")
+            if isinstance(mutation.get("assigned_crypto_uid"), str)
+            else None,
         )
 
 
-def _compute_proposal_digest(hmac_key: bytes, rec: ProposalRecord) -> str:
+def _compute_mutation_digest(mutation: dict[str, Any]) -> str:
+    return f"sha256:{hashlib.sha256(_canonical_json_bytes(mutation)).hexdigest()}"
+
+
+def _compute_state_digest(hmac_key: bytes, rec: ProposalRecord) -> str:
+    mut_dig = rec.mutation_digest or _compute_mutation_digest(rec.mutation)
     payload = {
-        "version": 1,
+        "version": int(rec.version),
+        "proposal_id": rec.proposal_id,
+        "status": rec.status,
+        "proposal_digest": rec.proposal_digest,
+        "created_at": rec.created_at,
+        "expires_at": rec.expires_at,
+        "mutation_digest": mut_dig,
+        "before_keyset_public_id": rec.before_keyset_public_id,
+        "before_active_kid": rec.before_active_kid,
+    }
+    sig = hmac.new(
+        hmac_key,
+        b"connpy-state-v2\n" + _canonical_json_bytes(payload),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"hmac-sha256:{sig}"
+
+
+def _compute_proposal_digest(hmac_key: bytes, rec: ProposalRecord) -> str:
+    payload: dict[str, Any] = {
+        "version": int(rec.version),
         "proposal_id": rec.proposal_id,
         "nonce": rec.nonce,
         "created_epoch": rec.created_epoch,
@@ -1012,6 +1220,10 @@ def _compute_proposal_digest(hmac_key: bytes, rec: ProposalRecord) -> str:
         "extra_meta": rec.extra_meta,
         "mutation": rec.mutation,
     }
+    if int(rec.version) >= 2:
+        payload["before_keyset_public_id"] = rec.before_keyset_public_id
+        payload["before_active_kid"] = rec.before_active_kid
+        payload["mutation_digest"] = rec.mutation_digest or _compute_mutation_digest(rec.mutation)
     sig = hmac.new(hmac_key, b"connpy-proposal-v1\n" + _canonical_json_bytes(payload), hashlib.sha256).hexdigest()
     return f"hmac-sha256:{sig}"
 
@@ -1406,6 +1618,7 @@ class ProposalStore:
                             }
                         )
                         locked_rec.decision_digest = _compute_decision_digest(hmac_key, locked_rec)
+                        locked_rec.state_digest = _compute_state_digest(hmac_key, locked_rec)
                         self._write_proposal_record_locked(dir_fd, locked_rec, exclusive=False)
             del entries[nk]
 
@@ -1519,7 +1732,23 @@ class ProposalStore:
                 raise ProposalIntegrityError(
                     f"Proposal '{expected_pid}' proposal_digest HMAC mismatch"
                 )
-            if rec.status == ProposalStatus.PENDING.value:
+            if rec.mutation_digest is not None:
+                expected_m_digest = _compute_mutation_digest(rec.mutation)
+                if not hmac.compare_digest(expected_m_digest, rec.mutation_digest):
+                    raise ProposalIntegrityError(
+                        f"Proposal '{expected_pid}' mutation_digest mismatch"
+                    )
+            if rec.version == 2 or rec.state_digest is not None:
+                if not isinstance(rec.state_digest, str) or not rec.state_digest:
+                    raise ProposalIntegrityError(
+                        f"Proposal '{expected_pid}' missing state_digest"
+                    )
+                expected_s_digest = _compute_state_digest(hmac_key, rec)
+                if not hmac.compare_digest(expected_s_digest, rec.state_digest):
+                    raise ProposalIntegrityError(
+                        f"Proposal '{expected_pid}' state_digest HMAC mismatch"
+                    )
+            if rec.status in (ProposalStatus.PENDING.value, ProposalStatus.PENDING_UNLOCK.value):
                 if rec.decision_digest not in (None, ""):
                     raise ProposalIntegrityError(
                         f"Pending proposal '{expected_pid}' carries unexpected decision_digest"
@@ -1544,12 +1773,12 @@ class ProposalStore:
     def _effective_status(
         rec: ProposalRecord, ledger_entries: dict[str, Any], now_epoch: float
     ) -> str:
-        if rec.status == ProposalStatus.PENDING.value:
+        if rec.status in (ProposalStatus.PENDING.value, ProposalStatus.PENDING_UNLOCK.value):
             if rec.nonce in ledger_entries:
                 return ProposalStatus.APPLYING.value
             if now_epoch > rec.expires_epoch:
                 return ProposalStatus.EXPIRED.value
-            return ProposalStatus.PENDING.value
+            return rec.status
         return rec.status
 
     def _write_proposal_record_locked(
@@ -1580,6 +1809,10 @@ class ProposalStore:
         target: str,
         before_inventory_hash: str,
         before_osk_hash: str | None = None,
+        before_keyset_public_id: str | None = None,
+        before_active_kid: str | None = None,
+        initial_status: str = ProposalStatus.PENDING.value,
+        version: int | None = None,
         policy_hash: str = "",
         semantic_policy_hash: str = "",
         enforce_context: bool = True,
@@ -1650,7 +1883,7 @@ class ProposalStore:
                 except (ProposalError, OSError):
                     continue
                 eff_st = self._effective_status(rec, ledger_entries, now_epoch)
-                if rec.status == ProposalStatus.PENDING.value and eff_st == ProposalStatus.EXPIRED.value:
+                if rec.status in (ProposalStatus.PENDING.value, ProposalStatus.PENDING_UNLOCK.value) and eff_st == ProposalStatus.EXPIRED.value:
                     expired_rec = ProposalRecord(
                         **{
                             **rec.to_dict(),
@@ -1661,6 +1894,7 @@ class ProposalStore:
                         }
                     )
                     expired_rec.decision_digest = _compute_decision_digest(hmac_key, expired_rec)
+                    expired_rec.state_digest = _compute_state_digest(hmac_key, expired_rec)
                     expired_rec.effective_status = ProposalStatus.EXPIRED.value
                     self._write_proposal_record_locked(dir_fd, expired_rec, exclusive=False)
                     rec = expired_rec
@@ -1670,7 +1904,7 @@ class ProposalStore:
 
             # Deduplicate against active unexpired pending proposals
             for rec in loaded_records:
-                if rec.effective_status != ProposalStatus.PENDING.value:
+                if rec.effective_status not in (ProposalStatus.PENDING.value, ProposalStatus.PENDING_UNLOCK.value):
                     continue
                 if (
                     rec.action == action
@@ -1678,6 +1912,8 @@ class ProposalStore:
                     and rec.mutation_fingerprint == mutation_fingerprint
                     and rec.before_inventory_hash == before_inventory_hash
                     and rec.before_osk_hash == before_osk_hash
+                    and rec.before_keyset_public_id == before_keyset_public_id
+                    and rec.before_active_kid == before_active_kid
                     and rec.semantic_policy_hash == str(semantic_policy_hash)
                     and rec.enforce_context == bool(enforce_context)
                     and rec.extra_meta == eff_extra_meta
@@ -1686,7 +1922,9 @@ class ProposalStore:
                     return rec
 
             active_pending = [
-                r for r in loaded_records if r.effective_status == ProposalStatus.PENDING.value
+                r
+                for r in loaded_records
+                if r.effective_status in (ProposalStatus.PENDING.value, ProposalStatus.PENDING_UNLOCK.value)
             ]
             if len(active_pending) >= self.max_pending_proposals:
                 raise ProposalCapacityError(
@@ -1717,18 +1955,31 @@ class ProposalStore:
                     with contextlib.suppress(FileNotFoundError, OSError):
                         os.unlink(f"{old_rec.proposal_id}.json", dir_fd=dir_fd)
 
-            created_dt = datetime.fromtimestamp(now_epoch, tz=timezone.utc)
+            created_dt = datetime.datetime.fromtimestamp(now_epoch, tz=_UTC)
             created_at = created_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
             expires_epoch = now_epoch + float(self.ttl_seconds)
             expires_at = _utc_iso_from_epoch(expires_epoch)
             ts_id = created_dt.strftime("%Y%m%dT%H%M%SZ")
+
+            eff_ver = (
+                int(version)
+                if version is not None
+                else (2 if before_keyset_public_id is not None else 1)
+            )
+            eff_init_status = str(initial_status or ProposalStatus.PENDING.value)
+            if eff_init_status not in (ProposalStatus.PENDING.value, ProposalStatus.PENDING_UNLOCK.value):
+                raise ProposalValidationError(f"Unsupported initial proposal status: {eff_init_status!r}")
+            assigned_uid = mutation_copy.get("assigned_crypto_uid")
+            if not isinstance(assigned_uid, str):
+                assigned_uid = None
+            mut_digest = _compute_mutation_digest(mutation_copy) if eff_ver >= 2 else None
 
             last_collision: Exception | None = None
             for _ in range(5):
                 proposal_id = f"prop_{ts_id}_{secrets.token_hex(4)}"
                 nonce = secrets.token_hex(16)
                 rec = ProposalRecord(
-                    version=1,
+                    version=eff_ver,
                     proposal_id=proposal_id,
                     nonce=nonce,
                     created_at=created_at,
@@ -1736,7 +1987,7 @@ class ProposalStore:
                     ttl_seconds=self.ttl_seconds,
                     expires_epoch=expires_epoch,
                     expires_at=expires_at,
-                    status=ProposalStatus.PENDING.value,
+                    status=eff_init_status,
                     action=action,
                     target=target,
                     before_inventory_hash=before_inventory_hash,
@@ -1751,9 +2002,15 @@ class ProposalStore:
                     warnings=eff_warnings,
                     extra_meta=eff_extra_meta,
                     proposal_digest="",
-                    effective_status=ProposalStatus.PENDING.value,
+                    before_keyset_public_id=before_keyset_public_id,
+                    before_active_kid=before_active_kid,
+                    mutation_digest=mut_digest,
+                    state_digest="" if eff_ver >= 2 else None,
+                    assigned_crypto_uid=assigned_uid,
+                    effective_status=eff_init_status,
                 )
                 rec.proposal_digest = _compute_proposal_digest(hmac_key, rec)
+                rec.state_digest = _compute_state_digest(hmac_key, rec) if eff_ver >= 2 else None
                 try:
                     self._write_proposal_record_locked(dir_fd, rec, exclusive=True)
                     return rec
@@ -1898,7 +2155,7 @@ class ProposalStore:
 
         if rec.status == ProposalStatus.EXPIRED.value:
             raise ProposalExpiredError(f"Proposal '{pid}' has expired")
-        if rec.status != ProposalStatus.PENDING.value:
+        if rec.status not in (ProposalStatus.PENDING.value, ProposalStatus.PENDING_UNLOCK.value):
             raise ProposalReplayError(
                 f"Proposal '{pid}' is already in status '{rec.status}' and cannot be replayed"
             )
@@ -1917,10 +2174,45 @@ class ProposalStore:
                 }
             )
             expired_rec.decision_digest = _compute_decision_digest(hmac_key, expired_rec)
+            expired_rec.state_digest = _compute_state_digest(hmac_key, expired_rec)
             expired_rec.effective_status = ProposalStatus.EXPIRED.value
             self._write_proposal_record_locked(dir_fd, expired_rec, exclusive=False)
             raise ProposalExpiredError(f"Proposal '{pid}' expired at {rec.expires_at}")
         return rec, ledger, hmac_key
+
+    def promote_pending_unlock_locked(
+        self,
+        proposal_id: str,
+        *,
+        updated_mutation: dict[str, Any] | None = None,
+        updated_diff: str | None = None,
+    ) -> ProposalRecord:
+        """Promote a PENDING_UNLOCK proposal to PENDING under _store_lock after vault unlock."""
+        with self._store_lock() as dir_fd:
+            rec, _ledger, hmac_key = self._load_and_verify_proposal_for_decision_locked(
+                dir_fd, proposal_id
+            )
+            if rec.status != ProposalStatus.PENDING_UNLOCK.value:
+                if rec.status == ProposalStatus.PENDING.value:
+                    return rec
+                raise ProposalReplayError(
+                    f"Proposal '{rec.proposal_id}' cannot be promoted from status {rec.status!r}"
+                )
+            fields = rec.to_dict()
+            fields["status"] = ProposalStatus.PENDING.value
+            if updated_mutation is not None:
+                fields["mutation"] = deepcopy(updated_mutation)
+                fields["mutation_digest"] = _compute_mutation_digest(fields["mutation"])
+            if updated_diff is not None:
+                fields["diff"] = updated_diff
+                fields["diff_sha256"] = f"sha256:{hashlib.sha256(updated_diff.encode('utf-8')).hexdigest()}"
+            fields["decision_digest"] = None
+            promoted = ProposalRecord(**fields)
+            promoted.proposal_digest = _compute_proposal_digest(hmac_key, promoted)
+            promoted.state_digest = _compute_state_digest(hmac_key, promoted)
+            promoted.effective_status = ProposalStatus.PENDING.value
+            self._write_proposal_record_locked(dir_fd, promoted, exclusive=False)
+            return promoted
 
     def reject_proposal(
         self,
@@ -1948,6 +2240,7 @@ class ProposalStore:
                 }
             )
             rej_rec.decision_digest = _compute_decision_digest(hmac_key, rej_rec)
+            rej_rec.state_digest = _compute_state_digest(hmac_key, rej_rec)
             rej_rec.effective_status = ProposalStatus.REJECTED.value
 
             # Ordered Step 1: <id>.json -> rejected, Step 2: ledger -> consume nonce
@@ -1964,6 +2257,48 @@ class ProposalStore:
                 exclusive=False,
             )
             return rej_rec
+
+
+def _verify_v2_mutation_blobs(
+    working_cfg: Any,
+    action: str,
+    target: str,
+    mutation: dict[str, Any],
+) -> None:
+    """Verify enc:v2 blobs in add_node/update_node proposals against owner AAD when unlocked."""
+    store = getattr(working_cfg, "secret_store", None)
+    if store is None:
+        return
+    if action == "add_node":
+        sub = mutation.get("data")
+        uid = mutation.get("assigned_crypto_uid") or (sub.get("unique_id") if isinstance(sub, dict) else None)
+    elif action == "update_node":
+        sub = mutation.get("updates")
+        uid = None
+        existing = working_cfg.getitem_unlocked(target, extract=False)
+        if isinstance(existing, dict):
+            uid = existing.get("unique_id")
+    else:
+        return
+    if not isinstance(sub, dict) or not isinstance(uid, str) or not uid.strip():
+        return
+    scope = f"node:{uid.strip()}"
+
+    def _check_v2(val: Any, ftype: str) -> None:
+        if isinstance(val, (list, tuple)):
+            for it in val:
+                _check_v2(it, ftype)
+        elif isinstance(val, dict):
+            if "password" in val:
+                _check_v2(val["password"], ftype)
+        elif isinstance(val, str) and is_enc_v2_blob(val):
+            store.ensure_unlocked(interactive=False)
+            store.verify_envelope(val, owner_scope=scope, field_type=ftype)
+
+    if "password" in sub:
+        _check_v2(sub["password"], "node.password")
+    if "fallback" in sub:
+        _check_v2(sub["fallback"], "node.fallback")
 
 
 def _default_operator_identity() -> str:
@@ -2042,12 +2377,14 @@ class ProposalExecutor:
         audit_logger: AuditLogger | None = None,
         remote_mode: bool = False,
         decided_by: str | None = None,
+        secret_store: SecretStore | None = None,
     ) -> None:
         self.store = store
         self.config_path = os.path.abspath(config_path)
         self.key_path = os.path.abspath(key_path) if key_path else None
         self.shared_config = shared_config
         self.anchor_path = os.path.abspath(anchor_path) if anchor_path else None
+        self.secret_store = secret_store
         if backup_dir:
             self.backup_dir = os.path.abspath(backup_dir)
         elif policy_engine is not None and policy_engine.config.backup_dir:
@@ -2207,6 +2544,42 @@ class ProposalExecutor:
                 anchor_path=self.anchor_path,
             )
 
+            v2_active = bool(
+                callable(getattr(working_cfg, "_is_v2_security_active", None))
+                and working_cfg._is_v2_security_active()
+            )
+            if v2_active:
+                if int(record.version) < 2:
+                    raise LegacyCiphertextRejectedError(
+                        "Rejected legacy v1 proposal on enc:v2 vault (version downgrade prohibited)"
+                    )
+                wk_store = getattr(working_cfg, "secret_store", None)
+                if wk_store is None:
+                    raise KeybagIntegrityError("enc:v2 is active without SecretStore")
+                if (
+                    self.secret_store is not None
+                    and self.secret_store is not wk_store
+                    and self.secret_store.is_unlocked()
+                    and self.secret_store.keyset_public_id == wk_store.keyset_public_id
+                    and self.secret_store.revision == wk_store.revision
+                ):
+                    with self.secret_store._state_lock, wk_store._state_lock:
+                        wk_store._unlocked_deks = dict(self.secret_store._unlocked_deks)
+                        wk_store._vmk = self.secret_store._vmk
+                        wk_store._active_kid = self.secret_store._active_kid
+                        wk_store._unlock_source = self.secret_store._unlock_source
+                        wk_store._loaded_keybag_stat = self.secret_store._loaded_keybag_stat
+                if (
+                    record.before_keyset_public_id
+                    and wk_store.keyset_public_id != record.before_keyset_public_id
+                ):
+                    raise ActiveKeyMismatchError(
+                        f"Vault keyset_public_id changed since proposal creation "
+                        f"(expected {record.before_keyset_public_id!r}, found {wk_store.keyset_public_id!r})"
+                    )
+                if record.status == ProposalStatus.PENDING_UNLOCK.value:
+                    wk_store.ensure_unlocked(interactive=False)
+
             try:
                 sim = build_simulated_proposal_diff(
                     working_cfg,
@@ -2232,7 +2605,9 @@ class ProposalExecutor:
                     "Simulated diff does not match signed proposal diff"
                 )
 
-            if (
+            if v2_active and record.action in ("add_node", "update_node"):
+                _verify_v2_mutation_blobs(working_cfg, record.action, record.target, record.mutation)
+            elif (
                 record.action in ("add_node", "update_node")
                 and getattr(working_cfg, "_privatekey_obj", None) is not None
             ):
@@ -2325,6 +2700,7 @@ class ProposalExecutor:
                     }
                 )
                 applying_rec.decision_digest = _compute_decision_digest(hmac_key, applying_rec)
+                applying_rec.state_digest = _compute_state_digest(hmac_key, applying_rec)
                 applying_rec.effective_status = ProposalStatus.APPLYING.value
 
                 self.store._write_proposal_record_locked(dir_fd, applying_rec, exclusive=False)
@@ -2346,9 +2722,20 @@ class ProposalExecutor:
                 cas_fp = fp_conf.as_cas_tuple()
                 try:
                     if record.action == "add_node":
+                        add_data = deepcopy(record.mutation["data"])
+                        assigned_uid = (
+                            record.assigned_crypto_uid
+                            or record.mutation.get("assigned_crypto_uid")
+                        )
+                        if (
+                            isinstance(assigned_uid, str)
+                            and assigned_uid.strip()
+                            and "unique_id" not in add_data
+                        ):
+                            add_data["unique_id"] = assigned_uid.strip()
                         svc.add_node(
                             record.target,
-                            record.mutation["data"],
+                            add_data,
                             is_folder=bool(record.mutation.get("is_folder", False)),
                             expected_fingerprint=cas_fp,
                             _run_post_hooks=False,
@@ -2394,6 +2781,7 @@ class ProposalExecutor:
                             }
                         )
                         failed_rec.decision_digest = _compute_decision_digest(hmac_key, failed_rec)
+                        failed_rec.state_digest = _compute_state_digest(hmac_key, failed_rec)
                         with contextlib.suppress(OSError):
                             self.store._write_proposal_record_locked(
                                 dir_fd, failed_rec, exclusive=False
@@ -2435,6 +2823,7 @@ class ProposalExecutor:
                         }
                     )
                     approved_rec.decision_digest = _compute_decision_digest(hmac_key, approved_rec)
+                    approved_rec.state_digest = _compute_state_digest(hmac_key, approved_rec)
                     try:
                         self.store._write_proposal_record_locked(dir_fd, approved_rec, exclusive=False)
                     except OSError as exc:

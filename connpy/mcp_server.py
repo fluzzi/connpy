@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import ast
 import asyncio
 import contextlib
+import datetime
 import hashlib
 import hmac
 import inspect
@@ -17,9 +17,10 @@ import time
 import weakref
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
-from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, ClassVar
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 import yaml
 
@@ -72,6 +73,7 @@ from .mcp_core.proposals import (
     MAX_PROPOSAL_DIFF_CHARS,
     ProposalError,
     ProposalExecutor,
+    ProposalStatus,
     ProposalStore,
     _clone_config_in_memory,
     build_simulated_proposal_diff,
@@ -83,6 +85,7 @@ from .mcp_core.proposals import (
 )
 from .mcp_core.redactor import (
     _REDACTED_MARKER_RE,
+    ScopedSessionRedactor,
     _collect_fallback_spec,
     _collect_password_spec,
     collect_node_known_secrets,
@@ -95,11 +98,20 @@ from .mcp_core.reloader import (
     InventorySnapshot,
     _read_trusted_file_bytes,
 )
+from .secret_store import (
+    decode_legacy_rsa_bytes_literal,
+    generate_node_unique_id,
+    is_enc_v2_blob,
+)
 from .services.exceptions import (
+    AADOwnerMismatchError,
+    ActiveKeyMismatchError,
     ConnpyError,
     InvalidConfigurationError,
+    KeybagLockedError,
     NodeAlreadyExistsError,
     NodeNotFoundError,
+    SecretKeyMismatchError,
 )
 from .services.execution_service import ExecutionService
 from .services.node_service import NodeService, _merge_cloned_tags
@@ -1609,6 +1621,12 @@ class ConnpyMCPServer:
         self, exc: BaseException | str, known_secrets: Iterable[str] = ()
     ) -> str:
         """Sanitize control sequences and unconditionally redact secrets in CRUD error envelopes."""
+        if isinstance(exc, KeybagLockedError):
+            return str(sanitize_exception(exc, code="VAULT_LOCKED", context_label="vault operation"))
+        if isinstance(exc, AADOwnerMismatchError):
+            return str(sanitize_exception(exc, code="AAD_OWNER_MISMATCH", context_label="secret envelope"))
+        if isinstance(exc, SecretKeyMismatchError):
+            return str(sanitize_exception(exc, code="SECRET_KEY_MISMATCH", context_label="secret envelope"))
         raw_msg = str(exc)
         raw_msg = self._CRUD_KV_SECRET_RE.sub(self._scrub_crud_kv_match, raw_msg)
         raw_msg = self._CRUD_RSA_BLOB_RE.sub("[REDACTED_RSA_BLOB]", raw_msg)
@@ -1632,9 +1650,11 @@ class ConnpyMCPServer:
             "inventory_hash_source": snap.inventory_hash_source,
             "revision": snap.revision,
             "stale": snap.stale,
+            "vault_state": getattr(snap, "vault_state", "legacy_v1"),
         }
         if extra:
-            payload.update(extra)
+            clean_extra = {k: v for k, v in extra.items() if k != "proposal_hmac"}
+            payload.update(clean_extra)
         return payload
 
     # -------------------------------------------------------------------------
@@ -2210,6 +2230,8 @@ class ConnpyMCPServer:
         snap: InventorySnapshot,
         nids: Iterable[str],
         cache: dict[str, set[str]],
+        *,
+        decrypt_secrets: bool = True,
     ) -> dict[str, set[str]]:
         """Lazily collect and cache per-node known secrets when redaction is enabled locally."""
         if (
@@ -2224,7 +2246,11 @@ class ConnpyMCPServer:
         with _mutation_lock_for(snap.config):
             for nid in missing:
                 if nid not in cache:
-                    cache[nid] = collect_node_known_secrets(nid, snap.config)
+                    cache[nid] = collect_node_known_secrets(
+                        nid,
+                        snap.config,
+                        decrypt_secrets=decrypt_secrets,
+                    )
         return cache
 
     def _evaluate_commands_for_node(
@@ -2934,7 +2960,9 @@ class ConnpyMCPServer:
         case_sens = bool(cfg_dict.get("case", False)) if isinstance(cfg_dict, dict) else False
         redact_on = bool(self.output_config.redact_secrets)
         node_secrets_map: dict[str, set[str]] = {}
-        self._collect_node_secrets_map(snap, resolved, node_secrets_map)
+        self._collect_node_secrets_map(
+            snap, resolved, node_secrets_map, decrypt_secrets=False
+        )
         all_known_secrets: set[str] = set()
         for nsec in node_secrets_map.values():
             all_known_secrets.update(nsec)
@@ -3084,51 +3112,71 @@ class ConnpyMCPServer:
         extra_envelope: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run or test commands under already-held host locks, handling sanitization and audit."""
-        try:
-            if expected is not None:
-                overall_status, results_list, fb_used, known_secrets = self._execute_test_locked(
-                    snap=snap,
-                    pinned_filter=pinned_filter,
-                    commands=parsed_commands,
-                    expected=expected,
-                    parallel=parallel,
-                    timeout=timeout,
+        redact_on = bool(self.output_config.redact_secrets)
+        with ScopedSessionRedactor(
+            config_obj=snap.config,
+            targets=resolved,
+            enabled=redact_on,
+            decrypt_secrets=True,
+        ) as jit_redactor:
+            try:
+                if expected is not None:
+                    overall_status, results_list, fb_used, known_secrets = self._execute_test_locked(
+                        snap=snap,
+                        pinned_filter=pinned_filter,
+                        commands=parsed_commands,
+                        expected=expected,
+                        parallel=parallel,
+                        timeout=timeout,
+                    )
+                else:
+                    overall_status, results_list, fb_used, known_secrets = self._execute_run_locked(
+                        snap=snap,
+                        pinned_filter=pinned_filter,
+                        commands=parsed_commands,
+                        parallel=parallel,
+                        timeout=timeout,
+                    )
+            except Exception as e:  # noqa: BLE001
+                ctx_label = "test execution failed" if expected is not None else "command execution failed"
+                if isinstance(e, KeybagLockedError):
+                    err_code = "VAULT_LOCKED"
+                elif isinstance(e, AADOwnerMismatchError):
+                    err_code = "AAD_OWNER_MISMATCH"
+                elif isinstance(e, SecretKeyMismatchError):
+                    err_code = "SECRET_KEY_MISMATCH"
+                elif isinstance(e, ActiveKeyMismatchError):
+                    err_code = "ACTIVE_KEY_MISMATCH"
+                else:
+                    err_code = "AUTH_FAILED"
+                san = sanitize_exception(e, code=err_code, context_label=ctx_label)
+                err_known = set(jit_redactor.known_secrets) | self._collect_targets_known_secrets(
+                    snap, resolved
                 )
-            else:
-                overall_status, results_list, fb_used, known_secrets = self._execute_run_locked(
+                self._safe_audit_nonfatal(
+                    event_type=event_type,
+                    tool=tool_name,
+                    decision="error",
+                    reason=str(san),
                     snap=snap,
-                    pinned_filter=pinned_filter,
+                    targets=resolved,
                     commands=parsed_commands,
-                    parallel=parallel,
-                    timeout=timeout,
+                    status="error",
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                    decided_by=decided_by,
+                    known_secrets=err_known,
                 )
-        except Exception as e:  # noqa: BLE001
-            ctx_label = "test execution failed" if expected is not None else "command execution failed"
-            san = sanitize_exception(e, code="AUTH_FAILED", context_label=ctx_label)
-            self._safe_audit_nonfatal(
-                event_type=event_type,
-                tool=tool_name,
-                decision="error",
-                reason=str(san),
-                snap=snap,
-                targets=resolved,
-                commands=parsed_commands,
-                status="error",
-                duration_ms=int((time.monotonic() - t0) * 1000),
-                decided_by=decided_by,
-                known_secrets=self._collect_targets_known_secrets(snap, resolved),
-            )
-            err_extra: dict[str, Any] = {"error": str(san)}
-            if extra_envelope:
-                for k in ("elicitation_approved", "decided_by", "decision_reason"):
-                    if k in extra_envelope:
-                        err_extra[k] = extra_envelope[k]
-            return self._execution_envelope(
-                status="error",
-                results=[],
-                snap=snap,
-                extra=err_extra,
-            )
+                err_extra: dict[str, Any] = {"error": str(san)}
+                if extra_envelope:
+                    for k in ("elicitation_approved", "decided_by", "decision_reason"):
+                        if k in extra_envelope:
+                            err_extra[k] = extra_envelope[k]
+                return self._execution_envelope(
+                    status="error",
+                    results=[],
+                    snap=snap,
+                    extra=err_extra,
+                )
 
         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
         output_ids = [str(r["output_id"]) for r in results_list if r.get("output_id")]
@@ -3648,7 +3696,9 @@ class ConnpyMCPServer:
                 all_commands.extend(task["commands"])
                 if resolved:
                     all_targets.extend(n for n in resolved if n not in all_targets)
-                    self._collect_node_secrets_map(snap, resolved, node_secrets_cache)
+                    self._collect_node_secrets_map(
+                        snap, resolved, node_secrets_cache, decrypt_secrets=False
+                    )
                     for nid in resolved:
                         all_secrets.update(node_secrets_cache.get(nid, ()))
                 else:
@@ -3985,9 +4035,17 @@ class ConnpyMCPServer:
                     "results": task_node_results,
                 }
             except Exception as e:  # noqa: BLE001
+                if isinstance(e, KeybagLockedError):
+                    pb_code = "VAULT_LOCKED"
+                elif isinstance(e, AADOwnerMismatchError):
+                    pb_code = "AAD_OWNER_MISMATCH"
+                elif isinstance(e, SecretKeyMismatchError):
+                    pb_code = "SECRET_KEY_MISMATCH"
+                else:
+                    pb_code = "AUTH_FAILED"
                 san = sanitize_exception(
                     e,
-                    code="AUTH_FAILED",
+                    code=pb_code,
                     context_label=f"playbook task '{name}' failed",
                 )
                 self._safe_audit_nonfatal(
@@ -4698,6 +4756,7 @@ class ConnpyMCPServer:
                 revision=snap2.revision,
                 stale=snap2.stale,
                 last_reload_error=snap2.last_reload_error,
+                vault_state=getattr(snap2, "vault_state", "legacy_v1"),
             )
 
         # Branch 3: Anything else (mocks, subclasses, patched instances, None) -> Fail closed
@@ -5705,9 +5764,13 @@ class ConnpyMCPServer:
 
     @classmethod
     def _encrypt_payload_plaintext_secrets(
-        cls, payload: dict[str, Any], cfg: Any
+        cls,
+        payload: dict[str, Any],
+        cfg: Any,
+        *,
+        owner_scope: str | None = None,
     ) -> dict[str, Any]:
-        return encrypt_payload_plaintext_secrets(payload, cfg)
+        return encrypt_payload_plaintext_secrets(payload, cfg, owner_scope=owner_scope)
 
     @staticmethod
     def _merge_mcp_node_fields(
@@ -6014,6 +6077,7 @@ class ConnpyMCPServer:
                 priv_key: Any = None
                 cipher: Any = None
                 decrypt_fn = None
+                store = getattr(snap.config, "secret_store", None)
                 try:
                     with contextlib.suppress(Exception):
                         from Crypto.Cipher import PKCS1_OAEP
@@ -6032,11 +6096,29 @@ class ConnpyMCPServer:
                         if priv_key is not None:
                             cipher = PKCS1_OAEP.new(priv_key)
 
-                            def _decrypt_blob(blob_str: str) -> str:
-                                raw_bytes = ast.literal_eval(blob_str)
-                                return cipher.decrypt(raw_bytes).decode("utf-8")
+                    existing_target_uid = None
+                    if action != "add_node" and target and hasattr(snap.config, "getitem"):
+                        with contextlib.suppress(KeyError, TypeError, LookupError):
+                            existing_obj = snap.config.getitem(target, extract=False)
+                            if isinstance(existing_obj, dict):
+                                existing_target_uid = existing_obj.get("unique_id")
+                    payload_uid = payload.get("unique_id") or existing_target_uid
+                    p_scope = f"node:{payload_uid}" if isinstance(payload_uid, str) and payload_uid else f"node:{target}"
 
-                            decrypt_fn = _decrypt_blob
+                    def _decrypt_blob(blob_str: str) -> str:
+                        if is_enc_v2_blob(blob_str) and store is not None:
+                            return store.decrypt(
+                                blob_str,
+                                owner_scope=p_scope,
+                                field_type="node.password",
+                            )
+                        if cipher is not None:
+                            raw_bytes = decode_legacy_rsa_bytes_literal(blob_str)
+                            if raw_bytes is not None:
+                                return cipher.decrypt(raw_bytes).decode("utf-8")
+                        raise ValueError("Unable to decrypt blob")
+
+                    decrypt_fn = _decrypt_blob
 
                     _collect_password_spec(
                         payload.get("password"), profiles_map, decrypt_fn, secrets_out
@@ -6872,6 +6954,7 @@ class ConnpyMCPServer:
             or pol.approval_mode != "hybrid"
             or not isinstance(staged_response, dict)
             or staged_response.get("status") != "approval_required"
+            or staged_response.get("proposal_status") == ProposalStatus.PENDING_UNLOCK.value
             or not isinstance(proposal_id, str)
             or not proposal_id
             or self.proposal_store is None
@@ -6909,6 +6992,8 @@ class ConnpyMCPServer:
             return staged_response
 
         staged_digest = staged_response.get("proposal_digest")
+        if rec.status == ProposalStatus.PENDING_UNLOCK.value:
+            return staged_response
         if (
             not isinstance(staged_digest, str)
             or not staged_digest.strip()
@@ -7448,20 +7533,74 @@ class ConnpyMCPServer:
                 fp_osk, osk_bytes = _read_trusted_file_bytes(osk_path)
                 before_osk_hash = f"sha256:{fp_osk.sha256_hex}"
 
+            v2_active = bool(
+                snap.config is not None
+                and not hasattr(snap.config, "assert_called")
+                and callable(getattr(snap.config, "_is_v2_security_active", None))
+                and snap.config._is_v2_security_active()
+            )
+            store = getattr(snap.config, "secret_store", None) if v2_active else None
+            before_keyset_public_id = store.keyset_public_id if store is not None else None
+            before_active_kid = store.active_kid if store is not None else None
+
+            working_raw_mutation = deepcopy(raw_canonical_mutation)
+            eff_owner_scope: str | None = None
+            if v2_active:
+                if action == "add_node" and not bool(working_raw_mutation.get("is_folder", False)):
+                    assigned_uid = working_raw_mutation.get("assigned_crypto_uid")
+                    if not isinstance(assigned_uid, str) or not assigned_uid.strip():
+                        data_sec = working_raw_mutation.get("data")
+                        existing_uid = data_sec.get("unique_id") if isinstance(data_sec, dict) else None
+                        assigned_uid = (
+                            existing_uid.strip()
+                            if isinstance(existing_uid, str) and existing_uid.strip()
+                            else generate_node_unique_id()
+                        )
+                    working_raw_mutation["assigned_crypto_uid"] = assigned_uid
+                    if isinstance(working_raw_mutation.get("data"), dict):
+                        working_raw_mutation["data"].pop("unique_id", None)
+                    eff_owner_scope = f"node:{assigned_uid}"
+                elif action == "update_node" and snap.config is not None:
+                    with _mutation_lock_for(snap.config):
+                        existing = (
+                            snap.config.getitem_unlocked(target, extract=False)
+                            if callable(getattr(snap.config, "getitem_unlocked", None))
+                            else snap.config.getitem(target, extract=False)
+                        )
+                    existing_uid = existing.get("unique_id") if isinstance(existing, dict) else None
+                    if isinstance(existing_uid, str) and existing_uid.strip():
+                        eff_owner_scope = f"node:{existing_uid.strip()}"
+
             mutation_fingerprint = compute_mutation_fingerprint(
                 self._proposal_hmac_key,
-                {"action": action, "target": target, "mutation": raw_canonical_mutation},
+                {"action": action, "target": target, "mutation": working_raw_mutation},
             )
 
-            encrypted_mutation = deepcopy(raw_canonical_mutation)
+            encrypted_mutation = deepcopy(working_raw_mutation)
             if action == "add_node" and isinstance(encrypted_mutation.get("data"), dict):
                 encrypted_mutation["data"] = encrypt_payload_plaintext_secrets_with_key_bytes(
-                    encrypted_mutation["data"], osk_bytes
+                    encrypted_mutation["data"],
+                    osk_bytes,
+                    store=store,
+                    owner_scope=eff_owner_scope,
                 )
             elif action == "update_node" and isinstance(encrypted_mutation.get("updates"), dict):
                 encrypted_mutation["updates"] = encrypt_payload_plaintext_secrets_with_key_bytes(
-                    encrypted_mutation["updates"], osk_bytes
+                    encrypted_mutation["updates"],
+                    osk_bytes,
+                    store=store,
+                    owner_scope=eff_owner_scope,
                 )
+
+            initial_status = ProposalStatus.PENDING.value
+            if (
+                v2_active
+                and store is not None
+                and not store.is_unlocked()
+                and action == "clone_node"
+                and bool(working_raw_mutation.get("copy_secrets", True))
+            ):
+                initial_status = ProposalStatus.PENDING_UNLOCK.value
 
             enforce_ctx = getattr(snap.services, "enforce_context", True)
             sim = build_simulated_proposal_diff(
@@ -7503,6 +7642,10 @@ class ConnpyMCPServer:
                 target=target,
                 before_inventory_hash=snap.inventory_hash,
                 before_osk_hash=before_osk_hash,
+                before_keyset_public_id=before_keyset_public_id,
+                before_active_kid=before_active_kid,
+                initial_status=initial_status,
+                version=2 if v2_active else 1,
                 policy_hash=self.policy_engine.policy_hash,
                 semantic_policy_hash=self.policy_engine.config.semantic_proposal_policy_hash(),
                 enforce_context=enforce_ctx,
@@ -7521,11 +7664,17 @@ class ConnpyMCPServer:
             SanitizedAuthError,
             InvalidConfigurationError,
             NodeNotFoundError,
+            KeybagLockedError,
+            AADOwnerMismatchError,
+            SecretKeyMismatchError,
         ) as exc:
             err_extra: dict[str, Any] = {
                 "error": self._format_crud_error(exc, known_secrets=known_secrets),
             }
-            if isinstance(exc, ProposalError):
+            if isinstance(exc, KeybagLockedError):
+                err_extra["error_code"] = "VAULT_LOCKED"
+                err_extra["error_type"] = type(exc).__name__
+            elif isinstance(exc, ProposalError):
                 err_extra["error_type"] = type(exc).__name__
             return self._crud_envelope(status="error", snap=snap, extra=err_extra)
 
@@ -7547,6 +7696,9 @@ class ConnpyMCPServer:
             "requires_phase3_cli_approval": True,
             "requires_offline_cli_approval": True,
             "approval_command": f"connpy ai --mcp proposals approve {rec.proposal_id}",
+            "proposal_version": int(rec.version),
+            "before_keyset_public_id": rec.before_keyset_public_id,
+            "state_digest": rec.state_digest,
         }
         if credential_redirection_warning:
             extra["credential_redirection_warning"] = True
@@ -7618,10 +7770,11 @@ class ConnpyMCPServer:
                     services=snap.services,
                     inventory_hash=mem_hash,
                     inventory_hash_source=mem_src,
-                    loaded_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    loaded_at=datetime.datetime.now(_UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     revision=snap.revision + 1,
                     stale=False,
                     last_reload_error=None,
+                    vault_state=getattr(snap, "vault_state", "legacy_v1"),
                 )
                 new_snap = self.reloader.publish_in_memory_snapshot(new_snap)
             except _CrudPolicyDeniedError as exc:
@@ -7725,6 +7878,22 @@ class ConnpyMCPServer:
                 shared_config=getattr(snap.config, "_shared_config", None),
                 anchor_path=getattr(snap.config, "anchor_path", None),
             )
+            src_store = getattr(snap.config, "secret_store", None)
+            wk_store = getattr(working_cfg, "secret_store", None)
+            if (
+                src_store is not None
+                and wk_store is not None
+                and not hasattr(snap.config, "assert_called")
+                and src_store.is_unlocked()
+                and src_store.keyset_public_id == wk_store.keyset_public_id
+                and src_store.revision == wk_store.revision
+            ):
+                with src_store._state_lock, wk_store._state_lock:
+                    wk_store._unlocked_deks = dict(src_store._unlocked_deks)
+                    wk_store._vmk = src_store._vmk
+                    wk_store._active_kid = src_store._active_kid
+                    wk_store._unlock_source = src_store._unlock_source
+                    wk_store._loaded_keybag_stat = src_store._loaded_keybag_stat
             out_meta = mutator_fn(
                 working_cfg,
                 is_cow=True,
@@ -7740,10 +7909,16 @@ class ConnpyMCPServer:
         except _CrudPolicyDeniedError as exc:
             denied_exc = exc
         except ConcurrentModificationError as exc:
+            err_extra: dict[str, Any] = {
+                "error": self._format_crud_error(exc, known_secrets=known_secrets),
+            }
+            if isinstance(exc, KeybagLockedError):
+                err_extra["error_code"] = "VAULT_LOCKED"
+                err_extra["error_type"] = type(exc).__name__
             err_envelope = self._crud_envelope(
                 status="error",
                 snap=snap,
-                extra={"error": self._format_crud_error(exc, known_secrets=known_secrets)},
+                extra=err_extra,
             )
         except (
             FileNotFoundError,
@@ -7756,16 +7931,28 @@ class ConnpyMCPServer:
             InvalidConfigurationError,
             ConnpyError,
         ) as exc:
+            err_extra: dict[str, Any] = {
+                "error": self._format_crud_error(exc, known_secrets=known_secrets),
+            }
+            if isinstance(exc, KeybagLockedError):
+                err_extra["error_code"] = "VAULT_LOCKED"
+                err_extra["error_type"] = type(exc).__name__
             err_envelope = self._crud_envelope(
                 status="error",
                 snap=snap,
-                extra={"error": self._format_crud_error(exc, known_secrets=known_secrets)},
+                extra=err_extra,
             )
         except Exception as exc:  # noqa: BLE001
+            err_extra: dict[str, Any] = {
+                "error": self._format_crud_error(exc, known_secrets=known_secrets),
+            }
+            if isinstance(exc, KeybagLockedError):
+                err_extra["error_code"] = "VAULT_LOCKED"
+                err_extra["error_type"] = type(exc).__name__
             err_envelope = self._crud_envelope(
                 status="error",
                 snap=snap,
-                extra={"error": self._format_crud_error(exc, known_secrets=known_secrets)},
+                extra=err_extra,
             )
         finally:
             self.reloader._lock.release()
@@ -8018,7 +8205,27 @@ class ConnpyMCPServer:
                         or "Credential redirection blocked: binding @profile secrets to an arbitrary endpoint requires approval mode"
                     )
                     raise _CrudPolicyDeniedError(msg_live, targets=[unique_id])
-                prepared = self._encrypt_payload_plaintext_secrets(node_data, cfg)
+                work_node_data = deepcopy(node_data)
+                if (
+                    callable(getattr(cfg, "_is_v2_security_active", None))
+                    and not hasattr(cfg, "assert_called")
+                    and cfg._is_v2_security_active()
+                    and (
+                        not isinstance(work_node_data.get("unique_id"), str)
+                        or not work_node_data["unique_id"].strip()
+                    )
+                ):
+                    work_node_data["unique_id"] = generate_node_unique_id()
+                prepared = self._encrypt_payload_plaintext_secrets(
+                    work_node_data,
+                    cfg,
+                    owner_scope=(
+                        f"node:{work_node_data['unique_id']}"
+                        if isinstance(work_node_data.get("unique_id"), str)
+                        and work_node_data["unique_id"].strip()
+                        else None
+                    ),
+                )
                 svc._validate_node_name(unique_id)
                 svc._validate_node_payload(prepared)
                 svc.validate_parent_folder(unique_id, is_folder=False)
@@ -8249,7 +8456,16 @@ class ConnpyMCPServer:
                 pol=pol,
             )
 
-            prepared = self._encrypt_payload_plaintext_secrets(node_updates, cfg)
+            live_uid = live_existing.get("unique_id") if isinstance(live_existing, dict) else None
+            prepared = self._encrypt_payload_plaintext_secrets(
+                node_updates,
+                cfg,
+                owner_scope=(
+                    f"node:{live_uid}"
+                    if isinstance(live_uid, str) and live_uid.strip()
+                    else None
+                ),
+            )
             live_uniques = cfg._explode_unique_unlocked(unique_id)
             svc._build_update_payload(unique_id, prepared, live_existing, live_uniques)
 

@@ -23,6 +23,7 @@ from contextlib import suppress
 from copy import deepcopy
 from typing import Any
 
+import yaml
 from Crypto.Cipher import AES
 from Crypto.Hash import SHA384
 from Crypto.Protocol.KDF import HKDF
@@ -57,15 +58,35 @@ KEYBAG_FILENAME = "keybag.json"
 VAULT_KEYSET_FILENAME = ".vault.keyset"
 VAULT_LOCK_FILENAME = ".vault.lock"
 MIGRATE_JOURNAL_FILENAME = ".migrate.journal.json"
+RESTORE_JOURNAL_FILENAME = ".restore.journal.json"
+SYNC_PENDING_FILENAME = ".sync.pending"
+SYNC_PENDING_LOCK_FILENAME = ".sync.pending.lock"
+PORTABLE_KEYBAG_PENDING_FILENAME = ".keybag.portable.pending.json"
 KEYRING_SERVICE_NAME = "connpy"
 
 DEFAULT_VAULT_LOCK_TIMEOUT_SECONDS = 5.0
+DEFAULT_SYNC_PENDING_LOCK_TIMEOUT_SECONDS = 1.0
+PENDING_SYNC_FLUSH_TIMEOUT_SECONDS = 5.0
 DEFAULT_UNLOCK_TTL_SECONDS = 86400
 MIN_UNLOCK_TTL_SECONDS = 60
 MAX_UNLOCK_TTL_SECONDS = 30 * 86400
 CONNPY_UNLOCK_TTL = "CONNPY_UNLOCK_TTL"
 MAX_ENCRYPT_VALUE_BYTES = 16384
 MIN_PASSPHRASE_STRIPPED_LEN = 12
+_PORTABLE_SLOT_TYPES: frozenset[str] = frozenset({"passphrase", "recovery"})
+RESTORE_JOURNAL_STATES: frozenset[str] = frozenset({"committing", "post_commit_cleanup"})
+RESTORE_ARTIFACT_FILENAMES: tuple[tuple[str, str], ...] = (
+    ("config", "config.yaml"),
+    ("keybag", KEYBAG_FILENAME),
+    ("keyset", VAULT_KEYSET_FILENAME),
+    ("pending_sidecar", PORTABLE_KEYBAG_PENDING_FILENAME),
+    ("osk", ".osk"),
+)
+_SYNC_PENDING_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$", re.ASCII)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
+_sync_pending_lock_held_tls = threading.local()
+_SYNC_PENDING_LOCK_REGISTRY_LOCK = threading.Lock()
+_SYNC_PENDING_LOCK_REGISTRY: dict[str, _VaultLockEntry] = {}
 
 DEFAULT_ARGON2_TIME_COST = 3
 DEFAULT_ARGON2_MEMORY_COST = 65536
@@ -427,6 +448,7 @@ def parse_cli_bootstrap_args(
             tokens = tokens[1:]
     config_dir: str | None = None
     positional: list[str] = []
+    has_restore_flag = False
     i = 0
     skip_next_flags = {
         "-c",
@@ -469,6 +491,8 @@ def parse_cli_bootstrap_args(
         if tok == "--":
             positional.extend(str(x) for x in tokens[i + 1 :])
             break
+        if tok == "--restore" or tok.startswith("--restore="):
+            has_restore_flag = True
         if tok == "--config-dir":
             if i + 1 >= len(tokens) or not str(tokens[i + 1]).strip():
                 raise InvalidConfigurationError("--config-dir requires a directory path")
@@ -505,7 +529,27 @@ def parse_cli_bootstrap_args(
                 raise InvalidConfigurationError(f"--config-dir is not owned by current user: {config_dir!r}")
         conf_path = os.path.join(abs_dir, "config.yaml")
 
-    recovery_mode = bool(positional and positional[0] == "security")
+    sec_recovery_subcommands = {
+        "status",
+        "verify",
+        "restore-recover",
+        "migrate",
+        "repair-ids",
+        "unlock",
+        "lock",
+        "enroll-keyring",
+        "enroll-k8s",
+        "passwd",
+        "rotate-recovery",
+        "retire-legacy",
+        "remove-slot",
+        "rekey",
+    }
+    is_sec = bool(positional and positional[0] == "security")
+    recovery_mode = bool(
+        (is_sec and (len(positional) < 2 or positional[1] in sec_recovery_subcommands))
+        or (positional and positional[0] == "sync" and has_restore_flag)
+    )
     return conf_path, recovery_mode
 
 
@@ -736,14 +780,63 @@ def purge_session_caches(config_dir: str, keyset_public_id: str | None = None) -
     for pub_id in candidates:
         desc = _keyutils_desc(dir_hash16, pub_id)
         for keyring_id in (KEY_SPEC_SESSION_KEYRING, KEY_SPEC_USER_SESSION_KEYRING):
-            ctypes.set_errno(0)
-            kid = int(lib.keyctl_search(ctypes.c_int32(keyring_id), b"user", desc, 0))
-            if (
-                kid > 0
-                and int(lib.keyctl_unlink(ctypes.c_int32(kid), ctypes.c_int32(keyring_id))) == 0
-            ):
-                removed += 1
+            with suppress(OSError, ctypes.ArgumentError):
+                ctypes.set_errno(0)
+                kid = int(lib.keyctl_search(ctypes.c_int32(keyring_id), b"user", desc, 0))
+                if (
+                    kid > 0
+                    and int(lib.keyctl_unlink(ctypes.c_int32(kid), ctypes.c_int32(keyring_id))) == 0
+                ):
+                    removed += 1
     return removed
+
+
+def purge_configdir_session_caches(config_dir: str, keyset_public_id: str | None = None) -> int:
+    """Strictly idempotent libkeyutils session eviction helper for config_dir."""
+    with suppress(OSError, ValueError):
+        return purge_session_caches(config_dir, keyset_public_id)
+    return 0
+
+
+def delete_keyring_entry(
+    account: str | None,
+    *,
+    service_name: str = KEYRING_SERVICE_NAME,
+) -> bool:
+    """Idempotently delete an OS keyring entry (missing/already-deleted entries are clean no-ops)."""
+    if not account or not isinstance(account, str):
+        return False
+    kr = TokenStore._get_secure_keyring_backend()
+    if kr is None:
+        return False
+    try:
+        TokenStore._call_keyring_with_timeout(kr.delete_password, service_name, account)
+        return True
+    except (KeyError, FileNotFoundError):
+        return False
+    except Exception as exc:
+        cls_name = type(exc).__name__
+        msg = str(exc).lower()
+        if (
+            "delete" in cls_name.lower()
+            or "notfound" in cls_name.lower()
+            or "not found" in msg
+            or "does not exist" in msg
+        ):
+            return False
+        raise
+
+
+def _fsync_dir(dir_path: str) -> None:
+    """Best-effort fsync on a regular directory path."""
+    target = os.path.abspath(dir_path)
+    with suppress(OSError):
+        dir_fd = os.open(target, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            with suppress(OSError):
+                os.close(dir_fd)
 
 
 def _atomic_write_0600_bytes(target_path: str, data: bytes) -> None:
@@ -916,6 +1009,10 @@ class VaultFileLock:
         self._reentrant = False
 
     def __enter__(self) -> VaultFileLock:  # noqa: PYI034
+        if is_sync_pending_lock_held():
+            raise RuntimeError(
+                "Leaf SyncPendingLock held: acquiring VaultFileLock or _mutation_lock is forbidden"
+            )
         os.makedirs(self.config_dir, mode=0o700, exist_ok=True)
         deadline = time.monotonic() + (0.0 if self.non_blocking else max(0.0, self.timeout))
         with _VAULT_LOCK_REGISTRY_LOCK:
@@ -1036,8 +1133,771 @@ class VaultFileLock:
             self._release_registry_ref()
 
 
-def _sync_vault_keyset_locked(config_dir: str, keyset_public_id: str) -> str:
+def is_sync_pending_lock_held() -> bool:
+    """Return True if the current thread currently holds leaf SyncPendingLock."""
+    return int(getattr(_sync_pending_lock_held_tls, "depth", 0)) > 0
+
+
+class SyncPendingLock:
+    """Strict leaf file lock (.sync.pending.lock) guarding raw .sync.pending I/O only.
+
+    Lock DAG order: never acquire VaultFileLock or configfile._mutation_lock while held.
+    Symlink on .sync.pending.lock raises KeybagIntegrityError immediately (0 retries).
+    Inode mismatch between os.lstat and os.fstat retries reopen at most once (max_reopen=1),
+    raising KeybagIntegrityError fail-closed if mismatch or symlink persists.
+    """
+
+    def __init__(
+        self,
+        config_dir: str,
+        *,
+        timeout: float = DEFAULT_SYNC_PENDING_LOCK_TIMEOUT_SECONDS,
+        non_blocking: bool = False,
+        max_reopen: int = 1,
+    ) -> None:
+        self.config_dir = os.path.abspath(config_dir)
+        self.timeout = float(timeout)
+        self.non_blocking = bool(non_blocking)
+        self.max_reopen = max(0, int(max_reopen))
+        self._lock_key = os.path.realpath(self.config_dir)
+        self._lock_path = os.path.join(self.config_dir, SYNC_PENDING_LOCK_FILENAME)
+        self._entry: _VaultLockEntry | None = None
+        self._fd: int | None = None
+        self._reentrant = False
+
+    def __enter__(self) -> SyncPendingLock:  # noqa: PYI034
+        os.makedirs(self.config_dir, mode=0o700, exist_ok=True)
+        if os.path.islink(self._lock_path):
+            raise KeybagIntegrityError(
+                f"Refusing symlink .sync.pending.lock at {self._lock_path}"
+            )
+
+        deadline = time.monotonic() + (0.0 if self.non_blocking else max(0.0, self.timeout))
+        with _SYNC_PENDING_LOCK_REGISTRY_LOCK:
+            entry = _SYNC_PENDING_LOCK_REGISTRY.get(self._lock_key)
+            if entry is None:
+                entry = _VaultLockEntry(self._lock_path)
+                _SYNC_PENDING_LOCK_REGISTRY[self._lock_key] = entry
+            entry.refcount += 1
+            self._entry = entry
+
+        tid = threading.get_ident()
+        if entry.owner_tid == tid:
+            entry.depth += 1
+            self._reentrant = True
+            _sync_pending_lock_held_tls.depth = (
+                int(getattr(_sync_pending_lock_held_tls, "depth", 0)) + 1
+            )
+            return self
+
+        acquired_thread_lock = False
+        try:
+            if self.non_blocking:
+                acquired_thread_lock = entry.thread_lock.acquire(blocking=False)
+            else:
+                remaining = max(0.0, deadline - time.monotonic())
+                acquired_thread_lock = entry.thread_lock.acquire(timeout=remaining)
+            if not acquired_thread_lock:
+                raise VaultLockBusyError(
+                    f"Timed out waiting for .sync.pending.lock on {self.config_dir}"
+                )
+
+            open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            reopens = 0
+            while True:
+                if os.path.islink(self._lock_path):
+                    raise KeybagIntegrityError(
+                        f"Refusing symlink .sync.pending.lock at {self._lock_path}"
+                    )
+                try:
+                    fd = os.open(self._lock_path, open_flags, 0o600)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise KeybagIntegrityError(
+                            f"Refusing symlink .sync.pending.lock at {self._lock_path}"
+                        ) from None
+                    raise
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode) or fst.st_uid != os.getuid():
+                        raise KeybagIntegrityError(
+                            f"Unsafe .sync.pending.lock file at {self._lock_path}"
+                        )
+                    if (fst.st_mode & 0o077) != 0:
+                        os.fchmod(fd, 0o600)
+
+                    while True:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except OSError as exc:
+                            if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                                raise
+                            if self.non_blocking or time.monotonic() >= deadline:
+                                raise VaultLockBusyError(
+                                    f".sync.pending.lock is busy on {self.config_dir}"
+                                ) from None
+                            time.sleep(min(0.02, max(0.001, deadline - time.monotonic())))
+
+                    try:
+                        lst = os.lstat(self._lock_path)
+                    except FileNotFoundError:
+                        lst = None
+
+                    if lst is not None and stat.S_ISLNK(lst.st_mode):
+                        raise KeybagIntegrityError(
+                            f"Symlink replaced .sync.pending.lock at {self._lock_path}"
+                        )
+                    if (
+                        lst is not None
+                        and stat.S_ISREG(lst.st_mode)
+                        and (lst.st_dev, lst.st_ino) == (fst.st_dev, fst.st_ino)
+                    ):
+                        self._fd = fd
+                        entry.owner_tid = tid
+                        entry.depth = 1
+                        _sync_pending_lock_held_tls.depth = (
+                            int(getattr(_sync_pending_lock_held_tls, "depth", 0)) + 1
+                        )
+                        return self
+                except BaseException:
+                    with suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    with suppress(OSError):
+                        os.close(fd)
+                    raise
+
+                # Inode mismatch (raced unlink/replace): close and retry at most max_reopen times
+                with suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                with suppress(OSError):
+                    os.close(fd)
+                if reopens < self.max_reopen:
+                    reopens += 1
+                    continue
+                raise KeybagIntegrityError(
+                    f"Persistent .sync.pending.lock inode mismatch after {self.max_reopen} reopen(s) on {self.config_dir}"
+                )
+        except BaseException:
+            if acquired_thread_lock:
+                entry.owner_tid = None
+                entry.depth = 0
+                entry.thread_lock.release()
+            self._release_registry_ref()
+            raise
+
+    def _release_registry_ref(self) -> None:
+        entry = self._entry
+        if entry is None:
+            return
+        with _SYNC_PENDING_LOCK_REGISTRY_LOCK:
+            entry.refcount = max(0, entry.refcount - 1)
+            if entry.refcount == 0 and _SYNC_PENDING_LOCK_REGISTRY.get(self._lock_key) is entry:
+                _SYNC_PENDING_LOCK_REGISTRY.pop(self._lock_key, None)
+        self._entry = None
+
+    def __exit__(self, *_exc: object) -> None:
+        entry = self._entry
+        if entry is None:
+            return
+        try:
+            _sync_pending_lock_held_tls.depth = max(
+                0,
+                int(getattr(_sync_pending_lock_held_tls, "depth", 1)) - 1,
+            )
+            if self._reentrant:
+                entry.depth = max(0, entry.depth - 1)
+            else:
+                if self._fd is not None:
+                    with suppress(OSError):
+                        fcntl.flock(self._fd, fcntl.LOCK_UN)
+                    with suppress(OSError):
+                        os.close(self._fd)
+                    self._fd = None
+                entry.owner_tid = None
+                entry.depth = 0
+                entry.thread_lock.release()
+        finally:
+            self._release_registry_ref()
+
+
+def _sync_pending_path(config_dir: str) -> str:
+    return os.path.join(os.path.abspath(config_dir), SYNC_PENDING_FILENAME)
+
+
+def _read_pending_marker_raw(config_dir: str) -> tuple[str | None, dict[str, Any] | None]:
+    """Pure raw-I/O .sync.pending reader (safe under SyncPendingLock).
+
+    Returns:
+        (None, None) when absent,
+        ("present_malformed", None) when present on disk but corrupt/symlink/invalid schema,
+        (token_32hex, parsed_dict) when present and valid.
+    """
+    pending_path = _sync_pending_path(config_dir)
+    if not os.path.lexists(pending_path):
+        return None, None
+    try:
+        st = os.lstat(pending_path)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return "present_malformed", None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        return "present_malformed", None
+    if st.st_size > 16384:
+        return "present_malformed", None
+    try:
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(pending_path, open_flags)
+    except OSError:
+        return "present_malformed", None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fp:
+            raw = fp.read(16385)
+    except (OSError, UnicodeDecodeError):
+        return "present_malformed", None
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return "present_malformed", None
+    if not isinstance(obj, dict):
+        return "present_malformed", None
+    tok = obj.get("token")
+    if not isinstance(tok, str) or not _SYNC_PENDING_TOKEN_RE.fullmatch(tok):
+        return "present_malformed", None
+    return tok, obj
+
+
+def _read_pending_token_raw(config_dir: str) -> str | None:
+    """Return None, 'present_malformed', or 32-hex token string from raw .sync.pending."""
+    tok, _obj = _read_pending_marker_raw(config_dir)
+    return tok
+
+
+def _write_pending_token_raw(
+    config_dir: str,
+    token: str,
+    *,
+    reason: str = "pending",
+    retryable: bool = True,
+    updated_at: str | None = None,
+) -> str:
+    """Pure raw-I/O atomic 0o600 writer for .sync.pending (safe under SyncPendingLock)."""
+    if not isinstance(token, str) or not _SYNC_PENDING_TOKEN_RE.fullmatch(token):
+        raise ValueError("Invalid 32-hex .sync.pending token")
+    pending_path = _sync_pending_path(config_dir)
+    if os.path.islink(pending_path):
+        os.unlink(pending_path)
+        _fsync_dir(os.path.dirname(pending_path))
+    payload = {
+        "token": token,
+        "reason": str(reason or "pending"),
+        "retryable": bool(retryable),
+        "updated_at": updated_at or datetime.datetime.now(_UTC).isoformat(),
+    }
+    _atomic_write_0600_bytes(pending_path, json.dumps(payload, sort_keys=False).encode("utf-8"))
+    return pending_path
+
+
+def _unlink_pending_raw(config_dir: str) -> bool:
+    """Pure raw-I/O unlinker for .sync.pending (safe under SyncPendingLock)."""
+    pending_path = _sync_pending_path(config_dir)
+    try:
+        os.unlink(pending_path)
+    except FileNotFoundError:
+        return False
+    _fsync_dir(os.path.dirname(pending_path))
+    return True
+
+
+def _assert_no_active_journals_locked(
+    config_dir: str,
+    *,
+    allow_migrate_journal: bool = False,
+) -> None:
+    """Universal fail-closed journal gate checking .restore.journal.json and .migrate.journal.json."""
+    abs_dir = os.path.abspath(config_dir)
+    restore_journal = os.path.join(abs_dir, RESTORE_JOURNAL_FILENAME)
+    if os.path.lexists(restore_journal):
+        raise InvalidConfigurationError(
+            f"Interrupted Drive restore detected ({restore_journal}). "
+            "Run 'connpy security restore-recover --resume', '--rollback', or '--abandon --yes'."
+        )
+    if not allow_migrate_journal:
+        migrate_journal = os.path.join(abs_dir, MIGRATE_JOURNAL_FILENAME)
+        if os.path.lexists(migrate_journal):
+            raise InvalidConfigurationError(
+                f"Interrupted vault migration detected ({migrate_journal}). "
+                "Run 'connpy security migrate --resume' or 'connpy security migrate --rollback'."
+            )
+
+
+def sha256_or_none(path: str) -> str | None:
+    """Compute SHA-256 hex digest of a regular non-symlink file, or None if absent."""
+    if not os.path.lexists(path):
+        return None
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise KeybagIntegrityError(f"Expected regular non-symlink file: {path}")
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, open_flags)
+    with os.fdopen(fd, "rb") as fp:
+        return hashlib.sha256(fp.read()).hexdigest()
+
+
+def file_fp(path: str) -> tuple[Any, ...]:
+    """Return symlink-safe regular-file stat+sha256 fingerprint (or (False,) if absent)."""
+    if not os.path.lexists(path):
+        return (False,)
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise KeybagIntegrityError(f"Expected regular non-symlink file for fingerprint: {path}")
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, open_flags)
+    with os.fdopen(fd, "rb") as fp:
+        fst = os.fstat(fp.fileno())
+        digest = hashlib.sha256(fp.read()).hexdigest()
+    return (
+        True,
+        int(fst.st_dev),
+        int(fst.st_ino),
+        int(fst.st_mtime_ns),
+        int(fst.st_size),
+        digest,
+    )
+
+
+def write_restore_journal_durable(journal_path: str, data: dict[str, Any]) -> None:
+    """Persist .restore.journal.json durably (0o600, O_EXCL/O_NOFOLLOW tmp, fsync, replace, dir fsync)."""
+    raw_bytes = json.dumps(data, indent=2, sort_keys=False).encode("utf-8")
+    _atomic_write_0600_bytes(journal_path, raw_bytes)
+
+
+def read_restore_journal_strict(
+    journal_path: str,
+    *,
+    config_dir: str | None = None,
+    for_rollback: bool = False,
+) -> dict[str, Any]:
+    """Strictly validate .restore.journal.json schema, pre-image hashes, and state-aware .bak rules.
+
+    Note:
+    - When state == "post_commit_cleanup": absent *.pre_restore.bak files are ALWAYS VALID
+      (Step 3 cleanup may crash after unlinking any subset of .bak files; --resume checks live targets).
+    - When for_rollback is True and state == "post_commit_cleanup": raises InvalidConfigurationError.
+    - When for_rollback is True and state == "committing": validates existing .bak against pre_*_sha256,
+      or allows absent .bak only as already_restored iff live file matches pre_*_sha256.
+    """
+    eff_dir = os.path.abspath(config_dir or os.path.dirname(os.path.abspath(journal_path)))
+    try:
+        raw_text = _read_regular_0600_text(journal_path, strict_mode=True, max_bytes=262144)
+    except FileNotFoundError:
+        raise KeybagIntegrityError(f"Restore journal not found: {journal_path}") from None
+    try:
+        doc = json.loads(raw_text)
+    except ValueError as exc:
+        raise KeybagIntegrityError(f"Corrupt restore journal JSON: {exc}") from None
+    if not isinstance(doc, dict):
+        raise KeybagIntegrityError("Restore journal root must be a JSON object")
+
+    if type(doc.get("schema_version")) is not int or doc["schema_version"] != 1:
+        raise KeybagIntegrityError(
+            f"Unsupported restore journal schema_version: {doc.get('schema_version')!r}"
+        )
+    state = doc.get("state")
+    if state not in RESTORE_JOURNAL_STATES:
+        raise KeybagIntegrityError(f"Invalid restore journal state: {state!r}")
+    branch = doc.get("branch")
+    if not isinstance(branch, str) or not branch.strip():
+        raise KeybagIntegrityError("Invalid restore journal branch")
+
+    pre_existed_keys = (
+        ("config", "config_pre_existed", "pre_config_sha256", "config.yaml"),
+        ("keybag", "keybag_pre_existed", "pre_keybag_sha256", KEYBAG_FILENAME),
+        ("keyset", "keyset_pre_existed", "pre_keyset_sha256", VAULT_KEYSET_FILENAME),
+        (
+            "pending_sidecar",
+            "pending_sidecar_pre_existed",
+            "pre_pending_sidecar_sha256",
+            PORTABLE_KEYBAG_PENDING_FILENAME,
+        ),
+        ("osk", "osk_pre_existed", "pre_osk_sha256", ".osk"),
+    )
+    if type(doc.get("pre_osk_existed")) is not bool or type(doc.get("osk_pre_existed")) is not bool:
+        raise KeybagIntegrityError("Missing pre_osk_existed / osk_pre_existed boolean in restore journal")
+    if doc["pre_osk_existed"] is not doc["osk_pre_existed"]:
+        raise KeybagIntegrityError("Mismatched pre_osk_existed vs osk_pre_existed in restore journal")
+
+    for _art, existed_key, sha_key, _fname in pre_existed_keys:
+        existed = doc.get(existed_key)
+        if type(existed) is not bool:
+            raise KeybagIntegrityError(f"Missing/invalid boolean {existed_key} in restore journal")
+        pre_sha = doc.get(sha_key)
+        if existed:
+            if not isinstance(pre_sha, str) or not _SHA256_HEX_RE.fullmatch(pre_sha):
+                raise KeybagIntegrityError(f"Missing/invalid 64-hex {sha_key} in restore journal")
+        elif pre_sha is not None:
+            raise KeybagIntegrityError(f"Expected null {sha_key} when {existed_key}=False")
+
+    if type(doc.get("target_osk_absent")) is not bool:
+        raise KeybagIntegrityError("Missing/invalid target_osk_absent in restore journal")
+    t_cfg_sha = doc.get("target_config_sha256")
+    if not isinstance(t_cfg_sha, str) or not _SHA256_HEX_RE.fullmatch(t_cfg_sha):
+        raise KeybagIntegrityError("Missing/invalid target_config_sha256 in restore journal")
+    for opt_tkey in ("target_keybag_sha256", "target_keyset_sha256", "target_pending_sidecar_sha256"):
+        if opt_tkey not in doc:
+            raise KeybagIntegrityError(f"Missing {opt_tkey} in restore journal")
+        tval = doc[opt_tkey]
+        if tval is not None and (not isinstance(tval, str) or not _SHA256_HEX_RE.fullmatch(tval)):
+            raise KeybagIntegrityError(f"Invalid {opt_tkey} in restore journal")
+
+    old_kr = doc.get("old_keyring_account")
+    if old_kr is not None and (not isinstance(old_kr, str) or not old_kr.strip()):
+        raise KeybagIntegrityError("Invalid old_keyring_account in restore journal")
+    for kid_field in ("old_keyset_public_id", "new_keyset_public_id"):
+        if kid_field not in doc:
+            raise KeybagIntegrityError(f"Missing {kid_field} in restore journal")
+        kval = doc[kid_field]
+        if kval is not None and (not isinstance(kval, str) or not _KID_RE.fullmatch(kval)):
+            raise KeybagIntegrityError(f"Invalid {kid_field} in restore journal")
+
+    if for_rollback and state == "post_commit_cleanup":
+        raise InvalidConfigurationError(
+            "Cannot rollback restore after commit completed (state=post_commit_cleanup); "
+            "run 'connpy security restore-recover --resume'."
+        )
+
+    if state == "post_commit_cleanup":
+        # Absent *.pre_restore.bak files are ALWAYS VALID in post_commit_cleanup (Crit 1).
+        return doc
+
+    if for_rollback and state == "committing":
+        already_restored: dict[str, bool] = {}
+        for art, existed_key, sha_key, fname in pre_existed_keys:
+            if not doc[existed_key]:
+                already_restored[art] = False
+                continue
+            bak_path = os.path.join(eff_dir, f"{fname}.pre_restore.bak")
+            live_path = os.path.join(eff_dir, fname)
+            expected_sha = doc[sha_key]
+            if os.path.lexists(bak_path):
+                bak_sha = sha256_or_none(bak_path)
+                if bak_sha != expected_sha:
+                    raise KeybagIntegrityError(
+                        f"Pre-restore backup SHA-256 mismatch for {fname}.pre_restore.bak"
+                    )
+                already_restored[art] = False
+            else:
+                live_sha = sha256_or_none(live_path)
+                if live_sha != expected_sha:
+                    raise KeybagIntegrityError(
+                        f"Missing {fname}.pre_restore.bak and live {fname} does not match pre-image SHA-256"
+                    )
+                already_restored[art] = True
+        doc = dict(doc)
+        doc["_already_restored"] = already_restored
+
+    return doc
+
+
+def validate_portable_keybag_dict(data: Any) -> dict[str, Any]:
+    """Validate a portable Zero-Knowledge keybag dict (no keyring/k8s device slots allowed)."""
+    if not isinstance(data, dict):
+        raise KeybagIntegrityError("Portable keybag root must be a JSON object")
+    if type(data.get("version")) is not int or data["version"] != 2:
+        raise KeybagIntegrityError(f"Unsupported portable keybag version: {data.get('version')!r}")
+    if type(data.get("min_security_version")) is not int or data["min_security_version"] < 2:
+        raise KeybagIntegrityError("Invalid portable keybag min_security_version")
+
+    pub_id = data.get("keyset_public_id")
+    active_kid = data.get("active_kid")
+    kek_kid = data.get("kek_kid")
+    if not isinstance(pub_id, str) or not _KID_RE.fullmatch(pub_id):
+        raise KeybagIntegrityError("Invalid keyset_public_id in portable keybag")
+    if not isinstance(active_kid, str) or not _KID_RE.fullmatch(active_kid):
+        raise KeybagIntegrityError("Invalid active_kid in portable keybag")
+    if kek_kid is not None and (not isinstance(kek_kid, str) or not _KID_RE.fullmatch(kek_kid)):
+        raise KeybagIntegrityError("Invalid kek_kid in portable keybag")
+
+    deks = data.get("deks")
+    if not isinstance(deks, dict) or active_kid not in deks:
+        raise KeybagIntegrityError("Portable keybag missing active_kid in deks")
+    for kid, entry in deks.items():
+        if not isinstance(kid, str) or not _KID_RE.fullmatch(kid) or not isinstance(entry, dict):
+            raise KeybagIntegrityError("Invalid DEK entry in portable keybag")
+
+    slots = data.get("slots")
+    if not isinstance(slots, list) or not slots:
+        raise KeybagIntegrityError("Portable keybag must contain at least one portable slot")
+    for slot in slots:
+        if not isinstance(slot, dict):
+            raise KeybagIntegrityError("Invalid slot entry in portable keybag")
+        stype = slot.get("type")
+        if stype not in _PORTABLE_SLOT_TYPES:
+            raise UnsupportedKeySlotError(
+                f"Portable keybag contains non-portable or unsupported slot type: {stype!r}"
+            )
+
+    rev = data.get("revision")
+    prev = data.get("portable_revision")
+    if type(rev) is not int or rev < 1:
+        raise KeybagIntegrityError("Invalid portable keybag revision")
+    if type(prev) is not int or prev < 0:
+        raise KeybagIntegrityError("Invalid portable keybag portable_revision")
+    canary = data.get("canary")
+    if not is_enc_v2_blob(canary):
+        raise KeybagIntegrityError("Portable keybag missing valid enc:v2 canary")
+    parse_enc_v2_header(canary)
+    return deepcopy(data)
+
+
+def export_portable_keybag_dict(header: dict[str, Any]) -> dict[str, Any]:
+    """Strip local device slots (keyring/k8s) and validate portable ZK keybag representation."""
+    portable_slots = [
+        deepcopy(s)
+        for s in header.get("slots", [])
+        if isinstance(s, dict) and s.get("type") in _PORTABLE_SLOT_TYPES
+    ]
+    doc = {
+        "version": int(header["version"]),
+        "min_security_version": int(header["min_security_version"]),
+        "keyset_public_id": header["keyset_public_id"],
+        "active_kid": header["active_kid"],
+        "kek_kid": header.get("kek_kid"),
+        "revision": int(header["revision"]),
+        "portable_revision": int(header["portable_revision"]),
+        "s_pq_kem_reserved": header.get("s_pq_kem_reserved"),
+        "canary": header["canary"],
+        "deks": deepcopy(header["deks"]),
+        "slots": portable_slots,
+    }
+    return validate_portable_keybag_dict(doc)
+
+
+def read_portable_keybag(path: str) -> dict[str, Any]:
+    """Read and validate a symlink-free 0o600 portable keybag JSON file."""
+    try:
+        raw_text = _read_regular_0600_text(path, strict_mode=True)
+    except FileNotFoundError:
+        raise KeybagIntegrityError(f"Portable keybag file not found: {path}") from None
+    try:
+        data = json.loads(raw_text)
+    except ValueError as exc:
+        raise KeybagIntegrityError(f"Corrupt portable keybag JSON at {path}: {exc}") from None
+    return validate_portable_keybag_dict(data)
+
+
+def write_portable_keybag_atomic(path: str, doc: dict[str, Any]) -> None:
+    """Validate and atomically write a 0o600 portable keybag sidecar."""
+    clean = validate_portable_keybag_dict(doc)
+    _atomic_write_0600_bytes(path, json.dumps(clean, indent=2, sort_keys=False).encode("utf-8"))
+
+
+def verify_live_vault_structural_coherence(config_dir: str) -> dict[str, Any]:
+    """4-part secret-free structural coherence check for recovery abandon without DEK.
+
+    Verifies:
+      (a) keybag.json parses & passes full structural schema/floor/metadata checks (or clean v1);
+      (b) .vault.keyset is a regular 0o600 file matching keybag.json['keyset_public_id'];
+      (c) config.yaml is structurally valid, every enc:v2 kid exists in keybag.json, and 0
+          RSA/plaintext secrets remain when min_security_version >= 2;
+      (d) if .keybag.portable.pending.json exists, it is regular 0o600 portable keybag matching
+          keyset_public_id with portable_revision >= keybag.json['portable_revision'].
+    """
+    eff_dir = os.path.abspath(config_dir)
+    cfg_path = os.path.join(eff_dir, "config.yaml")
+    kb_path = os.path.join(eff_dir, KEYBAG_FILENAME)
+    ks_path = os.path.join(eff_dir, VAULT_KEYSET_FILENAME)
+    sidecar_path = os.path.join(eff_dir, PORTABLE_KEYBAG_PENDING_FILENAME)
+
+    try:
+        cfg_raw = _read_regular_0600_text(cfg_path, strict_mode=True, max_bytes=16 * 1024 * 1024)
+    except FileNotFoundError:
+        raise KeybagIntegrityError(f"Live config.yaml missing at {cfg_path}") from None
+    try:
+        data = yaml.safe_load(cfg_raw)
+    except yaml.YAMLError as exc:
+        raise KeybagIntegrityError(f"Live config.yaml YAML parse error: {exc}") from None
+    if not isinstance(data, dict) or not all(
+        isinstance(data.get(sec), dict) for sec in ("config", "connections", "profiles")
+    ):
+        raise KeybagIntegrityError("Live config.yaml must contain config, connections, profiles mappings")
+
+    cfg_sec = data["config"]
+    raw_min = cfg_sec.get("min_security_version", 1)
+    if isinstance(raw_min, bool) or not isinstance(raw_min, int) or raw_min < 1:
+        raise KeybagIntegrityError(f"Invalid min_security_version in config.yaml: {raw_min!r}")
+
+    found_v2_tokens: list[str] = []
+    found_rsa = False
+    found_plaintext: list[str] = []
+
+    def _scan_secret_val(val: Any, *, field_label: str) -> None:
+        nonlocal found_rsa
+        if val in (None, ""):
+            return
+        if isinstance(val, list):
+            for idx, item in enumerate(val):
+                _scan_secret_val(item, field_label=f"{field_label}[{idx}]")
+            return
+        if not isinstance(val, str):
+            raise KeybagIntegrityError(f"Non-string secret entry at {field_label}")
+        if _is_profile_ref_token(val):
+            return
+        if is_rsa_blob(val):
+            found_rsa = True
+            return
+        if is_compose_expression(val):
+            tokens = _tokenize_compose_body(val.removeprefix("compose:"))
+            for tok_type, tok_val in tokens:
+                if tok_type == "rsa_blob":
+                    found_rsa = True
+                elif tok_type in ("bare_lit", "quoted_lit"):
+                    if is_enc_v2_blob(tok_val):
+                        found_v2_tokens.append(tok_val)
+                    elif tok_val:
+                        found_plaintext.append(field_label)
+            return
+        if is_enc_v2_blob(val):
+            found_v2_tokens.append(val)
+            return
+        found_plaintext.append(field_label)
+
+    def _scan_fallback(raw_fb: Any, *, prefix: str) -> None:
+        if raw_fb in (None, "", []):
+            return
+        for item in validate_fallback_entries(raw_fb):
+            if isinstance(item, str):
+                _scan_secret_val(item, field_label=f"{prefix}.fallback")
+            elif isinstance(item, dict):
+                _scan_secret_val(item.get("password"), field_label=f"{prefix}.fallback.password")
+
+    def _scan_entity(entry: dict[str, Any], *, prefix: str) -> None:
+        _scan_secret_val(entry.get("password"), field_label=f"{prefix}.password")
+        _scan_fallback(entry.get("fallback"), prefix=prefix)
+        tags = entry.get("tags")
+        if isinstance(tags, dict):
+            for fk in ("fallback", "_fallback"):
+                if fk in tags:
+                    _scan_fallback(tags[fk], prefix=f"{prefix}.tags.{fk}")
+
+    for k, v in data["connections"].items():
+        if not isinstance(v, dict):
+            raise KeybagIntegrityError(f"Invalid connections entry for {k!r}")
+        etype = v.get("type", "connection")
+        if etype == "connection":
+            _scan_entity(v, prefix=f"node:{k}")
+        elif etype == "folder":
+            for k2, v2 in v.items():
+                if k2 == "type" or not isinstance(v2, dict):
+                    continue
+                if v2.get("type", "connection") == "connection":
+                    _scan_entity(v2, prefix=f"node:{k}/{k2}")
+                elif v2.get("type") == "subfolder":
+                    for k3, v3 in v2.items():
+                        if k3 == "type" or not isinstance(v3, dict):
+                            continue
+                        if v3.get("type", "connection") == "connection":
+                            _scan_entity(v3, prefix=f"node:{k}/{k2}/{k3}")
+
+    for pname, pentry in data["profiles"].items():
+        if not isinstance(pentry, dict):
+            raise KeybagIntegrityError(f"Invalid profile entry {pname!r}")
+        _scan_entity(pentry, prefix=f"profile:{pname}")
+
+    ai_sec = cfg_sec.get("ai")
+    if isinstance(ai_sec, dict):
+        for role in ("engineer", "architect"):
+            rcfg = ai_sec.get(role)
+            if isinstance(rcfg, dict) and rcfg.get("api_key"):
+                _scan_secret_val(rcfg.get("api_key"), field_label=f"ai.{role}.api_key")
+    sso_sec = cfg_sec.get("sso")
+    if isinstance(sso_sec, dict):
+        for prov, pcfg in sso_sec.items():
+            if isinstance(pcfg, dict):
+                for skey in ("client_secret", "secret", "token"):
+                    if pcfg.get(skey):
+                        _scan_secret_val(pcfg.get(skey), field_label=f"sso.{prov}.{skey}")
+
+    kb_exists = os.path.lexists(kb_path)
+    if not kb_exists:
+        if raw_min >= 2 or found_v2_tokens:
+            raise KeybagIntegrityError("enc:v2 config/tokens present without keybag.json")
+        if os.path.lexists(ks_path):
+            raise KeybagIntegrityError("Orphan .vault.keyset without keybag.json")
+        if os.path.lexists(sidecar_path):
+            raise KeybagIntegrityError("Orphan .keybag.portable.pending.json without keybag.json")
+        return {
+            "v2_active": False,
+            "keyset_public_id": None,
+            "active_kid": None,
+            "has_pending_sidecar": False,
+        }
+
+    # (a) Validate keybag.json
+    hdr = read_keybag_public_header(kb_path)
+    pub_id = hdr["keyset_public_id"]
+    declared_kids = set(hdr["deks"].keys()) | {hdr["active_kid"]}
+
+    # (b) Validate .vault.keyset regular 0o600 matching keyset_public_id
+    try:
+        ks_raw = _read_regular_0600_text(ks_path, strict_mode=True, max_bytes=1024).strip()
+    except FileNotFoundError:
+        raise KeybagIntegrityError(f"Missing .vault.keyset at {ks_path}") from None
+    if ks_raw != pub_id:
+        raise KeybagIntegrityError(
+            f".vault.keyset mismatch: expected {pub_id!r}, got {ks_raw!r}"
+        )
+
+    # (c) Validate config.yaml enc:v2 kids & absence of v1/plaintext secrets when min >= 2
+    for tok in found_v2_tokens:
+        parsed = parse_enc_v2_header(tok)
+        if parsed["kid"] not in declared_kids:
+            raise KeybagIntegrityError(
+                f"config.yaml contains enc:v2 token for kid {parsed['kid']!r} absent from keybag.json"
+            )
+    if raw_min >= 2 or int(hdr["min_security_version"]) >= 2:
+        if found_rsa:
+            raise LegacyCiphertextRejectedError(
+                "Legacy RSA ciphertext remains in live config.yaml under min_security_version >= 2"
+            )
+        if found_plaintext:
+            raise PlaintextSecretRejectedError(
+                f"Plaintext secret remains in live config.yaml at {found_plaintext[0]}"
+            )
+
+    # (d) Validate optional .keybag.portable.pending.json
+    has_sidecar = os.path.lexists(sidecar_path)
+    if has_sidecar:
+        sidecar = read_portable_keybag(sidecar_path)
+        if sidecar["keyset_public_id"] != pub_id:
+            raise KeybagIntegrityError(
+                "Pending portable sidecar keyset_public_id does not match keybag.json"
+            )
+        if int(sidecar["portable_revision"]) < int(hdr["portable_revision"]):
+            raise KeybagIntegrityError(
+                "Pending portable sidecar has older portable_revision than keybag.json"
+            )
+
+    return {
+        "v2_active": True,
+        "keyset_public_id": pub_id,
+        "active_kid": hdr["active_kid"],
+        "has_pending_sidecar": has_sidecar,
+    }
+
+
+def _sync_vault_keyset_locked(
+    config_dir: str,
+    keyset_public_id: str,
+    *,
+    allow_migrate_journal: bool = False,
+) -> str:
     """Atomically write <config_dir>/.vault.keyset (0o600) with keyset_public_id."""
+    _assert_no_active_journals_locked(
+        config_dir,
+        allow_migrate_journal=allow_migrate_journal,
+    )
     if not isinstance(keyset_public_id, str) or not keyset_public_id.strip():
         raise KeybagIntegrityError("Invalid keyset_public_id for .vault.keyset")
     target = os.path.join(os.path.abspath(config_dir), VAULT_KEYSET_FILENAME)
@@ -1209,6 +2069,12 @@ class SecretStore:
             os.path.abspath(keybag_path)
             if keybag_path
             else os.path.join(self.config_dir, KEYBAG_FILENAME)
+        )
+        self.pending_sidecar_path = os.path.join(
+            self.config_dir, PORTABLE_KEYBAG_PENDING_FILENAME
+        )
+        self.restore_journal_path = os.path.join(
+            self.config_dir, RESTORE_JOURNAL_FILENAME
         )
         self._state_lock = threading.RLock()
         self._unlocked_deks: dict[str, bytes] = {}
@@ -1541,6 +2407,7 @@ class SecretStore:
         *,
         ttl_seconds: int | None = None,
         cache_session: bool = True,
+        merge_sidecar: bool = True,
     ) -> bool:
         if not isinstance(passphrase, str) or not passphrase:
             raise KeybagLockedError("Passphrase cannot be empty")
@@ -1550,6 +2417,7 @@ class SecretStore:
             raise KeybagLockedError("No passphrase slot configured in keybag.json")
 
         last_err: Exception | None = None
+        matched_vmk: bytes | None = None
         for slot in slots:
             try:
                 kdf = slot.get("kdf") or {}
@@ -1580,12 +2448,18 @@ class SecretStore:
                     )
                     if cache_session and eff_ttl > 0:
                         self._cache_deks_to_keyutils_locked(eff_ttl)
-                return True
+                matched_vmk = vmk
+                break
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
-        if isinstance(last_err, SecretStoreDependencyError):
-            raise last_err
-        raise KeybagLockedError("Invalid vault passphrase")
+        if matched_vmk is None:
+            if isinstance(last_err, SecretStoreDependencyError):
+                raise last_err
+            raise KeybagLockedError("Invalid vault passphrase")
+        if merge_sidecar and os.path.lexists(self.pending_sidecar_path):
+            with VaultFileLock(self.config_dir):
+                self._merge_pending_portable_sidecar_locked(matched_vmk)
+        return True
 
     def unlock_with_recovery(
         self,
@@ -1593,6 +2467,7 @@ class SecretStore:
         *,
         ttl_seconds: int | None = None,
         cache_session: bool = False,
+        merge_sidecar: bool = True,
     ) -> bool:
         norm = _normalize_recovery_key(recovery_key)
         if not norm:
@@ -1602,6 +2477,7 @@ class SecretStore:
         if not slots:
             raise KeybagLockedError("No recovery slot configured in keybag.json")
 
+        matched_vmk: bytes | None = None
         for slot in slots:
             try:
                 kdf = slot.get("kdf") or {}
@@ -1632,12 +2508,18 @@ class SecretStore:
                     )
                     if cache_session and eff_ttl > 0:
                         self._cache_deks_to_keyutils_locked(eff_ttl)
-                return True
+                matched_vmk = vmk
+                break
             except SecretStoreDependencyError:
                 raise
             except Exception:  # noqa: BLE001, S112
                 continue
-        raise KeybagLockedError("Invalid recovery key")
+        if matched_vmk is None:
+            raise KeybagLockedError("Invalid recovery key")
+        if merge_sidecar and os.path.lexists(self.pending_sidecar_path):
+            with VaultFileLock(self.config_dir):
+                self._merge_pending_portable_sidecar_locked(matched_vmk)
+        return True
 
     def ensure_unlocked(
         self,
@@ -1646,22 +2528,23 @@ class SecretStore:
         ttl_seconds: int | None = None,
         auto_cache: bool | None = None,
         passphrase_provider: Callable[[str], str] | None = None,
+        merge_sidecar: bool = True,
     ) -> bool:
         """Ensure DEK is unlocked via RAM -> libkeyutils -> s_k8s -> s_keyring -> optional TTY."""
+        unlocked_ok = False
         if self.revalidate_session_unlock():
-            return True
+            unlocked_ok = True
+        else:
+            hdr = read_keybag_public_header(self.keybag_path)
+            with self._state_lock:
+                self._sync_public_fields_locked(hdr)
+                unlocked_ok = bool(
+                    self._try_libkeyutils_unlock_locked(hdr)
+                    or self._try_k8s_unlock_locked(hdr)
+                    or self._try_keyring_unlock_locked(hdr)
+                )
 
-        hdr = read_keybag_public_header(self.keybag_path)
-        with self._state_lock:
-            self._sync_public_fields_locked(hdr)
-            if self._try_libkeyutils_unlock_locked(hdr):
-                return True
-            if self._try_k8s_unlock_locked(hdr):
-                return True
-            if self._try_keyring_unlock_locked(hdr):
-                return True
-
-        if interactive:
+        if not unlocked_ok and interactive:
             prompt_fn = passphrase_provider or getpass.getpass
             pw = prompt_fn("Vault passphrase: ")
             cfg_dict = self._config_settings_getter() if self._config_settings_getter else {}
@@ -1675,21 +2558,92 @@ class SecretStore:
                 pw,
                 ttl_seconds=ttl_seconds,
                 cache_session=bool(auto_cache),
+                merge_sidecar=merge_sidecar,
             )
 
-        raise KeybagLockedError(
-            "Vault is locked. Run 'connpy security unlock' or enroll K8s/keyring slot."
-        )
+        if not unlocked_ok:
+            raise KeybagLockedError(
+                "Vault is locked. Run 'connpy security unlock' or enroll K8s/keyring slot."
+            )
 
-    def lock(self, *, purge_all_dir: bool = True) -> None:
-        """Clear RAM key state and unlink libkeyutils session cache (recovery-safe)."""
+        if merge_sidecar and os.path.lexists(self.pending_sidecar_path):
+            with VaultFileLock(self.config_dir):
+                _assert_no_active_journals_locked(self.config_dir)
+                with self._state_lock:
+                    vmk = self._vmk
+                if vmk is not None:
+                    self._merge_pending_portable_sidecar_locked(vmk)
+        return True
+
+    def lock(self, *, local_only: bool = True, purge_all_dir: bool = True) -> None:
+        """Clear RAM key state and optionally unlink libkeyutils session cache (local_only=False)."""
         with self._state_lock:
             pub_id = self._keyset_public_id
             self._clear_ram_state_locked()
-        if purge_all_dir:
-            purge_session_caches(self.config_dir, None)
-        elif pub_id:
-            purge_session_caches(self.config_dir, pub_id)
+        if not local_only:
+            if purge_all_dir:
+                purge_configdir_session_caches(self.config_dir, None)
+            elif pub_id:
+                purge_configdir_session_caches(self.config_dir, pub_id)
+
+    def _merge_pending_portable_sidecar_locked(self, vmk: bytes) -> bool:
+        """Merge .keybag.portable.pending.json into keybag.json under VaultFileLock."""
+        _assert_no_active_journals_locked(self.config_dir)
+        if not os.path.lexists(self.pending_sidecar_path):
+            return False
+        sidecar = read_portable_keybag(self.pending_sidecar_path)
+        live_hdr = read_keybag_public_header(self.keybag_path)
+        if sidecar["keyset_public_id"] != live_hdr["keyset_public_id"]:
+            raise KeybagIntegrityError(
+                "Pending portable sidecar keyset_public_id does not match live keybag.json"
+            )
+        if int(sidecar["portable_revision"]) < int(live_hdr["portable_revision"]):
+            raise KeybagIntegrityError(
+                "Pending portable sidecar has older portable_revision than live keybag.json"
+            )
+        sidecar_deks = self._unwrap_deks_from_vmk(sidecar, vmk)
+        self._verify_canary_with_deks(sidecar, sidecar_deks)
+
+        updated = deepcopy(live_hdr)
+        local_device_slots = [
+            deepcopy(s)
+            for s in live_hdr.get("slots", [])
+            if isinstance(s, dict) and s.get("type") not in _PORTABLE_SLOT_TYPES
+        ]
+        portable_slots = [deepcopy(s) for s in sidecar["slots"]]
+        updated["slots"] = portable_slots + local_device_slots
+        updated["deks"] = deepcopy(sidecar["deks"])
+        updated["active_kid"] = sidecar["active_kid"]
+        updated["canary"] = sidecar["canary"]
+        updated["portable_revision"] = int(sidecar["portable_revision"])
+        updated["revision"] = max(int(live_hdr["revision"]), int(sidecar["revision"])) + 1
+        updated["portable_rekey_pending"] = False
+        self._commit_updated_keybag_locked(updated)
+
+        with suppress(FileNotFoundError):
+            os.unlink(self.pending_sidecar_path)
+        _fsync_dir(self.config_dir)
+
+        with self._state_lock:
+            self._unlocked_deks = sidecar_deks
+            self._sync_public_fields_locked(updated)
+            self._loaded_keybag_stat = self._stat_tuple(self.keybag_path)
+        return True
+
+    def reload_metadata_unlocked(self) -> dict[str, Any]:
+        """Re-read non-secret keybag.json metadata under VaultFileLock after checking journals."""
+        with VaultFileLock(self.config_dir):
+            _assert_no_active_journals_locked(self.config_dir)
+            hdr = read_keybag_public_header(self.keybag_path)
+            with self._state_lock:
+                self._sync_public_fields_locked(hdr)
+                self._loaded_keybag_stat = self._stat_tuple(self.keybag_path)
+            return hdr
+
+    def export_portable_keybag(self) -> dict[str, Any]:
+        """Export zero-knowledge portable keybag stripped of keyring/k8s device slots."""
+        hdr = read_keybag_public_header(self.keybag_path)
+        return export_portable_keybag_dict(hdr)
 
     def encrypt(self, plaintext: str, *, owner_scope: str, field_type: str) -> str:
         """Seal plaintext into an enc:v2 envelope bound to (owner_scope, field_type)."""
@@ -1713,7 +2667,14 @@ class SecretStore:
         nonce, ct, tag = _aead_encrypt_raw(dek, plaintext.encode("utf-8"), aad)
         return f"{ENC_V2_PREFIX}{kid}:{_b64u_encode(nonce)}:{_b64u_encode(ct)}:{_b64u_encode(tag)}"
 
-    def decrypt(self, token: Any, *, owner_scope: str, field_type: str) -> str:
+    def decrypt(
+        self,
+        token: Any,
+        *,
+        owner_scope: str,
+        field_type: str,
+        merge_sidecar: bool = True,
+    ) -> str:
         """Decrypt and AEAD-verify an enc:v2 token against (owner_scope, field_type)."""
         if is_rsa_blob(token):
             raise LegacyCiphertextRejectedError(
@@ -1730,7 +2691,7 @@ class SecretStore:
         if kid not in hdr["deks"]:
             raise SecretKeyMismatchError(f"enc:v2 key ID {kid!r} does not belong to active keybag")
 
-        self.ensure_unlocked(interactive=False)
+        self.ensure_unlocked(interactive=False, merge_sidecar=merge_sidecar)
         with self._state_lock:
             dek = self._unlocked_deks.get(kid)
             pub_id = self._keyset_public_id or hdr["keyset_public_id"]
@@ -1758,7 +2719,7 @@ class SecretStore:
         check_active_kid: bool = False,
     ) -> dict[str, Any]:
         """Verify an enc:v2 token authenticates cleanly under (owner_scope, field_type)."""
-        self.decrypt(token, owner_scope=owner_scope, field_type=field_type)
+        self.decrypt(token, owner_scope=owner_scope, field_type=field_type, merge_sidecar=False)
         parsed = parse_enc_v2_header(token)
         if check_active_kid and parsed["kid"] != self.active_kid:
             raise ActiveKeyMismatchError(
@@ -1784,10 +2745,18 @@ class SecretStore:
             "actual": raw,
         }
 
-    def sync_vault_keyset_locked(self) -> str:
+    def sync_vault_keyset_locked(self, *, allow_migrate_journal: bool = False) -> str:
         """Self-repair <config_dir>/.vault.keyset from keybag.json under VaultFileLock."""
+        _assert_no_active_journals_locked(
+            self.config_dir,
+            allow_migrate_journal=allow_migrate_journal,
+        )
         hdr = read_keybag_public_header(self.keybag_path)
-        return _sync_vault_keyset_locked(self.config_dir, hdr["keyset_public_id"])
+        return _sync_vault_keyset_locked(
+            self.config_dir,
+            hdr["keyset_public_id"],
+            allow_migrate_journal=allow_migrate_journal,
+        )
 
     @staticmethod
     def build_initial_keybag_artifacts(
@@ -2102,6 +3071,7 @@ class SecretStore:
 
         def _do_commit() -> dict[str, Any]:
             with VaultFileLock(self.config_dir):
+                _assert_no_active_journals_locked(self.config_dir)
                 hdr, vmk = self._assert_unlocked_with_vmk_and_stamp_locked(pre_stamp)
                 pub_id = hdr["keyset_public_id"]
                 old_rev = int(hdr["revision"])
@@ -2206,6 +3176,7 @@ class SecretStore:
 
         def _do_commit() -> dict[str, Any]:
             with VaultFileLock(self.config_dir):
+                _assert_no_active_journals_locked(self.config_dir)
                 hdr, vmk = self._assert_unlocked_with_vmk_and_stamp_locked(pre_stamp)
                 pub_id = hdr["keyset_public_id"]
                 next_rev = int(hdr["revision"]) + 1
@@ -2292,6 +3263,7 @@ class SecretStore:
 
         def _do_commit() -> dict[str, Any]:
             with VaultFileLock(self.config_dir):
+                _assert_no_active_journals_locked(self.config_dir)
                 hdr, vmk = self._assert_unlocked_with_vmk_and_stamp_locked(pre_stamp)
                 pub_id = hdr["keyset_public_id"]
                 next_rev = int(hdr["revision"]) + 1
@@ -2368,6 +3340,7 @@ class SecretStore:
 
         def _do_commit() -> dict[str, Any]:
             with VaultFileLock(self.config_dir):
+                _assert_no_active_journals_locked(self.config_dir)
                 hdr, vmk = self._assert_unlocked_with_vmk_and_stamp_locked(pre_stamp)
                 pub_id = hdr["keyset_public_id"]
                 next_rev = int(hdr["revision"]) + 1
@@ -2409,13 +3382,19 @@ class SecretStore:
 
     def get_status(self, *, repair_keyset: bool = False) -> dict[str, Any]:
         """Return non-secret vault security status, optionally self-repairing .vault.keyset."""
-        journal_path = os.path.join(self.config_dir, MIGRATE_JOURNAL_FILENAME)
-        has_journal = os.path.lexists(journal_path)
+        migrate_journal_path = os.path.join(self.config_dir, MIGRATE_JOURNAL_FILENAME)
+        restore_journal_path = os.path.join(self.config_dir, RESTORE_JOURNAL_FILENAME)
+        has_migrate_journal = os.path.lexists(migrate_journal_path)
+        has_restore_journal = os.path.lexists(restore_journal_path)
+        has_journal = has_migrate_journal or has_restore_journal
+        has_sidecar = os.path.lexists(self.pending_sidecar_path)
         if not os.path.lexists(self.keybag_path):
             return {
                 "v2_active": False,
                 "keybag_exists": False,
-                "migration_journal_present": has_journal,
+                "migration_journal_present": has_migrate_journal,
+                "restore_journal_present": has_restore_journal,
+                "pending_sidecar_present": has_sidecar,
                 "unlocked": False,
                 "slots": [],
                 "vault_keyset_repaired": False,
@@ -2432,7 +3411,7 @@ class SecretStore:
         unlocked = False
         unlock_source: str | None = None
         try:
-            unlocked = self.ensure_unlocked(interactive=False)
+            unlocked = self.ensure_unlocked(interactive=False, merge_sidecar=False)
             with self._state_lock:
                 unlock_source = self._unlock_source
         except KeybagLockedError:
@@ -2441,7 +3420,9 @@ class SecretStore:
         return {
             "v2_active": True,
             "keybag_exists": True,
-            "migration_journal_present": has_journal,
+            "migration_journal_present": has_migrate_journal,
+            "restore_journal_present": has_restore_journal,
+            "pending_sidecar_present": has_sidecar,
             "keyset_public_id": hdr["keyset_public_id"],
             "active_kid": hdr["active_kid"],
             "kek_kid": hdr.get("kek_kid"),

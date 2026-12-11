@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
+import datetime
 import grp
+import hashlib
 import os
 import pwd
 import stat
 import sys
 import types
 from contextlib import suppress
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 
 def _is_unsafe_non_owner_writable(st: os.stat_result) -> bool:
@@ -654,6 +658,7 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
             "--status": None, "--list": None,
             "--once": None, "--restore": None,
             "--start": None, "--stop": None,
+            "--clear-pending": None, "--force-rekey": None,
             "--id": None, "--nodes": None, "--config": None,
             "--help": None, "-h": None,
         },
@@ -767,27 +772,44 @@ def main():
             tree[words[0]] = plugin_node
             strings = resolve_completion(words, tree)
 
-        # Legacy API: _connpy_completion → delegate entirely
+        # Legacy API: _connpy_completion → delegate entirely (read-only SHA-256 cache verification; 0 os.unlink)
         elif hasattr(module, "_connpy_completion"):
             import json
+            yaml_path = os.path.join(configdir, "config.yaml")
+            raw_yaml = _read_safe_fd_text(yaml_path, require_0600=True)
+            yaml_sha = (
+                hashlib.sha256(raw_yaml.encode("utf-8")).hexdigest()
+                if raw_yaml is not None
+                else None
+            )
             raw_cache = _read_safe_fd_text(cachefile, require_0600=True)
             parsed_cfg = None
             if raw_cache is not None:
                 try:
-                    parsed_cfg = json.loads(raw_cache)
+                    cache_obj = json.loads(raw_cache)
+                except Exception:  # noqa: BLE001
+                    cache_obj = None
+                if isinstance(cache_obj, dict):
+                    if cache_obj.get("schema_version") == 2:
+                        if (
+                            yaml_sha is not None
+                            and cache_obj.get("config_sha256") == yaml_sha
+                            and isinstance(cache_obj.get("config"), dict)
+                        ):
+                            parsed_cfg = {
+                                "config": cache_obj["config"],
+                                "connections": cache_obj.get("connections", {}),
+                                "profiles": cache_obj.get("profiles", {}),
+                            }
+                    elif raw_yaml is None and isinstance(cache_obj.get("config"), dict):
+                        # Legacy v1 cache fallback only when config.yaml is unavailable
+                        parsed_cfg = cache_obj
+            if parsed_cfg is None and raw_yaml is not None:
+                try:
+                    import yaml
+                    parsed_cfg = yaml.safe_load(raw_yaml)
                 except Exception:  # noqa: BLE001
                     parsed_cfg = None
-            if parsed_cfg is None:
-                raw_yaml = _read_safe_fd_text(
-                    os.path.join(configdir, "config.yaml"),
-                    require_0600=True,
-                )
-                if raw_yaml is not None:
-                    try:
-                        import yaml
-                        parsed_cfg = yaml.safe_load(raw_yaml)
-                    except Exception:  # noqa: BLE001
-                        parsed_cfg = None
             info["config"] = parsed_cfg if isinstance(parsed_cfg, dict) else {}
             try:
                 plugin_completion = module._connpy_completion

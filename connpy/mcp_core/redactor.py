@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import ast
+import datetime
 import os
 import re
 from collections.abc import Callable, Iterable
@@ -16,6 +16,12 @@ from connpy.auth_utils import (
     parse_compose_expression,
     resolve_fallback_entries,
 )
+from connpy.secret_store import (
+    decode_legacy_rsa_bytes_literal,
+    is_enc_v2_blob,
+)
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 _REDACTED_MARKER_RE = re.compile(r"^\[REDACTED(?:_[A-Z_]+)?\]$")
 _KEEP_REDACTED_RE_SRC = r"\[REDACTED(?:_[A-Z_]+)?\]"
@@ -201,6 +207,13 @@ _TOKEN_RULES: tuple[tuple[re.Pattern[str], str, _HintType], ...] = (
         ),
         "[REDACTED_RSA_BLOB]",
         "\\x",
+    ),
+    (
+        re.compile(
+            r"\benc:v2:[A-Za-z0-9_=-]{4,64}:[A-Za-z0-9_-]{8,128}:[A-Za-z0-9_-]{4,65536}:[A-Za-z0-9_-]{16,64}\b"
+        ),
+        "[REDACTED_ENC_BLOB]",
+        "enc:v2:",
     ),
 )
 
@@ -414,6 +427,15 @@ def _collect_password_spec(
                     out.add(v)
         return
 
+    if is_enc_v2_blob(spec):
+        out.add(spec)
+        if decrypt_fn is not None:
+            with suppress(Exception):
+                dec = decrypt_fn(spec)
+                if isinstance(dec, str) and dec:
+                    out.add(dec)
+        return
+
     if is_rsa_blob(spec):
         out.add(spec)
         if decrypt_fn is not None:
@@ -480,7 +502,12 @@ def _collect_fallback_spec(
                 )
 
 
-def collect_node_known_secrets(node_id: str, config_obj: Any) -> set[str]:
+def collect_node_known_secrets(
+    node_id: str,
+    config_obj: Any,
+    *,
+    decrypt_secrets: bool = True,
+) -> set[str]:
     """Collect known password and fallback secrets for a node in RAM without raising."""
     if config_obj is None or not isinstance(node_id, str) or not node_id:
         return set()
@@ -501,41 +528,95 @@ def collect_node_known_secrets(node_id: str, config_obj: Any) -> set[str]:
         profiles_raw = getattr(config_obj, "profiles", None)
         profiles_map = profiles_raw if isinstance(profiles_raw, dict) else {}
 
-        with suppress(Exception):
-            from Crypto.Cipher import PKCS1_OAEP
-            from Crypto.PublicKey import RSA
+        if decrypt_secrets:
+            store = getattr(config_obj, "secret_store", None)
+            node_uid = node_data.get("unique_id") if isinstance(node_data, dict) else None
+            owner_scope = (
+                f"node:{node_uid}"
+                if isinstance(node_uid, str) and node_uid.strip()
+                else f"node:{node_id}"
+            )
+            with suppress(Exception):
+                from Crypto.Cipher import PKCS1_OAEP
+                from Crypto.PublicKey import RSA
 
-            priv_key = getattr(config_obj, "_privatekey_obj", None)
-            if priv_key is None:
-                key_path = getattr(config_obj, "key", None)
-                if isinstance(key_path, str) and key_path and os.path.exists(key_path):
-                    with open(key_path, encoding="utf-8") as kf:
-                        priv_key = RSA.import_key(kf.read())
-            if priv_key is not None:
-                cipher = PKCS1_OAEP.new(priv_key)
+                priv_key = getattr(config_obj, "_privatekey_obj", None)
+                if priv_key is None:
+                    key_path = getattr(config_obj, "key", None)
+                    if isinstance(key_path, str) and key_path and os.path.exists(key_path):
+                        with open(key_path, encoding="utf-8") as kf:
+                            priv_key = RSA.import_key(kf.read())
+                if priv_key is not None:
+                    cipher = PKCS1_OAEP.new(priv_key)
 
-                def _decrypt_blob(blob_str: str) -> str:
-                    raw_bytes = ast.literal_eval(blob_str)
-                    return cipher.decrypt(raw_bytes).decode("utf-8")
+            def _decrypt_blob(blob_str: str, field_type: str = "node.password") -> str:
+                if is_enc_v2_blob(blob_str) and store is not None:
+                    return store.decrypt(
+                        blob_str,
+                        owner_scope=owner_scope,
+                        field_type=field_type,
+                    )
+                if cipher is not None:
+                    raw_bytes = decode_legacy_rsa_bytes_literal(blob_str)
+                    if raw_bytes is not None:
+                        return cipher.decrypt(raw_bytes).decode("utf-8")
+                raise ValueError("Unable to decrypt blob")
 
-                decrypt_fn = _decrypt_blob
+            decrypt_fn = _decrypt_blob
 
-        _collect_password_spec(node_data.get("password"), profiles_map, decrypt_fn, secrets_out)
-        _collect_fallback_spec(node_data.get("fallback"), profiles_map, decrypt_fn, secrets_out)
+            def _decrypt_for(ftype: str) -> Callable[[str], str]:
+                return lambda blob: _decrypt_blob(blob, field_type=ftype)
+        else:
+            def _decrypt_for(_ftype: str) -> None:
+                return None
+
+        _collect_password_spec(
+            node_data.get("password"),
+            profiles_map,
+            _decrypt_for("node.password") if decrypt_secrets else None,
+            secrets_out,
+        )
+        _collect_fallback_spec(
+            node_data.get("fallback"),
+            profiles_map,
+            _decrypt_for("node.fallback") if decrypt_secrets else None,
+            secrets_out,
+        )
 
         tags_val = node_data.get("tags")
         if isinstance(tags_val, dict):
-            _collect_fallback_spec(tags_val.get("fallback"), profiles_map, decrypt_fn, secrets_out)
-            _collect_fallback_spec(tags_val.get("_fallback"), profiles_map, decrypt_fn, secrets_out)
+            _collect_fallback_spec(
+                tags_val.get("fallback"),
+                profiles_map,
+                _decrypt_for("node.fallback") if decrypt_secrets else None,
+                secrets_out,
+            )
+            _collect_fallback_spec(
+                tags_val.get("_fallback"),
+                profiles_map,
+                _decrypt_for("node.fallback") if decrypt_secrets else None,
+                secrets_out,
+            )
 
         user_val = node_data.get("user")
         if isinstance(user_val, str) and user_val.startswith("@") and user_val[1:] in profiles_map:
             user_prof = profiles_map.get(user_val[1:])
             if isinstance(user_prof, dict):
+                def _prof_decrypt(blob_str: str) -> str:
+                    if is_enc_v2_blob(blob_str) and getattr(config_obj, "secret_store", None) is not None:
+                        return config_obj.secret_store.decrypt(
+                            blob_str,
+                            owner_scope=f"profile:{user_val[1:]}",
+                            field_type="node.password",
+                        )
+                    if decrypt_fn is not None:
+                        return decrypt_fn(blob_str)
+                    raise ValueError("No decryptor")
+
                 _collect_password_spec(
                     user_prof.get("password"),
                     profiles_map,
-                    decrypt_fn,
+                    _prof_decrypt if decrypt_secrets else None,
                     secrets_out,
                     visited=frozenset({user_val[1:]}),
                     depth=1,
@@ -543,7 +624,7 @@ def collect_node_known_secrets(node_id: str, config_obj: Any) -> set[str]:
                 _collect_fallback_spec(
                     user_prof.get("fallback"),
                     profiles_map,
-                    decrypt_fn,
+                    _prof_decrypt if decrypt_secrets else None,
                     secrets_out,
                     visited=frozenset({user_val[1:]}),
                     depth=1,
@@ -554,6 +635,55 @@ def collect_node_known_secrets(node_id: str, config_obj: Any) -> set[str]:
         decrypt_fn = None
         cipher = None
         priv_key = None
+
+
+class ScopedSessionRedactor:
+    """JIT per-execution redactor clearing decrypted secrets strictly on exit (0 decryptions when decrypt_secrets=False)."""
+
+    def __init__(
+        self,
+        *,
+        config_obj: Any = None,
+        targets: Iterable[str] = (),
+        enabled: bool = True,
+        decrypt_secrets: bool = True,
+        extra_secrets: Iterable[str] = (),
+    ) -> None:
+        self._config_obj = config_obj
+        self._targets = tuple(targets)
+        self._enabled = bool(enabled)
+        self._decrypt_secrets = bool(decrypt_secrets)
+        self._extra_secrets = [s for s in extra_secrets if isinstance(s, str) and s]
+        self._secrets: set[str] = set()
+        self._active = False
+
+    @property
+    def known_secrets(self) -> set[str]:
+        return set(self._secrets)
+
+    def __enter__(self) -> ScopedSessionRedactor:  # noqa: PYI034
+        self._secrets.clear()
+        if self._enabled and self._config_obj is not None:
+            for nid in self._targets:
+                self._secrets.update(
+                    collect_node_known_secrets(
+                        nid,
+                        self._config_obj,
+                        decrypt_secrets=self._decrypt_secrets,
+                    )
+                )
+        if self._enabled and self._extra_secrets:
+            self._secrets.update(self._extra_secrets)
+        self._active = True
+        return self
+
+    def redact(self, text: str) -> tuple[str, int]:
+        return redact_output(text, known_secrets=self._secrets, enabled=self._enabled)
+
+    def __exit__(self, *_exc: object) -> None:
+        self._secrets.clear()
+        self._extra_secrets.clear()
+        self._active = False
 
 
 def redact_output(
@@ -576,6 +706,17 @@ def redact_output(
     total_count += key_count
 
     out_lower: str | None = out.lower()
+    for pattern, repl, hint in _TOKEN_RULES:
+        if hint is not None:
+            if out_lower is None:
+                out_lower = out.lower()
+            if not _matches_any_hint(out_lower, hint):
+                continue
+        out, n = pattern.subn(repl, out)
+        if n:
+            total_count += n
+            out_lower = None
+
     for pattern, repl, hint in _LINE_RULES:
         if out_lower is None:
             out_lower = out.lower()
@@ -583,15 +724,5 @@ def redact_output(
         if n:
             total_count += n
             out_lower = None
-
-    if out_lower is None:
-        out_lower = out.lower()
-    for pattern, repl, hint in _TOKEN_RULES:
-        if not _matches_any_hint(out_lower, hint):
-            continue
-        out, n = pattern.subn(repl, out)
-        if n:
-            total_count += n
-            out_lower = out.lower()
 
     return out, total_count

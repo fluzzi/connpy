@@ -1,0 +1,804 @@
+"""SPEC-20B TDD & counterexample suite: ZK Drive Sync, Step-3 idempotent --resume, 3-pass --rollback, leaf .sync.pending, coherence --abandon, read-only verify/status, SHA-256 cache."""
+
+from __future__ import annotations
+
+import datetime
+import io
+import json
+import os
+import threading
+import time
+import zipfile
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+import yaml
+from Crypto.PublicKey import RSA
+
+from connpy import completion as completion_mod
+from connpy.auth_token_store import TokenStore
+from connpy.cli.security_handler import SecurityHandler
+from connpy.cli.sync_handler import SyncHandler
+from connpy.configfile import configfile
+from connpy.connapp import connapp
+from connpy.secret_store import (
+    KEYBAG_FILENAME,
+    KEYRING_SERVICE_NAME,
+    PENDING_SYNC_FLUSH_TIMEOUT_SECONDS,
+    PORTABLE_KEYBAG_PENDING_FILENAME,
+    RESTORE_JOURNAL_FILENAME,
+    SYNC_PENDING_FILENAME,
+    SYNC_PENDING_LOCK_FILENAME,
+    VAULT_KEYSET_FILENAME,
+    SecretStore,
+    SyncPendingLock,
+    VaultFileLock,
+    _read_pending_token_raw,
+    _sync_pending_lock_held_tls,
+    _write_pending_token_raw,
+    delete_keyring_entry,
+    generate_node_unique_id,
+    parse_cli_bootstrap_args,
+    read_restore_journal_strict,
+    sha256_or_none,
+)
+from connpy.services.exceptions import (
+    ActiveKeyMismatchError,
+    InvalidConfigurationError,
+    KeybagIntegrityError,
+    LegacyCiphertextRejectedError,
+    UnsupportedKeySlotError,
+    VaultLockBusyError,
+)
+from connpy.services.sync_service import (
+    PORTABLE_KEYBAG_FILENAME,
+    SyncService,
+    abandon_restore_transaction,
+    rollback_restore_transaction,
+)
+
+_UTC = datetime.timezone.utc  # noqa: UP017
+_FAST_KDF = {"time_cost": 1, "memory_cost": 8192, "parallelism": 1}
+_PW = "CorrectHorseBatteryStaple2026!"
+
+
+class _CrashSim(BaseException):
+    """Simulates mid-transaction SIGKILL without triggering regular Exception handlers."""
+
+
+class _FakeKeyring:
+    def __init__(self) -> None:
+        self.data: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service: str, account: str) -> str | None:
+        return self.data.get((service, account))
+
+    def set_password(self, service: str, account: str, secret: str) -> None:
+        self.data[(service, account)] = secret
+
+    def delete_password(self, service: str, account: str) -> None:
+        if (service, account) not in self.data:
+            raise KeyError(account)
+        del self.data[(service, account)]
+
+
+def _init_v2_vault(
+    tmp_dir,
+    *,
+    passphrase: str = _PW,
+    node_name: str = "router1",
+    node_secret: str = "s3cr3t-v2",
+    unlock: bool = True,
+) -> tuple[configfile, SecretStore, dict]:
+    cfg_dir = tmp_dir
+    cfg_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    bundle = SecretStore.build_initial_migration_bundle(
+        dir_hash16="0" * 16,
+        passphrase=passphrase,
+        kdf_params=_FAST_KDF,
+        include_keyring_slot=False,
+    )
+    (cfg_dir / KEYBAG_FILENAME).write_text(
+        json.dumps(bundle["keybag_dict"], indent=2), encoding="utf-8"
+    )
+    os.chmod(cfg_dir / KEYBAG_FILENAME, 0o600)
+    (cfg_dir / VAULT_KEYSET_FILENAME).write_text(
+        bundle["keyset_public_id"] + "\n", encoding="utf-8"
+    )
+    os.chmod(cfg_dir / VAULT_KEYSET_FILENAME, 0o600)
+
+    uid = generate_node_unique_id()
+    cfg_path = cfg_dir / "config.yaml"
+    base_doc = {
+        "config": {
+            "case": False,
+            "idletime": 30,
+            "fzf": False,
+            "sync": True,
+            "sync_remote": False,
+            "min_security_version": 2,
+        },
+        "connections": {
+            node_name: {
+                "host": "10.1.2.3",
+                "type": "connection",
+                "protocol": "ssh",
+                "port": "",
+                "user": "admin",
+                "password": "",
+                "options": "",
+                "logs": "",
+                "tags": "",
+                "jumphost": "",
+                "fallback": "",
+                "unique_id": uid,
+            }
+        },
+        "profiles": {
+            "default": {
+                "host": "",
+                "protocol": "ssh",
+                "port": "",
+                "user": "",
+                "password": "",
+                "options": "",
+                "logs": "",
+                "tags": "",
+                "jumphost": "",
+                "fallback": "",
+            }
+        },
+    }
+    cfg_path.write_text(yaml.safe_dump(base_doc, sort_keys=False), encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+
+    cfg = configfile(conf=str(cfg_path))
+    store = cfg.secret_store
+    store.unlock_with_passphrase(passphrase, cache_session=False)
+    ct = store.encrypt(node_secret, owner_scope=f"node:{uid}", field_type="node.password")
+    cfg.connections[node_name]["password"] = ct
+    cfg._saveconfig(cfg.file)
+    if not unlock:
+        store.lock(local_only=True)
+    return cfg, store, bundle
+
+
+def _make_zk_backup_zip(
+    zip_path,
+    *,
+    portable_kb: dict,
+    connections: dict,
+    profiles: dict | None = None,
+    config_sec: dict | None = None,
+    extra_entries: dict[str, bytes] | None = None,
+) -> None:
+    doc = {
+        "config": config_sec or {"case": False, "idletime": 30, "fzf": False, "sync": True, "min_security_version": 2},
+        "connections": connections,
+        "profiles": profiles or {"default": {"host": "", "protocol": "ssh", "port": "", "user": "", "password": "", "options": "", "logs": "", "tags": "", "jumphost": "", "fallback": ""}},
+    }
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("config.yaml", yaml.safe_dump(doc, sort_keys=False))
+        zf.writestr(PORTABLE_KEYBAG_FILENAME, json.dumps(portable_kb, indent=2))
+        if extra_entries:
+            for k, v in extra_entries.items():
+                zf.writestr(k, v)
+
+
+def _setup_crashing_branch3_restore(tmp_path, subname: str) -> tuple[configfile, SecretStore, str, _FakeKeyring, str]:
+    """Prepare a local v2 vault (with keyring slot + legacy .osk + sidecar) and a distinct-keyset backup ZIP."""
+    d_local = tmp_path / f"{subname}_local"
+    cfg_l, store_l, _bundle_l = _init_v2_vault(d_local, passphrase=_PW, node_name="oldnode", unlock=True)
+    fake_kr = _FakeKeyring()
+    with patch.object(TokenStore, "_get_secure_keyring_backend", return_value=fake_kr):
+        enr = store_l.enroll_keyring(config_obj=cfg_l, interactive=False)
+    old_pub = store_l.keyset_public_id
+    old_kr_acc = store_l._keyring_account_for(old_pub, enr["revision"])
+    assert (KEYRING_SERVICE_NAME, old_kr_acc) in fake_kr.data
+
+    # Add a pending portable sidecar and legacy .osk pre-images so ALL 5 journaled artifacts exist!
+    local_port = store_l.export_portable_keybag()
+    (d_local / PORTABLE_KEYBAG_PENDING_FILENAME).write_text(json.dumps(local_port, indent=2))
+    os.chmod(d_local / PORTABLE_KEYBAG_PENDING_FILENAME, 0o600)
+    (d_local / ".osk").write_bytes(RSA.generate(1024).export_key("PEM"))
+    os.chmod(d_local / ".osk", 0o600)
+
+    # Distinct remote v2 vault for Branch 3 keyset replacement
+    d_rem = tmp_path / f"{subname}_remote"
+    cfg_r, store_r, _bundle_r = _init_v2_vault(d_rem, passphrase=_PW, node_name="newnode", node_secret="rem-pw", unlock=True)
+    rem_port = store_r.export_portable_keybag()
+    zip_path = str(tmp_path / f"{subname}.zip")
+    _make_zk_backup_zip(
+        zip_path,
+        portable_kb=rem_port,
+        connections=cfg_r.connections,
+        profiles=cfg_r.profiles,
+        config_sec=cfg_r.config,
+    )
+    return cfg_l, store_l, zip_path, fake_kr, old_kr_acc
+
+
+# ---------------------------------------------------------------------------
+# Crit 1: Step-3 ("post_commit_cleanup") SIGKILL --resume idempotency matrix
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "crash_point",
+    [
+        "after_keyring_and_session_purge",
+        "after_unlink_bak_config",
+        "after_unlink_bak_keybag",
+        "after_unlink_bak_keyset",
+        "after_unlink_bak_pending_sidecar",
+        "after_unlink_bak_osk",
+        "before_journal_unlink",
+    ],
+)
+def test_crit1_step3_post_commit_cleanup_7point_crash_resume_matrix(tmp_path, crash_point):
+    """Crit 1: Crashing at any Step-3 point leaves journal=post_commit_cleanup; --resume converges cleanly."""
+    cfg_l, _store_l, zip_path, fake_kr, old_kr_acc = _setup_crashing_branch3_restore(
+        tmp_path, f"crit1_{crash_point}"
+    )
+    sync_svc = SyncService(cfg_l)
+
+    def _boom(stage: str) -> None:
+        if stage == crash_point:
+            raise _CrashSim(stage)
+
+    with (
+        patch.object(TokenStore, "_get_secure_keyring_backend", return_value=fake_kr),
+        pytest.raises(_CrashSim),
+    ):
+        sync_svc.perform_restore(
+            zip_path,
+            force_rekey=True,
+            passphrase=_PW,
+            interactive=False,
+            step3_hook=_boom,
+        )
+
+    journal_path = os.path.join(cfg_l.defaultdir, RESTORE_JOURNAL_FILENAME)
+    assert os.path.lexists(journal_path)
+    jdoc = read_restore_journal_strict(journal_path, config_dir=cfg_l.defaultdir, for_rollback=False)
+    assert jdoc["state"] == "post_commit_cleanup"
+    # Even if --rollback is attempted now, it must fail closed!
+    with pytest.raises(InvalidConfigurationError):
+        read_restore_journal_strict(journal_path, config_dir=cfg_l.defaultdir, for_rollback=True)
+
+    # Boot fresh configfile in recovery_mode and resume cleanly without needing any .pre_restore.bak
+    rec_cfg = configfile(conf=cfg_l.file, recovery_mode=True)
+    app_ns = SimpleNamespace(config=rec_cfg, services=SimpleNamespace(mode="local"))
+    with patch.object(TokenStore, "_get_secure_keyring_backend", return_value=fake_kr):
+        res = SecurityHandler(app_ns).restore_recover(resume=True)
+
+    assert res["status"] == "resumed"
+    assert not os.path.lexists(journal_path)
+    assert not os.path.lexists(os.path.join(cfg_l.defaultdir, ".osk"))
+    for fname in ("config.yaml", KEYBAG_FILENAME, VAULT_KEYSET_FILENAME, PORTABLE_KEYBAG_PENDING_FILENAME, ".osk"):
+        assert not os.path.lexists(os.path.join(cfg_l.defaultdir, f"{fname}.pre_restore.bak"))
+        assert not os.path.lexists(os.path.join(cfg_l.defaultdir, f".{fname}.staged"))
+
+    assert (KEYRING_SERVICE_NAME, old_kr_acc) not in fake_kr.data
+    assert delete_keyring_entry(old_kr_acc) is False
+
+    # Normal startup succeeds and decrypts restored secret with new keyset!
+    fresh_cfg = configfile(conf=cfg_l.file)
+    assert "newnode" in fresh_cfg.connections
+    assert fresh_cfg.secret_store.unlock_with_passphrase(_PW, cache_session=False) is True
+    uid = fresh_cfg.connections["newnode"]["unique_id"]
+    assert (
+        fresh_cfg.secret_store.decrypt(
+            fresh_cfg.connections["newnode"]["password"],
+            owner_scope=f"node:{uid}",
+            field_type="node.password",
+        )
+        == "rem-pw"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Crit 2 & Rec 1, 2, 5, 6, 10: .sync.pending terminal/healing, lock & drain
+# ---------------------------------------------------------------------------
+
+
+def test_crit2_malformed_and_symlink_pending_anti_loop_heal_and_clear(tmp_path):
+    """Crit 2: Corrupt/symlink .sync.pending -> 0 startup uploads over 3 boots, healed by --once, cleared by --clear-pending."""
+    cfg, _store, _bundle = _init_v2_vault(tmp_path / "crit2_heal")
+    pending_path = os.path.join(cfg.defaultdir, SYNC_PENDING_FILENAME)
+
+    for variant in ("corrupt_json", "symlink"):
+        if os.path.lexists(pending_path):
+            os.unlink(pending_path)
+        if variant == "corrupt_json":
+            with open(pending_path, "w", encoding="utf-8") as fp:
+                fp.write("{bad-json")
+            os.chmod(pending_path, 0o600)
+        else:
+            os.symlink("/etc/passwd", pending_path)
+
+        with SyncPendingLock(cfg.defaultdir, timeout=1.0):
+            assert _read_pending_token_raw(cfg.defaultdir) == "present_malformed"
+
+        # 3 consecutive CLI startups trigger ZERO Drive uploads and emit warning
+        upload_calls = 0
+        for _ in range(3):
+            app = connapp(cfg, recovery_mode=False)
+            app.services.sync.check_login_status = lambda: True
+
+            def _spy_upload(*args, **kwargs):
+                nonlocal upload_calls
+                upload_calls += 1
+                return True
+
+            app.services.sync.compress_and_upload = _spy_upload
+            app.start(["sync", "status"])
+        assert upload_calls == 0
+
+    # connpy sync --once heals "present_malformed" symlink/corrupt marker in Phase A & clears in Phase B
+    if os.path.lexists(pending_path):
+        os.unlink(pending_path)
+    with open(pending_path, "w", encoding="utf-8") as fp:
+        fp.write("NOT-HEX-MARKER")
+    os.chmod(pending_path, 0o600)
+    sync_svc = SyncService(cfg)
+    sync_svc.check_login_status = lambda: True
+    sync_svc.list_backups = list
+    sync_svc.upload_file = lambda _zp, _ts: True
+    sh_app = SimpleNamespace(config=cfg, services=SimpleNamespace(mode="local", sync=sync_svc))
+    SyncHandler(sh_app).once(SimpleNamespace())
+    assert not os.path.lexists(pending_path)
+
+    # Re-create symlinked and corrupt markers and test --clear-pending & sync 0-arg error
+    os.symlink("/etc/passwd", pending_path)
+    app_cli = connapp(cfg, recovery_mode=False)
+    app_cli.services.sync.check_login_status = lambda: False
+    app_cli.start(["sync", "--clear-pending"])
+    assert not os.path.lexists(pending_path)
+
+    with open(pending_path, "w", encoding="utf-8") as fp:
+        fp.write("{corrupt")
+    app_cli.start(["sync", "status", "--clear-pending"])
+    assert not os.path.lexists(pending_path)
+
+    with pytest.raises(SystemExit):
+        app_cli.start(["sync"])
+
+
+@pytest.mark.parametrize(
+    "perm_exc",
+    [
+        ActiveKeyMismatchError("remote active_kid mismatch"),
+        LegacyCiphertextRejectedError("v1 token rejected"),
+        UnsupportedKeySlotError("unknown slot pq-experimental"),
+    ],
+)
+def test_crit2_permanent_sync_errors_write_zero_pending_and_remote_notice(tmp_path, perm_exc):
+    """Crit 2 + Rec 10: Permanent errors catch cleanly in worker, write 0 .sync.pending, and sync status warns about SPEC-22."""
+    cfg, _store, _bundle = _init_v2_vault(tmp_path / f"perm_{type(perm_exc).__name__}")
+    sync_svc = SyncService(cfg)
+    sync_svc.check_login_status = lambda: True
+    sync_svc._bg_sync_pending = True
+
+    with patch.object(sync_svc, "compress_and_upload", side_effect=perm_exc):
+        app_ns = SimpleNamespace(config=cfg, services=SimpleNamespace(mode="local", sync=sync_svc))
+        t = sync_svc.perform_sync(app_ns, blocking=True)
+        assert t is not None
+
+    assert sync_svc._bg_sync_pending is False
+    assert not os.path.lexists(os.path.join(cfg.defaultdir, SYNC_PENDING_FILENAME))
+
+    # Rec 10: sync status in remote mode with sync_remote=True prints explicit SPEC-22 notice
+    sync_svc.sync_remote = True
+    warnings_seen: list[str] = []
+    with patch("connpy.cli.sync_handler.printer.warning", side_effect=warnings_seen.append):
+        sh = SyncHandler(
+            SimpleNamespace(config=cfg, services=SimpleNamespace(mode="remote", sync=sync_svc))
+        )
+        sh.status(SimpleNamespace())
+    assert any("SPEC-22" in w for w in warnings_seen)
+
+
+def test_rec1_rec2_rec6_durable_save_ordering_phase_b_tolerance_and_leaf_guard(tmp_path):
+    """Rec 1, Rec 2, Rec 6: config.yaml durably saved BEFORE pending marker; Phase B lock timeout non-fatal; SyncPendingLock guards."""
+    cfg, _store, _bundle = _init_v2_vault(tmp_path / "rec126")
+    order_log: list[str] = []
+
+    orig_atomic = cfg._atomic_write_text_unlocked
+    sync_svc = SyncService(cfg)
+    sync_svc.check_login_status = lambda: False
+    orig_write_marker = sync_svc._write_sync_pending_marker
+
+    def _spy_atomic(target_path, *args, **kwargs):
+        res = orig_atomic(target_path, *args, **kwargs)
+        if os.path.abspath(target_path) == os.path.abspath(cfg.file):
+            order_log.append("config_saved_durable")
+        return res
+
+    def _spy_marker(*args, **kwargs):
+        order_log.append("marker_written")
+        assert "config_saved_durable" in order_log
+        return orig_write_marker(*args, **kwargs)
+
+    cfg._atomic_write_text_unlocked = _spy_atomic
+    sync_svc._write_sync_pending_marker = _spy_marker
+
+    # Simulate auto_sync_hook via _saveconfig post-hook
+    cfg._saveconfig.register_post_hook(lambda *_a, **_kw: sync_svc.perform_sync(None))
+    cfg.connections["router1"]["host"] = "10.9.9.9"
+    cfg._saveconfig(cfg.file)
+    assert order_log == ["config_saved_durable", "marker_written"]
+
+    # Rec 6: Runtime leaf-lock guard raises RuntimeError if VaultFileLock or _mutation_lock taken under SyncPendingLock
+    with SyncPendingLock(cfg.defaultdir, timeout=1.0):
+        with pytest.raises(RuntimeError, match="SyncPendingLock"), VaultFileLock(cfg.defaultdir):
+            pass
+        with pytest.raises(RuntimeError, match="SyncPendingLock"), cfg._mutation_lock:
+            pass
+    assert int(getattr(_sync_pending_lock_held_tls, "depth", 0)) == 0
+
+    # Rec 2: Phase B lock timeout / OSError is strictly non-fatal and returns True without re-upload
+    pending_tok = "a" * 32
+    with SyncPendingLock(cfg.defaultdir, timeout=1.0):
+        _write_pending_token_raw(cfg.defaultdir, pending_tok, reason="test", retryable=True)
+
+    sync_svc2 = SyncService(cfg)
+    sync_svc2.list_backups = list
+    upload_count = 0
+
+    def _up_once(*_a, **_kw):
+        nonlocal upload_count
+        upload_count += 1
+        return True
+
+    sync_svc2.upload_file = _up_once
+
+    real_lock_cls = SyncPendingLock
+    enter_calls = 0
+
+    class _PhaseBFailLock:
+        def __init__(self, *a, **kw):
+            self._inner = real_lock_cls(*a, **kw)
+
+        def __enter__(self):
+            nonlocal enter_calls
+            enter_calls += 1
+            if enter_calls >= 2:
+                raise VaultLockBusyError("Simulated Phase B contention")
+            return self._inner.__enter__()
+
+        def __exit__(self, *a):
+            return self._inner.__exit__(*a)
+
+    with patch("connpy.services.sync_service.SyncPendingLock", _PhaseBFailLock):
+        assert sync_svc2.compress_and_upload(background=False) is True
+    assert upload_count == 1
+    with SyncPendingLock(cfg.defaultdir, timeout=1.0):
+        assert _read_pending_token_raw(cfg.defaultdir) == pending_tok
+
+    # Deterministic compare-vs-unlink race: newer tok_2 survives if written while upload was in flight
+    tok_2 = "b" * 32
+
+    def _upload_and_rotate_marker(*_a, **_kw):
+        with real_lock_cls(cfg.defaultdir, timeout=1.0):
+            _write_pending_token_raw(cfg.defaultdir, tok_2, reason="concurrent", retryable=True)
+        return True
+
+    sync_svc2.upload_file = _upload_and_rotate_marker
+    assert sync_svc2.compress_and_upload(background=False) is True
+    with real_lock_cls(cfg.defaultdir, timeout=1.0):
+        assert _read_pending_token_raw(cfg.defaultdir) == tok_2
+
+    # Rec 2: Symlink .sync.pending.lock raises KeybagIntegrityError immediately; max_reopen=1 retries once then fails closed
+    lock_path = os.path.join(cfg.defaultdir, SYNC_PENDING_LOCK_FILENAME)
+    if os.path.lexists(lock_path):
+        os.unlink(lock_path)
+    os.symlink("/etc/passwd", lock_path)
+    with pytest.raises(KeybagIntegrityError), real_lock_cls(cfg.defaultdir, timeout=1.0):
+        pass
+    os.unlink(lock_path)
+
+    real_lstat = os.lstat
+    lstat_hits = 0
+
+    def _lstat_mismatch_once(p, *a, **kw):
+        nonlocal lstat_hits
+        st = real_lstat(p, *a, **kw)
+        if os.path.abspath(p) == os.path.abspath(lock_path):
+            lstat_hits += 1
+            # First try mismatches once; second try succeeds -> max_reopen=1 passes
+            if lstat_hits == 1:
+                lst = list(st)
+                lst[1] = st.st_ino + 99999
+                return os.stat_result(lst)
+        return st
+
+    with patch("connpy.secret_store.os.lstat", side_effect=_lstat_mismatch_once), real_lock_cls(cfg.defaultdir, max_reopen=1):
+        pass
+
+    def _lstat_always_mismatch(p, *a, **kw):
+        st = real_lstat(p, *a, **kw)
+        if os.path.abspath(p) == os.path.abspath(lock_path):
+            lst = list(st)
+            lst[1] = st.st_ino + 88888
+            return os.stat_result(lst)
+        return st
+
+    with (
+        patch("connpy.secret_store.os.lstat", side_effect=_lstat_always_mismatch),
+        pytest.raises(KeybagIntegrityError),
+        real_lock_cls(cfg.defaultdir, max_reopen=1),
+    ):
+        pass
+
+
+def test_rec5_bounded_daemon_flush_zero_locks_on_timeout_and_remote_force_rekey(tmp_path):
+    """Rec 5: Hung HTTP inside flush_pending_sync_best_effort leaves 0 held locks; remote --force-rekey fails closed."""
+    cfg, _store, _bundle = _init_v2_vault(tmp_path / "rec5_flush")
+    sync_svc = SyncService(cfg)
+    assert PENDING_SYNC_FLUSH_TIMEOUT_SECONDS == 5.0
+    sync_svc.check_login_status = lambda: True
+    sync_svc.list_backups = list
+    with SyncPendingLock(cfg.defaultdir, timeout=1.0):
+        _write_pending_token_raw(cfg.defaultdir, "c" * 32, reason="retry", retryable=True)
+
+    gate = threading.Event()
+
+    def _hung_upload(*_a, **_kw):
+        gate.wait(timeout=3.0)
+        return False
+
+    sync_svc.upload_file = _hung_upload
+    t0 = time.monotonic()
+    res = sync_svc.flush_pending_sync_best_effort(timeout_seconds=0.2, non_interactive=True)
+    elapsed = time.monotonic() - t0
+    assert res is False
+    assert elapsed < 1.5
+    # CRITICAL: Timed-out daemon thread holds ZERO file/thread locks!
+    with VaultFileLock(cfg.defaultdir, non_blocking=True), SyncPendingLock(cfg.defaultdir, non_blocking=True):
+        pass
+    gate.set()
+
+    # Remote --force-rekey fails closed with 0 Drive/disk mutations
+    fake_app = SimpleNamespace(config=cfg, services=SimpleNamespace(mode="remote", sync=sync_svc))
+    sync_svc.list_backups = MagicMock(side_effect=AssertionError("must not query Drive"))
+    with pytest.raises(InvalidConfigurationError, match="--force-rekey"):
+        SyncHandler(fake_app).restore(SimpleNamespace(id=None, force_rekey=True))
+
+
+# ---------------------------------------------------------------------------
+# Rec 3 & Rec 4: 4-part --abandon --yes coherence, orphan rename, read-only verify/status
+# ---------------------------------------------------------------------------
+
+
+def test_rec3_rec4_abandon_coherence_orphan_rename_and_readonly_status_verify(tmp_path):
+    """Rec 3 + Rec 4: --abandon rejects mixed config/keybag, renames orphans on coherent vault, verify/status skip _loadconfig."""
+    cfg, _store, zip_path, fake_kr, _ = _setup_crashing_branch3_restore(tmp_path, "rec34")
+    # Create coherent v2 vault with a corrupt .restore.journal.json and orphan .bak/.staged files
+    journal_path = os.path.join(cfg.defaultdir, RESTORE_JOURNAL_FILENAME)
+    bak_cfg = os.path.join(cfg.defaultdir, "config.yaml.pre_restore.bak")
+    staged_kb = os.path.join(cfg.defaultdir, f".{KEYBAG_FILENAME}.staged")
+    with open(bak_cfg, "w", encoding="utf-8") as fp:
+        fp.write("orphan-bak")
+    os.chmod(bak_cfg, 0o600)
+    with open(staged_kb, "w", encoding="utf-8") as fp:
+        fp.write("orphan-staged")
+    os.chmod(staged_kb, 0o600)
+
+    # Inject corrupt JSON in .restore.journal.json
+    with open(journal_path, "w", encoding="utf-8") as fp:
+        fp.write("{corrupt-journal-bytes")
+    os.chmod(journal_path, 0o600)
+
+    # Rec 4: parse_cli_bootstrap_args puts status, verify, restore-recover & sync --restore into recovery_mode=True
+    assert parse_cli_bootstrap_args(["connpy", "--config-dir", cfg.defaultdir, "security", "status"])[1] is True
+    assert parse_cli_bootstrap_args(["connpy", "--config-dir", cfg.defaultdir, "security", "verify"])[1] is True
+    assert parse_cli_bootstrap_args(["connpy", "--config-dir", cfg.defaultdir, "sync", "--restore"])[1] is True
+
+    # Rec 4: Drift .vault.keyset temporarily and assert BOTH security status and security verify
+    # never call _loadconfig, _assert_no_active_journals_locked, or overwrite .vault.keyset when corrupt journal exists!
+    ks_path = os.path.join(cfg.defaultdir, VAULT_KEYSET_FILENAME)
+    with open(ks_path, encoding="utf-8") as fp:
+        orig_ks = fp.read()
+    with open(ks_path, "w", encoding="utf-8") as fp:
+        fp.write("drifted_pub_id\n")
+
+    with (
+        patch.object(configfile, "_loadconfig", side_effect=AssertionError("must not call _loadconfig")),
+        patch("connpy.cli.security_handler._assert_no_active_journals_locked", side_effect=AssertionError("must not gate")),
+    ):
+        cfg_ro = configfile(conf=cfg.file, recovery_mode=True)
+        sec_h = SecurityHandler(SimpleNamespace(config=cfg_ro, services=SimpleNamespace(mode="local")))
+        st = sec_h.status()
+        assert st["restore_journal_present"] is True
+        assert st["vault_keyset_repaired"] is False
+        with open(ks_path, encoding="utf-8") as fp:
+            assert fp.read() == "drifted_pub_id\n"
+        # Unlock read-only without sidecar merge & check verify cleanly
+        cfg_ro.secret_store.unlock_with_passphrase(_PW, cache_session=False, merge_sidecar=False)
+        vr = sec_h.verify(interactive=False)
+        assert vr["vault_keyset_repaired"] is False
+        with open(ks_path, encoding="utf-8") as fp:
+            assert fp.read() == "drifted_pub_id\n"
+
+    # Restore matching .vault.keyset, then break config.yaml enc:v2 kid -> --abandon --yes MUST REFUSE!
+    with open(ks_path, "w", encoding="utf-8") as fp:
+        fp.write(orig_ks)
+    with open(cfg.file, encoding="utf-8") as fp:
+        raw_yaml = fp.read()
+    broken_yaml = raw_yaml.replace(cfg.secret_store.active_kid, "deadbeefkid9999", 1)
+    with open(cfg.file, "w", encoding="utf-8") as fp:
+        fp.write(broken_yaml)
+    rec_cfg = configfile(conf=cfg.file, recovery_mode=True)
+    with pytest.raises(KeybagIntegrityError):
+        abandon_restore_transaction(rec_cfg, yes=True)
+    assert os.path.lexists(journal_path)
+
+    # Restore coherent config.yaml -> --abandon --yes succeeds, renames orphans to *.abandoned.<ts>, subsequent sync --restore works!
+    with open(cfg.file, "w", encoding="utf-8") as fp:
+        fp.write(raw_yaml)
+    rec_cfg2 = configfile(conf=cfg.file, recovery_mode=True)
+    ab_res = abandon_restore_transaction(rec_cfg2, yes=True)
+    assert ab_res["status"] == "abandoned"
+    assert not os.path.lexists(journal_path)
+    assert not os.path.lexists(bak_cfg)
+    assert not os.path.lexists(staged_kb)
+    ab_files = [n for n in os.listdir(cfg.defaultdir) if ".abandoned." in n]
+    assert len(ab_files) >= 2
+
+    # Subsequent perform_restore must succeed with 0 O_EXCL staging collisions!
+    fresh_cfg = configfile(conf=cfg.file)
+    fresh_sync = SyncService(fresh_cfg)
+    with patch.object(TokenStore, "_get_secure_keyring_backend", return_value=fake_kr):
+        assert fresh_sync.perform_restore(zip_path, force_rekey=True, passphrase=_PW, interactive=False) is True
+    assert "newnode" in configfile(conf=cfg.file).connections
+
+
+# ---------------------------------------------------------------------------
+# 3-pass --rollback matrix + Universal journal gate + Post-unlink reload
+# ---------------------------------------------------------------------------
+
+
+def test_3pass_rollback_matrix_and_post_unlink_reload_and_universal_gate(tmp_path):
+    """3-pass --rollback handles Step-1 & Pass-2 crashes; journal gate blocks all mutators; post-unlink reload never recreates journal."""
+    cfg_l, store_l, zip_path, fake_kr, _ = _setup_crashing_branch3_restore(tmp_path, "rb3p")
+    pre_cfg_sha = sha256_or_none(cfg_l.file)
+    pre_kb_sha = sha256_or_none(cfg_l.secret_store.keybag_path)
+    sync_svc = SyncService(cfg_l)
+
+    with (
+        patch.object(TokenStore, "_get_secure_keyring_backend", return_value=fake_kr),
+        pytest.raises(_CrashSim),
+    ):
+        sync_svc.perform_restore(
+            zip_path,
+            force_rekey=True,
+            passphrase=_PW,
+            interactive=False,
+            step2_hook=lambda st: (_ for _ in ()).throw(_CrashSim(st)) if st == "after_commit_keybag" else None,
+        )
+
+    # Universal journal gate refuses mutators while .restore.journal.json exists
+    with pytest.raises(InvalidConfigurationError):
+        configfile(conf=cfg_l.file)
+    with pytest.raises(InvalidConfigurationError):
+        configfile.load_validated_snapshot(cfg_l.file)
+    with pytest.raises(InvalidConfigurationError):
+        cfg_l._saveconfig_unlocked(cfg_l.file)
+    with pytest.raises(InvalidConfigurationError):
+        cfg_l.refresh_cache()
+    with pytest.raises(InvalidConfigurationError):
+        cfg_l._ensure_in_memory_fresh_unlocked()
+    with pytest.raises(InvalidConfigurationError):
+        store_l.unlock_with_passphrase(_PW, cache_session=False)
+    with pytest.raises(InvalidConfigurationError):
+        store_l.change_passphrase("AnotherPassphrase99!", interactive=False)
+    with pytest.raises(InvalidConfigurationError):
+        sync_svc.compress_and_upload()
+
+    # Rollback crashing mid Pass 2 right after unlinking 2nd .bak -> second --rollback converges via already_restored
+    rec_cfg = configfile(conf=cfg_l.file, recovery_mode=True)
+    with pytest.raises(_CrashSim):
+        rollback_restore_transaction(
+            rec_cfg,
+            step1_hook=lambda st: (_ for _ in ()).throw(_CrashSim(st)) if st == "pass2_after_unlink_bak_keybag" else None,
+        )
+    assert rollback_restore_transaction(rec_cfg)["status"] == "rolled_back"
+    assert not os.path.lexists(os.path.join(cfg_l.defaultdir, RESTORE_JOURNAL_FILENAME))
+    assert sha256_or_none(cfg_l.file) == pre_cfg_sha
+    assert sha256_or_none(cfg_l.secret_store.keybag_path) == pre_kb_sha
+
+    # Post-unlink reload failure NEVER recreates journal and marks _in_memory_stale = True
+    cfg_reload_err, _, _ = _init_v2_vault(tmp_path / "post_unlink_reload", node_name="pre_n")
+    with patch.object(cfg_reload_err, "_ensure_in_memory_fresh_unlocked", side_effect=RuntimeError("boom")):
+        from connpy.services.sync_service import _reload_after_journal_unlink
+        assert _reload_after_journal_unlink(cfg_reload_err) is False
+    assert cfg_reload_err._in_memory_stale is True
+    assert not os.path.lexists(os.path.join(cfg_reload_err.defaultdir, RESTORE_JOURNAL_FILENAME))
+
+
+# ---------------------------------------------------------------------------
+# Rec 7: 1000+-node SHA-256 .config.cache.json & zero-unlink fallback
+# ---------------------------------------------------------------------------
+
+
+def test_rec7_completion_cache_sha256_1000_nodes_and_zero_unlink(tmp_path, monkeypatch):
+    """Rec 7: 1050-node .config.cache.json verifies SHA-256 fast; mismatches & legacy v1 fall back read-only with 0 os.unlink."""
+    cfg_dir = tmp_path / "perf1000"
+    cfg_dir.mkdir(mode=0o700)
+    (cfg_dir / ".osk").write_bytes(RSA.generate(1024).export_key("PEM"))
+    os.chmod(cfg_dir / ".osk", 0o600)
+
+    conns = {
+        f"node_{i:04d}": {
+            "host": f"10.0.{i // 250}.{i % 250}",
+            "type": "connection",
+            "protocol": "ssh",
+            "port": "",
+            "user": "ops",
+            "password": "",
+            "options": "",
+            "logs": "",
+            "tags": "",
+            "jumphost": "",
+            "fallback": "",
+        }
+        for i in range(1050)
+    }
+    doc = {"config": {"case": False, "idletime": 30, "fzf": False, "marker": "from_yaml"}, "connections": conns, "profiles": {"default": {"host": "", "protocol": "ssh", "port": "", "user": "", "password": "", "options": "", "logs": "", "tags": "", "jumphost": ""}}}
+    cfg_path = cfg_dir / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+    cfg = configfile(conf=str(cfg_path), key=str(cfg_dir / ".osk"))
+    cfg._saveconfig(cfg.file)
+
+    cache_obj = json.loads((cfg_dir / ".config.cache.json").read_text(encoding="utf-8"))
+    assert cache_obj["schema_version"] == 2
+    assert cache_obj["config_sha256"] == sha256_or_none(str(cfg_path))
+
+    # Write a dummy core plugin with legacy _connpy_completion API to test completion.py path end-to-end
+    plugin_path = cfg_dir / "legacy_comp.py"
+    plugin_path.write_text(
+        "def _connpy_completion(n, words, info):\n    return [str(info['config'].get('config', {}).get('marker', 'missing'))]\n",
+        encoding="utf-8",
+    )
+    os.chmod(plugin_path, 0o600)
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(completion_mod, "_get_plugins", lambda _w, _d: {"myplug": str(plugin_path)})
+    monkeypatch.setattr("connpy.auth_token_store.read_safe_folder_pointer", lambda *a, **kw: str(cfg_dir))
+
+    def _run_completion_once() -> str:
+        with (
+            patch("connpy.completion.os.unlink", side_effect=AssertionError("must never unlink cache")),
+            patch("connpy.completion.sys.argv", ["completion.py", "bash", "3", "connpy", "myplug", "sub", ""]),
+        ):
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                completion_mod.main()
+            return buf.getvalue().strip()
+
+    t0 = time.monotonic()
+    out_hit = _run_completion_once()
+    dt = time.monotonic() - t0
+    assert "from_yaml" in out_hit
+    assert dt < 0.25  # fast path with 1050 nodes
+
+    # Mismatched config_sha256 in cache -> falls back read-only to YAML without os.unlink
+    cache_obj["config"]["marker"] = "stale_cache"
+    cache_obj["config_sha256"] = "0" * 64
+    (cfg_dir / ".config.cache.json").write_text(json.dumps(cache_obj), encoding="utf-8")
+    os.chmod(cfg_dir / ".config.cache.json", 0o600)
+    out_mismatch = _run_completion_once()
+    assert "from_yaml" in out_mismatch
+    assert os.path.lexists(cfg_dir / ".config.cache.json")
+
+    # Mixed-version v1 cache (no schema_version) -> falls back read-only to YAML without os.unlink
+    (cfg_dir / ".config.cache.json").write_text(
+        json.dumps({"config": {"marker": "legacy_v1_stale"}, "connections": {}, "profiles": {}}),
+        encoding="utf-8",
+    )
+    os.chmod(cfg_dir / ".config.cache.json", 0o600)
+    out_legacy = _run_completion_once()
+    assert "from_yaml" in out_legacy

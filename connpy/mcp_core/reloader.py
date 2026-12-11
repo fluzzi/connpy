@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import hashlib
 import json
 import logging
@@ -12,18 +13,31 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 from typing import Any
 
 import yaml
 
 from connpy.auth_utils import sanitize_log_message
+from connpy.secret_store import (
+    KEYBAG_FILENAME,
+    MIGRATE_JOURNAL_FILENAME,
+    RESTORE_JOURNAL_FILENAME,
+    VAULT_KEYSET_FILENAME,
+    read_keybag_public_header,
+)
+from connpy.services.exceptions import (
+    InvalidConfigurationError,
+    KeybagIntegrityError,
+    KeybagLockedError,
+)
 
+_UTC = datetime.timezone.utc  # noqa: UP017
 logger = logging.getLogger("connpy.mcp_core.reloader")
 
 MAX_CONFIG_BYTES = 16_777_216
 _LARGE_CONFIG_STAT_THRESHOLD = 1_048_576
 _BYPASS_COOLDOWN_FLOOR_S: float = 0.25
+RELOAD_RETRY_COOLDOWN_SECONDS: float = 2.0
 _MISSING_SHA = "MISSING"
 
 
@@ -32,7 +46,7 @@ class HostBusyError(TimeoutError):
 
 
 def _utc_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.datetime.now(_UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _is_readonly_mount(real_dir: str) -> bool:
@@ -190,6 +204,7 @@ class InventorySnapshot:
     revision: int
     stale: bool = False
     last_reload_error: str | None = None
+    vault_state: str = "legacy_v1"
 
 
 @dataclass
@@ -290,6 +305,9 @@ class InventoryReloader:
         self._initial_disk_mismatch = False
         self._startup_trusted = True
         self._last_bypass_mono: float = 0.0
+        self._last_journal_error_mono: float = 0.0
+        self._last_journal_error_present: bool = False
+        self._vault_state: str = "legacy_v1"
         self._check_cond = threading.Condition(threading.Lock())
         self._check_inflight: bool = False
         self._check_epoch: int = 0
@@ -371,8 +389,48 @@ class InventoryReloader:
             revision=0,
             stale=stale,
             last_reload_error=last_err,
+            vault_state=self._evaluate_startup_vault_state(config, conf_path),
         )
+        self._vault_state = snap.vault_state
         self._state = (snap, fps, time.monotonic())
+
+    def _evaluate_startup_vault_state(self, cfg: Any, conf_path: str) -> str:
+        conf_dir = os.path.dirname(os.path.abspath(conf_path))
+        kb_path = os.path.join(conf_dir, KEYBAG_FILENAME)
+        if not os.path.lexists(kb_path):
+            return "legacy_v1"
+        store = getattr(cfg, "secret_store", None)
+        if store is not None:
+            with contextlib.suppress(Exception):
+                if store.is_unlocked():
+                    return "unlocked"
+        return "locked"
+
+    @staticmethod
+    def _security_tracked_paths(conf_path: str) -> tuple[str, str, str, str, list[str]]:
+        conf_dir = os.path.dirname(os.path.abspath(conf_path))
+        kb_path = os.path.join(conf_dir, KEYBAG_FILENAME)
+        ks_path = os.path.join(conf_dir, VAULT_KEYSET_FILENAME)
+        mig_j = os.path.join(conf_dir, MIGRATE_JOURNAL_FILENAME)
+        rst_j = os.path.join(conf_dir, RESTORE_JOURNAL_FILENAME)
+        k8s_paths: list[str] = []
+        if os.path.lexists(kb_path):
+            with contextlib.suppress(Exception):
+                hdr = read_keybag_public_header(kb_path)
+                for slot in hdr.get("slots", []):
+                    if isinstance(slot, dict) and slot.get("type") == "k8s":
+                        kdir = slot.get("kek_dir") or os.path.join(conf_dir, "k8s_kek")
+                        if isinstance(kdir, str) and kdir:
+                            kpath = os.path.join(os.path.abspath(kdir), "kek.key")
+                            if kpath not in k8s_paths:
+                                k8s_paths.append(kpath)
+        return kb_path, ks_path, mig_j, rst_j, k8s_paths
+
+    def _has_active_journal(self, conf_path: str) -> bool:
+        conf_dir = os.path.dirname(os.path.abspath(conf_path))
+        return os.path.lexists(os.path.join(conf_dir, MIGRATE_JOURNAL_FILENAME)) or os.path.lexists(
+            os.path.join(conf_dir, RESTORE_JOURNAL_FILENAME)
+        )
 
     def _fallback_mem_hash(self, config: Any) -> tuple[str, str]:
         if self._inv_hash_fn is not None:
@@ -410,6 +468,7 @@ class InventoryReloader:
         self, cfg: Any, conf_path: str
     ) -> tuple[tuple[FileFingerprint, ...], dict[str, bytes]]:
         conf_path, shared_path, osk_path, folder_path = self._tracked_paths(cfg, conf_path)
+        kb_path, ks_path, _mig_j, _rst_j, k8s_paths = self._security_tracked_paths(conf_path)
         raw_map: dict[str, bytes] = {}
         fps: list[FileFingerprint] = []
 
@@ -417,7 +476,7 @@ class InventoryReloader:
         raw_map[conf_path] = conf_bytes
         fps.append(conf_fp)
 
-        for opt_path in (shared_path, osk_path, folder_path):
+        for opt_path in (shared_path, osk_path, folder_path, kb_path, ks_path, *k8s_paths):
             if not opt_path:
                 continue
             if os.path.lexists(opt_path):
@@ -427,6 +486,11 @@ class InventoryReloader:
             else:
                 fps.append(_missing_fingerprint(opt_path))
         return tuple(fps), raw_map
+
+    @property
+    def vault_state(self) -> str:
+        """Current 3-state vault classification ('legacy_v1', 'locked', or 'unlocked')."""
+        return self._state[0].vault_state
 
     @property
     def current_snapshot(self) -> InventorySnapshot:
@@ -489,6 +553,12 @@ class InventoryReloader:
         try:
             cur_snap, cur_fps, _ = self._state
             self.reload_error_count += 1
+            if isinstance(exc, (InvalidConfigurationError, KeybagIntegrityError)):
+                self._last_journal_error_mono = time.monotonic()
+                conf_file = getattr(cur_snap.config, "file", None)
+                self._last_journal_error_present = bool(
+                    isinstance(conf_file, str) and conf_file and self._has_active_journal(conf_file)
+                )
             stale_snap = replace(cur_snap, stale=True, last_reload_error=err_msg)
             self._state = (stale_snap, cur_fps, time.monotonic())
             return stale_snap
@@ -509,9 +579,14 @@ class InventoryReloader:
     ) -> InventorySnapshot:
         """Read tracked files outside lock (Phase 1) and swap CoW snapshot under lock (Phase 2)."""
         prev_map = {fp.path: fp for fp in prev_fps}
+        kb_path, ks_path, _mig_j, _rst_j, k8s_paths = self._security_tracked_paths(conf_path)
         raw_map: dict[str, bytes] = {}
         new_fps: list[FileFingerprint] = []
         try:
+            if self._has_active_journal(conf_path):
+                raise InvalidConfigurationError(
+                    "Active migration/restore journal detected on disk; reload paused"
+                )
             conf_fp, conf_bytes = _read_trusted_file_bytes(conf_path)
             raw_map[conf_path] = conf_bytes
             new_fps.append(conf_fp)
@@ -524,7 +599,7 @@ class InventoryReloader:
                 else:
                     new_fps.append(_missing_fingerprint(shared_path))
 
-            for opt_path in (osk_path, folder_path):
+            for opt_path in (osk_path, folder_path, kb_path, ks_path, *k8s_paths):
                 if not opt_path:
                     continue
                 prev_opt = prev_map.get(opt_path)
@@ -663,6 +738,42 @@ class InventoryReloader:
             if cur_snap.services is not None and hasattr(cur_snap.services, "auth_tracker"):
                 new_services.auth_tracker = cur_snap.services.auth_tracker
 
+            # Evaluate 3-state vault status & detect cross-process (keyset_public_id, active_kid) divergence / K8s dual-KEK
+            new_vault_state = "legacy_v1"
+            cur_store = getattr(cur_snap.config, "secret_store", None)
+            new_store = getattr(new_config, "secret_store", None)
+            if os.path.lexists(kb_path):
+                kb_hdr = read_keybag_public_header(kb_path)
+                new_pub = kb_hdr["keyset_public_id"]
+                new_kid = kb_hdr["active_kid"]
+                if os.path.lexists(ks_path):
+                    ks_actual = raw_map.get(ks_path)
+                    if ks_actual is None:
+                        _, ks_actual = _read_trusted_file_bytes(ks_path)
+                    if ks_actual.decode("utf-8").strip() != new_pub:
+                        raise KeybagIntegrityError(
+                            ".vault.keyset does not match keybag.json keyset_public_id"
+                        )
+                if cur_store is not None and (
+                    (cur_store.keyset_public_id is not None and cur_store.keyset_public_id != new_pub)
+                    or (cur_store.active_kid is not None and cur_store.active_kid != new_kid)
+                ):
+                    with contextlib.suppress(Exception):
+                        cur_store.lock(local_only=True)
+                if new_store is not None:
+                    try:
+                        if new_store.ensure_unlocked(interactive=False, merge_sidecar=False):
+                            new_vault_state = "unlocked"
+                        else:
+                            new_vault_state = "locked"
+                    except KeybagLockedError:
+                        new_vault_state = "locked"
+                else:
+                    new_vault_state = "locked"
+
+            self._vault_state = new_vault_state
+            self._last_journal_error_mono = 0.0
+            self._last_journal_error_present = False
             new_snap = InventorySnapshot(
                 config=new_config,
                 services=new_services,
@@ -672,6 +783,7 @@ class InventoryReloader:
                 revision=cur_snap.revision + 1,
                 stale=False,
                 last_reload_error=None,
+                vault_state=new_vault_state,
             )
             self.reload_count += 1
             self._initial_disk_mismatch = False
@@ -706,8 +818,9 @@ class InventoryReloader:
         conf_path, shared_path, osk_path, folder_path = self._tracked_paths(
             snap.config, os.path.abspath(snap.config.file)
         )
+        kb_path, ks_path, _mig_j, _rst_j, k8s_paths = self._security_tracked_paths(conf_path)
         prev_map = {fp.path: fp for fp in prev_fps}
-        tracked = [p for p in (conf_path, shared_path, osk_path, folder_path) if p]
+        tracked = [p for p in (conf_path, shared_path, osk_path, folder_path, kb_path, ks_path, *k8s_paths) if p]
         can_skip_read = (
             not force
             and not snap.stale
@@ -782,8 +895,20 @@ class InventoryReloader:
         conf_path, shared_path, osk_path, folder_path = self._tracked_paths(
             snap.config, os.path.abspath(snap.config.file)
         )
+        kb_path, ks_path, _mig_j, _rst_j, k8s_paths = self._security_tracked_paths(conf_path)
         prev_map = {fp.path: fp for fp in prev_fps}
-        tracked = [p for p in (conf_path, shared_path, osk_path, folder_path) if p]
+        tracked = [p for p in (conf_path, shared_path, osk_path, folder_path, kb_path, ks_path, *k8s_paths) if p]
+
+        # Cooldown gate ONLY while persistent active journal remains on disk (liveness wakes up on unlink!)
+        if (
+            not force
+            and snap.stale
+            and self._last_journal_error_present
+            and self._has_active_journal(conf_path)
+            and self._last_journal_error_mono > 0.0
+            and (time.monotonic() - self._last_journal_error_mono) < RELOAD_RETRY_COOLDOWN_SECONDS
+        ):
+            return snap
 
         # Layer 1: > 1 MiB stat+trust fast-path
         if can_skip_read:
@@ -934,6 +1059,7 @@ class InventoryReloader:
             "inventory_hash_source": snap_after.inventory_hash_source,
             "loaded_at": snap_after.loaded_at,
             "reload_count": self.reload_count,
+            "vault_state": snap_after.vault_state,
             "error": snap_after.last_reload_error if failed else None,
         }
 
@@ -995,6 +1121,8 @@ class InventoryReloader:
         if prev_snap.services is not None and hasattr(prev_snap.services, "auth_tracker"):
             new_services.auth_tracker = prev_snap.services.auth_tracker
 
+        new_vault_state = self._evaluate_startup_vault_state(working_cfg, conf_path)
+        self._vault_state = new_vault_state
         new_snap = InventorySnapshot(
             config=working_cfg,
             services=new_services,
@@ -1004,6 +1132,7 @@ class InventoryReloader:
             revision=prev_snap.revision + 1,
             stale=stale,
             last_reload_error=last_err,
+            vault_state=new_vault_state,
         )
         self.reload_count += 1
         self._initial_disk_mismatch = False

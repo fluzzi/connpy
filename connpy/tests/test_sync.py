@@ -1,16 +1,34 @@
 """Tests for connpy.services.sync_service"""
 import datetime
+import json
 import os
 import sys
 import warnings
+import zipfile
 from collections import namedtuple
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
+from Crypto.PublicKey import RSA
 
+from connpy.auth_token_store import TokenStore
+from connpy.configfile import configfile
+from connpy.secret_store import (
+    KEYBAG_FILENAME,
+    VAULT_KEYSET_FILENAME,
+    SecretStore,
+    generate_node_unique_id,
+)
 from connpy.services import sync_service
-from connpy.services.sync_service import SyncService
+from connpy.services.exceptions import (
+    KeybagIntegrityError,
+    LegacyCiphertextRejectedError,
+)
+from connpy.services.sync_service import PORTABLE_KEYBAG_FILENAME, SyncService
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 @pytest.fixture
 def mock_config():
@@ -122,6 +140,108 @@ class TestSyncService:
 
         assert s.perform_restore("/fake/zip.zip") is True
         zip_mock.extract.assert_not_called()
+
+    def test_v2_compress_and_upload_filters_portable_slots_and_never_ships_osk(self, tmp_path):
+        """Real v2 vault exports keybag.portable.json stripped of local keyring/k8s slots and never includes .osk."""
+        d = tmp_path / "zk_up"
+        d.mkdir(mode=0o700)
+        bundle = SecretStore.build_initial_migration_bundle(
+            dir_hash16="0" * 16,
+            passphrase="TestPassphrase2026!",
+            kdf_params={"time_cost": 1, "memory_cost": 8192, "parallelism": 1},
+            include_keyring_slot=False,
+        )
+        (d / KEYBAG_FILENAME).write_text(json.dumps(bundle["keybag_dict"], indent=2))
+        os.chmod(d / KEYBAG_FILENAME, 0o600)
+        (d / VAULT_KEYSET_FILENAME).write_text(bundle["keyset_public_id"] + "\n")
+        os.chmod(d / VAULT_KEYSET_FILENAME, 0o600)
+        uid = generate_node_unique_id()
+        cfg_doc = {
+            "config": {"case": False, "idletime": 30, "fzf": False, "sync": True, "min_security_version": 2},
+            "connections": {"n1": {"host": "10.0.0.1", "type": "connection", "protocol": "ssh", "password": "", "unique_id": uid}},
+            "profiles": {"default": {"host": "", "protocol": "ssh", "password": ""}},
+        }
+        (d / "config.yaml").write_text(yaml.safe_dump(cfg_doc, sort_keys=False))
+        os.chmod(d / "config.yaml", 0o600)
+        cfg = configfile(conf=str(d / "config.yaml"))
+        fake_kr = MagicMock()
+        fake_kr.get_password.return_value = None
+        with patch.object(TokenStore, "_get_secure_keyring_backend", return_value=fake_kr):
+            cfg.secret_store.unlock_with_passphrase("TestPassphrase2026!", cache_session=False)
+            cfg.secret_store.enroll_keyring(config_obj=cfg, interactive=False)
+        assert any(s.get("type") == "keyring" for s in cfg.secret_store.read_keybag_public_header()["slots"])
+
+        captured_entries: dict[str, bytes] = {}
+        svc = SyncService(cfg)
+        svc.list_backups = list
+
+        def _cap_upload(zip_path, _ts):
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                for n in zf.namelist():
+                    captured_entries[n] = zf.read(n)
+            return True
+
+        svc.upload_file = _cap_upload
+        assert svc.compress_and_upload() is True
+        assert ".osk" not in captured_entries
+        assert "config.yaml" in captured_entries
+        assert PORTABLE_KEYBAG_FILENAME in captured_entries
+        port_kb = json.loads(captured_entries[PORTABLE_KEYBAG_FILENAME].decode("utf-8"))
+        assert all(s.get("type") in ("passphrase", "recovery") for s in port_kb["slots"])
+
+    def test_branch0_v1_restore_and_v2_fail_closed_checks(self, tmp_path):
+        """Branch 0 restores v1 backup keeping .osk; v2 rejects v1 restore & upload without keybag."""
+        # Branch 0 v1 restore on real configfile preserves local .osk
+        d1 = tmp_path / "v1_dir"
+        d1.mkdir(mode=0o700)
+        (d1 / ".osk").write_bytes(RSA.generate(1024).export_key("PEM"))
+        os.chmod(d1 / ".osk", 0o600)
+        cfg_v1 = configfile(conf=str(d1 / "config.yaml"), key=str(d1 / ".osk"))
+        z1 = tmp_path / "v1_bak.zip"
+        with zipfile.ZipFile(z1, "w") as zf:
+            zf.writestr(
+                "config.yaml",
+                yaml.safe_dump(
+                    {
+                        "config": {"case": True, "idletime": 45},
+                        "connections": {"v1h": {"host": "10.0.0.9", "type": "connection", "protocol": "ssh"}},
+                        "profiles": {"default": {"host": "", "protocol": "ssh", "password": ""}},
+                    },
+                    sort_keys=False,
+                ),
+            )
+            zf.writestr(".osk", b"OTHER-OSK-SHOULD-BE-SKIPPED")
+        assert SyncService(cfg_v1).perform_restore(str(z1)) is True
+        assert "v1h" in configfile(conf=str(d1 / "config.yaml"), key=str(d1 / ".osk")).connections
+        assert b"OTHER-OSK" not in (d1 / ".osk").read_bytes()
+
+        # v2 vault rejects v1 restore (missing keybag.portable.json) & missing keybag upload fails closed
+        d2 = tmp_path / "v2_dir"
+        d2.mkdir(mode=0o700)
+        bundle = SecretStore.build_initial_migration_bundle(
+            dir_hash16="0" * 16,
+            passphrase="TestPassphrase2026!",
+            kdf_params={"time_cost": 1, "memory_cost": 8192, "parallelism": 1},
+            include_keyring_slot=False,
+        )
+        (d2 / KEYBAG_FILENAME).write_text(json.dumps(bundle["keybag_dict"]))
+        os.chmod(d2 / KEYBAG_FILENAME, 0o600)
+        (d2 / VAULT_KEYSET_FILENAME).write_text(bundle["keyset_public_id"] + "\n")
+        os.chmod(d2 / VAULT_KEYSET_FILENAME, 0o600)
+        (d2 / "config.yaml").write_text(
+            yaml.safe_dump(
+                {"config": {"min_security_version": 2}, "connections": {}, "profiles": {"default": {}}},
+                sort_keys=False,
+            )
+        )
+        os.chmod(d2 / "config.yaml", 0o600)
+        cfg_v2 = configfile(conf=str(d2 / "config.yaml"))
+        with pytest.raises(LegacyCiphertextRejectedError):
+            SyncService(cfg_v2).perform_restore(str(z1))
+
+        os.unlink(d2 / KEYBAG_FILENAME)
+        with pytest.raises(KeybagIntegrityError):
+            SyncService(cfg_v2).compress_and_upload()
 
     @patch.object(SyncService, "get_credentials")
     @patch("connpy.services.sync_service.build")
