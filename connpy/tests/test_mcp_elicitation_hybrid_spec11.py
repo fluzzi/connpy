@@ -1436,9 +1436,10 @@ class TestSecurityConcurrencyAndCounterexamples:
         assert header_spoof is not None
         assert "\x1b" not in header_spoof
         assert "\u202e" not in header_spoof
-        assert "Target: r1\\x1b[31m\\nspoof" in header_spoof
-        assert "Expires At: 2026-01-01T00:00:00Z\\rfake" in header_spoof
-        assert "  - warn\\nnext\\u202e" in header_spoof
+        assert "**Target:** `r1\\x1b[31m\\nspoof`" in header_spoof
+        assert "**Expires At:** `2026-01-01T00:00:00Z\\rfake`" in header_spoof
+        assert "- `warn\\nnext\\u202e`" in header_spoof
+        assert "```diff\n" in header_spoof
 
     def test_wysiwys_digest_missing_and_tamper_fail_closed(
         self, tmp_path, shared_osk_pem

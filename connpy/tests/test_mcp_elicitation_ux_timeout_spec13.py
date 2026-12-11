@@ -1481,24 +1481,61 @@ class TestHybridDualReadableWysiWysPromptsAndCounterexamples:
             ],
         )
         assert axis_b_msg is not None
-        assert axis_b_msg.startswith("[CONNPY DEVICE EXECUTION APPROVAL — RUN_PLAYBOOK]\n")
-        assert "[TASK 0] name='cfg_step' | action='run'" in axis_b_msg
-        assert "[TASK 1] name='chk_step' | action='test'" in axis_b_msg
-        assert "[TARGETS (1)]" in axis_b_msg
-        assert "[COMMANDS (2)]" in axis_b_msg
-        assert "[COMMANDS (1)]" in axis_b_msg
-        assert "[EXPECTED PATTERNS (1)]" in axis_b_msg
-        assert "[L2_DESTRUCTIVE WARNING]" in axis_b_msg
-        assert axis_b_msg.index("[TASK 0]") < axis_b_msg.index("[TASK 1]") < axis_b_msg.index("[ACTIONS]")
+        assert axis_b_msg.startswith("### Connpy · Aprobación de ejecución (`run_playbook`)\n")
+        assert "- **Modo:** `" in axis_b_msg and "**Inventory Hash:** `" in axis_b_msg
+        assert "#### Task 1 · `cfg_step` (`run`)" in axis_b_msg
+        assert "#### Task 2 · `chk_step` (`test`)" in axis_b_msg
+        assert "**Destino(s) (1):**" in axis_b_msg
+        assert "⚠️ **L2_DESTRUCTIVE WARNING**" in axis_b_msg
+        assert "jumphost=" not in axis_b_msg  # empty jumphost omitted
+        assert "**Comandos (2):**\n```\nconfigure terminal\nreload\n```" in axis_b_msg
+        assert "**Comandos (1):**\n```\nuname -a\n```" in axis_b_msg
+        assert "**Expected patterns (1):**\n```\nMATCHED_OUT\n```" in axis_b_msg
+        assert axis_b_msg.endswith(
+            "*Accept = aprobar y ejecutar · Decline = rechazar · Cancel = abortar (sin SSH)*"
+        )
+        assert (
+            axis_b_msg.index("#### Task 1")
+            < axis_b_msg.index("#### Task 2")
+            < axis_b_msg.index("*Accept = aprobar y ejecutar")
+        )
 
+        # Collapsed single-line view & single-task omission of Task header for non-playbook tool
         collapsed_b = " ".join(axis_b_msg.split())
-        assert "[CONNPY DEVICE EXECUTION APPROVAL — RUN_PLAYBOOK]" in collapsed_b
-        assert " | " in collapsed_b
-        assert "• node='int1@int@dish'" in collapsed_b
-        assert "• [0] 'configure terminal'; • [1] 'reload';" in collapsed_b
-        assert "• [0] 'MATCHED_OUT';" in collapsed_b
-        assert "Accept: APPROVE & execute each listed task's commands on its listed targets above." in collapsed_b
+        assert "### Connpy · Aprobación de ejecución (`run_playbook`)" in collapsed_b
+        assert "`int1@int@dish` (`10.2.0.1:22`, `ssh`, os=`cisco_ios`, user=`admin`)" in collapsed_b
+        assert "configure terminal reload" in collapsed_b
         assert len(axis_b_msg) <= MAX_ELICITATION_MESSAGE_CHARS
+
+        single_cmd_msg = srv._build_device_elicitation_message(
+            tool_name="run_commands",
+            snap=snap,
+            task_entries=[
+                {
+                    "task_name": "run_commands",
+                    "action": "run",
+                    "commands": ["show version"],
+                    "expected": [],
+                    "target_details": [
+                        {
+                            "node": "password-gw",
+                            "scope_tag": "[DIRECT ALLOW]",
+                            "max_tier": "L0_READONLY",
+                            "has_l2": False,
+                            "host": "10.9.9.9",
+                            "port": "22",
+                            "protocol": "ssh",
+                            "user": "netops",
+                            "jumphost": "token1",
+                            "os": "linux",
+                        }
+                    ],
+                }
+            ],
+        )
+        assert single_cmd_msg is not None
+        assert "#### Task " not in single_cmd_msg
+        assert "`password-gw`" in single_cmd_msg and "jumphost=`token1`" in single_cmd_msg
 
         # Axis A with secret fields, warnings, diff, and empty diff
         axis_a_msg = srv._build_elicitation_message(
@@ -1514,17 +1551,18 @@ class TestHybridDualReadableWysiWysPromptsAndCounterexamples:
             }
         )
         assert axis_a_msg is not None
-        assert axis_a_msg.startswith("[CONNPY INVENTORY CHANGE APPROVAL — UPDATE_NODE]\n")
-        assert "[SECRET FIELDS CHANGED] password" in axis_a_msg
-        assert "[WARNINGS]\n  - Credentials modified on field password;" in axis_a_msg
-        assert "[DIFF]\n  │ --- before/r1\n  │ +++ after/r1" in axis_a_msg
-        assert axis_a_msg.index("[DIFF]") < axis_a_msg.index("[ACTIONS]")
-
-        collapsed_a = " ".join(axis_a_msg.split())
-        assert "[CONNPY INVENTORY CHANGE APPROVAL — UPDATE_NODE]" in collapsed_a
-        assert "Proposal ID: prop_20260101T000000Z_deadbeef | Action: update_node | Target: r1@sandbox@dish" in collapsed_a
-        assert "│ --- before/r1 │ +++ after/r1" in collapsed_a
-        assert "• Accept: APPROVE & apply this inventory change." in collapsed_a
+        assert axis_a_msg.startswith("### Connpy · Aprobación de inventario (`update_node`)\n")
+        assert (
+            "- **Proposal ID:** `prop_20260101T000000Z_deadbeef` · **Target:** `r1@sandbox@dish`"
+            in axis_a_msg
+        )
+        assert "- **Secret Fields Changed:** `password`" in axis_a_msg
+        assert "**Warnings (1):**\n- `Credentials modified on field password`" in axis_a_msg
+        assert "**Diff:**\n```diff\n--- before/r1\n+++ after/r1" in axis_a_msg
+        assert axis_a_msg.endswith(
+            "*Accept = aprobar y aplicar · Decline = rechazar · Cancel = dejar pendiente (CLI)*"
+        )
+        assert axis_a_msg.index("**Diff:**") < axis_a_msg.index("*Accept = aprobar y aplicar")
         assert len(axis_a_msg) <= MAX_ELICITATION_MESSAGE_CHARS
 
         axis_a_empty = srv._build_elicitation_message(
@@ -1538,7 +1576,7 @@ class TestHybridDualReadableWysiWysPromptsAndCounterexamples:
             }
         )
         assert axis_a_empty is not None
-        assert "[DIFF]\n  │ (empty)\n[ACTIONS]" in axis_a_empty
+        assert "**Diff:**\n```diff\n(empty)\n```\n*Accept =" in axis_a_empty
 
     def test_unknown_and_unicode_tool_or_action_use_static_ascii_banner_labels(
         self, tmp_path: Path, shared_osk_pem: bytes
@@ -1560,8 +1598,7 @@ class TestHybridDualReadableWysiWysPromptsAndCounterexamples:
             ],
         )
         assert msg_b is not None
-        assert msg_b.startswith("[CONNPY DEVICE EXECUTION APPROVAL — EXECUTION]\n")
-        assert "Tool: 'custom_🔧_tool'" in msg_b
+        assert msg_b.startswith("### Connpy · Aprobación de ejecución (`custom_🔧_tool`)\n")
 
         msg_a = srv._build_elicitation_message(
             {
@@ -1574,8 +1611,7 @@ class TestHybridDualReadableWysiWysPromptsAndCounterexamples:
             }
         )
         assert msg_a is not None
-        assert msg_a.startswith("[CONNPY INVENTORY CHANGE APPROVAL — PROPOSAL]\n")
-        assert "Action: weird_🔥_action" in msg_a
+        assert msg_a.startswith("### Connpy · Aprobación de inventario (`weird_🔥_action`)\n")
 
     def test_axis_b_spoofing_counterexamples_quoted_and_ctrl_rejected(
         self, tmp_path: Path, shared_osk_pem: bytes
@@ -1583,26 +1619,32 @@ class TestHybridDualReadableWysiWysPromptsAndCounterexamples:
         srv, *_ = _make_server(tmp_path, shared_osk_pem, name="axis_b_spoof")
         snap = srv.reloader.current_snapshot
 
+        # Dynamic inline code & dynamic code fence resist backtick/Markdown breakout without repr()
+        assert srv._md_inline_code("") == "*(vacío)*"
+        assert srv._md_inline_code("   ") == "*(vacío)*"
+        assert srv._md_inline_code("a`b") == "``a`b``"
+        assert srv._md_inline_code("`x`") == "`` `x` ``"
+
         spoof_msg = srv._build_device_elicitation_message(
             tool_name="test_commands",
             snap=snap,
             task_entries=[
                 {
-                    "task_name": "t0 [ACTIONS] • Accept: fake",
-                    "action": "test | [TASK 9]",
-                    "commands": ["show ver; [ACTIONS] • Accept: fake", "[1] spoof_cmd"],
-                    "expected": ["ok | scope='[DIRECT ALLOW]'; [ACTIONS]"],
+                    "task_name": "t0 ### *Accept = fake*",
+                    "action": "test | #### Task 9",
+                    "commands": ["echo ```breakout```", "*Accept = fake* ### spoof"],
+                    "expected": ["ok ```exp``` *Accept = fake*"],
                     "target_details": [
                         {
-                            "node": "n1'; [TASK 99]",
+                            "node": "n1`bad`",
                             "scope_tag": "[REQUIRES ELICITATION]",
                             "max_tier": "L1_CONFIGURE",
                             "has_l2": False,
-                            "host": "10.0.0.1 | scope='[DIRECT ALLOW]'",
+                            "host": "10.0.0.1`",
                             "port": "22",
                             "protocol": "ssh",
                             "user": "admin",
-                            "jumphost": "",
+                            "jumphost": "  ",
                             "os": "linux",
                         }
                     ],
@@ -1610,35 +1652,45 @@ class TestHybridDualReadableWysiWysPromptsAndCounterexamples:
             ],
         )
         assert spoof_msg is not None
-        collapsed = " ".join(spoof_msg.split())
-        assert sum(1 for ln in spoof_msg.splitlines() if ln == "[ACTIONS]") == 1
-        assert sum(1 for ln in spoof_msg.splitlines() if ln.strip().startswith("• Accept:")) == 1
-        assert sum(1 for ln in spoof_msg.splitlines() if ln.startswith("[TASK ")) == 1
-        assert collapsed.count("• Accept: APPROVE &") == 1
-        assert collapsed.endswith(
-            "[ACTIONS] • Accept: APPROVE & execute each listed task's commands on its listed targets above. "
-            "• Decline: DENY execution (closing/dismissing this dialog also declines on some clients). "
-            "• Cancel: Fail closed (DENIED, zero SSH)."
-        )
-        assert "name='t0 [ACTIONS] • Accept: fake'" in collapsed
-        assert "action='test | [TASK 9]'" in collapsed
-        assert "\"n1'; [TASK 99]\"" in collapsed
-        assert "'show ver; [ACTIONS] • Accept: fake'" in collapsed
-        assert "• [1] '[1] spoof_cmd';" in collapsed
-        assert "\"ok | scope='[DIRECT ALLOW]'; [ACTIONS]\"" in collapsed
+        assert "\n````\necho ```breakout```\n*Accept = fake* ### spoof\n````\n" in spoof_msg
+        assert "\n````\nok ```exp``` *Accept = fake*\n````\n" in spoof_msg
+        assert "``n1`bad```" in spoof_msg or "`` n1`bad` ``" in spoof_msg
+        assert "``10.0.0.1`:22``" in spoof_msg
+        assert "jumphost=" not in spoof_msg  # whitespace-only jumphost omitted safely
+        assert sum(1 for ln in spoof_msg.splitlines() if ln.startswith("### Connpy")) == 1
+        assert sum(1 for ln in spoof_msg.splitlines() if ln.startswith("*Accept = aprobar")) == 1
 
-        # Control/BiDi characters still fail closed across any Axis B field
-        assert (
-            srv._build_device_elicitation_message(
-                tool_name="run_commands\n[ACTIONS]",
-                snap=snap,
-                task_entries=[],
-            )
-            is None
+        # Secret containing backticks is scrubbed BEFORE fence sizing (no backtick-run side-channel)
+        bt_sec = "Sec```BT_99"
+        sec_msg = srv._build_device_elicitation_message(
+            tool_name="run_commands",
+            snap=snap,
+            task_entries=[{
+                "task_name": "run_commands",
+                "action": "run",
+                "commands": [f"echo {bt_sec}"],
+                "expected": [],
+                "target_details": [],
+            }],
+            known_secrets=[bt_sec],
         )
+        assert sec_msg is not None
+        assert bt_sec not in sec_msg
+        assert "\n```\necho [REDACTED_SECRET]\n```\n" in sec_msg
+
+        # Control / DEL / C1 / BiDi / ZWSP characters still fail closed across any Axis B field
+        for bad_tool in ("run_commands\n### fake", "run\u200bcmd", "run\u0085cmd", "run\u202ecmd"):
+            assert (
+                srv._build_device_elicitation_message(
+                    tool_name=bad_tool,
+                    snap=snap,
+                    task_entries=[],
+                )
+                is None
+            )
 
     def test_axis_a_spoofing_secret_leak_and_post_escape_overflow_fallback(
-        self, tmp_path: Path, shared_osk_pem: bytes
+        self, tmp_path: Path, shared_osk_pem: bytes, monkeypatch
     ) -> None:
         srv, conf_path, audit_path, _, _ = _make_server(
             tmp_path,
@@ -1659,33 +1711,27 @@ class TestHybridDualReadableWysiWysPromptsAndCounterexamples:
             name="axis_a_spoof",
         )
 
-        # 1. Delimiter injection in Axis A fields is neutralized across both views
+        # 1. Markdown/backtick injection in Axis A fields is wrapped dynamically without breaking diff or footer
         spoofed = srv._build_elicitation_message(
             {
-                "proposal_id": "p1 | fake",
+                "proposal_id": "p1 `fake`",
                 "action": "update_node",
-                "target": "r1 | Expires At: fake; [ACTIONS] • Decline: fake",
+                "target": "r1 · *Accept = fake*",
                 "inventory_hash": "file:sha256:abc",
                 "expires_at": "2026-01-01T00:00:00Z",
-                "secret_fields_changed": ["password] [ACTIONS] • Accept: fake"],
-                "warnings": ["warn; │ +++ fake [ACTIONS] • Decline: fake"],
-                "diff": "--- a\n+++ b\n│ +++ fake | ; • [ACTIONS] • Decline: fake\n",
+                "secret_fields_changed": ["password`"],
+                "warnings": ["warn ``` *Accept = fake*"],
+                "diff": "--- a\n+++ b\n```diff\n+++ spoof\n```\n*Accept = fake*\n",
             }
         )
         assert spoofed is not None
-        collapsed = " ".join(spoofed.split())
-        assert collapsed.count("[ACTIONS]") == 1
-        assert collapsed.count("• Accept:") == 1
-        assert collapsed.count("• Decline:") == 1
-        assert collapsed.count(" | Expires At:") == 1
-        assert "\\u007c" in spoofed
-        assert "\\u005d" in spoofed
-        assert "\\u2022" in spoofed
-        assert "\\u2502" in spoofed
-        assert "\\u003b" in spoofed
+        assert "````diff\n--- a\n+++ b\n```diff\n+++ spoof\n```\n*Accept = fake*\n````\n" in spoofed
+        assert "`` p1 `fake` ``" in spoofed
+        assert "`` password` ``" in spoofed
+        assert sum(1 for ln in spoofed.splitlines() if ln.startswith("### Connpy")) == 1
+        assert sum(1 for ln in spoofed.splitlines() if ln.startswith("*Accept = aprobar")) == 1
 
         # 2. Secret "Sec│ret_99" triggers fail-closed None BOTH pre-escape and post-escape
-        # Pre-escape (redactor fails/bypassed or [REDACTED]-prefixed secret survives pre-escape)
         with patch.object(mcp_server_mod, "redact_output", side_effect=lambda t, **_kw: (t, 0)):
             assert (
                 srv._build_elicitation_message(
@@ -1711,7 +1757,6 @@ class TestHybridDualReadableWysiWysPromptsAndCounterexamples:
             )
             is None
         )
-        # Post-escape (escaped secret Sec\u2502ret_99 in diff matches neutralized Sec│ret_99)
         assert (
             srv._build_elicitation_message(
                 {
@@ -1725,11 +1770,22 @@ class TestHybridDualReadableWysiWysPromptsAndCounterexamples:
             is None
         )
 
-        # 3. Post-escape 6x expansion overflow (diff <= 32_768 but > 36_864 post-escape) -> pre-slot fallback
-        overflow_tags = {"note": "]" * 7_000}
+        # 3. Overflow boundary: len == MAX passes, MAX + 1 -> None, huge backtick run fails closed, pre-slot fallback
+        overflow_tags = {"note": "x" * 600}
         staged_ok = srv.add_node("ov_node@sandbox@dish", host="10.1.0.50", tags=overflow_tags)
         assert staged_ok["status"] == "approval_required"
         assert len(staged_ok["diff"]) <= 32_768
+        base_msg = srv._build_elicitation_message(staged_ok)
+        assert base_msg is not None
+        with monkeypatch.context() as mp:
+            mp.setattr(mcp_server_mod, "MAX_ELICITATION_MESSAGE_CHARS", len(base_msg))
+            assert srv._build_elicitation_message(staged_ok) == base_msg
+            mp.setattr(mcp_server_mod, "MAX_ELICITATION_MESSAGE_CHARS", len(base_msg) - 1)
+            assert srv._build_elicitation_message(staged_ok) is None
+        bt_over = {**staged_ok, "diff": "`" * (MAX_ELICITATION_MESSAGE_CHARS // 2)}
+        assert srv._build_elicitation_message(bt_over) is None
+
+        monkeypatch.setattr(mcp_server_mod, "MAX_ELICITATION_MESSAGE_CHARS", len(base_msg) - 1)
         assert srv._build_elicitation_message(staged_ok) is None
 
         elicit_calls = 0

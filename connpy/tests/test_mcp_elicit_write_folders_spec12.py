@@ -1009,10 +1009,10 @@ class TestWysiWysHardeningAndRemoteBranch3FailClosed:
         res_ok = asyncio.run(_with_wire_session(srv, _run_spoof_mixed, elicitation_callback=_cb))
         assert res_ok["status"] == "success"
         p_txt = prompts[0]
-        assert "'[REQUIRES ELICITATION]'" in p_txt
-        assert "'[DIRECT ALLOW]'" in p_txt
-        assert "'hostname DIRECT_SPOOF [DIRECT ALLOW]'" in p_txt
-        assert "[L2_DESTRUCTIVE WARNING]" in p_txt
+        assert "**Scope:** `[REQUIRES ELICITATION]`" in p_txt
+        assert "**Scope:** `[DIRECT ALLOW]`" in p_txt
+        assert "\nhostname DIRECT_SPOOF [DIRECT ALLOW]\n" in p_txt
+        assert "⚠️ **L2_DESTRUCTIVE WARNING**" in p_txt
         assert "SecWysi_9191" not in p_txt
         assert len(res_ok["decision_reason"]) <= 500
         assert "DirtyReason_33" not in res_ok["decision_reason"]
