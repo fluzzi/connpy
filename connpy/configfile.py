@@ -1089,7 +1089,11 @@ class configfile:
         try:
             data = yaml.safe_load(raw_yaml_bytes.decode("utf-8"))
         except (UnicodeDecodeError, yaml.YAMLError):
-            data = None
+            if no_wipe:
+                raise InvalidConfigurationError(
+                    f"Refusing to overwrite protected or recovery configuration {conf}"
+                ) from None
+            raise
         if not self._validate_config(data):
             if no_wipe:
                 raise InvalidConfigurationError(

@@ -1,4 +1,5 @@
 import datetime
+import inspect
 import os
 
 import yaml
@@ -156,10 +157,21 @@ class SyncHandler:
                 "RSA Key (.osk): Excluded (local .osk preserved; Zero-Knowledge key sync arrives in SPEC-20)"
             )
 
-        if self.app.services.sync.compress_and_upload(
-            remote_data,
-            heal_malformed_pending=True,
-        ):
+        upload_fn = self.app.services.sync.compress_and_upload
+        supports_heal = True
+        try:
+            sig = inspect.signature(upload_fn)
+            supports_heal = "heal_malformed_pending" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            supports_heal = True
+        ok = (
+            upload_fn(remote_data, heal_malformed_pending=True)
+            if supports_heal
+            else upload_fn(remote_data)
+        )
+        if ok:
             printer.success("Manual backup completed.")
 
     def restore(self, args):

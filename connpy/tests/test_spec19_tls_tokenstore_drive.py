@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import ipaddress
 import json
 import os
@@ -335,7 +336,17 @@ def test_legacy_0644_upgrade_migration_and_completion_wakeup(tmp_path, monkeypat
         assert stat.S_IMODE(migrated.lstat().st_mode) == 0o600
 
     # Refresh cache JSON to preserve marker with 0o600 before re-running completion
-    cache_json.write_text(json.dumps({"config": {"service_mode": "local", "marker": "ok-0600"}}))
+    cache_json.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "config_sha256": hashlib.sha256(cfg_yaml.read_bytes()).hexdigest(),
+                "config": {"service_mode": "local", "marker": "ok-0600"},
+                "connections": {},
+                "profiles": {},
+            }
+        )
+    )
     cache_json.chmod(0o600)
 
     monkeypatch.setattr(sys, "argv", ["connpy-complete", "bash", "3", "conn", "leg", ""])
