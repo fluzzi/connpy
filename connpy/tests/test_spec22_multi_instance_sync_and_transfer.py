@@ -22,6 +22,7 @@ from connpy.cli.config_handler import ConfigHandler
 from connpy.cli.server_handler import ServerHandler
 from connpy.cli.sync_handler import SyncHandler
 from connpy.configfile import (
+    _TrackedRLock,
     configfile,
     mutation_lock_held_by_current_thread,
     validate_sync_instance,
@@ -49,6 +50,7 @@ from connpy.secret_store import (
     SERVER_CONFIG_FILENAME,
     SERVER_RESTART_REQUIRED_FILENAME,
     SERVER_RESTORE_JOURNAL_FILENAME,
+    SERVER_SERVE_LOCK_FILENAME,
     VAULT_KEYSET_FILENAME,
     SecretStore,
     ServerRestoreFenceError,
@@ -62,7 +64,7 @@ from connpy.secret_store import (
     validate_registry_username_safe,
     vault_lock_held_by_current_thread,
 )
-from connpy.server_config import ServerConfig
+from connpy.server_config import ServerConfig, ServerFileLock
 from connpy.services.config_service import ConfigService
 from connpy.services.exceptions import (
     InvalidConfigurationError,
@@ -254,7 +256,7 @@ def test_part_a_tracked_rlock_and_vault_lock_depth_tls_rec4_rec5(tmp_path):
 
 
 def test_part_a_two_tier_argon2id_ceilings_rec3(tmp_path):
-    """Rec #3: 512 MiB default ceiling, 1 GiB allowed only via --allow-high-kdf-cost, 4 GiB rejected ALWAYS (0 KDF alloc)."""
+    """Rec #3: 512 MiB default vs 2 GiB override ceiling: 1 GiB allowed only via --allow-high-kdf-cost, 4 GiB rejected ALWAYS (0 KDF alloc)."""
     assert MAX_ARGON2_MEMORY_KIB == 524288
     assert MAX_ARGON2_HIGH_OVERRIDE_MEMORY_KIB == 2097152
 
@@ -1022,3 +1024,217 @@ def test_part_c_remote_local_cas_ram_rollback_and_adopt_vault_journal(tmp_path):
     with pytest.raises(InvalidConfigurationError, match="CAS mismatch"):
         sync_local.transfer_local_to_remote(app_ns, replace=True, interactive=False)
     assert calls_before == []
+
+
+# =====================================================================
+# ARCH SIGNOFF COUNTEREXAMPLES
+# =====================================================================
+
+
+def test_arch_signoff_tracked_rlock_unacquired_release_and_busy_acquire_tls():
+    """Releasing unacquired _TrackedRLock raises RuntimeError without corrupting held lock TLS depth."""
+    lock_a = _TrackedRLock()
+    lock_b = _TrackedRLock()
+    assert mutation_lock_held_by_current_thread() is False
+    lock_a.acquire()
+    assert lock_a.is_held_by_current_thread() is True
+
+    with pytest.raises(RuntimeError):
+        lock_b.release()
+    assert mutation_lock_held_by_current_thread() is True
+    assert lock_a.is_held_by_current_thread() is True
+
+    ready = threading.Event()
+    release_c = threading.Event()
+    lock_c = _TrackedRLock()
+
+    def _holder() -> None:
+        with lock_c:
+            ready.set()
+            release_c.wait(timeout=5.0)
+
+    t = threading.Thread(target=_holder)
+    t.start()
+    try:
+        assert ready.wait(timeout=5.0)
+        assert lock_c.acquire(blocking=False) is False
+        assert mutation_lock_held_by_current_thread() is True
+    finally:
+        release_c.set()
+        t.join(timeout=5.0)
+
+    lock_a.release()
+    assert mutation_lock_held_by_current_thread() is False
+
+
+def test_arch_signoff_server_handler_show_quarantined_and_unlinked_sso(tmp_path):
+    """ServerHandler.show returns non-empty quarantined_legacy_users and unlinked_sso_users cleanly."""
+    srv_dir = tmp_path / "show_srv"
+    _init_server_root(srv_dir)
+    usvc = UserService(str(srv_dir))
+    usvc.create_user("bob", "BobPass123!")
+    usvc.create_user("alice", "AlicePass123!")
+    usvc.bind_sso("alice", provider="google", sub="sub-alice", iss="https://accounts.google.com")
+
+    reg_doc = yaml.safe_load((srv_dir / "users" / "registry.yaml").read_text())
+    reg_doc["users"]["alice.bak"] = {
+        "password_hash": "hash",
+        "salt": "salt",
+        "token_hash": "tok_bak",
+        "role": "user",
+        "created_via": "local",
+    }
+    (srv_dir / "users" / "registry.yaml").write_text(yaml.safe_dump(reg_doc, sort_keys=False))
+    os.chmod(srv_dir / "users" / "registry.yaml", 0o600)
+
+    srv_app = SimpleNamespace(
+        config=SimpleNamespace(defaultdir=str(srv_dir)),
+        services=SimpleNamespace(mode="local", users=UserService(str(srv_dir))),
+    )
+    payload = ServerHandler(srv_app).show(str(srv_dir), json_output=False)
+    assert "alice.bak" in payload["quarantined_legacy_users"]
+    assert "bob" in payload["unlinked_sso_users"]
+    assert "alice" not in payload["unlinked_sso_users"]
+
+
+def test_arch_signoff_recover_server_restore_respects_serve_lock(tmp_path):
+    """recover_server_restore fails closed with ServerRestoreFenceError when .server.serve.lock is held."""
+    srv_dir = tmp_path / "serve_fence_srv"
+    sc, _ = _init_server_root(srv_dir, passphrase="ServerPass2026!Strong")
+    exported = sc.export_encrypted_server_backup("ServerPass2026!Strong")
+    with pytest.raises(RuntimeError, match="crash_pass2"):
+        sc.restore_encrypted_server_backup(
+            exported["bundle_bytes"],
+            "ServerPass2026!Strong",
+            _fault_hook=lambda st: (_ for _ in ()).throw(RuntimeError("crash_pass2")) if st == "pass2_after_server_yaml" else None,
+        )
+    journal_path = srv_dir / SERVER_RESTORE_JOURNAL_FILENAME
+    restart_marker = srv_dir / SERVER_RESTART_REQUIRED_FILENAME
+    restart_marker.write_text("pending-restart\n")
+    os.chmod(restart_marker, 0o600)
+    journal_before = journal_path.read_bytes()
+
+    locked_ev = threading.Event()
+    release_ev = threading.Event()
+    holder_err: list[BaseException] = []
+
+    def _hold_serve_lock() -> None:
+        try:
+            with ServerFileLock(str(srv_dir), lock_filename=SERVER_SERVE_LOCK_FILENAME):
+                locked_ev.set()
+                release_ev.wait(timeout=10.0)
+        except BaseException as exc:  # noqa: BLE001
+            holder_err.append(exc)
+            locked_ev.set()
+
+    holder_t = threading.Thread(target=_hold_serve_lock)
+    holder_t.start()
+    try:
+        assert locked_ev.wait(timeout=5.0)
+        assert not holder_err
+        with pytest.raises(ServerRestoreFenceError, match=r"\.server\.serve\.lock"):
+            sc.recover_server_restore(rollback=True)
+        with pytest.raises(ServerRestoreFenceError, match=r"\.server\.serve\.lock"):
+            sc.recover_server_restore(resume=True)
+    finally:
+        release_ev.set()
+        holder_t.join(timeout=5.0)
+
+    assert restart_marker.read_text() == "pending-restart\n"
+    assert journal_path.read_bytes() == journal_before
+
+
+def test_arch_signoff_prune_exact_bucket_isolation_and_cli_flag_guards(tmp_path):
+    """Bare prune isolates local bucket only, missing bucket IDs fail closed, ConfigHandler wraps errors, & sync flags validate strictly."""
+    cfg_a, _ = _init_v2_cfg(tmp_path / "prune_host_a", extra_cfg={"sync_instance": "host-a", "sync_retention": 1})
+    svc_a = SyncService(cfg_a)
+    deleted_ids: list[str] = []
+    svc_a.delete_backup = lambda fid: deleted_ids.append(fid) or True
+    mixed_backups = [
+        {"id": "ha_old", "timestamp": "100", "schema": "2", "scope": "local", "sync_instance": "host-a"},
+        {"id": "ha_new", "timestamp": "200", "schema": "2", "scope": "local", "sync_instance": "host-a"},
+        {"id": "hb_old", "timestamp": "100", "schema": "2", "scope": "local", "sync_instance": "host-b"},
+        {"id": "hb_new", "timestamp": "200", "schema": "2", "scope": "local", "sync_instance": "host-b"},
+        {"id": "sa_old", "timestamp": "100", "schema": "2", "scope": "server-admin", "server_instance": "prod-eu"},
+        {"id": "sa_new", "timestamp": "200", "schema": "2", "scope": "server-admin", "server_instance": "prod-eu"},
+        {
+            "id": "ru_old",
+            "timestamp": "100",
+            "schema": "2",
+            "scope": "remote-user",
+            "username_prop": "alice",
+            "remote_host_prop": "grpcs://srv:8048",
+        },
+        {
+            "id": "ru_new",
+            "timestamp": "200",
+            "schema": "2",
+            "scope": "remote-user",
+            "username_prop": "alice",
+            "remote_host_prop": "grpcs://srv:8048",
+        },
+    ]
+    svc_a.list_backups = lambda **_kw: list(mixed_backups)
+    handler_a = SyncHandler(SimpleNamespace(config=cfg_a, services=SimpleNamespace(mode="local", sync=svc_a)))
+    prune_res = handler_a.prune(SimpleNamespace())
+    assert deleted_ids == ["ha_old"]
+    assert [x["id"] for x in prune_res["deleted"]] == ["ha_old"]
+
+    deleted_ids.clear()
+    with pytest.raises(InvalidConfigurationError, match="server_instance"):
+        svc_a.prune_backups(scope="server-admin", _existing_backups=mixed_backups)
+    with pytest.raises(InvalidConfigurationError, match="server_instance"):
+        handler_a.prune(SimpleNamespace(scope="server-admin"))
+    with pytest.raises(InvalidConfigurationError, match="remote_host"):
+        svc_a.prune_backups(scope="remote-user", username="alice", _existing_backups=mixed_backups)
+    with pytest.raises(InvalidConfigurationError, match="username"):
+        svc_a.prune_backups(scope="remote-user", remote_host="grpcs://srv:8048", _existing_backups=mixed_backups)
+    assert deleted_ids == []
+
+    ch = ConfigHandler(SimpleNamespace(config=cfg_a, services=SimpleNamespace(mode="local", config_svc=MagicMock())))
+    for bad_inst in ("bad..inst", "default", 123):
+        with pytest.raises(InvalidConfigurationError):
+            ch.set_sync_instance(SimpleNamespace(data=[bad_inst]))
+    for bad_ret in ("0", "501", False):
+        with pytest.raises(InvalidConfigurationError):
+            ch.set_sync_retention(SimpleNamespace(data=[bad_ret]))
+
+    with pytest.raises(InvalidConfigurationError, match="remote-user"):
+        handler_a.dispatch(SimpleNamespace(action="restore", adopt_vault=True, scope="local"))
+    with pytest.raises(InvalidConfigurationError, match="replace.*merge"):
+        handler_a.dispatch(SimpleNamespace(action="remote_to_local", replace=True, merge=True))
+    for bad_flag in ("restore_ai", "restore_mcp", "restore_config", "restore_nodes", "force_rekey"):
+        with pytest.raises(InvalidConfigurationError, match="server-admin"):
+            handler_a.dispatch(SimpleNamespace(action="restore", scope="server-admin", **{bad_flag: True}))
+
+    def _narrow_upload(remote_data=None):
+        del remote_data
+        return True
+
+    def _narrow_list():
+        return []
+
+    def _narrow_restore(file_id=None, restore_config=True, restore_nodes=True, app_instance=None):
+        del file_id, restore_config, restore_nodes, app_instance
+        return True
+
+    def _failing_list():
+        raise ValueError("list_backend_boom")
+
+    narrow_svc = SimpleNamespace(
+        sync_remote=False,
+        compress_and_upload=_narrow_upload,
+        list_backups=_narrow_list,
+        analyze_backup_content=lambda _fid: {"nodes": 0, "folders": 0, "profiles": 0},
+        restore_backup=_narrow_restore,
+    )
+    narrow_handler = SyncHandler(SimpleNamespace(config=cfg_a, services=SimpleNamespace(mode="local", sync=narrow_svc)))
+    with pytest.raises(InvalidConfigurationError, match="dry_run"):
+        narrow_handler.once(SimpleNamespace(dry_run=True))
+    with pytest.raises(InvalidConfigurationError, match="scope"):
+        narrow_handler.list_backups(SimpleNamespace(scope="local"))
+    with pytest.raises(InvalidConfigurationError, match="restore_ai"):
+        narrow_handler.restore(SimpleNamespace(id="b1", restore_ai=True, yes=True))
+    narrow_svc.list_backups = _failing_list
+    with pytest.raises(ValueError, match="list_backend_boom"):
+        narrow_handler.list_backups(SimpleNamespace(scope=None))

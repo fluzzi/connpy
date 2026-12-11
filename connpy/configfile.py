@@ -310,11 +310,9 @@ class _TrackedRLock(_GuardedRLock):
         return acquired
 
     def release(self) -> None:
-        try:
-            super().release()
-        finally:
-            cur = int(getattr(_mutation_lock_depth_tls, "depth", 0))
-            _mutation_lock_depth_tls.depth = max(0, cur - 1)
+        super().release()
+        cur = int(getattr(_mutation_lock_depth_tls, "depth", 0))
+        _mutation_lock_depth_tls.depth = max(0, cur - 1)
 
     def is_held_by_current_thread(self) -> bool:
         return int(getattr(_mutation_lock_depth_tls, "depth", 0)) > 0

@@ -99,6 +99,7 @@ from ..auth_utils import (
 )
 from ..configfile import (
     GENERIC_HOSTNAMES,
+    get_effective_sync_instance,
     get_effective_sync_retention,
     mutation_lock_held_by_current_thread,
     resolve_sync_instance_with_source,
@@ -1234,41 +1235,63 @@ class SyncService(BaseService):
     ) -> dict[str, Any]:
         """Prune only v2 backups within exact scope/instance retention buckets (never legacy v1)."""
         cfg_dict = getattr(self.config, "config", None)
+        cfg_map = cfg_dict if isinstance(cfg_dict, dict) else {}
         keep = validate_sync_retention(
             keep_count
             if keep_count is not None
-            else get_effective_sync_retention(cfg_dict if isinstance(cfg_dict, dict) else {})
+            else get_effective_sync_retention(cfg_map)
         )
+        eff_scope: str | None = None
+        eff_local_inst = ""
+        target_bucket: tuple[str, ...] | None = None
+        if not all_scopes:
+            eff_scope = scope or "local"
+            if eff_scope not in _VALID_BACKUP_SCOPES:
+                raise InvalidConfigurationError(
+                    f"Unsupported prune backup scope {eff_scope!r}; expected one of {sorted(_VALID_BACKUP_SCOPES)}."
+                )
+            if eff_scope == "local":
+                if sync_instance is not None:
+                    eff_local_inst = validate_sync_instance(sync_instance) if sync_instance else ""
+                else:
+                    eff_local_inst = get_effective_sync_instance(cfg_map) or ""
+                if not eff_local_inst or eff_local_inst in GENERIC_HOSTNAMES:
+                    eff_fp = host_fp if host_fp is not None else self._get_or_compute_local_host_fp()
+                    target_bucket = ("local", eff_local_inst, eff_fp)
+                else:
+                    target_bucket = ("local", eff_local_inst)
+            elif eff_scope == "remote-user":
+                uname_clean = username.strip() if isinstance(username, str) else ""
+                rhost_clean = remote_host.strip() if isinstance(remote_host, str) else ""
+                if not uname_clean or not rhost_clean:
+                    raise InvalidConfigurationError(
+                        "Pruning 'remote-user' backups requires both non-empty 'username' (--from-user) and 'remote_host' (--from-host)."
+                    )
+                target_bucket = (
+                    "remote-user",
+                    _encode_drive_username_prop(uname_clean),
+                    _encode_drive_remote_host_prop(rhost_clean),
+                )
+            else:
+                srv_clean = server_instance.strip() if isinstance(server_instance, str) else ""
+                if not srv_clean:
+                    raise InvalidConfigurationError(
+                        "Pruning 'server-admin' backups requires a non-empty 'server_instance' (--server-instance)."
+                    )
+                target_bucket = ("server-admin", validate_sync_instance(srv_clean))
+
         if _existing_backups is not None:
             items = list(_existing_backups)
         elif all_scopes:
             items = self._call_list_backups_compat()
         else:
             items = self._call_list_backups_compat(
-                scope=scope,
-                sync_instance=sync_instance,
+                scope=eff_scope,
+                sync_instance=(eff_local_inst or None) if eff_scope == "local" else sync_instance,
                 server_instance=server_instance,
                 username=username,
                 remote_host=remote_host,
             )
-
-        target_bucket: tuple[str, ...] | None = None
-        if not all_scopes and scope is not None:
-            if scope == "local":
-                inst = sync_instance or ""
-                if not inst or inst in GENERIC_HOSTNAMES:
-                    eff_fp = host_fp if host_fp is not None else self._get_or_compute_local_host_fp()
-                    target_bucket = ("local", inst, eff_fp)
-                else:
-                    target_bucket = ("local", inst)
-            elif scope == "remote-user" and username is not None:
-                target_bucket = (
-                    "remote-user",
-                    _encode_drive_username_prop(username),
-                    _encode_drive_remote_host_prop(remote_host or ""),
-                )
-            elif scope == "server-admin" and server_instance is not None:
-                target_bucket = ("server-admin", server_instance)
 
         buckets: dict[tuple[str, ...], list[dict[str, Any]]] = {}
         preserved_legacy: list[dict[str, Any]] = []

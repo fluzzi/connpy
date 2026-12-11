@@ -505,6 +505,13 @@ class TestSyncService:
             uploaded_props.append(dict(body.get("appProperties") or {}))
             with zipfile.ZipFile(media_body._filename, "r") as zf:
                 uploaded_names.extend(zf.namelist())
+            existing_files.append(
+                {
+                    "id": "new_4",
+                    "name": os.path.basename(media_body._filename),
+                    "appProperties": dict(body.get("appProperties") or {}),
+                }
+            )
             return MagicMock(execute=lambda: {"id": "new_4"})
 
         def _fake_delete(fileId):
@@ -536,6 +543,9 @@ class TestSyncService:
         assert sync_service.BACKUP_MANIFEST_FILENAME in uploaded_names
         assert events[0] == "upload"
         assert "delete:old_1" in events[1:]
+        assert "delete:old_2" in events[1:]
+        assert "delete:old_3" not in events
+        assert "delete:new_4" not in events
         assert uploaded_props and all(
             len((k + v).encode("utf-8")) <= 124 for k, v in uploaded_props[0].items()
         )

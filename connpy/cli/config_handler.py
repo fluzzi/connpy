@@ -4,8 +4,6 @@ import sys
 
 import yaml
 
-_UTC = datetime.timezone.utc  # noqa: UP017
-
 from .. import printer
 from ..auth_token_store import (
     _is_mock_obj,
@@ -29,6 +27,8 @@ from ..services.exceptions import (
     SecretFormatSkewError,
 )
 from .help_text import get_instructions
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 
 class ConfigHandler:
@@ -380,7 +380,11 @@ class ConfigHandler:
     def set_sync_instance(self, args):
         """Always store host-local sync_instance in the local config.yaml (never on remote server)."""
         raw_val = args.data[0] if isinstance(args.data, list) else args.data
-        val = validate_sync_instance(raw_val)
+        try:
+            val = validate_sync_instance(raw_val)
+        except (ValueError, TypeError) as exc:
+            printer.error(str(exc))
+            raise InvalidConfigurationError(str(exc)) from None
         from ..services.config_service import ConfigService
 
         cfg_obj = self.app.config
@@ -404,7 +408,11 @@ class ConfigHandler:
             raise InvalidConfigurationError(
                 f"Invalid sync_retention: expected integer in 1..500, got {raw_val!r}"
             )
-        val = validate_sync_retention(parsed)
+        try:
+            val = validate_sync_retention(parsed)
+        except (ValueError, TypeError) as exc:
+            printer.error(str(exc))
+            raise InvalidConfigurationError(str(exc)) from None
         from ..services.config_service import ConfigService
 
         cfg_obj = self.app.config

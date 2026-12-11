@@ -794,8 +794,10 @@ class UserService:
                 else:
                     unlinked.append(uname)
             return {
-                "quarantined_users": quarantined,
-                "unlinked_users": unlinked,
+                "quarantined_legacy_users": quarantined,
+                "unlinked_sso_users": unlinked,
+                "quarantined_users": list(quarantined),
+                "unlinked_users": list(unlinked),
                 "bound_users": bound,
             }
 

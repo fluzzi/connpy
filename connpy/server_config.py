@@ -2751,10 +2751,48 @@ class ServerConfig:
         with (
             enter_server_recovery_write_scope(self.defaultdir),
             self._lock,
-            ServerFileLock(self.defaultdir),
-            RegistryFileLock(users_dir),
-            VaultFileLock(self.defaultdir, vault_domain="server"),
         ):
+            serve_lock = ServerFileLock(
+                self.defaultdir,
+                lock_filename=SERVER_SERVE_LOCK_FILENAME,
+                non_blocking=True,
+            )
+            try:
+                serve_lock.__enter__()
+            except VaultLockBusyError as exc:
+                raise ServerRestoreFenceError(
+                    "Active server holds '.server.serve.lock'; stop 'connpy serve' and scale Kubernetes "
+                    "replicas to 0 before running 'connpy server restore-recover'."
+                ) from exc
+            try:
+                with (
+                    ServerFileLock(self.defaultdir),
+                    RegistryFileLock(users_dir),
+                    VaultFileLock(self.defaultdir, vault_domain="server"),
+                ):
+                    return self._recover_server_restore_locked(
+                        resume=resume,
+                        rollback=rollback,
+                        clear_restart_marker=clear_restart_marker,
+                        staged_dir=staged_dir,
+                        bak_dir=bak_dir,
+                        _fault_hook=_fault_hook,
+                    )
+            finally:
+                with suppress(Exception):
+                    serve_lock.__exit__(None, None, None)
+
+    def _recover_server_restore_locked(
+        self,
+        *,
+        resume: bool,
+        rollback: bool,
+        clear_restart_marker: bool,
+        staged_dir: str,
+        bak_dir: str,
+        _fault_hook: Callable[[str], None] | None,
+    ) -> dict[str, Any]:
+        for _one_shot in (0,):
             has_journal = os.path.lexists(self.restore_journal_path)
             has_bak = os.path.lexists(bak_dir)
             has_restart = os.path.lexists(self.restart_required_path)

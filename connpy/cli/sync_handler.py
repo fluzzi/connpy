@@ -10,7 +10,11 @@ from .. import printer
 from ..auth_token_store import _is_mock_obj
 from ..auth_utils import sanitize_log_message
 from ..configfile import get_effective_sync_instance, get_effective_sync_retention
-from ..secret_store import SyncPendingLock, _read_pending_marker_raw
+from ..secret_store import (
+    SERVER_CONFIG_FILENAME,
+    SyncPendingLock,
+    _read_pending_marker_raw,
+)
 from ..services.exceptions import (
     InvalidConfigurationError,
     KeybagIntegrityError,
@@ -27,12 +31,16 @@ class SyncHandler:
     def _validate_action_flags(action: str | None, args) -> None:
         allow_high_kdf = bool(getattr(args, "allow_high_kdf_cost", False))
         dry_run = bool(getattr(args, "dry_run", False))
+        restore_config = bool(getattr(args, "restore_config", False))
+        restore_nodes = bool(getattr(args, "restore_nodes", False))
         restore_ai = bool(getattr(args, "restore_ai", False))
         restore_mcp = bool(getattr(args, "restore_mcp", False))
+        force_rekey = bool(getattr(args, "force_rekey", False))
         adopt_vault = bool(getattr(args, "adopt_vault", False))
         replace_mode = bool(getattr(args, "replace", False))
         merge_mode = bool(getattr(args, "merge", False))
         profile_coll = getattr(args, "profile_collision", None)
+        scope = getattr(args, "scope", None)
 
         if allow_high_kdf and action not in ("restore", "remote_to_local"):
             raise InvalidConfigurationError(
@@ -50,6 +58,20 @@ class SyncHandler:
             raise InvalidConfigurationError(
                 "--adopt-vault requires --remote-to-local, --local-to-remote, or --restore --scope remote-user."
             )
+        if adopt_vault and action == "restore" and scope != "remote-user":
+            raise InvalidConfigurationError(
+                "--adopt-vault with --restore requires --scope remote-user."
+            )
+        if (
+            action == "restore"
+            and scope == "server-admin"
+            and (restore_ai or restore_mcp or restore_config or restore_nodes or force_rekey)
+        ):
+            raise InvalidConfigurationError(
+                "--ai, --mcp, --config, --nodes, and --force-rekey are not permitted with --restore --scope server-admin."
+            )
+        if replace_mode and merge_mode:
+            raise InvalidConfigurationError("Cannot combine --replace and --merge.")
         if (replace_mode or merge_mode or profile_coll is not None) and action not in (
             "remote_to_local",
             "local_to_remote",
@@ -57,6 +79,35 @@ class SyncHandler:
             raise InvalidConfigurationError(
                 "--replace, --merge, and --profile-collision are only permitted with --remote-to-local or --local-to-remote."
             )
+
+    @staticmethod
+    def _resolve_supported_kwargs(
+        target_fn,
+        *,
+        required_if_set: dict | None = None,
+        optional_kwargs: dict | None = None,
+    ) -> dict:
+        try:
+            sig = inspect.signature(target_fn)
+        except (TypeError, ValueError):
+            sig = None
+        req = dict(required_if_set or {})
+        opt = dict(optional_kwargs or {})
+        if sig is None:
+            return {**req, **opt}
+        params = sig.parameters
+        accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        out: dict = {}
+        for k, v in req.items():
+            if not accepts_kw and k not in params:
+                raise InvalidConfigurationError(
+                    f"Target sync backend '{getattr(target_fn, '__name__', target_fn)}' does not support '{k}'."
+                )
+            out[k] = v
+        for k, v in opt.items():
+            if accepts_kw or k in params:
+                out[k] = v
+        return out
 
     def dispatch(self, args):
         action = getattr(args, "action", None)
@@ -173,14 +224,8 @@ class SyncHandler:
             if val is not None:
                 f_kwargs[kw] = val
         if f_kwargs:
-            try:
-                sig = inspect.signature(list_fn)
-                params = sig.parameters
-                accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-                supported = {k: v for k, v in f_kwargs.items() if accepts_kw or k in params}
-                backups = list_fn(**supported) if supported else list_fn()
-            except (TypeError, ValueError):
-                backups = list_fn()
+            supported = self._resolve_supported_kwargs(list_fn, required_if_set=f_kwargs)
+            backups = list_fn(**supported) if supported else list_fn()
         else:
             backups = list_fn()
         if backups:
@@ -191,6 +236,7 @@ class SyncHandler:
             printer.info("No backups found or not logged in.")
 
     def once(self, args):
+        self._validate_action_flags("once", args)
         scope = getattr(args, "scope", None) or "local"
         sync_instance = getattr(args, "sync_instance", None)
         server_instance = getattr(args, "server_instance", None)
@@ -261,21 +307,18 @@ class SyncHandler:
             )
 
         upload_fn = self.app.services.sync.compress_and_upload
-        extra_kwargs: dict = {}
-        try:
-            sig = inspect.signature(upload_fn)
-            params = sig.parameters
-            accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            if accepts_kw or "heal_malformed_pending" in params:
-                extra_kwargs["heal_malformed_pending"] = True
-            if sync_instance is not None and (accepts_kw or "sync_instance" in params):
-                extra_kwargs["sync_instance"] = sync_instance
-            if dry_run and (accepts_kw or "dry_run" in params):
-                extra_kwargs["dry_run"] = True
-            if scope != "local" and (accepts_kw or "scope" in params):
-                extra_kwargs["scope"] = scope
-        except (TypeError, ValueError):
-            extra_kwargs["heal_malformed_pending"] = True
+        req_kwargs: dict = {}
+        if sync_instance is not None:
+            req_kwargs["sync_instance"] = sync_instance
+        if dry_run:
+            req_kwargs["dry_run"] = True
+        if scope != "local":
+            req_kwargs["scope"] = scope
+        extra_kwargs = self._resolve_supported_kwargs(
+            upload_fn,
+            required_if_set=req_kwargs,
+            optional_kwargs={"heal_malformed_pending": True},
+        )
         ok = upload_fn(remote_data, **extra_kwargs)
         if ok:
             printer.success("Manual backup completed." if not dry_run else "Dry-run succeeded.")
@@ -284,6 +327,7 @@ class SyncHandler:
     def restore(self, args):
         import inquirer
 
+        self._validate_action_flags("restore", args)
         file_id = getattr(args, "id", None)
         scope = getattr(args, "scope", None)
         sync_instance = getattr(args, "sync_instance", None)
@@ -452,30 +496,34 @@ class SyncHandler:
         }
         if force_rekey:
             r_kwargs["force_rekey"] = True
+        req_kwargs: dict = {}
         opt_kwargs: dict = {}
-        if eff_restore_ai is not None:
+        if restore_ai:
+            req_kwargs["restore_ai"] = True
+        elif eff_restore_ai is not None:
             opt_kwargs["restore_ai"] = eff_restore_ai
-        if eff_restore_mcp is not None:
+        if restore_mcp:
+            req_kwargs["restore_mcp"] = True
+        elif eff_restore_mcp is not None:
             opt_kwargs["restore_mcp"] = eff_restore_mcp
         if allow_high_kdf_cost:
-            opt_kwargs["allow_high_kdf_cost"] = True
+            req_kwargs["allow_high_kdf_cost"] = True
         if scope is not None:
-            opt_kwargs["scope"] = scope
+            req_kwargs["scope"] = scope
         if sync_instance is not None:
-            opt_kwargs["sync_instance"] = sync_instance
-        try:
-            sig = inspect.signature(restore_fn)
-            params = sig.parameters
-            accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            for k, v in opt_kwargs.items():
-                if accepts_kw or k in params:
-                    r_kwargs[k] = v
-        except (TypeError, ValueError):
-            r_kwargs.update(opt_kwargs)
+            req_kwargs["sync_instance"] = sync_instance
+        r_kwargs.update(
+            self._resolve_supported_kwargs(
+                restore_fn,
+                required_if_set=req_kwargs,
+                optional_kwargs=opt_kwargs,
+            )
+        )
         if restore_fn(**r_kwargs):
             printer.success("Restore completed successfully.")
 
     def prune(self, args):
+        self._validate_action_flags("prune", args)
         dry_run = bool(getattr(args, "dry_run", False))
         scope = getattr(args, "scope", None)
         sync_instance = getattr(args, "sync_instance", None)
@@ -483,6 +531,18 @@ class SyncHandler:
         from_user = getattr(args, "from_user", None)
         from_host = getattr(args, "from_host", None)
         keep_count = getattr(args, "keep", None)
+        if scope == "server-admin" and not server_instance and getattr(self.app.services, "mode", "local") != "remote":
+            srv_root = getattr(getattr(self.app, "config", None), "defaultdir", None)
+            if srv_root and os.path.lexists(os.path.join(srv_root, SERVER_CONFIG_FILENAME)):
+                from ..server_config import ServerConfig
+                from ..services.user_service import UserService
+
+                has_mode_b, _ = UserService(srv_root).get_mode_b_status_and_fp(srv_root)
+                server_instance = ServerConfig(
+                    srv_root,
+                    has_mode_b_at_root=has_mode_b,
+                    raise_on_error=True,
+                ).get_effective_server_instance()
         res = self.app.services.sync.prune_backups(
             scope=scope,
             sync_instance=sync_instance,
@@ -491,7 +551,7 @@ class SyncHandler:
             remote_host=from_host,
             keep_count=keep_count,
             dry_run=dry_run,
-            all_scopes=(scope is None and sync_instance is None and server_instance is None and from_user is None),
+            all_scopes=False,
         )
         if dry_run:
             printer.info(
@@ -508,6 +568,7 @@ class SyncHandler:
     def import_remote_to_local(self, args):
         import inquirer
 
+        self._validate_action_flags("remote_to_local", args)
         if getattr(self.app.services, "mode", "local") != "remote":
             raise InvalidConfigurationError("--remote-to-local requires remote mode ('service_mode: remote').")
         replace = bool(getattr(args, "replace", False))
@@ -548,6 +609,7 @@ class SyncHandler:
     def push_local_to_remote(self, args):
         import inquirer
 
+        self._validate_action_flags("local_to_remote", args)
         if getattr(self.app.services, "mode", "local") != "remote":
             raise InvalidConfigurationError("--local-to-remote requires remote mode ('service_mode: remote').")
         replace = bool(getattr(args, "replace", False))
