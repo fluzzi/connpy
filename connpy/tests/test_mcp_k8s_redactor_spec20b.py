@@ -123,6 +123,35 @@ def test_ast_zero_literal_eval_and_redactor_enc_v2_and_jit_dryrun(tmp_path):
         ]
         assert hits == [], f"Forbidden ast.literal_eval in {rel}"
 
+    with open(os.path.join(root, "mcp_server.py"), encoding="utf-8") as fp:
+        mcp_tree = ast.parse(fp.read())
+
+    _forbidden_lock_names = {"_mutation_lock", "VaultFileLock", "SyncPendingLock", "_lock"}
+
+    def _expr_uses_forbidden_lock(expr: ast.AST) -> bool:
+        return any(
+            (isinstance(sub, ast.Name) and sub.id in _forbidden_lock_names)
+            or (isinstance(sub, ast.Attribute) and sub.attr in _forbidden_lock_names)
+            for sub in ast.walk(expr)
+        )
+
+    def _scan_async_stmt(node: ast.AST, async_name: str, out: list[str]) -> None:
+        if isinstance(node, ast.FunctionDef):
+            return
+        if isinstance(node, ast.With):
+            for item in node.items:
+                if _expr_uses_forbidden_lock(item.context_expr):
+                    out.append(f"{async_name}:{node.lineno}:{ast.unparse(item.context_expr)}")
+        for child in ast.iter_child_nodes(node):
+            _scan_async_stmt(child, async_name, out)
+
+    async_lock_hits: list[str] = []
+    for fn_node in ast.walk(mcp_tree):
+        if isinstance(fn_node, ast.AsyncFunctionDef):
+            for stmt in fn_node.body:
+                _scan_async_stmt(stmt, fn_node.name, async_lock_hits)
+    assert async_lock_hits == [], f"Direct blocking lock inside async def: {async_lock_hits}"
+
     # Structural enc:v2 token rule (both standalone token= and secret keyword context)
     fake_enc = "enc:v2:kid1234:aaaaaaaaaaaa:bbbbbbbbbbbb:cccccccccccccccc"
     red_txt, n = redact_output(f"token={fake_enc} leaked", known_secrets=(), enabled=True)

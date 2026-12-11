@@ -1286,58 +1286,68 @@ class SyncService(BaseService):
                     "pending_sidecar": target_sidecar_bytes,
                     "osk": osk_target_bytes,
                 }
-                for art, fname in RESTORE_ARTIFACT_FILENAMES:
-                    live_p = os.path.join(config_dir, fname)
-                    if pre_existed[art]:
-                        bak_p = os.path.join(config_dir, f"{fname}.pre_restore.bak")
-                        with open(live_p, "rb") as _lfp:
-                            bak_data = _lfp.read()
-                        _write_new_0600_excl(bak_p, bak_data)
-                    t_bytes = artifacts_target[art]
-                    if t_bytes is not None and not (art == "osk" and not target_osk_absent):
-                        staged_p = os.path.join(config_dir, f".{fname}.staged")
-                        _write_new_0600_excl(staged_p, t_bytes)
-                    if step1_hook is not None:
-                        step1_hook(f"after_stage_{art}")
-
+                created_step1_paths: list[str] = []
                 journal_path = os.path.join(config_dir, RESTORE_JOURNAL_FILENAME)
-                journal_doc: dict[str, Any] = {
-                    "schema_version": 1,
-                    "state": "committing",
-                    "branch": branch,
-                    "config_pre_existed": pre_existed["config"],
-                    "keybag_pre_existed": pre_existed["keybag"],
-                    "keyset_pre_existed": pre_existed["keyset"],
-                    "pending_sidecar_pre_existed": pre_existed["pending_sidecar"],
-                    "osk_pre_existed": pre_existed["osk"],
-                    "pre_osk_existed": pre_existed["osk"],
-                    "pre_config_sha256": pre_shas["config"],
-                    "pre_keybag_sha256": pre_shas["keybag"],
-                    "pre_keyset_sha256": pre_shas["keyset"],
-                    "pre_pending_sidecar_sha256": pre_shas["pending_sidecar"],
-                    "pre_osk_sha256": pre_shas["osk"],
-                    "target_osk_absent": target_osk_absent,
-                    "target_config_sha256": hashlib.sha256(target_config_bytes).hexdigest(),
-                    "target_keybag_sha256": (
-                        hashlib.sha256(target_keybag_bytes).hexdigest()
-                        if target_keybag_bytes is not None
-                        else None
-                    ),
-                    "target_keyset_sha256": (
-                        hashlib.sha256(target_keyset_bytes).hexdigest()
-                        if target_keyset_bytes is not None
-                        else None
-                    ),
-                    "target_pending_sidecar_sha256": (
-                        hashlib.sha256(target_sidecar_bytes).hexdigest()
-                        if target_sidecar_bytes is not None
-                        else None
-                    ),
-                    "old_keyring_account": old_keyring_account,
-                    "old_keyset_public_id": old_keyset_public_id,
-                    "new_keyset_public_id": new_keyset_public_id,
-                }
-                write_restore_journal_durable(journal_path, journal_doc)
+                try:
+                    for art, fname in RESTORE_ARTIFACT_FILENAMES:
+                        live_p = os.path.join(config_dir, fname)
+                        if pre_existed[art]:
+                            bak_p = os.path.join(config_dir, f"{fname}.pre_restore.bak")
+                            with open(live_p, "rb") as _lfp:
+                                bak_data = _lfp.read()
+                            _write_new_0600_excl(bak_p, bak_data)
+                            created_step1_paths.append(bak_p)
+                        t_bytes = artifacts_target[art]
+                        if t_bytes is not None and not (art == "osk" and not target_osk_absent):
+                            staged_p = os.path.join(config_dir, f".{fname}.staged")
+                            _write_new_0600_excl(staged_p, t_bytes)
+                            created_step1_paths.append(staged_p)
+                        if step1_hook is not None:
+                            step1_hook(f"after_stage_{art}")
+
+                    journal_doc: dict[str, Any] = {
+                        "schema_version": 1,
+                        "state": "committing",
+                        "branch": branch,
+                        "config_pre_existed": pre_existed["config"],
+                        "keybag_pre_existed": pre_existed["keybag"],
+                        "keyset_pre_existed": pre_existed["keyset"],
+                        "pending_sidecar_pre_existed": pre_existed["pending_sidecar"],
+                        "osk_pre_existed": pre_existed["osk"],
+                        "pre_osk_existed": pre_existed["osk"],
+                        "pre_config_sha256": pre_shas["config"],
+                        "pre_keybag_sha256": pre_shas["keybag"],
+                        "pre_keyset_sha256": pre_shas["keyset"],
+                        "pre_pending_sidecar_sha256": pre_shas["pending_sidecar"],
+                        "pre_osk_sha256": pre_shas["osk"],
+                        "target_osk_absent": target_osk_absent,
+                        "target_config_sha256": hashlib.sha256(target_config_bytes).hexdigest(),
+                        "target_keybag_sha256": (
+                            hashlib.sha256(target_keybag_bytes).hexdigest()
+                            if target_keybag_bytes is not None
+                            else None
+                        ),
+                        "target_keyset_sha256": (
+                            hashlib.sha256(target_keyset_bytes).hexdigest()
+                            if target_keyset_bytes is not None
+                            else None
+                        ),
+                        "target_pending_sidecar_sha256": (
+                            hashlib.sha256(target_sidecar_bytes).hexdigest()
+                            if target_sidecar_bytes is not None
+                            else None
+                        ),
+                        "old_keyring_account": old_keyring_account,
+                        "old_keyset_public_id": old_keyset_public_id,
+                        "new_keyset_public_id": new_keyset_public_id,
+                    }
+                    write_restore_journal_durable(journal_path, journal_doc)
+                except Exception:
+                    for p in created_step1_paths:
+                        with suppress(OSError):
+                            os.unlink(p)
+                    _fsync_dir(config_dir)
+                    raise
                 if step1_hook is not None:
                     step1_hook("after_journal_committing")
 
@@ -1626,7 +1636,7 @@ class SyncService(BaseService):
 def _write_new_0600_excl(path: str, data: bytes) -> None:
     if os.path.lexists(path):
         raise InvalidConfigurationError(
-            f"Refusing to overwrite existing staging/backup artifact ({path}); run restore-recover first."
+            f"Refusing to overwrite existing staging/backup artifact ({path}); run 'connpy security restore-recover' (or '--abandon --yes' for pre-journal orphans) first."
         )
     open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, open_flags, 0o600)
@@ -2269,7 +2279,7 @@ def rollback_restore_transaction(config_obj: Any, *, step1_hook=None) -> dict[st
 
 
 def abandon_restore_transaction(config_obj: Any, *, yes: bool = False) -> dict[str, Any]:
-    """Abandon ONLY corrupt/invalid-schema .restore.journal.json after 4-part secret-free coherence check."""
+    """Abandon corrupt .restore.journal.json or pre-journal Step-1b orphans after 4-part coherence check."""
     from ..secret_store import read_restore_journal_strict
 
     if not yes:
@@ -2277,40 +2287,46 @@ def abandon_restore_transaction(config_obj: Any, *, yes: bool = False) -> dict[s
     config_dir = os.path.abspath(config_obj.defaultdir)
     journal_path = os.path.join(config_dir, RESTORE_JOURNAL_FILENAME)
     with VaultFileLock(config_dir):
-        if not os.path.lexists(journal_path):
+        journal_exists = os.path.lexists(journal_path)
+        orphan_paths = [
+            os.path.join(config_dir, orphan_name)
+            for _art, fname in RESTORE_ARTIFACT_FILENAMES
+            for orphan_name in (f"{fname}.pre_restore.bak", f".{fname}.staged")
+            if os.path.lexists(os.path.join(config_dir, orphan_name))
+        ]
+        if not journal_exists and not orphan_paths:
             raise KeybagIntegrityError("No .restore.journal.json found to abandon.")
-        valid_journal = False
-        try:
-            read_restore_journal_strict(journal_path, config_dir=config_dir, for_rollback=False)
-            valid_journal = True
-        except Exception:  # noqa: BLE001
+        if journal_exists:
             valid_journal = False
-        if valid_journal:
-            raise KeybagIntegrityError(
-                "Refusing --abandon on valid .restore.journal.json; run '--resume' or '--rollback'."
-            )
+            try:
+                read_restore_journal_strict(journal_path, config_dir=config_dir, for_rollback=False)
+                valid_journal = True
+            except Exception:  # noqa: BLE001
+                valid_journal = False
+            if valid_journal:
+                raise KeybagIntegrityError(
+                    "Refusing --abandon on valid .restore.journal.json; run '--resume' or '--rollback'."
+                )
 
         coherence = verify_live_vault_structural_coherence(config_dir)
         ts = int(time.time())
-        if os.path.islink(journal_path):
-            os.unlink(journal_path)
-        else:
-            corrupt_dst = os.path.join(config_dir, f"{RESTORE_JOURNAL_FILENAME}.corrupt.{ts}")
-            os.replace(journal_path, corrupt_dst)
-            with suppress(OSError):
-                os.chmod(corrupt_dst, 0o600)
+        if journal_exists:
+            if os.path.islink(journal_path):
+                os.unlink(journal_path)
+            else:
+                corrupt_dst = os.path.join(config_dir, f"{RESTORE_JOURNAL_FILENAME}.corrupt.{ts}")
+                os.replace(journal_path, corrupt_dst)
+                with suppress(OSError):
+                    os.chmod(corrupt_dst, 0o600)
 
-        for _art, fname in RESTORE_ARTIFACT_FILENAMES:
-            for orphan_name in (f"{fname}.pre_restore.bak", f".{fname}.staged"):
-                orphan_p = os.path.join(config_dir, orphan_name)
-                if os.path.lexists(orphan_p):
-                    if os.path.islink(orphan_p):
-                        os.unlink(orphan_p)
-                    else:
-                        ab_dst = os.path.join(config_dir, f"{orphan_name}.abandoned.{ts}")
-                        os.replace(orphan_p, ab_dst)
-                        with suppress(OSError):
-                            os.chmod(ab_dst, 0o600)
+        for orphan_p in orphan_paths:
+            if os.path.islink(orphan_p):
+                os.unlink(orphan_p)
+            else:
+                ab_dst = f"{orphan_p}.abandoned.{ts}"
+                os.replace(orphan_p, ab_dst)
+                with suppress(OSError):
+                    os.chmod(ab_dst, 0o600)
 
         _fsync_dir(config_dir)
     _reload_after_journal_unlink(config_obj)

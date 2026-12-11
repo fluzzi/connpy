@@ -10,7 +10,7 @@ import threading
 import time
 import zipfile
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import yaml
@@ -34,6 +34,7 @@ from connpy.secret_store import (
     SecretStore,
     SyncPendingLock,
     VaultFileLock,
+    _read_pending_marker_raw,
     _read_pending_token_raw,
     _sync_pending_lock_held_tls,
     _write_pending_token_raw,
@@ -48,6 +49,7 @@ from connpy.services.exceptions import (
     ActiveKeyMismatchError,
     InvalidConfigurationError,
     KeybagIntegrityError,
+    KeybagLockedError,
     LegacyCiphertextRejectedError,
     PlaintextSecretRejectedError,
     UnsupportedKeySlotError,
@@ -403,6 +405,54 @@ def test_crit2_permanent_sync_errors_write_zero_pending_and_remote_notice(tmp_pa
     assert any("SPEC-22" in w for w in warnings_seen)
 
 
+def test_perform_sync_2s_immediate_retry_selectivity(tmp_path):
+    """Counterexample (2): 2.0s immediate retry on VaultLockBusyError & 'Snapshot changed' only; 0 retries on KeybagLockedError."""
+    cfg, _store, _bundle = _init_v2_vault(tmp_path / "retry_sel")
+    sync_svc = SyncService(cfg)
+    sync_svc.check_login_status = lambda: True
+    app_ns = SimpleNamespace(config=cfg, services=SimpleNamespace(mode="local", sync=sync_svc))
+
+    for transient_exc in (
+        VaultLockBusyError("vault lock busy"),
+        InvalidConfigurationError("Snapshot changed concurrently during sync"),
+    ):
+        sync_svc._bg_sync_pending = True
+        sync_svc._clear_bg_warning_dedup()
+        with (
+            patch("connpy.services.sync_service.time.sleep") as sleep_mock,
+            patch.object(
+                sync_svc,
+                "compress_and_upload",
+                side_effect=[transient_exc, True],
+            ) as upload_mock,
+        ):
+            t = sync_svc.perform_sync(app_ns, blocking=True)
+            assert t is not None
+        assert sleep_mock.call_args_list == [call(2.0)]
+        assert upload_mock.call_count == 2
+        assert sync_svc._bg_sync_pending is False
+        assert _read_pending_marker_raw(cfg.defaultdir) == (None, None)
+
+    # KeybagLockedError must NOT retry or sleep; immediately writes retryable .sync.pending marker
+    with (
+        patch("connpy.services.sync_service.time.sleep") as sleep_locked,
+        patch.object(
+            sync_svc,
+            "compress_and_upload",
+            side_effect=KeybagLockedError("keybag locked"),
+        ) as upload_locked,
+    ):
+        t_locked = sync_svc.perform_sync(app_ns, blocking=True)
+        assert t_locked is not None
+    assert sleep_locked.call_count == 0
+    assert upload_locked.call_count == 1
+    assert sync_svc._bg_sync_pending is True
+    tok, obj = _read_pending_marker_raw(cfg.defaultdir)
+    assert isinstance(tok, str) and len(tok) == 32
+    assert isinstance(obj, dict) and obj.get("retryable") is True
+    assert obj.get("reason") == "KeybagLockedError"
+
+
 def test_rec1_rec2_rec6_durable_save_ordering_phase_b_tolerance_and_leaf_guard(tmp_path):
     """Rec 1, Rec 2, Rec 6: config.yaml durably saved BEFORE pending marker; Phase B lock timeout non-fatal; SyncPendingLock guards."""
     cfg, _store, _bundle = _init_v2_vault(tmp_path / "rec126")
@@ -719,6 +769,148 @@ def test_3pass_rollback_matrix_and_post_unlink_reload_and_universal_gate(tmp_pat
         assert _reload_after_journal_unlink(cfg_reload_err) is False
     assert cfg_reload_err._in_memory_stale is True
     assert not os.path.lexists(os.path.join(cfg_reload_err.defaultdir, RESTORE_JOURNAL_FILENAME))
+
+
+@pytest.mark.parametrize(
+    "rb_crash",
+    [
+        "pass2_after_unlink_bak_config",
+        "pass2_after_unlink_bak_keybag",
+        "pass2_after_unlink_bak_keyset",
+        "pass2_after_unlink_bak_pending_sidecar",
+        "pass2_after_unlink_bak_osk",
+        "before_journal_unlink",
+    ],
+)
+def test_pass2_pass3_rollback_6point_crash_matrix(tmp_path, rb_crash):
+    """Counterexample (3): All 6 Pass-2/Pass-3 rollback crash points converge on retry with pre-images intact."""
+    cfg_l, _store_l, zip_path, fake_kr, _ = _setup_crashing_branch3_restore(tmp_path, f"rb6_{rb_crash}")
+    pre_hashes = {
+        fname: sha256_or_none(os.path.join(cfg_l.defaultdir, fname))
+        for fname in (
+            "config.yaml",
+            KEYBAG_FILENAME,
+            VAULT_KEYSET_FILENAME,
+            PORTABLE_KEYBAG_PENDING_FILENAME,
+            ".osk",
+        )
+    }
+    sync_svc = SyncService(cfg_l)
+
+    with (
+        patch.object(TokenStore, "_get_secure_keyring_backend", return_value=fake_kr),
+        pytest.raises(_CrashSim),
+    ):
+        sync_svc.perform_restore(
+            zip_path,
+            force_rekey=True,
+            passphrase=_PW,
+            interactive=False,
+            step2_hook=lambda st: (_ for _ in ()).throw(_CrashSim(st)) if st == "after_commit_keybag" else None,
+        )
+
+    rec_cfg = configfile(conf=cfg_l.file, recovery_mode=True)
+    with pytest.raises(_CrashSim):
+        rollback_restore_transaction(
+            rec_cfg,
+            step1_hook=lambda st: (_ for _ in ()).throw(_CrashSim(st)) if st == rb_crash else None,
+        )
+    assert rollback_restore_transaction(rec_cfg)["status"] == "rolled_back"
+    assert not os.path.lexists(os.path.join(cfg_l.defaultdir, RESTORE_JOURNAL_FILENAME))
+    for fname, pre_sha in pre_hashes.items():
+        assert sha256_or_none(os.path.join(cfg_l.defaultdir, fname)) == pre_sha
+        assert not os.path.lexists(os.path.join(cfg_l.defaultdir, f"{fname}.pre_restore.bak"))
+        assert not os.path.lexists(os.path.join(cfg_l.defaultdir, f".{fname}.staged"))
+
+
+def test_step1b_oserror_rollback_and_pre_journal_sigkill_orphan_abandon(tmp_path):
+    """Counterexamples (1a) & (1b): Step-1b OSError unlinks created artifacts; _CrashSim orphans are healed via --abandon --yes."""
+    # (1a) In-process OSError during Step-1b rolls back created .bak/.staged and leaves live files intact
+    cfg_a, _store_a, zip_a, fake_kr_a, _ = _setup_crashing_branch3_restore(tmp_path, "step1b_oserr")
+    live_bytes_before: dict[str, bytes] = {}
+    for fname in ("config.yaml", KEYBAG_FILENAME, VAULT_KEYSET_FILENAME):
+        with open(os.path.join(cfg_a.defaultdir, fname), "rb") as fp:
+            live_bytes_before[fname] = fp.read()
+    with (
+        patch.object(TokenStore, "_get_secure_keyring_backend", return_value=fake_kr_a),
+        pytest.raises(OSError, match="simulated ENOSPC"),
+    ):
+        SyncService(cfg_a).perform_restore(
+            zip_a,
+            force_rekey=True,
+            passphrase=_PW,
+            interactive=False,
+            step1_hook=lambda st: (_ for _ in ()).throw(OSError("simulated ENOSPC"))
+            if st == "after_stage_keybag"
+            else None,
+        )
+    for fname, before_raw in live_bytes_before.items():
+        with open(os.path.join(cfg_a.defaultdir, fname), "rb") as fp:
+            assert fp.read() == before_raw
+    leftover_step1 = [
+        name
+        for name in os.listdir(cfg_a.defaultdir)
+        if name.endswith((".pre_restore.bak", ".staged")) or name == RESTORE_JOURNAL_FILENAME
+    ]
+    assert leftover_step1 == []
+
+    # (1b) _CrashSim(BaseException) at Step-1b leaves unjournaled orphans; retry fails closed; --abandon --yes heals
+    cfg_b, _store_b, zip_b, fake_kr_b, _ = _setup_crashing_branch3_restore(tmp_path, "step1b_sigkill")
+    with (
+        patch.object(TokenStore, "_get_secure_keyring_backend", return_value=fake_kr_b),
+        pytest.raises(_CrashSim),
+    ):
+        SyncService(cfg_b).perform_restore(
+            zip_b,
+            force_rekey=True,
+            passphrase=_PW,
+            interactive=False,
+            step1_hook=lambda st: (_ for _ in ()).throw(_CrashSim(st)) if st == "after_stage_config" else None,
+        )
+    bak_cfg = os.path.join(cfg_b.defaultdir, "config.yaml.pre_restore.bak")
+    staged_cfg = os.path.join(cfg_b.defaultdir, ".config.yaml.staged")
+    assert os.path.lexists(bak_cfg)
+    assert os.path.lexists(staged_cfg)
+    assert not os.path.lexists(os.path.join(cfg_b.defaultdir, RESTORE_JOURNAL_FILENAME))
+
+    # Subsequent perform_restore fails closed with actionable restore-recover / --abandon --yes message & preserves orphans
+    with (
+        patch.object(TokenStore, "_get_secure_keyring_backend", return_value=fake_kr_b),
+        pytest.raises(InvalidConfigurationError) as exc_orphan,
+    ):
+        SyncService(cfg_b).perform_restore(
+            zip_b,
+            force_rekey=True,
+            passphrase=_PW,
+            interactive=False,
+        )
+    assert "restore-recover" in str(exc_orphan.value)
+    assert "--abandon --yes" in str(exc_orphan.value)
+    assert os.path.lexists(bak_cfg)
+    assert os.path.lexists(staged_cfg)
+
+    # abandon_restore_transaction(yes=True) validates coherence & quarantines orphans to *.abandoned.<ts>
+    ab_res = abandon_restore_transaction(cfg_b, yes=True)
+    assert ab_res["status"] == "abandoned"
+    assert ab_res["coherence"]["v2_active"] is True
+    assert not os.path.lexists(bak_cfg)
+    assert not os.path.lexists(staged_cfg)
+    assert len([n for n in os.listdir(cfg_b.defaultdir) if ".abandoned." in n]) >= 2
+
+    # Calling --abandon --yes again with neither journal nor orphans raises KeybagIntegrityError
+    with pytest.raises(KeybagIntegrityError):
+        abandon_restore_transaction(cfg_b, yes=True)
+
+    # Clean retry succeeds
+    fresh_b = configfile(conf=cfg_b.file)
+    with patch.object(TokenStore, "_get_secure_keyring_backend", return_value=fake_kr_b):
+        assert SyncService(fresh_b).perform_restore(
+            zip_b,
+            force_rekey=True,
+            passphrase=_PW,
+            interactive=False,
+        ) is True
+    assert "newnode" in configfile(conf=cfg_b.file).connections
 
 
 # ---------------------------------------------------------------------------
