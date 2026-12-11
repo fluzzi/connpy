@@ -8,22 +8,35 @@ import threading
 from contextlib import suppress
 
 import yaml
-from rich_argparse import RichHelpFormatter
 
 from . import printer
-from .api import debug_api, start_api, stop_api
 from .auth_token_store import _is_mock_obj
 from .cli.help_text import get_help
-from .cli.helpers import folders_completer, nodes_completer
 from .core import node, nodes
-from .plugins import Plugins
 from .secret_store import SyncPendingLock, _read_pending_marker_raw
 from .services.exceptions import ConnpyError, KeybagIntegrityError, VaultLockBusyError
 
 _UTC = datetime.timezone.utc  # noqa: UP017
 
-# Bridge rich-argparse with our design system
-RichHelpFormatter.console = printer.console
+
+def _get_rich_help_formatter(styles: dict | None = None):
+    """Lazily import and configure RichHelpFormatter with active printer styles."""
+    from rich_argparse import RichHelpFormatter
+
+    RichHelpFormatter.console = printer.console
+    RichHelpFormatter.group_name_formatter = str.upper
+    active = styles or printer.STYLES
+    RichHelpFormatter.styles.update({
+        "argparse.args": active["info"],
+        "argparse.groups": active["header"],
+        "argparse.prog": active["pass"],
+        "argparse.metavar": active["key"],
+        "argparse.syntax": active["header"],
+        "argparse.text": "default",
+        "argparse.help": "default",
+    })
+    return RichHelpFormatter
+
 
 _ALLOW_INSECURE_SKIP_NEXT_FLAGS = frozenset(
     {
@@ -75,17 +88,6 @@ _ALLOW_INSECURE_SKIP_NEXT_FLAGS = frozenset(
     }
 )
 
-
-RichHelpFormatter.styles.update({
-    "argparse.args": printer.STYLES["info"],
-    "argparse.groups": printer.STYLES["header"],
-    "argparse.prog": printer.STYLES["pass"],
-    "argparse.metavar": printer.STYLES["key"],
-    "argparse.syntax": printer.STYLES["header"],
-    "argparse.text": "default",
-    "argparse.help": "default",
-})
-RichHelpFormatter.group_name_formatter = str.upper
 
 console = printer.console
 
@@ -170,6 +172,8 @@ class connapp:
             else:
                 printer.error(f"Initialization error: {e}")
                 sys.exit(1)
+
+        from .api import debug_api, start_api, stop_api
 
         self.node = node
         self.nodes = nodes
@@ -314,18 +318,13 @@ class connapp:
     def _apply_app_theme(self, styles):
         """Unified method to apply theme to printer and help formatter."""
         active_styles = printer.apply_theme(styles)
-        # Re-map help styles using the now active (potentially merged) styles
-        RichHelpFormatter.styles.update({
-            "argparse.args": active_styles["info"],
-            "argparse.groups": active_styles["header"],
-            "argparse.prog": active_styles["pass"],
-            "argparse.metavar": active_styles["key"],
-            "argparse.syntax": active_styles["header"],
-        })
+        if "rich_argparse" in sys.modules:
+            _get_rich_help_formatter(active_styles)
 
     def _import_shared_plugins_to_argparse(self, shared_dir: str, user_plugins_dir: str, subparsers) -> None:
         """Load local shared_plugins/*.py safely after plugins/, skipping shadowed or built-in commands."""
         import stat as _stat
+        RichHelpFormatter = _get_rich_help_formatter()
         if not os.path.lexists(shared_dir):
             return
         st_dir = os.lstat(shared_dir)
@@ -406,6 +405,10 @@ class connapp:
 
         ''' 
     def get_parser(self):
+        RichHelpFormatter = _get_rich_help_formatter()
+        from .cli.helpers import folders_completer, nodes_completer
+        from .plugins import Plugins
+
         #DEFAULTPARSER
         defaultparser = argparse.ArgumentParser(prog = "connpy", description = "SSH and Telnet connection manager", formatter_class=RichHelpFormatter)
         defaultparser.error = self._custom_error

@@ -19,6 +19,16 @@ from typing import Any
 
 import yaml
 
+_ORIG_YAML_SAFE_LOAD = yaml.safe_load
+_YAML_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _fast_yaml_safe_load(stream):
+    """Use libyaml CSafeLoader when available while honoring monkeypatches on yaml.safe_load."""
+    if yaml.safe_load is not _ORIG_YAML_SAFE_LOAD:
+        return yaml.safe_load(stream)
+    return yaml.load(stream, Loader=_YAML_SAFE_LOADER)
+
 from . import printer
 from .auth_token_store import read_safe_folder_pointer, write_safe_folder_pointer
 from .auth_utils import (
@@ -486,7 +496,7 @@ class configfile:
                             lambda f, _txt=mig_yaml_text: f.write(_txt),
                         )
                         # Verify the written YAML can be read back correctly
-                        verify = yaml.safe_load(
+                        verify = _fast_yaml_safe_load(
                             _safe_read_regular_file_bytes(self.file).decode("utf-8")
                         )
                         if not self._validate_config(verify):
@@ -532,7 +542,7 @@ class configfile:
                 try:
                     rec_bytes = _safe_read_regular_file_bytes(self.file)
                     self._loaded_config_sha256 = hashlib.sha256(rec_bytes).hexdigest()
-                    parsed_rec = yaml.safe_load(rec_bytes.decode("utf-8"))
+                    parsed_rec = _fast_yaml_safe_load(rec_bytes.decode("utf-8"))
                     if isinstance(parsed_rec, dict) and all(
                         isinstance(parsed_rec.get(k), dict)
                         for k in ("config", "connections", "profiles")
@@ -664,7 +674,7 @@ class configfile:
         except UnicodeDecodeError as exc:
             raise InvalidConfigurationError(f"Invalid UTF-8 in configuration file: {exc}") from None
         try:
-            data = yaml.safe_load(text)
+            data = _fast_yaml_safe_load(text)
         except yaml.YAMLError as exc:
             raise InvalidConfigurationError(f"Failed to parse YAML configuration: {exc}") from None
 
@@ -862,16 +872,19 @@ class configfile:
             os.path.join(eff_dir, KEYBAG_FILENAME) if eff_dir else ""
         )
         kb_exists = bool(eff_keybag_path and os.path.lexists(eff_keybag_path))
-        has_v2 = self._has_any_enc_v2_tokens()
         store = getattr(self, "secret_store", None)
 
-        if raw_min >= 2 or has_v2 or kb_exists:
+        if raw_min >= 2 or kb_exists:
             if store is None or not kb_exists:
                 raise KeybagIntegrityError(
                     "Uninitialized/bare configfile clone or missing keybag.json on enc:v2 inventory"
                 )
             read_keybag_public_header(eff_keybag_path)
             return True
+        if self._has_any_enc_v2_tokens():
+            raise KeybagIntegrityError(
+                "Uninitialized/bare configfile clone or missing keybag.json on enc:v2 inventory"
+            )
         return False
 
     def _is_v2_security_active(self) -> bool:
@@ -1376,8 +1389,6 @@ class configfile:
         if getattr(self, "defaultdir", None) and not getattr(self, "_recovery_mode", False):
             _assert_no_active_journals_locked(self.defaultdir)
         cache_exists = os.path.exists(self.cachefile)
-        yaml_time = os.path.getmtime(conf) if os.path.exists(conf) else 0
-        cache_time = os.path.getmtime(self.cachefile) if cache_exists else 0
         has_keybag = bool(getattr(self, "keybag_path", None) and os.path.lexists(self.keybag_path))
         has_journal = bool(
             getattr(self, "defaultdir", None)
@@ -1387,6 +1398,7 @@ class configfile:
             )
         )
         no_wipe = bool(getattr(self, "_recovery_mode", False) or has_keybag or has_journal)
+        skip_cache_read = bool(getattr(self, "_recovery_mode", False) or has_journal)
 
         raw_yaml_bytes = _safe_read_regular_file_bytes(
             conf,
@@ -1394,7 +1406,7 @@ class configfile:
         )
         yaml_sha = hashlib.sha256(raw_yaml_bytes).hexdigest()
 
-        if not no_wipe and cache_exists and cache_time > yaml_time and yaml_sha:
+        if not skip_cache_read and cache_exists and yaml_sha:
             with suppress(OSError, ValueError, TypeError, UnicodeDecodeError, InvalidConfigurationError):
                 raw_cache_bytes = _safe_read_regular_file_bytes(self.cachefile)
                 raw_cache_obj = json.loads(raw_cache_bytes.decode("utf-8"))
@@ -1404,7 +1416,7 @@ class configfile:
                     return unwrapped_fast
 
         try:
-            data = yaml.safe_load(raw_yaml_bytes.decode("utf-8"))
+            data = _fast_yaml_safe_load(raw_yaml_bytes.decode("utf-8"))
         except (UnicodeDecodeError, yaml.YAMLError):
             if no_wipe:
                 raise InvalidConfigurationError(
@@ -1549,7 +1561,7 @@ class configfile:
 
             self._reloading_owner_tid = tid
             try:
-                data = yaml.safe_load(disk_bytes.decode("utf-8"))
+                data = _fast_yaml_safe_load(disk_bytes.decode("utf-8"))
                 self._validate_config_strict(
                     data,
                     allow_dup_diag=bool(getattr(self, "_recovery_mode", False)),
@@ -1765,7 +1777,7 @@ class configfile:
                 if not _SHA256_HEX_RE.fullmatch(yaml_sha):
                     self._cache_dirty = True
                     return False
-                disk_obj = yaml.safe_load(disk_bytes.decode("utf-8"))
+                disk_obj = _fast_yaml_safe_load(disk_bytes.decode("utf-8"))
                 if disk_obj != snapshot:
                     self._cache_dirty = True
                     return False
