@@ -42,18 +42,21 @@ from connpy.secret_store import (
     parse_cli_bootstrap_args,
     read_restore_journal_strict,
     sha256_or_none,
+    verify_live_vault_structural_coherence,
 )
 from connpy.services.exceptions import (
     ActiveKeyMismatchError,
     InvalidConfigurationError,
     KeybagIntegrityError,
     LegacyCiphertextRejectedError,
+    PlaintextSecretRejectedError,
     UnsupportedKeySlotError,
     VaultLockBusyError,
 )
 from connpy.services.sync_service import (
     PORTABLE_KEYBAG_FILENAME,
     SyncService,
+    _validate_inventory_dict_secrets,
     abandon_restore_transaction,
     rollback_restore_transaction,
 )
@@ -981,6 +984,18 @@ def test_migrate_and_unlock_blocked_by_restore_journal_and_status_no_writes_and_
             SyncHandler(app_cli).dispatch(SimpleNamespace(action=conflict_flag[2:], clear_pending=True))
 
 
+@pytest.fixture(autouse=True)
+def _isolate_saveconfig_class_post_hooks():
+    """Prevent connapp(recovery_mode=False) calls in this module from leaking class-level _saveconfig hooks."""
+    from connpy.configfile import configfile as _cfg_cls
+
+    before = list(_cfg_cls._saveconfig.post_hooks)
+    try:
+        yield
+    finally:
+        _cfg_cls._saveconfig.post_hooks[:] = before
+
+
 def test_concurrent_transactional_update_and_unlock_no_deadlock(tmp_path):
     """(d) 2-thread interleaving of transactional_update vs unlock_with_passphrase (_config_settings_getter) completes without AB-BA deadlock."""
     cfg, _, _ = _init_v2_vault(tmp_path / "abba_race")
@@ -1030,3 +1045,300 @@ def test_concurrent_transactional_update_and_unlock_no_deadlock(tmp_path):
     assert not t1.is_alive() and not t2.is_alive()
     assert errors == []
     assert lock_free_checks and all(lock_free_checks)
+
+
+def test_canonical_ai_sso_schema_and_env_var_coherence_and_inventory_validation(tmp_path):
+    """Counterexample (2): canonical config.ai.* and config.sso.providers.*.secret allow $ENV_VAR/enc:v2 and fail closed on unknown-kid/RSA/plaintext."""
+    from copy import deepcopy
+
+    from Crypto.Cipher import PKCS1_OAEP
+
+    cfg, store, _ = _init_v2_vault(tmp_path / "ai_sso_main", unlock=True)
+    cfg_dir = cfg.defaultdir
+    _, other_store, _ = _init_v2_vault(tmp_path / "ai_sso_other", unlock=True)
+
+    enc_eng = store.encrypt("eng-sec-1", owner_scope="global:ai", field_type="ai.engineer.api_key")
+    enc_arch = store.encrypt("arch-sec-1", owner_scope="global:ai", field_type="ai.architect.api_key")
+    enc_eng_auth = store.encrypt("eng-auth-sec-1", owner_scope="global:ai", field_type="ai.engineer.api_key")
+    enc_arch_auth = store.encrypt("arch-auth-sec-1", owner_scope="global:ai", field_type="ai.architect.api_key")
+    enc_sso = store.encrypt("sso-sec-1", owner_scope="sso:okta", field_type="sso.secret")
+
+    with open(cfg.file, encoding="utf-8") as fp:
+        base_doc = yaml.safe_load(fp)
+
+    base_doc["config"]["ai"] = {
+        "engineer_api_key": enc_eng,
+        "architect_api_key": enc_arch,
+        "engineer_auth": {"api_key": enc_eng_auth, "provider": "openai"},
+        "architect_auth": {"api_key": enc_arch_auth, "provider": "anthropic"},
+    }
+    base_doc["config"]["sso"] = {
+        "providers": {
+            "okta": {"secret": enc_sso},
+            "azure": {"secret": "$AZURE_CLIENT_SECRET"},
+        }
+    }
+
+    with open(cfg.file, "w", encoding="utf-8") as fp:
+        yaml.safe_dump(base_doc, fp, sort_keys=False)
+    os.chmod(cfg.file, 0o600)
+
+    res = verify_live_vault_structural_coherence(cfg_dir)
+    assert res["v2_active"] is True
+    _validate_inventory_dict_secrets(
+        base_doc,
+        v2_active=True,
+        declared_kids={store.active_kid},
+        is_remote=False,
+    )
+
+    # All 5 canonical paths accept $ENV_VAR references
+    env_doc = deepcopy(base_doc)
+    env_doc["config"]["ai"] = {
+        "engineer_api_key": "$OPENAI_API_KEY",
+        "architect_api_key": "$ANTHROPIC_API_KEY",
+        "engineer_auth": {"api_key": "$ENG_AUTH_KEY"},
+        "architect_auth": {"api_key": "$ARCH_AUTH_KEY"},
+    }
+    env_doc["config"]["sso"] = {"providers": {"okta": {"secret": "$OKTA_CLIENT_SECRET"}}}
+    with open(cfg.file, "w", encoding="utf-8") as fp:
+        yaml.safe_dump(env_doc, fp, sort_keys=False)
+    os.chmod(cfg.file, 0o600)
+    assert verify_live_vault_structural_coherence(cfg_dir)["v2_active"] is True
+    _validate_inventory_dict_secrets(
+        env_doc,
+        v2_active=True,
+        declared_kids={store.active_kid},
+        is_remote=False,
+    )
+
+    # Every canonical path must reject unknown-kid enc:v2, legacy v1 RSA, and raw plaintext
+    unk_tok = other_store.encrypt("bad-kid", owner_scope="global:ai", field_type="ai.engineer.api_key")
+    rsa_pub = RSA.generate(1024).publickey()
+    rsa_blob = repr(PKCS1_OAEP.new(rsa_pub).encrypt(b"rsa-secret"))
+
+    def _set_path(doc: dict, path: tuple[str, ...], val: str) -> None:
+        cur = doc
+        for p in path[:-1]:
+            cur = cur[p]
+        cur[path[-1]] = val
+
+    canonical_paths = [
+        ("config", "ai", "engineer_api_key"),
+        ("config", "ai", "architect_api_key"),
+        ("config", "ai", "engineer_auth", "api_key"),
+        ("config", "ai", "architect_auth", "api_key"),
+        ("config", "sso", "providers", "okta", "secret"),
+    ]
+    for path in canonical_paths:
+        for bad_val,coh_exc,inv_exc in (
+            (unk_tok, KeybagIntegrityError, ActiveKeyMismatchError),
+            (rsa_blob, LegacyCiphertextRejectedError, LegacyCiphertextRejectedError),
+            ("raw-plaintext-leak", PlaintextSecretRejectedError, PlaintextSecretRejectedError),
+        ):
+            bad_doc = deepcopy(env_doc)
+            _set_path(bad_doc, path, bad_val)
+            with open(cfg.file, "w", encoding="utf-8") as fp:
+                yaml.safe_dump(bad_doc, fp, sort_keys=False)
+            os.chmod(cfg.file, 0o600)
+            with pytest.raises(coh_exc):
+                verify_live_vault_structural_coherence(cfg_dir)
+            with pytest.raises(inv_exc):
+                _validate_inventory_dict_secrets(
+                    bad_doc,
+                    v2_active=True,
+                    declared_kids={store.active_kid},
+                    is_remote=False,
+                )
+
+
+def test_perform_restore_split_keyset_rejects_partial_and_reconciles_ai_sso(tmp_path):
+    """Counterexample (3): Branch 3 & Branch 4 reject restore_nodes=False; restore_nodes=True clears incompatible ai/sso, preserves $ENV_VAR, and passes verify."""
+    from Crypto.Cipher import PKCS1_OAEP
+
+    # Build remote ZK v2 backup archive
+    d_rem = tmp_path / "split_rem"
+    cfg_r, store_r, _ = _init_v2_vault(d_rem, passphrase=_PW, node_name="newnode", node_secret="rem-pw", unlock=True)
+    rem_port = store_r.export_portable_keybag()
+    zip_path = str(tmp_path / "split_rem.zip")
+    _make_zk_backup_zip(
+        zip_path,
+        portable_kb=rem_port,
+        connections=cfg_r.connections,
+        profiles=cfg_r.profiles,
+        config_sec=cfg_r.config,
+    )
+
+    # --- Branch 3: local v2 vault with old-keyset ai/sso enc:v2 + $ENV_VAR ---
+    cfg_b3, store_b3, _ = _init_v2_vault(tmp_path / "split_b3", passphrase=_PW, node_name="oldnode", unlock=True)
+    with open(cfg_b3.file, encoding="utf-8") as fp:
+        b3_doc = yaml.safe_load(fp)
+    b3_doc["config"]["ai"] = {
+        "engineer_api_key": store_b3.encrypt("old-eng", owner_scope="global:ai", field_type="ai.engineer.api_key"),
+        "architect_api_key": "$OPENAI_API_KEY",
+        "engineer_auth": {
+            "api_key": store_b3.encrypt("old-eng-auth", owner_scope="global:ai", field_type="ai.engineer.api_key")
+        },
+        "architect_auth": {
+            "api_key": store_b3.encrypt("old-arch-auth", owner_scope="global:ai", field_type="ai.architect.api_key")
+        },
+    }
+    b3_doc["config"]["sso"] = {
+        "providers": {
+            "okta": {"secret": store_b3.encrypt("old-sso", owner_scope="sso:okta", field_type="sso.secret")},
+            "env_sso": {"secret": "$SSO_ENV_SECRET"},
+        }
+    }
+    with open(cfg_b3.file, "w", encoding="utf-8") as fp:
+        yaml.safe_dump(b3_doc, fp, sort_keys=False)
+    os.chmod(cfg_b3.file, 0o600)
+    cfg_b3 = configfile(conf=cfg_b3.file)
+    cfg_b3.secret_store.unlock_with_passphrase(_PW, cache_session=False)
+
+    # Partial restore (restore_nodes=False / --config --force-rekey) MUST fail closed
+    with open(cfg_b3.file, "rb") as fp:
+        before_cfg_bytes = fp.read()
+    with pytest.raises(InvalidConfigurationError):
+        SyncService(cfg_b3).perform_restore(
+            zip_path,
+            passphrase=_PW,
+            restore_config=True,
+            restore_nodes=False,
+            force_rekey=True,
+            interactive=False,
+        )
+    with open(cfg_b3.file, "rb") as fp:
+        assert fp.read() == before_cfg_bytes
+
+    # Full restore_nodes=True + force_rekey=True succeeds, clears incompatible ai/sso, preserves $ENV_VAR
+    fake_kr = _FakeKeyring()
+    with patch.object(TokenStore, "_get_secure_keyring_backend", return_value=fake_kr):
+        assert SyncService(cfg_b3).perform_restore(
+            zip_path,
+            passphrase=_PW,
+            restore_config=True,
+            restore_nodes=True,
+            force_rekey=True,
+            interactive=False,
+        ) is True
+
+    with open(cfg_b3.file, encoding="utf-8") as fp:
+        b3_after = yaml.safe_load(fp)
+    assert b3_after["config"]["ai"]["engineer_api_key"] == ""
+    assert b3_after["config"]["ai"]["architect_api_key"] == "$OPENAI_API_KEY"
+    assert b3_after["config"]["ai"]["engineer_auth"]["api_key"] == ""
+    assert b3_after["config"]["ai"]["architect_auth"]["api_key"] == ""
+    assert b3_after["config"]["sso"]["providers"]["okta"]["secret"] == ""
+    assert b3_after["config"]["sso"]["providers"]["env_sso"]["secret"] == "$SSO_ENV_SECRET"
+    assert verify_live_vault_structural_coherence(cfg_b3.defaultdir)["v2_active"] is True
+
+    cfg_b3_ver = configfile(conf=cfg_b3.file)
+    cfg_b3_ver.secret_store.unlock_with_passphrase(_PW, cache_session=False)
+    sec_h3 = SecurityHandler(SimpleNamespace(config=cfg_b3_ver, services=SimpleNamespace(mode="local")))
+    assert sec_h3.verify(interactive=False, json_output=False)["status"] == "verified"
+
+    # --- Branch 4: local v1 vault with .osk RSA + plaintext/RSA ai/sso + $ENV_VAR ---
+    d_b4 = tmp_path / "split_b4"
+    d_b4.mkdir(mode=0o700)
+    rsa_key = RSA.generate(1024)
+    (d_b4 / ".osk").write_bytes(rsa_key.export_key("PEM"))
+    os.chmod(d_b4 / ".osk", 0o600)
+    rsa_ct = repr(PKCS1_OAEP.new(rsa_key.publickey()).encrypt(b"v1-node-pw"))
+    rsa_ai = repr(PKCS1_OAEP.new(rsa_key.publickey()).encrypt(b"v1-ai-pw"))
+    b4_doc = {
+        "config": {
+            "case": False,
+            "idletime": 30,
+            "fzf": False,
+            "sync": True,
+            "min_security_version": 1,
+            "ai": {
+                "engineer_api_key": rsa_ai,
+                "architect_api_key": "$OPENAI_API_KEY",
+                "engineer_auth": {"api_key": "plain-v1-key"},
+                "architect_auth": {"api_key": rsa_ai},
+            },
+            "sso": {
+                "providers": {
+                    "okta": {"secret": rsa_ai},
+                    "env_sso": {"secret": "$SSO_ENV_SECRET"},
+                }
+            },
+        },
+        "connections": {
+            "v1node": {
+                "host": "10.9.9.9",
+                "type": "connection",
+                "protocol": "ssh",
+                "port": "",
+                "user": "admin",
+                "password": rsa_ct,
+                "options": "",
+                "logs": "",
+                "tags": "",
+                "jumphost": "",
+                "fallback": "",
+                "unique_id": generate_node_unique_id(),
+            }
+        },
+        "profiles": {"default": {"host": "", "protocol": "ssh", "port": "", "user": "", "password": "", "options": "", "logs": "", "tags": "", "jumphost": "", "fallback": ""}},
+    }
+    b4_cfg_p = d_b4 / "config.yaml"
+    b4_cfg_p.write_text(yaml.safe_dump(b4_doc, sort_keys=False), encoding="utf-8")
+    os.chmod(b4_cfg_p, 0o600)
+    cfg_b4 = configfile(conf=str(b4_cfg_p), key=str(d_b4 / ".osk"))
+
+    before_b4_bytes = b4_cfg_p.read_bytes()
+    with pytest.raises(InvalidConfigurationError):
+        SyncService(cfg_b4).perform_restore(
+            zip_path,
+            passphrase=_PW,
+            restore_config=True,
+            restore_nodes=False,
+            force_rekey=True,
+            interactive=False,
+        )
+    assert b4_cfg_p.read_bytes() == before_b4_bytes
+
+    with patch.object(TokenStore, "_get_secure_keyring_backend", return_value=fake_kr):
+        assert SyncService(cfg_b4).perform_restore(
+            zip_path,
+            passphrase=_PW,
+            restore_config=True,
+            restore_nodes=True,
+            force_rekey=True,
+            interactive=False,
+        ) is True
+
+    b4_after = yaml.safe_load(b4_cfg_p.read_text(encoding="utf-8"))
+    assert b4_after["config"]["ai"]["engineer_api_key"] == ""
+    assert b4_after["config"]["ai"]["architect_api_key"] == "$OPENAI_API_KEY"
+    assert b4_after["config"]["ai"]["engineer_auth"]["api_key"] == ""
+    assert b4_after["config"]["ai"]["architect_auth"]["api_key"] == ""
+    assert b4_after["config"]["sso"]["providers"]["okta"]["secret"] == ""
+    assert b4_after["config"]["sso"]["providers"]["env_sso"]["secret"] == "$SSO_ENV_SECRET"
+    assert not (d_b4 / ".osk").exists()
+    assert verify_live_vault_structural_coherence(str(d_b4))["v2_active"] is True
+
+    cfg_b4_ver = configfile(conf=str(b4_cfg_p))
+    cfg_b4_ver.secret_store.unlock_with_passphrase(_PW, cache_session=False)
+    sec_h4 = SecurityHandler(SimpleNamespace(config=cfg_b4_ver, services=SimpleNamespace(mode="local")))
+    assert sec_h4.verify(interactive=False, json_output=False)["status"] == "verified"
+
+    # Finding 4 check: CLI sync status escapes Rich markup / ANSI in .sync.pending reason
+    with SyncPendingLock(cfg_b3.defaultdir):
+        _write_pending_token_raw(
+            cfg_b3.defaultdir,
+            "a" * 32,
+            reason="[red]injected\x1b[31m_reason[/red]",
+            retryable=True,
+        )
+    app_st = connapp(cfg_b3_ver, recovery_mode=False)
+    app_st.services.sync.check_login_status = lambda: True
+    captured_infos: list[str] = []
+    with patch("connpy.cli.sync_handler.printer.info", side_effect=lambda m: captured_infos.append(str(m))):
+        SyncHandler(app_st).status(SimpleNamespace())
+    pending_lines = [line for line in captured_infos if "Pending Sync Marker: Present" in line]
+    assert len(pending_lines) == 1
+    assert "\x1b" not in pending_lines[0]
+    assert "\\[red]injected" in pending_lines[0]

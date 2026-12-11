@@ -29,7 +29,11 @@ from connpy.mcp_core.proposals import (
     _compute_state_digest,
     build_simulated_proposal_diff,
 )
-from connpy.mcp_core.redactor import ScopedSessionRedactor, redact_output
+from connpy.mcp_core.redactor import (
+    ScopedSessionRedactor,
+    collect_node_known_secrets,
+    redact_output,
+)
 from connpy.mcp_core.reloader import RELOAD_RETRY_COOLDOWN_SECONDS
 from connpy.mcp_server import ConnpyMCPServer
 from connpy.secret_store import (
@@ -776,3 +780,119 @@ def test_cow_session_transfer_preserves_ttl_and_ram_unlock_on_reload(tmp_path):
     assert rel_rev["success"] is True
     assert srv.reloader.vault_state == "locked"
     assert reloaded_store.is_unlocked() is False
+
+
+def test_scoped_secret_str_profile_and_compose_redaction_and_mutation_collector(tmp_path):
+    """Counterexample (1): @profile enc:v2, fallback, compose: & custom_secrets decrypt with exact AAD and redact cleanly."""
+    cfg_dir = tmp_path / "scoped_redact_vault"
+    cfg, uid, direct_ct = _init_mcp_v2_vault(cfg_dir, unlock=True, secret_pw="edge-direct-pw")
+    store = cfg.secret_store
+
+    prof_pw_secret = "ProfPassSecret_91!"
+    prof_fb_secret = "ProfFallSecret_92!"
+    comp_lit_secret = "CompLitSecret_93!"
+    comp_fb_secret = "CompFbSecret_94!"
+    node_fb_secret = "NodeFbSecret_95!"
+    prof_comp_secret = "ProfCompSecret_97!"
+    custom_secret = "CustomLeafSecret_96!"
+
+    enc_prof_pw = store.encrypt(prof_pw_secret, owner_scope="profile:netprof", field_type="node.password")
+    enc_prof_fb = store.encrypt(prof_fb_secret, owner_scope="profile:netprof", field_type="node.fallback")
+    enc_prof_comp = store.encrypt(prof_comp_secret, owner_scope="profile:comp_prof", field_type="compose")
+    enc_comp_lit = store.encrypt(comp_lit_secret, owner_scope=f"node:{uid}", field_type="compose")
+    enc_comp_fb = store.encrypt(comp_fb_secret, owner_scope=f"node:{uid}", field_type="compose")
+    enc_node_fb = store.encrypt(node_fb_secret, owner_scope=f"node:{uid}", field_type="node.fallback")
+    enc_custom = store.encrypt(custom_secret, owner_scope=f"node:{uid}", field_type="node.password")
+
+    cfg.profiles["netprof"] = {
+        "host": "",
+        "protocol": "ssh",
+        "port": "",
+        "user": "profuser",
+        "password": enc_prof_pw,
+        "options": "",
+        "logs": "",
+        "tags": "",
+        "jumphost": "",
+        "fallback": [{"user": "fb", "password": enc_prof_fb}],
+    }
+    cfg.profiles["comp_prof"] = {
+        "host": "",
+        "protocol": "ssh",
+        "port": "",
+        "user": "compuser",
+        "password": f"compose:{enc_prof_comp}+'-sfx'",
+        "options": "",
+        "logs": "",
+        "tags": "",
+        "jumphost": "",
+        "fallback": "",
+    }
+    cfg.connections["edge1"]["password"] = f"compose:{enc_comp_lit}+@netprof"
+    cfg.connections["edge1"]["user"] = "@netprof"
+    cfg.connections["edge1"]["fallback"] = [
+        {"user": "u1", "password": "@netprof"},
+        {"user": "u2", "password": f"compose:{enc_comp_fb}+@comp_prof"},
+        {"user": "u3", "password": enc_node_fb},
+    ]
+    cfg._saveconfig(cfg.file)
+
+    # Dry-run must perform 0 decryptions while retaining raw enc:v2 blobs
+    with patch.object(store, "decrypt", wraps=store.decrypt) as spy_dec:
+        dry_secrets = collect_node_known_secrets("edge1", cfg, decrypt_secrets=False)
+        assert spy_dec.call_count == 0
+    assert enc_prof_pw in dry_secrets
+    assert prof_pw_secret not in dry_secrets
+
+    # Full JIT collection decrypts every AAD-bound compose/@profile/fallback variant
+    collected = collect_node_known_secrets("edge1", cfg, decrypt_secrets=True)
+    expected_plaintexts = {
+        prof_pw_secret,
+        prof_fb_secret,
+        comp_lit_secret,
+        f"{comp_lit_secret}{prof_pw_secret}",
+        comp_fb_secret,
+        prof_comp_secret,
+        f"{prof_comp_secret}-sfx",
+        f"{comp_fb_secret}{prof_comp_secret}-sfx",
+        node_fb_secret,
+    }
+    for sec in expected_plaintexts:
+        assert sec in collected, f"Missing decrypted secret from node collector: {sec}"
+
+    # ScopedSessionRedactor scrubs every composed & profile secret from output text
+    sample_out = (
+        f"pw={comp_lit_secret}{prof_pw_secret} leaf={prof_pw_secret} "
+        f"fb={prof_fb_secret} comp_fb={comp_fb_secret}{prof_comp_secret}-sfx "
+        f"node_fb={node_fb_secret} blob={direct_ct}"
+    )
+    with ScopedSessionRedactor(config_obj=cfg, targets=("edge1",), decrypt_secrets=True) as red:
+        scrubbed, count = red.redact(sample_out)
+    assert count >= 1
+    for sec in expected_plaintexts | {direct_ct}:
+        assert sec not in scrubbed
+
+    # Server mutation secret collector also honors ScopedSecretStr & custom_secrets
+    srv = ConnpyMCPServer(
+        config=cfg,
+        policy={
+            "inventory_mode": "readwrite",
+            "backup_dir": str(tmp_path / "scoped_baks"),
+            "audit_log_path": "stderr",
+        },
+    )
+    snap = srv.reloader.current_snapshot
+    mut_secrets = srv._collect_proposal_known_secrets(
+        snap,
+        action="update_node",
+        target="edge1",
+        payload={
+            "password": f"compose:{enc_comp_lit}+@netprof",
+            "fallback": [{"user": "fb", "password": "@netprof"}],
+            "user": "@netprof",
+            "custom_secrets": {"api": enc_custom},
+        },
+        raw_args={},
+    )
+    for sec in (prof_pw_secret, prof_fb_secret, comp_lit_secret, f"{comp_lit_secret}{prof_pw_secret}", custom_secret):
+        assert sec in mut_secrets, f"Missing decrypted secret from mutation collector: {sec}"

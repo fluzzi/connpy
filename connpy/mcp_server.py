@@ -102,6 +102,7 @@ from .secret_store import (
     decode_legacy_rsa_bytes_literal,
     generate_node_unique_id,
     is_enc_v2_blob,
+    unwrap_scoped_secret,
 )
 from .services.exceptions import (
     AADOwnerMismatchError,
@@ -6121,14 +6122,17 @@ class ConnpyMCPServer:
                     p_scope = f"node:{payload_uid}" if isinstance(payload_uid, str) and payload_uid else f"node:{target}"
 
                     def _decrypt_blob(blob_str: str) -> str:
-                        if is_enc_v2_blob(blob_str) and store is not None:
+                        raw_blob, scoped_owner, scoped_ft = unwrap_scoped_secret(blob_str)
+                        eff_scope = scoped_owner or p_scope
+                        eff_ft = scoped_ft or "node.password"
+                        if is_enc_v2_blob(raw_blob) and store is not None:
                             return store.decrypt(
-                                blob_str,
-                                owner_scope=p_scope,
-                                field_type="node.password",
+                                raw_blob,
+                                owner_scope=eff_scope,
+                                field_type=eff_ft,
                             )
                         if cipher is not None:
-                            raw_bytes = decode_legacy_rsa_bytes_literal(blob_str)
+                            raw_bytes = decode_legacy_rsa_bytes_literal(raw_blob)
                             if raw_bytes is not None:
                                 return cipher.decrypt(raw_bytes).decode("utf-8")
                         raise ValueError("Unable to decrypt blob")
@@ -6136,10 +6140,20 @@ class ConnpyMCPServer:
                     decrypt_fn = _decrypt_blob
 
                     _collect_password_spec(
-                        payload.get("password"), profiles_map, decrypt_fn, secrets_out
+                        payload.get("password"),
+                        profiles_map,
+                        decrypt_fn,
+                        secrets_out,
+                        owner_scope=p_scope,
+                        field_type="node.password",
                     )
                     _collect_fallback_spec(
-                        payload.get("fallback"), profiles_map, decrypt_fn, secrets_out
+                        payload.get("fallback"),
+                        profiles_map,
+                        decrypt_fn,
+                        secrets_out,
+                        owner_scope=p_scope,
+                        field_type="node.fallback",
                     )
                     tags_val = payload.get("tags")
                     if isinstance(tags_val, dict):
@@ -6148,13 +6162,37 @@ class ConnpyMCPServer:
                             profiles_map,
                             decrypt_fn,
                             secrets_out,
+                            owner_scope=p_scope,
+                            field_type="node.fallback",
                         )
                         _collect_fallback_spec(
                             tags_val.get("_fallback"),
                             profiles_map,
                             decrypt_fn,
                             secrets_out,
+                            owner_scope=p_scope,
+                            field_type="node.fallback",
                         )
+                    if "custom_secrets" in payload:
+
+                        def _walk_custom_secrets(val: Any) -> None:
+                            if isinstance(val, dict):
+                                for v in val.values():
+                                    _walk_custom_secrets(v)
+                            elif isinstance(val, (list, tuple)):
+                                for it in val:
+                                    _walk_custom_secrets(it)
+                            elif isinstance(val, str) and val:
+                                _collect_password_spec(
+                                    val,
+                                    profiles_map,
+                                    decrypt_fn,
+                                    secrets_out,
+                                    owner_scope=p_scope,
+                                    field_type="node.password",
+                                )
+
+                        _walk_custom_secrets(payload.get("custom_secrets"))
                     user_val = payload.get("user")
                     if (
                         isinstance(user_val, str)
@@ -6163,6 +6201,7 @@ class ConnpyMCPServer:
                     ):
                         user_prof = profiles_map.get(user_val[1:])
                         if isinstance(user_prof, dict):
+                            user_scope = f"profile:{user_val[1:]}"
                             _collect_password_spec(
                                 user_prof.get("password"),
                                 profiles_map,
@@ -6170,6 +6209,8 @@ class ConnpyMCPServer:
                                 secrets_out,
                                 visited=frozenset({user_val[1:]}),
                                 depth=1,
+                                owner_scope=user_scope,
+                                field_type="node.password",
                             )
                             _collect_fallback_spec(
                                 user_prof.get("fallback"),
@@ -6178,10 +6219,13 @@ class ConnpyMCPServer:
                                 secrets_out,
                                 visited=frozenset({user_val[1:]}),
                                 depth=1,
+                                owner_scope=user_scope,
+                                field_type="node.fallback",
                             )
                     for ref_name in extract_secret_profile_refs(payload, profiles_map):
                         prof_dict = profiles_map.get(ref_name)
                         if isinstance(prof_dict, dict):
+                            ref_scope = f"profile:{ref_name}"
                             _collect_password_spec(
                                 prof_dict.get("password"),
                                 profiles_map,
@@ -6189,6 +6233,8 @@ class ConnpyMCPServer:
                                 secrets_out,
                                 visited=frozenset({ref_name}),
                                 depth=1,
+                                owner_scope=ref_scope,
+                                field_type="node.password",
                             )
                             _collect_fallback_spec(
                                 prof_dict.get("fallback"),
@@ -6197,6 +6243,8 @@ class ConnpyMCPServer:
                                 secrets_out,
                                 visited=frozenset({ref_name}),
                                 depth=1,
+                                owner_scope=ref_scope,
+                                field_type="node.fallback",
                             )
                 finally:
                     decrypt_fn = None

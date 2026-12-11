@@ -1167,6 +1167,13 @@ class SyncService(BaseService):
                 target_pending_sidecar_dict = None
                 target_osk_absent = True
 
+        if branch in ("branch_3_replace_keyset", "branch_4_v1_to_v2") and not restore_nodes:
+            raise InvalidConfigurationError(
+                "Cannot replace vault keyset (--force-rekey) with partial restore "
+                "(restore_nodes=False / --config only); local nodes and profiles would "
+                "become undecryptable under the new keyset."
+            )
+
         # Assemble target configuration document before locking/staging
         base_doc = (
             deepcopy(local_disk_data)
@@ -1196,7 +1203,30 @@ class SyncService(BaseService):
                 int(base_doc["config"].get("min_security_version", 2) or 2),
             )
 
+        if branch in ("branch_3_replace_keyset", "branch_4_v1_to_v2"):
+            cleared_fields = _clear_incompatible_ai_sso_secrets(base_doc["config"])
+            if cleared_fields:
+                printer.warning(
+                    "Cleared incompatible local AI/SSO secrets during keyset replacement restore "
+                    f"({', '.join(cleared_fields)}); re-configure them under the new vault keyset."
+                )
+
         self.config._validate_config_strict(base_doc, allow_dup_diag=True)
+
+        if portable_kb is not None and target_keybag_dict is not None:
+            target_declared_kids = set(target_keybag_dict["deks"].keys()) | {
+                target_keybag_dict["active_kid"]
+            }
+            if target_pending_sidecar_dict is not None:
+                target_declared_kids |= set(target_pending_sidecar_dict["deks"].keys()) | {
+                    target_pending_sidecar_dict["active_kid"]
+                }
+            _validate_inventory_dict_secrets(
+                base_doc,
+                v2_active=True,
+                declared_kids=target_declared_kids,
+                is_remote=False,
+            )
 
         target_config_bytes = yaml.safe_dump(
             base_doc,
@@ -1635,6 +1665,38 @@ def _extract_enc_v2_tokens(obj: Any) -> list[str]:
     return tokens
 
 
+def _clear_incompatible_ai_sso_secrets(config_sec: dict[str, Any]) -> list[str]:
+    """Clear incompatible local AI/SSO secrets on keyset replacement, preserving empty/$ENV_VAR."""
+    cleared_fields: list[str] = []
+    if not isinstance(config_sec, dict):
+        return cleared_fields
+    ai_sec = config_sec.get("ai")
+    if isinstance(ai_sec, dict):
+        for key in ("engineer_api_key", "architect_api_key"):
+            val = ai_sec.get(key)
+            if val not in (None, "") and not (isinstance(val, str) and val.startswith("$")):
+                ai_sec[key] = ""
+                cleared_fields.append(f"config.ai.{key}")
+        for auth_key in ("engineer_auth", "architect_auth"):
+            auth_cfg = ai_sec.get(auth_key)
+            if isinstance(auth_cfg, dict):
+                aval = auth_cfg.get("api_key")
+                if aval not in (None, "") and not (isinstance(aval, str) and aval.startswith("$")):
+                    auth_cfg["api_key"] = ""
+                    cleared_fields.append(f"config.ai.{auth_key}.api_key")
+    sso_sec = config_sec.get("sso")
+    if isinstance(sso_sec, dict):
+        providers = sso_sec.get("providers")
+        if isinstance(providers, dict):
+            for prov, pcfg in providers.items():
+                if isinstance(pcfg, dict):
+                    sval = pcfg.get("secret")
+                    if sval not in (None, "") and not (isinstance(sval, str) and sval.startswith("$")):
+                        pcfg["secret"] = ""
+                        cleared_fields.append(f"config.sso.providers.{prov}.secret")
+    return cleared_fields
+
+
 def _validate_inventory_dict_secrets(
     inv: Any,
     *,
@@ -1645,17 +1707,31 @@ def _validate_inventory_dict_secrets(
     if not isinstance(inv, dict):
         raise InvalidConfigurationError("Inventory payload must be a YAML mapping")
 
-    def _check_scalar(val: Any, label: str) -> None:
+    def _check_scalar(
+        val: Any,
+        label: str,
+        *,
+        allow_env_var: bool = False,
+        allow_profile_ref: bool = True,
+    ) -> None:
         if val in (None, ""):
             return
         if isinstance(val, list):
             for idx, it in enumerate(val):
-                _check_scalar(it, f"{label}[{idx}]")
+                _check_scalar(
+                    it,
+                    f"{label}[{idx}]",
+                    allow_env_var=allow_env_var,
+                    allow_profile_ref=allow_profile_ref,
+                )
             return
         if not isinstance(val, str):
             raise InvalidConfigurationError(f"Secret value at {label} must be a string")
+        if allow_env_var and val.startswith("$"):
+            return
         if (
-            not is_compose_expression(val)
+            allow_profile_ref
+            and not is_compose_expression(val)
             and val.startswith("@")
             and not val.startswith("@@")
             and _PROFILE_REF_BODY_RE.fullmatch(val[1:])
@@ -1751,17 +1827,38 @@ def _validate_inventory_dict_secrets(
     if isinstance(cfg_sec, dict):
         ai_sec = cfg_sec.get("ai")
         if isinstance(ai_sec, dict):
-            for role in ("engineer", "architect"):
-                rcfg = ai_sec.get(role)
-                if isinstance(rcfg, dict) and rcfg.get("api_key"):
-                    _check_scalar(rcfg.get("api_key"), f"ai.{role}.api_key")
+            for key, field_label in (
+                ("engineer_api_key", "ai.engineer.api_key"),
+                ("architect_api_key", "ai.architect.api_key"),
+            ):
+                _check_scalar(
+                    ai_sec.get(key),
+                    field_label,
+                    allow_env_var=True,
+                )
+            for auth_key, field_label in (
+                ("engineer_auth", "ai.engineer.api_key"),
+                ("architect_auth", "ai.architect.api_key"),
+            ):
+                auth_cfg = ai_sec.get(auth_key)
+                if isinstance(auth_cfg, dict):
+                    _check_scalar(
+                        auth_cfg.get("api_key"),
+                        field_label,
+                        allow_env_var=True,
+                    )
         sso_sec = cfg_sec.get("sso")
         if isinstance(sso_sec, dict):
-            for prov, pcfg in sso_sec.items():
-                if isinstance(pcfg, dict):
-                    for skey in ("client_secret", "secret", "token"):
-                        if pcfg.get(skey):
-                            _check_scalar(pcfg.get(skey), f"sso.{prov}.{skey}")
+            providers = sso_sec.get("providers")
+            if isinstance(providers, dict):
+                for prov, pcfg in providers.items():
+                    if isinstance(pcfg, dict):
+                        _check_scalar(
+                            pcfg.get("secret"),
+                            f"sso.{prov}.secret",
+                            allow_env_var=True,
+                            allow_profile_ref=False,
+                        )
 
 
 def _v1_config_has_user_secrets_or_nodes(doc: dict[str, Any]) -> bool:

@@ -1732,17 +1732,30 @@ def verify_live_vault_structural_coherence(config_dir: str) -> dict[str, Any]:
     found_rsa = False
     found_plaintext: list[str] = []
 
-    def _scan_secret_val(val: Any, *, field_label: str) -> None:
+    def _scan_secret_val(
+        val: Any,
+        *,
+        field_label: str,
+        allow_env_var: bool = False,
+        allow_profile_ref: bool = True,
+    ) -> None:
         nonlocal found_rsa
         if val in (None, ""):
             return
         if isinstance(val, list):
             for idx, item in enumerate(val):
-                _scan_secret_val(item, field_label=f"{field_label}[{idx}]")
+                _scan_secret_val(
+                    item,
+                    field_label=f"{field_label}[{idx}]",
+                    allow_env_var=allow_env_var,
+                    allow_profile_ref=allow_profile_ref,
+                )
             return
         if not isinstance(val, str):
             raise KeybagIntegrityError(f"Non-string secret entry at {field_label}")
-        if _is_profile_ref_token(val):
+        if allow_env_var and val.startswith("$"):
+            return
+        if allow_profile_ref and _is_profile_ref_token(val):
             return
         if is_rsa_blob(val):
             found_rsa = True
@@ -1807,17 +1820,38 @@ def verify_live_vault_structural_coherence(config_dir: str) -> dict[str, Any]:
 
     ai_sec = cfg_sec.get("ai")
     if isinstance(ai_sec, dict):
-        for role in ("engineer", "architect"):
-            rcfg = ai_sec.get(role)
-            if isinstance(rcfg, dict) and rcfg.get("api_key"):
-                _scan_secret_val(rcfg.get("api_key"), field_label=f"ai.{role}.api_key")
+        for key, field_label in (
+            ("engineer_api_key", "ai.engineer.api_key"),
+            ("architect_api_key", "ai.architect.api_key"),
+        ):
+            _scan_secret_val(
+                ai_sec.get(key),
+                field_label=field_label,
+                allow_env_var=True,
+            )
+        for auth_key, field_label in (
+            ("engineer_auth", "ai.engineer.api_key"),
+            ("architect_auth", "ai.architect.api_key"),
+        ):
+            auth_cfg = ai_sec.get(auth_key)
+            if isinstance(auth_cfg, dict):
+                _scan_secret_val(
+                    auth_cfg.get("api_key"),
+                    field_label=field_label,
+                    allow_env_var=True,
+                )
     sso_sec = cfg_sec.get("sso")
     if isinstance(sso_sec, dict):
-        for prov, pcfg in sso_sec.items():
-            if isinstance(pcfg, dict):
-                for skey in ("client_secret", "secret", "token"):
-                    if pcfg.get(skey):
-                        _scan_secret_val(pcfg.get(skey), field_label=f"sso.{prov}.{skey}")
+        providers = sso_sec.get("providers")
+        if isinstance(providers, dict):
+            for prov, pcfg in providers.items():
+                if isinstance(pcfg, dict):
+                    _scan_secret_val(
+                        pcfg.get("secret"),
+                        field_label=f"sso.{prov}.secret",
+                        allow_env_var=True,
+                        allow_profile_ref=False,
+                    )
 
     kb_exists = os.path.lexists(kb_path)
     if not kb_exists:

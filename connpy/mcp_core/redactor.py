@@ -11,6 +11,7 @@ from typing import Any
 
 from connpy.auth_utils import (
     MAX_PROFILE_DEPTH,
+    _tokenize_compose_body,
     is_compose_expression,
     is_rsa_blob,
     parse_compose_expression,
@@ -19,6 +20,8 @@ from connpy.auth_utils import (
 from connpy.secret_store import (
     decode_legacy_rsa_bytes_literal,
     is_enc_v2_blob,
+    unwrap_scoped_secret,
+    wrap_scoped_secret,
 )
 
 _UTC = datetime.timezone.utc  # noqa: UP017
@@ -395,6 +398,8 @@ def _collect_password_spec(
     *,
     visited: frozenset[str] = frozenset(),
     depth: int = 0,
+    owner_scope: str = "",
+    field_type: str = "node.password",
 ) -> None:
     """Recursively gather secret strings from a password/fallback entry without raising."""
     if depth > MAX_PROFILE_DEPTH or spec in (None, "", []):
@@ -402,55 +407,125 @@ def _collect_password_spec(
     if isinstance(spec, (list, tuple)):
         for item in spec:
             _collect_password_spec(
-                item, profiles_map, decrypt_fn, out, visited=visited, depth=depth
+                item,
+                profiles_map,
+                decrypt_fn,
+                out,
+                visited=visited,
+                depth=depth,
+                owner_scope=owner_scope,
+                field_type=field_type,
             )
         return
     if isinstance(spec, dict):
         if "password" in spec:
             _collect_password_spec(
-                spec["password"], profiles_map, decrypt_fn, out, visited=visited, depth=depth
+                spec["password"],
+                profiles_map,
+                decrypt_fn,
+                out,
+                visited=visited,
+                depth=depth,
+                owner_scope=owner_scope,
+                field_type=field_type,
             )
         return
     if not isinstance(spec, str):
         return
 
-    if is_compose_expression(spec):
-        out.add(spec)
+    raw_spec, scoped_owner, scoped_ft = unwrap_scoped_secret(spec)
+    if raw_spec == "":
+        return
+    eff_scope = scoped_owner or owner_scope
+    eff_ft = scoped_ft or field_type
+
+    if raw_spec.startswith("@@"):
+        out.add(raw_spec)
+        unescaped = raw_spec[1:]
+        if unescaped:
+            out.add(unescaped)
+        return
+
+    if is_compose_expression(raw_spec):
+        out.add(raw_spec)
+        with suppress(Exception):
+            for tok_type, tok_val in _tokenize_compose_body(
+                raw_spec.removeprefix("compose:")
+            ):
+                if tok_type == "profile_ref" and tok_val in profiles_map:
+                    _collect_password_spec(
+                        f"@{tok_val}",
+                        profiles_map,
+                        decrypt_fn,
+                        out,
+                        visited=visited,
+                        depth=depth,
+                        owner_scope=f"profile:{tok_val}",
+                        field_type="node.password",
+                    )
+                elif tok_type in ("rsa_blob", "bare_lit", "quoted_lit") and (
+                    is_enc_v2_blob(tok_val) or is_rsa_blob(tok_val)
+                ):
+                    out.add(tok_val)
+        compose_arg = (
+            wrap_scoped_secret(raw_spec, owner_scope=eff_scope, field_type="compose")
+            if eff_scope
+            else raw_spec
+        )
+        compose_decrypt = None
+        if decrypt_fn is not None:
+
+            def _compose_decrypt(blob_str: str) -> str:
+                raw_leaf, _, _ = unwrap_scoped_secret(blob_str)
+                if raw_leaf:
+                    out.add(raw_leaf)
+                dec_val = decrypt_fn(blob_str)
+                if isinstance(dec_val, str) and dec_val:
+                    out.add(dec_val)
+                return dec_val
+
+            compose_decrypt = _compose_decrypt
         with suppress(Exception):
             variants = parse_compose_expression(
-                spec,
+                compose_arg,
                 profiles=profiles_map,
-                decrypt_fn=decrypt_fn,
+                decrypt_fn=compose_decrypt,
             )
             for v in variants:
                 if isinstance(v, str) and v:
                     out.add(v)
         return
 
-    if is_enc_v2_blob(spec):
-        out.add(spec)
+    if is_enc_v2_blob(raw_spec):
+        out.add(raw_spec)
         if decrypt_fn is not None:
+            decrypt_arg = (
+                wrap_scoped_secret(raw_spec, owner_scope=eff_scope, field_type=eff_ft)
+                if eff_scope
+                else raw_spec
+            )
             with suppress(Exception):
-                dec = decrypt_fn(spec)
+                dec = decrypt_fn(decrypt_arg)
                 if isinstance(dec, str) and dec:
                     out.add(dec)
         return
 
-    if is_rsa_blob(spec):
-        out.add(spec)
+    if is_rsa_blob(raw_spec):
+        out.add(raw_spec)
         if decrypt_fn is not None:
             with suppress(Exception):
-                dec = decrypt_fn(spec)
+                dec = decrypt_fn(raw_spec)
                 if isinstance(dec, str) and dec:
                     out.add(dec)
         return
 
-    if spec.startswith("@") and spec[1:] in profiles_map:
-        ref_name = spec[1:]
+    if raw_spec.startswith("@") and raw_spec[1:] in profiles_map:
+        ref_name = raw_spec[1:]
         if ref_name in visited or depth >= MAX_PROFILE_DEPTH:
             return
         prof = profiles_map.get(ref_name)
         if isinstance(prof, dict):
+            prof_scope = f"profile:{ref_name}"
             _collect_password_spec(
                 prof.get("password"),
                 profiles_map,
@@ -458,6 +533,8 @@ def _collect_password_spec(
                 out,
                 visited=visited | {ref_name},
                 depth=depth + 1,
+                owner_scope=prof_scope,
+                field_type="node.password",
             )
             _collect_fallback_spec(
                 prof.get("fallback"),
@@ -466,10 +543,12 @@ def _collect_password_spec(
                 out,
                 visited=visited | {ref_name},
                 depth=depth + 1,
+                owner_scope=prof_scope,
+                field_type="node.fallback",
             )
         return
 
-    out.add(spec)
+    out.add(raw_spec)
 
 
 def _collect_fallback_spec(
@@ -480,16 +559,29 @@ def _collect_fallback_spec(
     *,
     visited: frozenset[str] = frozenset(),
     depth: int = 0,
+    owner_scope: str = "",
+    field_type: str = "node.fallback",
 ) -> None:
     """Gather secret strings from fallback definitions without failing on missing keys."""
     if depth > MAX_PROFILE_DEPTH or raw_fb in (None, "", []):
         return
-    if isinstance(raw_fb, str) and not raw_fb.strip().startswith(("[", "{")):
-        _collect_password_spec(
-            raw_fb, profiles_map, decrypt_fn, out, visited=visited, depth=depth
-        )
+    if isinstance(raw_fb, str):
+        raw_fb_plain, _, _ = unwrap_scoped_secret(raw_fb)
+        if not raw_fb_plain.strip().startswith(("[", "{")):
+            _collect_password_spec(
+                raw_fb,
+                profiles_map,
+                decrypt_fn,
+                out,
+                visited=visited,
+                depth=depth,
+                owner_scope=owner_scope,
+                field_type=field_type,
+            )
+    resolved_ok = False
     with suppress(Exception):
         resolved = resolve_fallback_entries(raw_fb, profiles_map)
+        resolved_ok = True
         for entry in resolved:
             if isinstance(entry, dict) and "password" in entry:
                 _collect_password_spec(
@@ -499,7 +591,20 @@ def _collect_fallback_spec(
                     out,
                     visited=visited,
                     depth=depth,
+                    owner_scope=owner_scope,
+                    field_type=field_type,
                 )
+    if not resolved_ok and isinstance(raw_fb, (list, tuple, dict)):
+        _collect_password_spec(
+            raw_fb,
+            profiles_map,
+            decrypt_fn,
+            out,
+            visited=visited,
+            depth=depth,
+            owner_scope=owner_scope,
+            field_type=field_type,
+        )
 
 
 def collect_node_known_secrets(
@@ -528,14 +633,15 @@ def collect_node_known_secrets(
         profiles_raw = getattr(config_obj, "profiles", None)
         profiles_map = profiles_raw if isinstance(profiles_raw, dict) else {}
 
+        node_uid = node_data.get("unique_id") if isinstance(node_data, dict) else None
+        owner_scope = (
+            f"node:{node_uid}"
+            if isinstance(node_uid, str) and node_uid.strip()
+            else f"node:{node_id}"
+        )
+
         if decrypt_secrets:
             store = getattr(config_obj, "secret_store", None)
-            node_uid = node_data.get("unique_id") if isinstance(node_data, dict) else None
-            owner_scope = (
-                f"node:{node_uid}"
-                if isinstance(node_uid, str) and node_uid.strip()
-                else f"node:{node_id}"
-            )
             with suppress(Exception):
                 from Crypto.Cipher import PKCS1_OAEP
                 from Crypto.PublicKey import RSA
@@ -549,38 +655,39 @@ def collect_node_known_secrets(
                 if priv_key is not None:
                     cipher = PKCS1_OAEP.new(priv_key)
 
-            def _decrypt_blob(blob_str: str, field_type: str = "node.password") -> str:
-                if is_enc_v2_blob(blob_str) and store is not None:
+            def _decrypt_blob(blob_str: str) -> str:
+                raw_blob, scoped_owner, scoped_ft = unwrap_scoped_secret(blob_str)
+                eff_scope = scoped_owner or owner_scope
+                eff_ft = scoped_ft or "node.password"
+                if is_enc_v2_blob(raw_blob) and store is not None:
                     return store.decrypt(
-                        blob_str,
-                        owner_scope=owner_scope,
-                        field_type=field_type,
+                        raw_blob,
+                        owner_scope=eff_scope,
+                        field_type=eff_ft,
                     )
                 if cipher is not None:
-                    raw_bytes = decode_legacy_rsa_bytes_literal(blob_str)
+                    raw_bytes = decode_legacy_rsa_bytes_literal(raw_blob)
                     if raw_bytes is not None:
                         return cipher.decrypt(raw_bytes).decode("utf-8")
                 raise ValueError("Unable to decrypt blob")
 
             decrypt_fn = _decrypt_blob
 
-            def _decrypt_for(ftype: str) -> Callable[[str], str]:
-                return lambda blob: _decrypt_blob(blob, field_type=ftype)
-        else:
-            def _decrypt_for(_ftype: str) -> None:
-                return None
-
         _collect_password_spec(
             node_data.get("password"),
             profiles_map,
-            _decrypt_for("node.password") if decrypt_secrets else None,
+            decrypt_fn if decrypt_secrets else None,
             secrets_out,
+            owner_scope=owner_scope,
+            field_type="node.password",
         )
         _collect_fallback_spec(
             node_data.get("fallback"),
             profiles_map,
-            _decrypt_for("node.fallback") if decrypt_secrets else None,
+            decrypt_fn if decrypt_secrets else None,
             secrets_out,
+            owner_scope=owner_scope,
+            field_type="node.fallback",
         )
 
         tags_val = node_data.get("tags")
@@ -588,46 +695,44 @@ def collect_node_known_secrets(
             _collect_fallback_spec(
                 tags_val.get("fallback"),
                 profiles_map,
-                _decrypt_for("node.fallback") if decrypt_secrets else None,
+                decrypt_fn if decrypt_secrets else None,
                 secrets_out,
+                owner_scope=owner_scope,
+                field_type="node.fallback",
             )
             _collect_fallback_spec(
                 tags_val.get("_fallback"),
                 profiles_map,
-                _decrypt_for("node.fallback") if decrypt_secrets else None,
+                decrypt_fn if decrypt_secrets else None,
                 secrets_out,
+                owner_scope=owner_scope,
+                field_type="node.fallback",
             )
 
         user_val = node_data.get("user")
         if isinstance(user_val, str) and user_val.startswith("@") and user_val[1:] in profiles_map:
             user_prof = profiles_map.get(user_val[1:])
             if isinstance(user_prof, dict):
-                def _prof_decrypt(blob_str: str) -> str:
-                    if is_enc_v2_blob(blob_str) and getattr(config_obj, "secret_store", None) is not None:
-                        return config_obj.secret_store.decrypt(
-                            blob_str,
-                            owner_scope=f"profile:{user_val[1:]}",
-                            field_type="node.password",
-                        )
-                    if decrypt_fn is not None:
-                        return decrypt_fn(blob_str)
-                    raise ValueError("No decryptor")
-
+                user_scope = f"profile:{user_val[1:]}"
                 _collect_password_spec(
                     user_prof.get("password"),
                     profiles_map,
-                    _prof_decrypt if decrypt_secrets else None,
+                    decrypt_fn if decrypt_secrets else None,
                     secrets_out,
                     visited=frozenset({user_val[1:]}),
                     depth=1,
+                    owner_scope=user_scope,
+                    field_type="node.password",
                 )
                 _collect_fallback_spec(
                     user_prof.get("fallback"),
                     profiles_map,
-                    _prof_decrypt if decrypt_secrets else None,
+                    decrypt_fn if decrypt_secrets else None,
                     secrets_out,
                     visited=frozenset({user_val[1:]}),
                     depth=1,
+                    owner_scope=user_scope,
+                    field_type="node.fallback",
                 )
 
         return {s for s in secrets_out if isinstance(s, str) and s}

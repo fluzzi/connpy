@@ -2,9 +2,11 @@ import datetime
 import os
 
 import yaml
+from rich.markup import escape
 
 from .. import printer
 from ..auth_token_store import _is_mock_obj
+from ..auth_utils import sanitize_log_message
 from ..secret_store import SyncPendingLock, _read_pending_marker_raw
 from ..services.exceptions import (
     InvalidConfigurationError,
@@ -100,9 +102,15 @@ class SyncHandler:
             else:
                 reason = obj.get("reason") if isinstance(obj, dict) else None
                 retryable = obj.get("retryable") if isinstance(obj, dict) else None
+                safe_tok = escape(sanitize_log_message(str(tok[:8])))
+                safe_reason = (
+                    escape(sanitize_log_message(str(reason)))
+                    if reason is not None
+                    else "None"
+                )
                 printer.info(
-                    f"Pending Sync Marker: Present (token={tok[:8]}..., "
-                    f"retryable={retryable}, reason={reason})"
+                    f"Pending Sync Marker: Present (token={safe_tok}..., "
+                    f"retryable={retryable}, reason={safe_reason})"
                 )
 
     def list_backups(self, args):
