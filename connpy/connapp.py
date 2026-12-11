@@ -61,6 +61,17 @@ _ALLOW_INSECURE_SKIP_NEXT_FLAGS = frozenset(
         "--config-dir",
         "--ttl",
         "--kek-dir",
+        "--sync-instance",
+        "--sync-retention",
+        "--server-instance",
+        "--from-user",
+        "--from-host",
+        "--scope",
+        "--keep",
+        "--profile-collision",
+        "--provider",
+        "--sub",
+        "--iss",
     }
 )
 
@@ -567,6 +578,8 @@ class connapp:
         configcrud.add_argument("--disable-fallback-on-insecure-hostkey", dest="disable_fallback_on_insecure_hostkey", nargs=1, action=self._store_type, help="Disable AAA fallback when StrictHostKeyChecking=no", choices=["true", "false"])
         configcrud.add_argument("--unlock-ttl", dest="unlock_ttl_seconds", nargs=1, action=self._store_type, help="Set enc:v2 kernel session cache TTL (e.g. 24h, 86400)", metavar="TTL")
         configcrud.add_argument("--auto-cache-unlock", dest="auto_cache_interactive_unlock", nargs=1, action=self._store_type, help="Cache interactive passphrase unlock to session keyring", choices=["true", "false"])
+        configcrud.add_argument("--sync-instance", dest="sync_instance", nargs=1, action=self._store_type, help="Set host-local named Drive sync instance", metavar="NAME")
+        configcrud.add_argument("--sync-retention", dest="sync_retention", nargs=1, action=self._store_type, type=int, help="Set host-local per-bucket Drive backup retention count (1-500)", metavar="INT")
         configparser.add_argument("--trusted-commands", dest="trusted_commands", nargs=1, action=self._store_type, help="Set custom trusted commands regexes (comma separated)", metavar="REGEX,REGEX")
         configparser.set_defaults(func=self._config.dispatch)
 
@@ -631,6 +644,7 @@ class connapp:
         serverparser.add_argument("--json", dest="json_output", action="store_true", help="Output JSON")
         serverparser.add_argument("--require-auth", dest="require_auth", default=None, help="Set require_auth (true/false)")
         serverparser.add_argument("--allow-remote-admin-backup", dest="allow_remote_admin_backup", default=None, help="Set allow_remote_admin_backup opt-in gate (true/false)")
+        serverparser.add_argument("--server-instance", dest="server_instance", default=None, help="Set named server backup instance identity")
         serverparser.add_argument("--tls-cert", dest="tls_cert", default=None, help="Server TLS certificate PEM path")
         serverparser.add_argument("--tls-key", dest="tls_key", default=None, help="Server TLS private key PEM path")
         serverparser.add_argument("--tls-client-ca-cert", dest="tls_client_ca_cert", default=None, help="Server mTLS client CA cert path")
@@ -658,6 +672,18 @@ class connapp:
         srv_mig_grp = srv_mig.add_mutually_exclusive_group()
         srv_mig_grp.add_argument("--resume", dest="resume", action="store_true", help="Resume interrupted server migration")
         srv_mig_grp.add_argument("--rollback", dest="rollback", action="store_true", help="Roll back interrupted server migration")
+        srv_rrec = srv_sub.add_parser("restore-recover", help="Recover from an interrupted server-admin restore (.server_restore.journal.json)", formatter_class=RichHelpFormatter)
+        srv_rrec_grp = srv_rrec.add_mutually_exclusive_group(required=True)
+        srv_rrec_grp.add_argument("--resume", dest="resume", action="store_true", help="Finish committed server restore cleanup")
+        srv_rrec_grp.add_argument("--rollback", dest="rollback", action="store_true", help="Roll back server restore to pre-image backup")
+        srv_bind = srv_sub.add_parser("bind-sso", help="Bind an existing local user to an explicit SSO provider and sub", formatter_class=RichHelpFormatter)
+        srv_bind.add_argument("username", help="Local username to bind")
+        srv_bind.add_argument("--provider", dest="provider", required=True, help="Configured SSO provider name")
+        srv_bind.add_argument("--sub", dest="sub", required=True, help="Verified SSO subject ('sub')")
+        srv_bind.add_argument("--iss", dest="iss", default=None, help="Expected issuer (defaults to provider issuer)")
+        srv_ren = srv_sub.add_parser("rename-legacy-user", help="Migrate a quarantined legacy reserved username", formatter_class=RichHelpFormatter)
+        srv_ren.add_argument("old_name", help="Quarantined legacy username")
+        srv_ren.add_argument("new_name", help="Safe replacement username")
         serverparser.set_defaults(func=self._server.dispatch)
 
         #SHELLPARSER
@@ -722,6 +748,9 @@ class connapp:
         synccrud.add_argument("--list", dest="action", action="store_const", const="list", help="List all backups stored on Google")
         synccrud.add_argument("--once", dest="action", action="store_const", const="once", help="Backup current configuration to Google once (heals malformed .sync.pending)")
         synccrud.add_argument("--restore", dest="action", action="store_const", const="restore", help="Restore data from Google")
+        synccrud.add_argument("--prune", dest="action", action="store_const", const="prune", help="Prune stale v2 Drive backups exceeding per-bucket sync_retention")
+        synccrud.add_argument("--remote-to-local", dest="action", action="store_const", const="remote_to_local", help="Transfer nodes and profiles from remote server to local vault")
+        synccrud.add_argument("--local-to-remote", dest="action", action="store_const", const="local_to_remote", help="Push local nodes and profiles to remote server")
         synccrud.add_argument("--start", dest="action", action="store_const", const="start", help="Enable auto-sync")
         synccrud.add_argument("--stop", dest="action", action="store_const", const="stop", help="Disable auto-sync")
         syncparser.add_argument("sync_pos_action", nargs="?", choices=["status"], default=None, help="Optional positional 'status' alias for --status")
@@ -730,6 +759,21 @@ class connapp:
         syncparser.add_argument("--id", dest="id", type=str, help="Optional file ID to restore a specific backup", required=False)
         syncparser.add_argument("--nodes", dest="restore_nodes", action="store_true", help="Restore only nodes and profiles")
         syncparser.add_argument("--config", dest="restore_config", action="store_true", help="Restore only local settings")
+        syncparser.add_argument("--ai", dest="restore_ai", action="store_true", help="Restore enc:v2 AI settings")
+        syncparser.add_argument("--mcp", dest="restore_mcp", action="store_true", help="Restore enc:v2 MCP server definitions and headers")
+        syncparser.add_argument("--scope", dest="scope", choices=["local", "remote-user", "server-admin"], default=None, help="Backup/restore scope")
+        syncparser.add_argument("--sync-instance", dest="sync_instance", default=None, help="Override named sync_instance")
+        syncparser.add_argument("--server-instance", dest="server_instance", default=None, help="Override named server_instance")
+        syncparser.add_argument("--from-user", dest="from_user", default=None, help="Disambiguate/filter remote-user backups by username")
+        syncparser.add_argument("--from-host", dest="from_host", default=None, help="Filter remote-user backups by remote host")
+        syncparser.add_argument("--allow-high-kdf-cost", dest="allow_high_kdf_cost", action="store_true", help="Allow Argon2id unlock above 512 MiB default up to 2 GiB / t=30 / p=16 ceiling")
+        syncparser.add_argument("--dry-run", dest="dry_run", action="store_true", help="Preview --once or --prune without mutating Drive")
+        syncparser.add_argument("--keep", dest="keep", type=int, default=None, help="Override retention count for --prune (1-500)")
+        syncparser.add_argument("--adopt-vault", dest="adopt_vault", action="store_true", help="Adopt source vault keyset during --replace transfer or --scope remote-user restore")
+        syncparser.add_argument("--replace", dest="replace", action="store_true", help="Replace target inventory during transfer")
+        syncparser.add_argument("--merge", dest="merge", action="store_true", help="Merge source and target inventories during transfer")
+        syncparser.add_argument("--profile-collision", dest="profile_collision", choices=["fail", "keep-local", "take-remote"], default=None, help="Profile collision resolution policy for --merge")
+        syncparser.add_argument("--yes", dest="yes", action="store_true", help="Skip confirmation prompt on destructive operations")
         syncparser.set_defaults(func=self._sync.dispatch)
 
         _orig_sync_parse_known = syncparser.parse_known_args
@@ -747,10 +791,19 @@ class connapp:
                 syncparser.error(f"Cannot combine --clear-pending with --{opt_act}")
             elif opt_act is None and not clr:
                 syncparser.error(
-                    "one of the arguments --login --logout --status status --list --once --restore --start --stop --clear-pending is required"
+                    "one of the arguments --login --logout --status status --list --once --restore --prune --remote-to-local --local-to-remote --start --stop --clear-pending is required"
                 )
             elif clr and opt_act is None:
                 ns.action = "clear_pending"
+            eff_act = getattr(ns, "action", None)
+            if getattr(ns, "allow_high_kdf_cost", False) and eff_act not in ("restore", "remote_to_local"):
+                syncparser.error("--allow-high-kdf-cost can only be used with --restore or --remote-to-local")
+            if getattr(ns, "dry_run", False) and eff_act not in ("prune", "once"):
+                syncparser.error("--dry-run can only be used with --prune or --once")
+            if (getattr(ns, "restore_ai", False) or getattr(ns, "restore_mcp", False)) and eff_act != "restore":
+                syncparser.error("--ai / --mcp can only be used with --restore")
+            if getattr(ns, "replace", False) and getattr(ns, "merge", False):
+                syncparser.error("Cannot combine --replace and --merge")
             return ns, rest
 
         syncparser.parse_known_args = _validated_sync_parse_known
@@ -920,7 +973,7 @@ class connapp:
             subcmd = getattr(args, "subcommand", None)
             action = getattr(args, "action", None)
             clear_p = bool(getattr(args, "clear_pending", False))
-            if not (subcmd == "sync" and (clear_p or action in ("logout", "restore", "stop", "clear_pending"))):
+            if not (subcmd == "sync" and (clear_p or action in ("logout", "restore", "stop", "clear_pending", "prune", "remote_to_local"))):
                 self._maybe_trigger_startup_sync_drain()
 
         try:

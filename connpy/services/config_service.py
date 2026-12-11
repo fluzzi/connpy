@@ -1,20 +1,43 @@
 import datetime
+import io
+import json
 import math
 import os
+import zipfile
 from copy import deepcopy
 from typing import Any
 
+import yaml
+
 from ..auth_token_store import _is_mock_obj
-from ..secret_store import parse_unlock_ttl
+from ..configfile import (
+    NoAliasDumper,
+    get_effective_sync_instance,
+    validate_sync_instance,
+    validate_sync_retention,
+)
+from ..secret_store import (
+    KEYBAG_FILENAME,
+    VAULT_KEYSET_FILENAME,
+    export_portable_keybag_dict,
+    parse_unlock_ttl,
+    read_keybag_public_header,
+    read_regular_0600_text,
+)
 from ..server_config import ALLOWED_CLIENT_TLS_KEYS, SERVER_ONLY_SETTING_KEYS
 from .base import BaseService
 from .exceptions import ConnpyError, InvalidConfigurationError
+from .node_service import canonical_inventory_sha256
 
 _UTC = datetime.timezone.utc  # noqa: UP017
 
 
 class ConfigService(BaseService):
     """Business logic for general application settings and state configuration."""
+
+    def __init__(self, config, *, is_remote_user_workspace: bool = False):
+        super().__init__(config)
+        self._is_remote_user_workspace = bool(is_remote_user_workspace)
 
     def _is_v2_cfg(self) -> bool:
         cfg = getattr(self, "config", None)
@@ -72,7 +95,21 @@ class ConfigService(BaseService):
             raise ConnpyError(f"Failed to save config folder: {e}") from e
 
     def update_setting(self, key, value):
-        """Update a personal setting in config.yaml, rejecting server-daemon keys."""
+        """Update a personal setting in config.yaml, rejecting server-daemon & host-local remote-workspace keys."""
+        if self._is_remote_user_workspace and key in {"sync_instance", "sync_retention"}:
+            raise InvalidConfigurationError(
+                f"Setting '{key}' is strictly host-local and cannot be configured on a remote-user server workspace"
+            )
+        if key == "sync_instance" and value is not None:
+            try:
+                value = validate_sync_instance(value)
+            except (TypeError, ValueError) as exc:
+                raise InvalidConfigurationError(str(exc)) from None
+        elif key == "sync_retention" and value is not None:
+            try:
+                value = validate_sync_retention(value)
+            except (TypeError, ValueError) as exc:
+                raise InvalidConfigurationError(str(exc)) from None
         if key in SERVER_ONLY_SETTING_KEYS or key == "configfolder":
             raise InvalidConfigurationError(
                 f"Setting '{key}' is managed locally in server.yaml (run 'connpy server') "
@@ -182,4 +219,164 @@ class ConfigService(BaseService):
         # Persist and return merged styles
         self.update_setting("theme", valid_styles)
         return valid_styles
+
+    def export_user_backup_bundle(
+        self,
+        *,
+        username: str = "",
+        include_ai_sessions: bool = False,
+        include_plugins: bool = False,
+        restore_challenge_nonce: str = "",
+    ) -> dict[str, Any]:
+        """Export zero-knowledge encrypted user workspace state (stripping .osk and local device slots)."""
+        cfg = self.config
+        defaultdir = getattr(cfg, "defaultdir", "") or ""
+        if not defaultdir or not os.path.isdir(defaultdir):
+            raise InvalidConfigurationError("User configuration directory is unavailable for backup export")
+
+        with cfg._mutation_lock:
+            doc = {
+                "config": deepcopy(cfg.config),
+                "connections": deepcopy(cfg.connections),
+                "profiles": deepcopy(cfg.profiles),
+            }
+            if isinstance(doc.get("config"), dict) and self._is_remote_user_workspace:
+                doc["config"].pop("sync_instance", None)
+                doc["config"].pop("sync_retention", None)
+            inv_sha = canonical_inventory_sha256(doc["connections"], doc["profiles"])
+            v2_active = self._is_v2_cfg()
+
+        config_yaml_text = yaml.dump(
+            doc,
+            Dumper=NoAliasDumper,
+            default_flow_style=False,
+            sort_keys=False,
+        )
+        keybag_json = ""
+        keyset_json = ""
+        if v2_active:
+            kb_path = os.path.join(defaultdir, KEYBAG_FILENAME)
+            ks_path = os.path.join(defaultdir, VAULT_KEYSET_FILENAME)
+            hdr = read_keybag_public_header(kb_path)
+            portable_kb = export_portable_keybag_dict(hdr)
+            keybag_json = json.dumps(portable_kb, indent=2, sort_keys=False)
+            keyset_json = read_regular_0600_text(ks_path, strict_mode=True, max_bytes=1024).strip()
+
+        eff_inst = get_effective_sync_instance(cfg) or ""
+        manifest = {
+            "schema_version": 2 if v2_active else 1,
+            "scope": "remote-user" if self._is_remote_user_workspace else "local",
+            "username": username,
+            "sync_instance": eff_inst,
+            "inventory_sha256": inv_sha,
+            "has_enc_v2": v2_active,
+            "include_ai_sessions": bool(include_ai_sessions),
+            "include_plugins": bool(include_plugins),
+        }
+        manifest_json = json.dumps(manifest, sort_keys=True)
+
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("config.yaml", config_yaml_text.encode("utf-8"))
+            if v2_active:
+                zf.writestr("keybag.portable.json", keybag_json.encode("utf-8"))
+                zf.writestr(VAULT_KEYSET_FILENAME, (keyset_json + "\n").encode("utf-8"))
+                zf.writestr("backup_manifest.json", manifest_json.encode("utf-8"))
+
+        return {
+            "archive_bytes": zip_buf.getvalue(),
+            "config_yaml": config_yaml_text,
+            "keybag_json": keybag_json,
+            "vault_keyset_json": keyset_json,
+            "manifest_json": manifest_json,
+            "inventory_sha256": inv_sha,
+            "security_mode": "enc:v2" if v2_active else "legacy",
+            "username": username,
+            "effective_sync_instance": eff_inst,
+            "has_enc_v2": bool(v2_active),
+            "restore_challenge_nonce": restore_challenge_nonce,
+        }
+
+    def import_user_backup_bundle(
+        self,
+        *,
+        archive_bytes: bytes = b"",
+        config_yaml: str = "",
+        keybag_json: str = "",
+        vault_keyset_json: str = "",
+        expected_inventory_sha256: str = "",
+        restore_config: bool = True,
+        restore_nodes: bool = True,
+        restore_ai: bool = False,
+        restore_mcp: bool = False,
+        allow_high_kdf_cost: bool = False,
+        adopt_vault: bool = False,
+        passphrase: str | None = None,
+        recovery_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate & apply a user backup bundle uniformly via SyncService, stripping host-local keys."""
+        import tempfile
+        from contextlib import suppress
+
+        from .sync_service import SyncService
+
+        cfg = self.config
+        if not archive_bytes:
+            if not config_yaml:
+                raise InvalidConfigurationError("User backup bundle missing archive_bytes and config_yaml")
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("config.yaml", config_yaml.encode("utf-8"))
+                if keybag_json:
+                    zf.writestr("keybag.portable.json", keybag_json.encode("utf-8"))
+                if vault_keyset_json:
+                    zf.writestr(VAULT_KEYSET_FILENAME, (vault_keyset_json.strip() + "\n").encode("utf-8"))
+            archive_bytes = zbuf.getvalue()
+
+        if expected_inventory_sha256:
+            with cfg._mutation_lock:
+                cur_sha = canonical_inventory_sha256(cfg.connections, cfg.profiles)
+            if cur_sha != expected_inventory_sha256:
+                raise InvalidConfigurationError(
+                    "Workspace inventory changed concurrently (CAS inventory_sha256 mismatch)"
+                )
+
+        sync_svc = SyncService(cfg)
+        with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tf:
+            tf.write(archive_bytes)
+            tmp_zip = tf.name
+        try:
+            ok = sync_svc.perform_restore(
+                tmp_zip,
+                restore_config=bool(restore_config),
+                restore_nodes=bool(restore_nodes),
+                restore_ai=bool(restore_ai),
+                restore_mcp=bool(restore_mcp),
+                allow_high_kdf_cost=bool(allow_high_kdf_cost),
+                adopt_vault=bool(adopt_vault),
+                passphrase=passphrase,
+                recovery_key=recovery_key,
+                interactive=False,
+                _strip_host_local=bool(self._is_remote_user_workspace),
+                _skip_sync_pending_lock=True,
+                _allow_zk_server_commit=bool(self._is_remote_user_workspace),
+            )
+        finally:
+            with suppress(OSError):
+                os.unlink(tmp_zip)
+        if not ok:
+            raise InvalidConfigurationError("Failed to restore user backup bundle")
+        if self._is_remote_user_workspace:
+            with cfg._mutation_lock:
+                changed = False
+                for hk in ("sync_instance", "sync_retention"):
+                    if hk in cfg.config:
+                        cfg.config.pop(hk, None)
+                        changed = True
+                if changed:
+                    cfg._saveconfig_unlocked(cfg.file, _raise_on_error=True)
+        return {
+            "status": "imported",
+            "inventory_sha256": canonical_inventory_sha256(cfg.connections, cfg.profiles),
+        }
 

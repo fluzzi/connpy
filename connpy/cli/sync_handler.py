@@ -1,4 +1,5 @@
 import datetime
+import getpass
 import inspect
 import os
 
@@ -8,6 +9,7 @@ from rich.markup import escape
 from .. import printer
 from ..auth_token_store import _is_mock_obj
 from ..auth_utils import sanitize_log_message
+from ..configfile import get_effective_sync_instance, get_effective_sync_retention
 from ..secret_store import SyncPendingLock, _read_pending_marker_raw
 from ..services.exceptions import (
     InvalidConfigurationError,
@@ -21,6 +23,41 @@ class SyncHandler:
     def __init__(self, app):
         self.app = app
 
+    @staticmethod
+    def _validate_action_flags(action: str | None, args) -> None:
+        allow_high_kdf = bool(getattr(args, "allow_high_kdf_cost", False))
+        dry_run = bool(getattr(args, "dry_run", False))
+        restore_ai = bool(getattr(args, "restore_ai", False))
+        restore_mcp = bool(getattr(args, "restore_mcp", False))
+        adopt_vault = bool(getattr(args, "adopt_vault", False))
+        replace_mode = bool(getattr(args, "replace", False))
+        merge_mode = bool(getattr(args, "merge", False))
+        profile_coll = getattr(args, "profile_collision", None)
+
+        if allow_high_kdf and action not in ("restore", "remote_to_local"):
+            raise InvalidConfigurationError(
+                "--allow-high-kdf-cost is only permitted with --restore or --remote-to-local."
+            )
+        if dry_run and action not in ("prune", "once"):
+            raise InvalidConfigurationError(
+                "--dry-run is only permitted with --prune or --once."
+            )
+        if (restore_ai or restore_mcp) and action != "restore":
+            raise InvalidConfigurationError(
+                "--ai / --mcp are only permitted with --restore."
+            )
+        if adopt_vault and action not in ("remote_to_local", "local_to_remote", "restore"):
+            raise InvalidConfigurationError(
+                "--adopt-vault requires --remote-to-local, --local-to-remote, or --restore --scope remote-user."
+            )
+        if (replace_mode or merge_mode or profile_coll is not None) and action not in (
+            "remote_to_local",
+            "local_to_remote",
+        ):
+            raise InvalidConfigurationError(
+                "--replace, --merge, and --profile-collision are only permitted with --remote-to-local or --local-to-remote."
+            )
+
     def dispatch(self, args):
         action = getattr(args, "action", None)
         clear_pending = bool(getattr(args, "clear_pending", False))
@@ -30,6 +67,7 @@ class SyncHandler:
             if sync_parser is not None and callable(getattr(sync_parser, "error", None)):
                 sync_parser.error(msg)
             raise InvalidConfigurationError(msg)
+        self._validate_action_flags(action, args)
         if clear_pending and action in (None, "status", "clear_pending"):
             self.clear_pending(args)
             if action != "status":
@@ -42,6 +80,9 @@ class SyncHandler:
             "list": self.list_backups,
             "once": self.once,
             "restore": self.restore,
+            "prune": self.prune,
+            "remote_to_local": self.import_remote_to_local,
+            "local_to_remote": self.push_local_to_remote,
             "start": self.start,
             "stop": self.stop,
             "clear_pending": self.clear_pending,
@@ -78,13 +119,17 @@ class SyncHandler:
         printer.info(f"Login Status: {status}")
         printer.info(f"Auto-Sync: {'Enabled' if enabled else 'Disabled'}")
         printer.info(f"Sync Remote Nodes: {'Yes' if remote else 'No'}")
+        cfg_obj = getattr(self.app, "config", None)
+        cfg_dict = getattr(cfg_obj, "config", None) if cfg_obj is not None else None
+        if isinstance(cfg_dict, dict):
+            printer.info(f"Effective sync_instance: {get_effective_sync_instance(cfg_dict)}")
+            printer.info(f"Effective sync_retention: {get_effective_sync_retention(cfg_dict)}")
         if remote and svc_mode == "remote":
             printer.warning(
-                "Remote Auto-Sync: Inactive until SPEC-22 (remote enc:v2 keyset differs from "
-                "local keybag; intentional fail-closed protection, not a transient failure)."
+                "Remote Auto-Sync (SPEC-22): Use 'connpy sync --once --scope remote-user' for "
+                "remote workspace Drive backups or '--remote-to-local' / '--local-to-remote' for node transfer."
             )
 
-        cfg_obj = getattr(self.app, "config", None)
         config_dir = getattr(cfg_obj, "defaultdir", None) if cfg_obj is not None else None
         if isinstance(config_dir, str) and not _is_mock_obj(cfg_obj) and os.path.isdir(config_dir):
             try:
@@ -115,7 +160,29 @@ class SyncHandler:
                 )
 
     def list_backups(self, args):
-        backups = self.app.services.sync.list_backups()
+        list_fn = self.app.services.sync.list_backups
+        f_kwargs: dict = {}
+        for attr, kw in (
+            ("scope", "scope"),
+            ("sync_instance", "sync_instance"),
+            ("server_instance", "server_instance"),
+            ("from_user", "username"),
+            ("from_host", "remote_host"),
+        ):
+            val = getattr(args, attr, None)
+            if val is not None:
+                f_kwargs[kw] = val
+        if f_kwargs:
+            try:
+                sig = inspect.signature(list_fn)
+                params = sig.parameters
+                accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                supported = {k: v for k, v in f_kwargs.items() if accepts_kw or k in params}
+                backups = list_fn(**supported) if supported else list_fn()
+            except (TypeError, ValueError):
+                backups = list_fn()
+        else:
+            backups = list_fn()
         if backups:
             yaml_output = yaml.dump(backups, sort_keys=False, default_flow_style=False)
             printer.custom("backups", "")
@@ -124,8 +191,44 @@ class SyncHandler:
             printer.info("No backups found or not logged in.")
 
     def once(self, args):
-        del args
-        # Manual backup. We check if we should include remote nodes
+        scope = getattr(args, "scope", None) or "local"
+        sync_instance = getattr(args, "sync_instance", None)
+        server_instance = getattr(args, "server_instance", None)
+        dry_run = bool(getattr(args, "dry_run", False))
+
+        if scope == "remote-user":
+            if getattr(self.app.services, "mode", "local") != "remote":
+                raise InvalidConfigurationError("--scope remote-user requires remote mode ('service_mode: remote').")
+            ok = self.app.services.sync.sync_remote_user_backup(
+                self.app,
+                sync_instance=sync_instance,
+                dry_run=dry_run,
+            )
+            if ok:
+                printer.success("Remote-user backup completed." if not dry_run else "Dry-run succeeded.")
+            return ok
+
+        if scope == "server-admin":
+            cfg_obj = getattr(self.app, "config", None)
+            srv_root = getattr(cfg_obj, "defaultdir", None)
+            bundle_pw = getattr(args, "passphrase", None) or getpass.getpass("Server backup passphrase: ")
+            srv_cfg = None
+            if getattr(self.app.services, "mode", "local") != "remote" and srv_root:
+                from ..server_config import ServerConfig
+
+                srv_cfg = ServerConfig(srv_root, raise_on_error=True)
+            ok = self.app.services.sync.sync_server_admin_backup(
+                server_cfg=srv_cfg,
+                app_instance=self.app if srv_cfg is None else None,
+                passphrase=bundle_pw,
+                server_instance=server_instance,
+                dry_run=dry_run,
+            )
+            if ok:
+                printer.success("Server-admin backup completed." if not dry_run else "Dry-run succeeded.")
+            return ok
+
+        # Scope 1 (local): check if we should include remote nodes when legacy sync_remote is used
         remote_data = None
         if self.app.services.sync.sync_remote and self.app.services.mode == "remote":
             inventory = self.app.services.nodes.get_inventory()
@@ -158,41 +261,139 @@ class SyncHandler:
             )
 
         upload_fn = self.app.services.sync.compress_and_upload
-        supports_heal = True
+        extra_kwargs: dict = {}
         try:
             sig = inspect.signature(upload_fn)
-            supports_heal = "heal_malformed_pending" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
+            params = sig.parameters
+            accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if accepts_kw or "heal_malformed_pending" in params:
+                extra_kwargs["heal_malformed_pending"] = True
+            if sync_instance is not None and (accepts_kw or "sync_instance" in params):
+                extra_kwargs["sync_instance"] = sync_instance
+            if dry_run and (accepts_kw or "dry_run" in params):
+                extra_kwargs["dry_run"] = True
+            if scope != "local" and (accepts_kw or "scope" in params):
+                extra_kwargs["scope"] = scope
         except (TypeError, ValueError):
-            supports_heal = True
-        ok = (
-            upload_fn(remote_data, heal_malformed_pending=True)
-            if supports_heal
-            else upload_fn(remote_data)
-        )
+            extra_kwargs["heal_malformed_pending"] = True
+        ok = upload_fn(remote_data, **extra_kwargs)
         if ok:
-            printer.success("Manual backup completed.")
+            printer.success("Manual backup completed." if not dry_run else "Dry-run succeeded.")
+        return ok
 
     def restore(self, args):
         import inquirer
 
         file_id = getattr(args, "id", None)
+        scope = getattr(args, "scope", None)
+        sync_instance = getattr(args, "sync_instance", None)
+        server_instance = getattr(args, "server_instance", None)
+        from_user = getattr(args, "from_user", None)
+        from_host = getattr(args, "from_host", None)
         force_rekey = bool(getattr(args, "force_rekey", False))
-        if force_rekey and getattr(self.app.services, "mode", "local") == "remote":
-            raise InvalidConfigurationError(
-                "--force-rekey is not supported in remote mode before SPEC-22; "
-                "switch to local mode or restore offline."
+        adopt_vault = bool(getattr(args, "adopt_vault", False))
+        allow_high_kdf_cost = bool(getattr(args, "allow_high_kdf_cost", False))
+        yes = bool(getattr(args, "yes", False))
+
+        if allow_high_kdf_cost:
+            printer.warning(
+                "[HIGH KDF MEMORY WARNING] --allow-high-kdf-cost permits up to 2 GiB RAM / t=30 / p=16 during keybag unlock."
             )
 
-        # Segmented flags
-        restore_config = getattr(args, "restore_config", False)
-        restore_nodes = getattr(args, "restore_nodes", False)
+        if force_rekey and scope != "remote-user" and getattr(self.app.services, "mode", "local") == "remote":
+            raise InvalidConfigurationError(
+                "--force-rekey is not supported in remote mode before SPEC-22; "
+                "pass --scope remote-user --adopt-vault or switch to local mode."
+            )
 
-        # If neither is specified, we restore ALL (backwards compatibility)
-        if not restore_config and not restore_nodes:
+        if scope == "server-admin":
+            if getattr(self.app.services, "mode", "local") == "remote":
+                raise InvalidConfigurationError(
+                    "Scope server-admin restore MUST run strictly locally on the server host (no RPC restore)."
+                )
+            srv_root = getattr(getattr(self.app, "config", None), "defaultdir", None)
+            if not srv_root:
+                raise InvalidConfigurationError("Server root directory could not be resolved.")
+            if not yes:
+                answers = inquirer.prompt(
+                    [
+                        inquirer.Confirm(
+                            "confirm",
+                            message=(
+                                "[DESTRUCTIVE] Restore server-admin backup onto local server workspace "
+                                f"'{srv_root}'? (Requires server restart afterward)"
+                            ),
+                            default=False,
+                        )
+                    ]
+                )
+                if not answers or not answers["confirm"]:
+                    printer.info("Server restore cancelled.")
+                    return False
+            bundle_pw = getattr(args, "passphrase", None) or getpass.getpass("Server backup passphrase: ")
+            from ..server_config import ServerConfig
+            from ..services.user_service import UserService
+
+            has_mode_b, _ = UserService(srv_root).get_mode_b_status_and_fp(srv_root)
+            srv_cfg = ServerConfig(srv_root, has_mode_b_at_root=has_mode_b, raise_on_error=True)
+            res = self.app.services.sync.restore_server_admin_backup(
+                server_cfg=srv_cfg,
+                passphrase=bundle_pw,
+                file_id=file_id,
+                server_instance=server_instance,
+                allow_high_kdf_cost=allow_high_kdf_cost,
+            )
+            printer.success(f"Server restore completed ({res.get('status')}). Restart the connpy server process.")
+            return res
+
+        # Segmented flags
+        restore_config = bool(getattr(args, "restore_config", False))
+        restore_nodes = bool(getattr(args, "restore_nodes", False))
+        restore_ai = bool(getattr(args, "restore_ai", False))
+        restore_mcp = bool(getattr(args, "restore_mcp", False))
+
+        # If none is specified, restore ALL (backwards compatibility)
+        if not (restore_config or restore_nodes or restore_ai or restore_mcp):
             restore_config = True
             restore_nodes = True
+            eff_restore_ai = None
+            eff_restore_mcp = None
+        else:
+            eff_restore_ai = restore_ai
+            eff_restore_mcp = restore_mcp
+
+        if scope == "remote-user":
+            if getattr(self.app.services, "mode", "local") != "remote":
+                raise InvalidConfigurationError("--scope remote-user restore requires remote mode.")
+            if not yes:
+                answers = inquirer.prompt(
+                    [
+                        inquirer.Confirm(
+                            "confirm",
+                            message="[DESTRUCTIVE] Restore Drive backup into your remote server user workspace?",
+                            default=False,
+                        )
+                    ]
+                )
+                if not answers or not answers["confirm"]:
+                    printer.info("Restore cancelled.")
+                    return False
+            ok = self.app.services.sync.restore_remote_user_backup(
+                self.app,
+                file_id=file_id,
+                from_user=from_user,
+                from_host=from_host,
+                force_rekey=force_rekey,
+                allow_high_kdf_cost=allow_high_kdf_cost,
+                adopt_vault=adopt_vault,
+                restore_config=restore_config,
+                restore_nodes=restore_nodes,
+                restore_ai=bool(eff_restore_ai),
+                restore_mcp=bool(eff_restore_mcp),
+            )
+            if ok:
+                printer.success("Remote-user restore completed successfully.")
+            return ok
 
         # 1. Analyze what we are about to restore
         info = self.app.services.sync.analyze_backup_content(file_id)
@@ -211,6 +412,10 @@ class SyncHandler:
                 printer.warning(
                     "Backup archive contains a legacy .osk key, which will be ignored (local .osk preserved; Zero-Knowledge key sync arrives in SPEC-20)."
                 )
+        if restore_ai:
+            print("    - AI Config (enc:v2 only): Yes")
+        if restore_mcp:
+            print("    - MCP Servers (enc:v2 only): Yes")
         if restore_nodes:
             target = "REMOTE" if self.app.services.mode == "remote" else "LOCAL"
             print(f"    - Nodes: {info['nodes']}")
@@ -223,18 +428,19 @@ class SyncHandler:
             )
         print("")
 
-        questions = [
-            inquirer.Confirm(
-                "confirm",
-                message="Do you want to proceed with the restoration?",
-                default=False,
-            )
-        ]
-        answers = inquirer.prompt(questions)
+        if not yes:
+            questions = [
+                inquirer.Confirm(
+                    "confirm",
+                    message="Do you want to proceed with the restoration?",
+                    default=False,
+                )
+            ]
+            answers = inquirer.prompt(questions)
 
-        if not answers or not answers["confirm"]:
-            printer.info("Restore cancelled.")
-            return
+            if not answers or not answers["confirm"]:
+                printer.info("Restore cancelled.")
+                return
 
         # 3. Perform the actual restore
         restore_fn = self.app.services.sync.restore_backup
@@ -246,8 +452,132 @@ class SyncHandler:
         }
         if force_rekey:
             r_kwargs["force_rekey"] = True
+        opt_kwargs: dict = {}
+        if eff_restore_ai is not None:
+            opt_kwargs["restore_ai"] = eff_restore_ai
+        if eff_restore_mcp is not None:
+            opt_kwargs["restore_mcp"] = eff_restore_mcp
+        if allow_high_kdf_cost:
+            opt_kwargs["allow_high_kdf_cost"] = True
+        if scope is not None:
+            opt_kwargs["scope"] = scope
+        if sync_instance is not None:
+            opt_kwargs["sync_instance"] = sync_instance
+        try:
+            sig = inspect.signature(restore_fn)
+            params = sig.parameters
+            accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            for k, v in opt_kwargs.items():
+                if accepts_kw or k in params:
+                    r_kwargs[k] = v
+        except (TypeError, ValueError):
+            r_kwargs.update(opt_kwargs)
         if restore_fn(**r_kwargs):
             printer.success("Restore completed successfully.")
+
+    def prune(self, args):
+        dry_run = bool(getattr(args, "dry_run", False))
+        scope = getattr(args, "scope", None)
+        sync_instance = getattr(args, "sync_instance", None)
+        server_instance = getattr(args, "server_instance", None)
+        from_user = getattr(args, "from_user", None)
+        from_host = getattr(args, "from_host", None)
+        keep_count = getattr(args, "keep", None)
+        res = self.app.services.sync.prune_backups(
+            scope=scope,
+            sync_instance=sync_instance,
+            server_instance=server_instance,
+            username=from_user,
+            remote_host=from_host,
+            keep_count=keep_count,
+            dry_run=dry_run,
+            all_scopes=(scope is None and sync_instance is None and server_instance is None and from_user is None),
+        )
+        if dry_run:
+            printer.info(
+                f"Dry-run prune: {len(res['would_delete'])} would be deleted, "
+                f"{len(res['kept'])} kept, {len(res['preserved_legacy'])} legacy v1 preserved."
+            )
+        else:
+            printer.success(
+                f"Pruned {len(res['deleted'])} v2 backup(s); "
+                f"{len(res['kept'])} kept, {len(res['preserved_legacy'])} legacy v1 preserved."
+            )
+        return res
+
+    def import_remote_to_local(self, args):
+        import inquirer
+
+        if getattr(self.app.services, "mode", "local") != "remote":
+            raise InvalidConfigurationError("--remote-to-local requires remote mode ('service_mode: remote').")
+        replace = bool(getattr(args, "replace", False))
+        merge = bool(getattr(args, "merge", False))
+        adopt_vault = bool(getattr(args, "adopt_vault", False))
+        profile_collision = getattr(args, "profile_collision", None) or "fail"
+        allow_high_kdf_cost = bool(getattr(args, "allow_high_kdf_cost", False))
+        yes = bool(getattr(args, "yes", False))
+
+        if allow_high_kdf_cost:
+            printer.warning(
+                "[HIGH KDF MEMORY WARNING] --allow-high-kdf-cost permits up to 2 GiB RAM / t=30 / p=16 during keybag unlock."
+            )
+        if (replace or adopt_vault) and not yes:
+            banner = (
+                "[DESTRUCTIVE] Replace local nodes, profiles, AND adopt the remote vault keybag?"
+                if adopt_vault
+                else "[DESTRUCTIVE] Replace ALL local nodes and profiles with remote workspace inventory?"
+            )
+            answers = inquirer.prompt([inquirer.Confirm("confirm", message=banner, default=False)])
+            if not answers or not answers["confirm"]:
+                printer.info("Transfer cancelled.")
+                return {"status": "cancelled"}
+
+        res = self.app.services.sync.transfer_remote_to_local(
+            self.app,
+            replace=replace,
+            merge=merge,
+            adopt_vault=adopt_vault,
+            profile_collision=profile_collision,
+            allow_high_kdf_cost=allow_high_kdf_cost,
+        )
+        printer.success("Remote-to-local transfer completed.")
+        return res
+
+    remote_to_local = import_remote_to_local
+
+    def push_local_to_remote(self, args):
+        import inquirer
+
+        if getattr(self.app.services, "mode", "local") != "remote":
+            raise InvalidConfigurationError("--local-to-remote requires remote mode ('service_mode: remote').")
+        replace = bool(getattr(args, "replace", False))
+        merge = bool(getattr(args, "merge", False))
+        adopt_vault = bool(getattr(args, "adopt_vault", False))
+        profile_collision = getattr(args, "profile_collision", None) or "fail"
+        yes = bool(getattr(args, "yes", False))
+
+        if (replace or adopt_vault) and not yes:
+            banner = (
+                "[DESTRUCTIVE] Replace remote user nodes, profiles, AND overwrite remote vault keybag?"
+                if adopt_vault
+                else "[DESTRUCTIVE] Replace ALL remote user nodes and profiles with local workspace inventory?"
+            )
+            answers = inquirer.prompt([inquirer.Confirm("confirm", message=banner, default=False)])
+            if not answers or not answers["confirm"]:
+                printer.info("Transfer cancelled.")
+                return {"status": "cancelled"}
+
+        res = self.app.services.sync.transfer_local_to_remote(
+            self.app,
+            replace=replace,
+            merge=merge,
+            adopt_vault=adopt_vault,
+            profile_collision=profile_collision,
+        )
+        printer.success("Local-to-remote transfer completed.")
+        return res
+
+    local_to_remote = push_local_to_remote
 
     def start(self, args):
         self.app.services.config_svc.update_setting("sync", True)

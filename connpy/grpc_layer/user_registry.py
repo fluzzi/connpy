@@ -11,7 +11,14 @@ from connpy.secret_store import (
     SERVER_KEYBAG_FILENAME,
     SERVER_MIGRATE_JOURNAL_FILENAME,
     SERVER_MIGRATED_FILENAME,
+    SERVER_PRE_RESTORE_BAK_FILENAME,
+    SERVER_RESTART_REQUIRED_FILENAME,
+    SERVER_RESTORE_JOURNAL_FILENAME,
     SERVER_VAULT_KEYSET_FILENAME,
+    ServerRestoreFenceError,
+    check_server_restore_fence_locked,
+    validate_registry_username_safe,
+    validate_registry_username_security,
 )
 from connpy.server_config import (
     PERSONAL_CONFIG_FILENAME,
@@ -20,7 +27,7 @@ from connpy.server_config import (
     ServerConfigError,
     _stat_fp_or_none,
 )
-from connpy.services.exceptions import KeybagIntegrityError
+from connpy.services.exceptions import InvalidConfigurationError, KeybagIntegrityError
 from connpy.services.provider import ServiceProvider
 from connpy.services.user_service import (
     DEFAULT_USER_ROLE,
@@ -58,13 +65,20 @@ class UserRegistry:
         self._mtimes = {}      # username -> last loaded _vault_dir_stamp
         self._lock = threading.Lock()
         self._degraded_fail_closed: bool = False
+        self._restore_fence_latched: bool = False
         self._last_degraded_error: str | None = None
 
         has_mode_b, reg_fp = self.user_service.get_mode_b_status_and_fp(self.server_config_dir)
+        try:
+            check_server_restore_fence_locked(self.server_config_dir)
+        except ServerRestoreFenceError as fence_exc:
+            self._restore_fence_latched = True
+            self._degraded_fail_closed = True
+            self._last_degraded_error = str(fence_exc)
         self.server_config = ServerConfig(
             self.server_config_dir,
             has_mode_b_at_root=has_mode_b,
-            raise_on_error=True,
+            raise_on_error=not self._restore_fence_latched,
         )
         self._shared_config = self.server_config
         self._ever_loaded_state_a: bool = bool(self.server_config._ever_loaded_state_a)
@@ -96,6 +110,9 @@ class UserRegistry:
             self._artifact_fp_or_none(os.path.join(root, SERVER_KEYBAG_FILENAME)),
             self._artifact_fp_or_none(os.path.join(root, SERVER_VAULT_KEYSET_FILENAME)),
             os.path.lexists(os.path.join(root, SERVER_MIGRATE_JOURNAL_FILENAME)),
+            os.path.lexists(os.path.join(root, SERVER_RESTORE_JOURNAL_FILENAME)),
+            os.path.lexists(os.path.join(root, SERVER_PRE_RESTORE_BAK_FILENAME)),
+            os.path.lexists(os.path.join(root, SERVER_RESTART_REQUIRED_FILENAME)),
             os.path.lexists(os.path.join(root, SHARED_PLUGINS_DIRNAME)),
             self._artifact_fp_or_none(os.path.join(root, PERSONAL_CONFIG_FILENAME)),
         )
@@ -113,6 +130,9 @@ class UserRegistry:
         live_reg_fp = _stat_fp_or_none(self.user_service.registry_file)
         live_srv_fp = self._stat_server_artifacts()
         with self._lock:
+            if self._restore_fence_latched:
+                self._degraded_fail_closed = True
+                return
             if (
                 not self._degraded_fail_closed
                 and self.server_config.state != "C"
@@ -149,10 +169,13 @@ class UserRegistry:
                 prev_mode_b = self.server_config.has_mode_b_at_root
                 prev_reg_fp = self._last_registry_fp
                 try:
+                    check_server_restore_fence_locked(self.server_config_dir)
                     srv_changed = self.server_config.refresh_if_needed(
                         has_mode_b_at_root=has_mode_b
                     )
-                except (ServerConfigError, KeybagIntegrityError, OSError) as exc:
+                except (ServerRestoreFenceError, ServerConfigError, KeybagIntegrityError, OSError) as exc:
+                    if isinstance(exc, ServerRestoreFenceError):
+                        self._restore_fence_latched = True
                     self.server_config.has_mode_b_at_root = bool(has_mode_b)
                     with suppress(Exception):
                         self.server_config.secret_store.lock(local_only=True)
@@ -181,13 +204,35 @@ class UserRegistry:
     def get_provider(self, username) -> ServiceProvider:
         """Get, lazy-load, or hot-reload a user's full ServiceProvider."""
         self._ensure_shared_fresh()
+        with self._lock:
+            if self._restore_fence_latched:
+                raise ServerRestoreFenceError(
+                    self._last_degraded_error
+                    or "Server restore fence latched; restart 'connpy serve'"
+                )
+        validate_registry_username_security(username)
+        if self.user_service.is_quarantined(username):
+            raise InvalidConfigurationError(
+                f"User '{username}' is quarantined; migrate with 'connpy server rename-legacy-user'"
+            )
+        validate_registry_username_safe(username, allow_legacy_reserved=False)
         # Resolve user outside self._lock so UserService._lock stays in Branch 1 of DAG
         user_data = self.user_service.get_user(username)
         config_path = user_data.get("config_path")
         if config_path:
-            conf_file = os.path.join(config_path, "config.yaml")
+            conf_dir = os.path.abspath(config_path)
+            conf_file = os.path.join(conf_dir, "config.yaml")
         else:
-            conf_file = os.path.join(self.server_config_dir, "users", username, "config.yaml")
+            conf_dir = os.path.join(self.server_config_dir, "users", username)
+            os.makedirs(conf_dir, mode=0o700, exist_ok=True)
+            with suppress(OSError):
+                os.chmod(conf_dir, 0o700)
+            for sub in ("plugins", "ai_sessions"):
+                sub_p = os.path.join(conf_dir, sub)
+                os.makedirs(sub_p, mode=0o700, exist_ok=True)
+                with suppress(OSError):
+                    os.chmod(sub_p, 0o700)
+            conf_file = os.path.join(conf_dir, "config.yaml")
 
         with self._lock:
             current_stamp = _vault_dir_stamp(conf_file)
@@ -196,7 +241,12 @@ class UserRegistry:
                 shared_arg = None if self._degraded_fail_closed else self.server_config
                 try:
                     config = configfile(conf=conf_file, shared_config=shared_arg)
-                    new_provider = ServiceProvider(config, mode="local", enforce_context=False)
+                    new_provider = ServiceProvider(
+                        config,
+                        mode="local",
+                        enforce_context=False,
+                        is_remote_user_workspace=True,
+                    )
                     if old_provider:
                         self._providers.pop(username, None)
                         if hasattr(old_provider, "close"):

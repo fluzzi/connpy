@@ -25,9 +25,16 @@ def get_help(type, parsers=None):
     if type == "server":
         return (
             "Manage dedicated server configuration (<server_root>/server.yaml, server.keybag.json, shared_plugins/). "
-            "Subcommands: 'show', 'init-vault [--enroll-keyring]', 'migrate [--include-shared-ai] [--include-shared-plugins] [--resume | --rollback] [--yes]'. "
-            "Daemon flags: '--require-auth', '--allow-remote-admin-backup', '--tls-{cert,key,client-ca-cert,require-client-cert}', "
+            "Subcommands: 'show', 'init-vault [--enroll-keyring]', 'migrate [--include-shared-ai] [--include-shared-plugins] [--resume | --rollback] [--yes]', "
+            "'restore-recover [--resume | --rollback]', 'bind-sso <user> --provider <p> --sub <sub> [--iss <iss>]', and "
+            "'rename-legacy-user <old_name> <new_name>' (strictly quarantined legacy reserved usernames only; active healthy accounts are rejected). "
+            "Daemon flags: '--server-instance', '--require-auth', '--allow-remote-admin-backup', '--tls-{cert,key,client-ca-cert,require-client-cert}', "
             "and shared AI flags ('--engineer-*', '--architect-*', '--trusted-commands', '--mcp-{add,remove}', '--clear-ai'). "
+            "SSO TOFU Security: automatic TOFU binding requires boolean email_verified is True and exact issuer match; "
+            "IdPs omitting email_verified or emitting string 'true' (e.g., Azure AD / Cognito) are rejected fail-closed and require "
+            "'connpy server bind-sso <username> --provider <p> --sub <sub> [--iss <iss>]'. Multi-tenant IdPs using allow_legacy_tofu_binding should restrict allowed_domains. "
+            "Server DR Notes: server-admin bundles omit __pycache__/ and *.pyc/*.pyo within a 4 MiB tar cap. If a Pod/daemon holds RWO .server.serve.lock "
+            "across a restore CrashLoop, scale replicas to 0 (e.g. Kubernetes replicas: 0) before running 'connpy server restore-recover --resume | --rollback'. "
             "Local server-side only."
         )
     if type == "user":
@@ -41,11 +48,13 @@ def get_help(type, parsers=None):
         )
     if type == "sync":
         return (
-            "Zero-Knowledge Google Drive synchronization & 5-file CAS transactional restore. "
-            "Supports '--once' (heals malformed .sync.pending), '--clear-pending' / 'sync status --clear-pending', "
-            "and '--restore [--force-rekey]' (local mode only for --force-rekey). "
-            "Note: in service_mode == 'remote', sync_remote auto-sync is intentionally inactive (fail-closed) "
-            "until SPEC-22 because remote enc:v2 keysets differ from the local machine keybag."
+            "Multi-instance Zero-Knowledge Google Drive synchronization (--scope local | remote-user | server-admin), paginated listing, and 5-file CAS restore. "
+            "Host-local settings: 'connpy config --sync-instance <name>' & '--sync-retention <1-500>' (default 20; generic hostnames stay unpinned). "
+            "Retention & Prune: upload-before-prune within exact v2 scope/instance buckets and 'connpy sync --prune [--dry-run]' (legacy v1 backups are preserved/never pruned). "
+            "Restore & Transfer: supports '--ai' / '--mcp' enc:v2 config restore, '--from-user' / '--from-host' disambiguation, '--remote-to-local' / '--local-to-remote' "
+            "('--replace', '--merge', '--profile-collision {fail,keep-local,take-remote}', '--adopt-vault'). "
+            "Argon2id KDF Ceilings: incoming backups default to 512 MiB / t=10 / p=8; '--allow-high-kdf-cost' raises the override ceiling to 2 GiB / t=30 / p=16 (hard OOM cap). "
+            "gRPC Size Remedy: inventories/bundles exceeding the 3 MiB..4 MiB gRPC ceiling should be split across folders or backed up via Drive remote-user scope."
         )
     if type == "node":
         return "node\[@subfolder]\[@folder]\nConnect to specific node or show all matching nodes\n\[@subfolder]\[@folder]\nShow all available connections globally or in specified path"

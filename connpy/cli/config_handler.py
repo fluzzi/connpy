@@ -1,7 +1,10 @@
+import datetime
 import re
 import sys
 
 import yaml
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 from .. import printer
 from ..auth_token_store import (
@@ -18,6 +21,7 @@ from ..auth_utils import (
     MIN_TOTAL_AUTH_ATTEMPTS,
     validate_strict_int_range,
 )
+from ..configfile import validate_sync_instance, validate_sync_retention
 from ..secret_store import is_enc_v2_blob, parse_unlock_ttl
 from ..services.exceptions import (
     ConnpyError,
@@ -50,6 +54,8 @@ class ConfigHandler:
             "service_mode": self.set_service_mode,
             "remote_host": self.set_remote_host,
             "sync_remote": self.set_sync_remote,
+            "sync_instance": self.set_sync_instance,
+            "sync_retention": self.set_sync_retention,
             "shell_command": self.set_shell_config,
             "shell_prompt": self.set_shell_config,
             "shell_os": self.set_shell_config,
@@ -370,6 +376,44 @@ class ConfigHandler:
             raise
         self.app.services.config_svc.update_setting("unlock_ttl_seconds", ttl)
         printer.success("Config saved")
+
+    def set_sync_instance(self, args):
+        """Always store host-local sync_instance in the local config.yaml (never on remote server)."""
+        raw_val = args.data[0] if isinstance(args.data, list) else args.data
+        val = validate_sync_instance(raw_val)
+        from ..services.config_service import ConfigService
+
+        cfg_obj = self.app.config
+        if _is_mock_obj(cfg_obj):
+            cfg_obj.config["sync_instance"] = val
+            cfg_obj._saveconfig(cfg_obj.file)
+        else:
+            ConfigService(cfg_obj, is_remote_user_workspace=False).update_setting("sync_instance", val)
+        printer.success(f"Local sync_instance set to '{val}'.")
+
+    def set_sync_retention(self, args):
+        """Always store host-local sync_retention in the local config.yaml (never on remote server)."""
+        raw_val = args.data[0] if isinstance(args.data, list) else args.data
+        if isinstance(raw_val, bool):
+            raise InvalidConfigurationError("Invalid sync_retention: boolean is not permitted")
+        if isinstance(raw_val, int):
+            parsed = raw_val
+        elif isinstance(raw_val, str) and re.fullmatch(r"[+-]?\d+", raw_val.strip()):
+            parsed = int(raw_val.strip())
+        else:
+            raise InvalidConfigurationError(
+                f"Invalid sync_retention: expected integer in 1..500, got {raw_val!r}"
+            )
+        val = validate_sync_retention(parsed)
+        from ..services.config_service import ConfigService
+
+        cfg_obj = self.app.config
+        if _is_mock_obj(cfg_obj):
+            cfg_obj.config["sync_retention"] = val
+            cfg_obj._saveconfig(cfg_obj.file)
+        else:
+            ConfigService(cfg_obj, is_remote_user_workspace=False).update_setting("sync_retention", val)
+        printer.success(f"Local sync_retention set to {val}.")
 
     def set_auto_cache_unlock(self, args):
         raw_val = args.data[0] if isinstance(args.data, list) else args.data

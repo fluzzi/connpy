@@ -4,7 +4,11 @@ import errno
 import functools
 import json
 import os
+import secrets
 import stat
+import threading
+import weakref
+from collections import deque
 from concurrent import futures
 from contextlib import suppress
 
@@ -39,10 +43,16 @@ from ..auth_utils import (
 )
 from ..secret_store import (
     MAX_ENCRYPT_VALUE_BYTES,
+    SERVER_PRE_RESTORE_BAK_FILENAME,
+    SERVER_RESTART_REQUIRED_FILENAME,
+    SERVER_RESTORE_JOURNAL_FILENAME,
+    SERVER_SERVE_LOCK_FILENAME,
+    ServerRestoreFenceError,
+    _fsync_dir,
     is_enc_v2_blob,
     validate_client_aad_pair,
 )
-from ..server_config import ServerConfigError
+from ..server_config import ServerConfigError, ServerFileLock
 from ..services.exceptions import (
     AADOwnerMismatchError,
     ActiveKeyMismatchError,
@@ -71,11 +81,16 @@ _current_user = contextvars.ContextVar("current_user", default=None)
 _current_auth_type = contextvars.ContextVar("current_auth_type", default=None)
 _current_auth_amr = contextvars.ContextVar("current_auth_amr", default=None)
 _BULK_ADDED_COUNT_META_KEY = "x-connpy-bulk-added-count"
+MAX_GRPC_MESSAGE_APP_BYTES = 3 * 1024 * 1024
+MAX_RESTORE_CHALLENGES_PER_USER = 8
+_RESTORE_CHALLENGE_TTL_SECONDS = 600.0
 
 
 def _abort_for_secret_store_error(context, exc: SecretStoreError) -> None:
     msg = sanitize_log_message(str(exc))
-    if isinstance(exc, VaultLockBusyError):
+    if isinstance(exc, ServerRestoreFenceError):
+        context.abort(grpc.StatusCode.UNAVAILABLE, f"[SERVER_RESTORE_FENCE] {msg}")
+    elif isinstance(exc, VaultLockBusyError):
         context.abort(grpc.StatusCode.ABORTED, f"[VAULT_LOCK_BUSY] {msg}")
     elif isinstance(exc, KeybagLockedError):
         context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"[VAULT_LOCKED] {msg}")
@@ -227,9 +242,17 @@ def _ensure_server_provider(provider):
     if not hasattr(provider, "mode"):
         from connpy.services.provider import ServiceProvider
 
-        return ServiceProvider(provider, mode="local", enforce_context=False)
+        return ServiceProvider(
+            provider,
+            mode="local",
+            enforce_context=False,
+            is_remote_user_workspace=True,
+        )
     if hasattr(provider, "set_enforce_context") and callable(provider.set_enforce_context):
         provider.set_enforce_context(False)
+    if getattr(provider, "config_svc", None) is not None and not _is_mock_obj(provider.config_svc):
+        provider.is_remote_user_workspace = True
+        provider.config_svc._is_remote_user_workspace = True
     return provider
 
 
@@ -855,19 +878,44 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
 
     @handle_errors
     def full_replace(self, request, context):
+        if request.ByteSize() > MAX_GRPC_MESSAGE_APP_BYTES:
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                "full_replace request exceeds 3 MiB limit; split folders or sync via encrypted Google Drive backup",
+            )
+            return Empty()
         connections = from_struct(request.connections)
         profiles = from_struct(request.profiles)
-        self.service.full_replace(connections, profiles)
+        exp_sha = str(getattr(request, "expected_inventory_sha256", "") or "") or None
+        merge_flag = bool(getattr(request, "merge", False))
+        try:
+            self.service.full_replace(
+                connections,
+                profiles,
+                expected_inventory_sha256=exp_sha,
+                merge=merge_flag,
+            )
+        except InvalidConfigurationError as exc:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, sanitize_log_message(str(exc)))
+            return Empty()
         self.service.generate_cache()
         return Empty()
 
     @handle_errors
     def get_inventory(self, request, context):
         data = self.service.get_inventory()
-        return connpy_pb2.FullReplaceRequest(
+        resp = connpy_pb2.FullReplaceRequest(
             connections=to_struct(data["connections"]),
-            profiles=to_struct(data["profiles"])
+            profiles=to_struct(data["profiles"]),
+            inventory_sha256=str(data.get("inventory_sha256") or ""),
         )
+        if resp.ByteSize() > MAX_GRPC_MESSAGE_APP_BYTES:
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                "Inventory snapshot exceeds 3 MiB gRPC ceiling; export via encrypted Google Drive backup",
+            )
+            return connpy_pb2.FullReplaceRequest()
+        return resp
 
 class ProfileServicer(connpy_pb2_grpc.ProfileServiceServicer):
     def __init__(self, provider, registry=None):
@@ -926,6 +974,8 @@ class ConfigServicer(connpy_pb2_grpc.ConfigServiceServicer):
         provider = _ensure_server_provider(provider)
         self._fallback_provider = provider
         self._registry = registry
+        self._challenges_lock = threading.Lock()
+        self._restore_challenges: dict[str, deque[tuple[str, float]]] = {}
 
     def _get_provider(self):
         if self._registry:
@@ -1110,7 +1160,18 @@ class ConfigServicer(connpy_pb2_grpc.ConfigServiceServicer):
 
     @handle_errors
     def update_setting(self, request, context):
-        self.service.update_setting(request.key, from_value(request.value))
+        val = from_value(request.value)
+        if request.key in {"sync_instance", "sync_retention"}:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"Setting '{request.key}' is strictly host-local and rejected on remote-user server workspaces",
+            )
+            return Empty()
+        try:
+            self.service.update_setting(request.key, val)
+        except InvalidConfigurationError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, sanitize_log_message(str(exc)))
+            return Empty()
         return Empty()
 
     @handle_errors
@@ -1201,6 +1262,173 @@ class ConfigServicer(connpy_pb2_grpc.ConfigServiceServicer):
     @handle_errors
     def apply_theme_from_file(self, request, context):
         return connpy_pb2.StructResponse(data=to_struct(self.service.apply_theme_from_file(request.value)))
+
+    def _issue_restore_challenge(self, username: str) -> str:
+        nonce = secrets.token_urlsafe(32)
+        exp = datetime.datetime.now(_UTC).timestamp() + _RESTORE_CHALLENGE_TTL_SECONDS
+        with self._challenges_lock:
+            q = self._restore_challenges.setdefault(username, deque())
+            now = datetime.datetime.now(_UTC).timestamp()
+            while q and q[0][1] <= now:
+                q.popleft()
+            while len(q) >= MAX_RESTORE_CHALLENGES_PER_USER:
+                q.popleft()
+            q.append((nonce, exp))
+        return nonce
+
+    def _consume_restore_challenge(self, username: str, nonce: str) -> bool:
+        if not isinstance(nonce, str) or not nonce:
+            return False
+        now = datetime.datetime.now(_UTC).timestamp()
+        with self._challenges_lock:
+            q = self._restore_challenges.get(username)
+            if not q:
+                return False
+            matched = False
+            kept: deque[tuple[str, float]] = deque()
+            for item_nonce, item_exp in q:
+                if item_exp <= now:
+                    continue
+                if not matched and item_nonce == nonce:
+                    matched = True
+                    continue
+                kept.append((item_nonce, item_exp))
+            if kept:
+                self._restore_challenges[username] = kept
+            else:
+                self._restore_challenges.pop(username, None)
+            return matched
+
+    @handle_errors
+    def export_user_backup(self, request, context):
+        username = _current_user.get()
+        auth_type = _current_auth_type.get()
+        if not username:
+            context.abort(grpc.StatusCode.UNAUTHENTICATED, AUTH_ERR_REQUIRED)
+            return connpy_pb2.ExportUserBackupResponse()
+        challenge_nonce = ""
+        if getattr(request, "issue_restore_challenge", False):
+            if auth_type != "jwt":
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    "JWT session required to issue restore_challenge_nonce (PAT sessions refused)",
+                )
+                return connpy_pb2.ExportUserBackupResponse()
+            challenge_nonce = self._issue_restore_challenge(username)
+        provider = self._get_provider()
+        bundle = provider.config_svc.export_user_backup_bundle(
+            username=username,
+            include_ai_sessions=bool(getattr(request, "include_ai_sessions", False)),
+            include_plugins=bool(getattr(request, "include_plugins", False)),
+            restore_challenge_nonce=challenge_nonce,
+        )
+        resp = connpy_pb2.ExportUserBackupResponse(
+            archive_bytes=bytes(bundle["archive_bytes"]),
+            config_yaml=str(bundle["config_yaml"]),
+            keybag_json=str(bundle["keybag_json"]),
+            vault_keyset_json=str(bundle["vault_keyset_json"]),
+            manifest_json=str(bundle["manifest_json"]),
+            inventory_sha256=str(bundle["inventory_sha256"]),
+            security_mode=str(bundle["security_mode"]),
+            username=str(bundle["username"]),
+            effective_sync_instance=str(bundle["effective_sync_instance"]),
+            has_enc_v2=bool(bundle["has_enc_v2"]),
+            restore_challenge_nonce=str(bundle["restore_challenge_nonce"]),
+        )
+        if resp.ByteSize() > MAX_GRPC_MESSAGE_APP_BYTES:
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                "User backup bundle exceeds 3 MiB gRPC ceiling; prune sessions/history or backup locally via Drive",
+            )
+            return connpy_pb2.ExportUserBackupResponse()
+        return resp
+
+    @handle_errors
+    def import_user_backup(self, request, context):
+        username = _current_user.get()
+        auth_type = _current_auth_type.get()
+        if not username:
+            context.abort(grpc.StatusCode.UNAUTHENTICATED, AUTH_ERR_REQUIRED)
+            return Empty()
+        if auth_type != "jwt":
+            context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                "JWT session required for import_user_backup (PAT sessions refused)",
+            )
+            return Empty()
+        if request.ByteSize() > MAX_GRPC_MESSAGE_APP_BYTES:
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                "import_user_backup payload exceeds 3 MiB gRPC ceiling",
+            )
+            return Empty()
+        nonce = str(getattr(request, "restore_challenge_nonce", "") or "")
+        if not self._consume_restore_challenge(username, nonce):
+            context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                "Invalid, expired, or already-used restore_challenge_nonce",
+            )
+            return Empty()
+        provider = self._get_provider()
+        try:
+            provider.config_svc.import_user_backup_bundle(
+                archive_bytes=bytes(request.archive_bytes),
+                config_yaml=str(request.config_yaml),
+                keybag_json=str(request.keybag_json),
+                vault_keyset_json=str(request.vault_keyset_json),
+                expected_inventory_sha256=str(request.expected_inventory_sha256 or ""),
+                restore_config=bool(request.restore_config),
+                restore_nodes=bool(request.restore_nodes),
+                restore_ai=bool(request.restore_ai),
+                restore_mcp=bool(request.restore_mcp),
+                allow_high_kdf_cost=bool(request.allow_high_kdf_cost),
+                adopt_vault=bool(request.adopt_vault),
+            )
+        except InvalidConfigurationError as exc:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, sanitize_log_message(str(exc)))
+            return Empty()
+        provider.nodes.generate_cache()
+        return Empty()
+
+    @handle_errors
+    def export_server_backup(self, request, context):
+        if request.ByteSize() > MAX_GRPC_MESSAGE_APP_BYTES:
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                "export_server_backup request exceeds 3 MiB ceiling",
+            )
+            return connpy_pb2.ExportServerBackupResponse()
+        _uname, server_cfg = require_interactive_admin_session(
+            context,
+            self._registry,
+            require_remote_backup_gate=True,
+        )
+        if server_cfg is None:
+            return connpy_pb2.ExportServerBackupResponse()
+        passphrase = str(getattr(request, "bundle_passphrase", "") or "")
+        srv_inst = str(getattr(request, "server_instance", "") or "") or None
+        try:
+            exported = server_cfg.export_encrypted_server_backup(
+                passphrase,
+                server_instance=srv_inst,
+            )
+        except InvalidConfigurationError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, sanitize_log_message(str(exc)))
+            return connpy_pb2.ExportServerBackupResponse()
+        resp = connpy_pb2.ExportServerBackupResponse(
+            bundle_bytes=bytes(exported["bundle_bytes"]),
+            manifest_json=json.dumps(exported["manifest"], sort_keys=True),
+            server_instance=str(exported["server_instance"]),
+            bundle_sha256=str(exported["bundle_sha256"]),
+            created_epoch=int(exported["created_epoch"]),
+        )
+        if resp.ByteSize() > MAX_GRPC_MESSAGE_APP_BYTES:
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                "Encrypted server backup exceeds 3 MiB gRPC ceiling; export locally with 'connpy sync --scope server-admin --once'",
+            )
+            return connpy_pb2.ExportServerBackupResponse()
+        return resp
 
 class PluginServicer(connpy_pb2_grpc.PluginServiceServicer, remote_plugin_pb2_grpc.RemotePluginServiceServicer):
     def __init__(self, provider, registry=None):
@@ -2112,15 +2340,18 @@ class AuthServicer(connpy_pb2_grpc.AuthServiceServicer):
         if username and username != normalized_username:
             context.abort(grpc.StatusCode.UNAUTHENTICATED, f"Mismatched username. Expected '{normalized_username}', got '{username}'")
 
-        # Check if user exists in connpy registry, otherwise auto-provision (always mints amr="sso")
+        # Resolve or provision SSO user cleanly under strict TOFU hardening (always mints amr="sso")
         try:
-            user_exists = any(u["username"] == normalized_username for u in self.registry.user_service.list_users())
-            if not user_exists:
-                import secrets
-                # Provision new user with random password (never used directly)
-                self.registry.user_service.create_user(normalized_username, secrets.token_hex(32))
+            self.registry.user_service.list_users()
+            self.registry.user_service.resolve_or_provision_sso_user(
+                normalized_username=normalized_username,
+                provider=provider,
+                payload=payload,
+                p_config=p_config,
+                allow_legacy_tofu_binding=bool(p_config.get("allow_legacy_tofu_binding", True)),
+            )
             token = self.registry.user_service.generate_jwt(normalized_username, amr="sso")
-        except (RegistryCorruptionError, InvalidJwtSecretError) as exc:
+        except (RegistryCorruptionError, InvalidJwtSecretError, ServerRestoreFenceError) as exc:
             printer.error(
                 f"SSO login failed due to authentication service error: "
                 f"{sanitize_log_message(str(exc))}"
@@ -2130,33 +2361,26 @@ class AuthServicer(connpy_pb2_grpc.AuthServiceServicer):
                 "Authentication service unavailable",
             )
             return connpy_pb2.LoginResponse()
+        except PermissionError as exc:
+            printer.warning(
+                f"SSO TOFU/binding policy rejected for {normalized_username!r}: "
+                f"{sanitize_log_message(str(exc))}"
+            )
+            context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                sanitize_log_message(str(exc)),
+            )
+            return connpy_pb2.LoginResponse()
         except ValueError as exc:
-            existing_user = None
-            with suppress(ValueError, RegistryCorruptionError, OSError):
-                existing_user = self.registry.user_service.get_user(normalized_username)
-            if existing_user is not None:
-                try:
-                    token = self.registry.user_service.generate_jwt(normalized_username, amr="sso")
-                except (RegistryCorruptionError, InvalidJwtSecretError) as inner_exc:
-                    printer.error(
-                        f"SSO login token generation failed due to authentication service error: "
-                        f"{sanitize_log_message(str(inner_exc))}"
-                    )
-                    context.abort(
-                        grpc.StatusCode.UNAVAILABLE,
-                        "Authentication service unavailable",
-                    )
-                    return connpy_pb2.LoginResponse()
-            else:
-                printer.error(
-                    f"SSO workspace provisioning failed for {normalized_username!r}: "
-                    f"{sanitize_log_message(str(exc))}"
-                )
-                context.abort(
-                    grpc.StatusCode.FAILED_PRECONDITION,
-                    "User workspace provisioning failed; contact administrator",
-                )
-                return connpy_pb2.LoginResponse()
+            printer.error(
+                f"SSO workspace provisioning failed for {normalized_username!r}: "
+                f"{sanitize_log_message(str(exc))}"
+            )
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "User workspace provisioning failed; contact administrator",
+            )
+            return connpy_pb2.LoginResponse()
         except Exception as e:
             context.abort(grpc.StatusCode.INTERNAL, f"Failed to auto-provision user: {str(e)}")
             return connpy_pb2.LoginResponse()
@@ -2331,6 +2555,12 @@ class AuthInterceptor(grpc.ServerInterceptor):
         effective_req_auth_on_empty = bool(
             self.require_auth_on_empty or live_req_auth or is_degraded
         )
+        if getattr(self.registry, "_restore_fence_latched", False):
+            return self._abort_handler(
+                handler_call_details,
+                grpc.StatusCode.UNAVAILABLE,
+                "Server restore fence latched; restart connpy server",
+            )
         if not has_users and not effective_req_auth_on_empty:
             return continuation(handler_call_details)
 
@@ -2591,7 +2821,7 @@ def _is_require_auth_enabled(config, *, server_config=None) -> bool:
     return False
 
 
-def serve(config, port=8048, debug=False, bind_host="[::]"):
+def _build_and_start_grpc_server(config, port=8048, debug=False, bind_host="[::]"):
     from connpy.grpc_layer.user_registry import UserRegistry
     from connpy.services.provider import ServiceProvider
 
@@ -2604,7 +2834,12 @@ def serve(config, port=8048, debug=False, bind_host="[::]"):
             "unauthenticated requests are permitted while zero users are registered."
         )
 
-    fallback_provider = ServiceProvider(config, mode="local", enforce_context=False)
+    fallback_provider = ServiceProvider(
+        config,
+        mode="local",
+        enforce_context=False,
+        is_remote_user_workspace=True,
+    )
     registry = UserRegistry(config.defaultdir)
     server_cfg = registry.get_server_config()
 
@@ -2661,3 +2896,49 @@ def serve(config, port=8048, debug=False, bind_host="[::]"):
         )
     server.start()
     return server
+
+
+def serve(config, port=8048, debug=False, bind_host="[::]"):
+    """Start gRPC server under .server.serve.lock -> .server.lock fence/restart-marker check."""
+    serve_lock = ServerFileLock(config.defaultdir, lock_filename=SERVER_SERVE_LOCK_FILENAME)
+    serve_lock.__enter__()
+    try:
+        with ServerFileLock(config.defaultdir):
+            restore_journal = os.path.join(config.defaultdir, SERVER_RESTORE_JOURNAL_FILENAME)
+            pre_restore_bak = os.path.join(config.defaultdir, SERVER_PRE_RESTORE_BAK_FILENAME)
+            restart_marker = os.path.join(config.defaultdir, SERVER_RESTART_REQUIRED_FILENAME)
+            if os.path.lexists(restore_journal) or os.path.lexists(pre_restore_bak):
+                raise ServerRestoreFenceError(
+                    "Interrupted server restore detected; scale replicas to 0 and run "
+                    "'connpy server restore-recover --resume' or '--rollback' before starting server."
+                )
+            if os.path.lexists(restart_marker):
+                with suppress(FileNotFoundError):
+                    os.unlink(restart_marker)
+                _fsync_dir(config.defaultdir)
+
+        server = _build_and_start_grpc_server(config, port=port, debug=debug, bind_host=bind_host)
+        orig_stop = server.stop
+        lock_state = {"released": False}
+
+        def _release_serve_lock_once():
+            if not lock_state["released"]:
+                lock_state["released"] = True
+                with suppress(Exception):
+                    serve_lock.__exit__(None, None, None)
+
+        def _stop_with_serve_lock_release(grace=None):
+            try:
+                return orig_stop(grace)
+            finally:
+                _release_serve_lock_once()
+
+        server.stop = _stop_with_serve_lock_release
+        server._connpy_serve_lock = serve_lock
+        with suppress(TypeError):
+            weakref.finalize(server, _release_serve_lock_once)
+        return server
+    except BaseException:
+        with suppress(Exception):
+            serve_lock.__exit__(None, None, None)
+        raise

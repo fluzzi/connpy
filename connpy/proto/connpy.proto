@@ -39,6 +39,9 @@ service ConfigService {
     rpc update_setting (UpdateRequest) returns (google.protobuf.Empty) {}
     rpc encrypt_password (EncryptPasswordRequest) returns (EncryptPasswordResponse) {}
     rpc apply_theme_from_file (StringRequest) returns (StructResponse) {}
+    rpc export_user_backup (ExportUserBackupRequest) returns (ExportUserBackupResponse) {}
+    rpc import_user_backup (ImportUserBackupRequest) returns (google.protobuf.Empty) {}
+    rpc export_server_backup (ExportServerBackupRequest) returns (ExportServerBackupResponse) {}
 }
 
 service PluginService {
@@ -291,6 +294,57 @@ message NodeRunResult {
 message FullReplaceRequest {
     google.protobuf.Struct connections = 1;
     google.protobuf.Struct profiles = 2;
+    string expected_inventory_sha256 = 3;
+    bool merge = 4;
+    string inventory_sha256 = 5;
+}
+
+message ExportUserBackupRequest {
+    bool issue_restore_challenge = 1;
+    bool include_ai_sessions = 2;
+    bool include_plugins = 3;
+}
+
+message ExportUserBackupResponse {
+    bytes archive_bytes = 1;
+    string config_yaml = 2;
+    string keybag_json = 3;
+    string vault_keyset_json = 4;
+    string manifest_json = 5;
+    string inventory_sha256 = 6;
+    string security_mode = 7;
+    string username = 8;
+    string effective_sync_instance = 9;
+    bool has_enc_v2 = 10;
+    string restore_challenge_nonce = 11;
+}
+
+message ImportUserBackupRequest {
+    bytes archive_bytes = 1;
+    string config_yaml = 2;
+    string keybag_json = 3;
+    string vault_keyset_json = 4;
+    string expected_inventory_sha256 = 5;
+    bool restore_config = 6;
+    bool restore_nodes = 7;
+    bool restore_ai = 8;
+    string restore_challenge_nonce = 9;
+    bool restore_mcp = 10;
+    bool allow_high_kdf_cost = 11;
+    bool adopt_vault = 12;
+}
+
+message ExportServerBackupRequest {
+    string server_instance = 1;
+    string bundle_passphrase = 2;
+}
+
+message ExportServerBackupResponse {
+    bytes bundle_bytes = 1;
+    string manifest_json = 2;
+    string server_instance = 3;
+    string bundle_sha256 = 4;
+    int64 created_epoch = 5;
 }
 
 message CopilotRequest {

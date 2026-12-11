@@ -3,10 +3,13 @@ import errno
 import getpass
 import hashlib
 import importlib
+import inspect
 import io
 import json
 import os
+import re
 import secrets
+import socket
 import stat
 import sys
 import tempfile
@@ -94,11 +97,22 @@ from ..auth_utils import (
     validate_config_auth_settings,
     validate_fallback_entries,
 )
+from ..configfile import (
+    GENERIC_HOSTNAMES,
+    get_effective_sync_retention,
+    mutation_lock_held_by_current_thread,
+    resolve_sync_instance_with_source,
+    validate_sync_instance,
+    validate_sync_retention,
+)
 from ..secret_store import (
     DEFAULT_ARGON2_MEMORY_COST,
     DEFAULT_ARGON2_PARALLELISM,
     DEFAULT_ARGON2_TIME_COST,
     KEYBAG_FILENAME,
+    MAX_ARGON2_MEMORY_KIB,
+    MAX_ARGON2_PARALLELISM,
+    MAX_ARGON2_TIME_COST,
     PENDING_SYNC_FLUSH_TIMEOUT_SECONDS,
     PORTABLE_KEYBAG_PENDING_FILENAME,
     RESTORE_ARTIFACT_FILENAMES,
@@ -116,15 +130,20 @@ from ..secret_store import (
     _read_regular_0600_text,
     _unlink_pending_raw,
     _write_pending_token_raw,
+    build_ephemeral_secret_store_from_keybag,
     delete_keyring_entry,
     derive_argon2id_key,
     file_fp,
+    generate_node_unique_id,
     is_enc_v2_blob,
     parse_enc_v2_header,
     purge_configdir_session_caches,
     read_keybag_public_header,
     sha256_or_none,
+    unwrap_portable_keybag_ephemeral,
+    validate_locked_vault_write_post_cas,
     validate_portable_keybag_dict,
+    vault_lock_held_by_current_thread,
     verify_live_vault_structural_coherence,
     write_restore_journal_durable,
 )
@@ -141,12 +160,35 @@ from .exceptions import (
     UnsupportedKeySlotError,
     VaultLockBusyError,
 )
+from .node_service import canonical_inventory_sha256
 
 MAX_BACKUP_ZIP_BYTES = 16 * 1024 * 1024
 MAX_BACKUP_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
 MAX_BACKUP_ZIP_ENTRIES = 16
+MAX_GRPC_TRANSFER_PAYLOAD_BYTES = 3 * 1024 * 1024
 _ZIP_READ_CHUNK_BYTES = 65536
 PORTABLE_KEYBAG_FILENAME = "keybag.portable.json"
+BACKUP_MANIFEST_FILENAME = "backup_manifest.json"
+DRIVE_APP_PROPERTY_MAX_BYTES = 124
+DRIVE_USERNAME_PROP_MAX_BYTES = 64
+DRIVE_REMOTE_HOST_PROP_MAX_BYTES = 113
+HOST_FP_FILENAME = ".host_fp"
+_HOST_FP_RE = re.compile(r"^[0-9a-f]{16}$")
+_VALID_BACKUP_SCOPES = frozenset({"local", "remote-user", "server-admin"})
+_VALID_PROFILE_COLLISION_MODES = frozenset({"fail", "keep-local", "take-remote"})
+_HOST_LOCAL_CONFIG_STRIP_KEYS = frozenset(
+    {
+        "sync_instance",
+        "sync_retention",
+        "service_mode",
+        "remote_host",
+        "configfolder",
+        "tls",
+        "server_instance",
+        "host_fp",
+        "server_root",
+    }
+)
 BG_LOCK_BUSY_BACKOFF_SECONDS = 2.0
 MAX_BG_LOCK_BUSY_RETRIES = 1
 _PERMANENT_SYNC_ERROR_TYPES = (
@@ -169,6 +211,145 @@ _RESTORABLE_CONFIG_SCALAR_KEYS = frozenset(
         "disable_fallback_on_insecure_hostkey",
     }
 )
+
+
+def _utf8_truncate_with_hash(value: str, max_bytes: int) -> str:
+    """Fit value deterministically within max_bytes UTF-8, appending #h:<14-hex> on overflow."""
+    text = str(value or "")
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    digest14 = hashlib.sha256(raw).hexdigest()[:14]
+    suffix = f"#h:{digest14}"
+    suffix_len = len(suffix.encode("utf-8"))
+    if suffix_len > max_bytes:
+        return suffix.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+    budget = max_bytes - suffix_len
+    chars: list[str] = []
+    used = 0
+    for ch in text:
+        cb = len(ch.encode("utf-8"))
+        if used + cb > budget:
+            break
+        chars.append(ch)
+        used += cb
+    return f"{''.join(chars)}{suffix}"
+
+
+def _encode_drive_username_prop(username: str) -> str:
+    """Encode username for Drive appProperties within <= 64 UTF-8 bytes."""
+    return _utf8_truncate_with_hash(username, DRIVE_USERNAME_PROP_MAX_BYTES)
+
+
+def _encode_drive_remote_host_prop(remote_host: str) -> str:
+    """Encode remote_host for Drive appProperties within <= 113 UTF-8 bytes."""
+    return _utf8_truncate_with_hash(remote_host, DRIVE_REMOTE_HOST_PROP_MAX_BYTES)
+
+
+def _escape_drive_query_literal(value: str) -> str:
+    """Escape backslashes and single quotes for Google Drive v3 q literals."""
+    return str(value or "").replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _build_drive_app_properties(
+    *,
+    timestamp: int,
+    date_str: str,
+    is_v2: bool = False,
+    scope: str = "local",
+    sync_instance: str | None = None,
+    server_instance: str | None = None,
+    username: str | None = None,
+    remote_host: str | None = None,
+    host_fp: str | None = None,
+    keyset_public_id: str | None = None,
+    portable_revision: int | None = None,
+) -> dict[str, str]:
+    """Construct Drive appProperties strictly bounded by <= 124 UTF-8 bytes per entry."""
+    props: dict[str, str] = {
+        "timestamp": str(timestamp),
+        "date": str(date_str),
+    }
+    if is_v2 or scope != "local" or sync_instance or server_instance or username or remote_host:
+        eff_scope = scope if scope in _VALID_BACKUP_SCOPES else "local"
+        props["schema"] = "2"
+        props["scope"] = eff_scope
+        if sync_instance:
+            props["sync_instance"] = validate_sync_instance(sync_instance)
+        if server_instance:
+            props["server_instance"] = validate_sync_instance(server_instance)
+        if username:
+            props["username"] = _encode_drive_username_prop(username)
+        if remote_host:
+            props["remote_host"] = _encode_drive_remote_host_prop(remote_host)
+        if host_fp:
+            props["host_fp"] = str(host_fp)[:16]
+        if keyset_public_id:
+            props["keyset_public_id"] = str(keyset_public_id)[:48]
+        if portable_revision is not None:
+            props["portable_revision"] = str(int(portable_revision))
+
+    for pk, pv in props.items():
+        pair_bytes = len((str(pk) + str(pv)).encode("utf-8"))
+        if pair_bytes > DRIVE_APP_PROPERTY_MAX_BYTES:
+            raise ValueError(
+                f"Drive appProperty {pk!r} exceeds {DRIVE_APP_PROPERTY_MAX_BYTES} UTF-8 bytes ({pair_bytes})"
+            )
+    return props
+
+
+def _retention_bucket_key(item: dict[str, Any]) -> tuple[str, ...] | None:
+    """Compute exact collision-free v2 retention bucket key; legacy/v1 returns None (never pruned)."""
+    schema = str(item.get("schema") or "").strip()
+    if schema != "2":
+        return None
+    scope = str(item.get("scope") or "local").strip() or "local"
+    if scope == "remote-user":
+        uname = str(item.get("username_prop") or item.get("username") or "")
+        rhost = str(item.get("remote_host_prop") or item.get("remote_host") or "")
+        return ("remote-user", _encode_drive_username_prop(uname), _encode_drive_remote_host_prop(rhost))
+    if scope == "server-admin":
+        s_inst = str(item.get("server_instance") or "")
+        return ("server-admin", s_inst)
+    l_inst = str(item.get("sync_instance") or "")
+    h_fp = str(item.get("host_fp") or "")
+    if not l_inst or l_inst in GENERIC_HOSTNAMES:
+        return ("local", l_inst, h_fp)
+    return ("local", l_inst)
+
+
+def _strip_host_local_config_keys(cfg_sec: dict[str, Any]) -> dict[str, Any]:
+    """Return copy of config section with host-local keys removed."""
+    cleaned = deepcopy(cfg_sec) if isinstance(cfg_sec, dict) else {}
+    for key in _HOST_LOCAL_CONFIG_STRIP_KEYS:
+        cleaned.pop(key, None)
+    return cleaned
+
+
+def _sanitize_ai_section(
+    raw_ai: dict[str, Any],
+    local_ai: Any,
+    *,
+    include_ai_core: bool,
+    include_mcp: bool,
+) -> dict[str, Any]:
+    """Safely restore AI core fields and/or mcp_servers from verified enc:v2 backup."""
+    out = deepcopy(local_ai) if isinstance(local_ai, dict) else {}
+    if include_ai_core:
+        preserved_mcp = deepcopy(out.get("mcp_servers")) if "mcp_servers" in out else None
+        for k, v in raw_ai.items():
+            if k == "mcp_servers":
+                continue
+            out[k] = deepcopy(v)
+        if not include_mcp and preserved_mcp is not None:
+            out["mcp_servers"] = preserved_mcp
+    if include_mcp:
+        raw_mcp = raw_ai.get("mcp_servers")
+        if isinstance(raw_mcp, dict):
+            out["mcp_servers"] = deepcopy(raw_mcp)
+        elif "mcp_servers" in raw_ai and raw_mcp is None:
+            out.pop("mcp_servers", None)
+    return out
 
 
 class SyncService(BaseService):
@@ -199,7 +380,85 @@ class SyncService(BaseService):
         self._bg_sync_pending = False
         self._bg_sync_inflight = False
         self._last_bg_sync_skip_key: str | None = None
+        self._last_wakeup_skipped_due_to_lock: bool = False
         self._active_http_timeout_tls = threading.local()
+        self._upload_meta_tls = threading.local()
+        self._local_host_fp_cache: str | None = None
+        self._wakeup_worker_thread: threading.Thread | None = None
+        if not _is_mock_obj(self.config):
+            with suppress(Exception):
+                self.config._on_portable_slot_updated = self._handle_portable_slot_updated
+
+    def _get_or_compute_local_host_fp(self) -> str:
+        """Lazily load or persist a 16-hex host fingerprint without eagerly mutating init dirs."""
+        if self._local_host_fp_cache and _HOST_FP_RE.fullmatch(self._local_host_fp_cache):
+            return self._local_host_fp_cache
+        config_dir = self._config_dir_or_none()
+        if config_dir and not _is_mock_obj(self.config) and os.path.isdir(config_dir):
+            fp_path = os.path.join(config_dir, HOST_FP_FILENAME)
+            if os.path.lexists(fp_path) and not os.path.islink(fp_path):
+                with suppress(Exception):
+                    existing = _read_regular_0600_text(fp_path, strict_mode=False, max_bytes=128).strip()
+                    if _HOST_FP_RE.fullmatch(existing):
+                        self._local_host_fp_cache = existing
+                        return existing
+            computed = secrets.token_hex(8)
+            with suppress(OSError):
+                _atomic_write_0600_bytes(fp_path, (computed + "\n").encode("utf-8"))
+                self._local_host_fp_cache = computed
+                return computed
+        fallback = hashlib.sha256(
+            f"{socket.gethostname()}:{config_dir or ''}".encode("utf-8", errors="replace")
+        ).hexdigest()[:16]
+        self._local_host_fp_cache = fallback
+        return fallback
+
+    def _handle_portable_slot_updated(
+        self,
+        store_or_event: Any,
+        config_obj: Any = None,
+        event: str | None = None,
+    ) -> None:
+        """Post-VaultFileLock wakeup triggered on passphrase change or recovery rotation."""
+        del config_obj
+        ev_name = store_or_event if isinstance(store_or_event, str) else str(event or "portable_slot_updated")
+        try:
+            cfg_dict = getattr(self.config, "config", None)
+            if not isinstance(cfg_dict, dict) or not cfg_dict.get("sync", False):
+                return
+            if mutation_lock_held_by_current_thread(self.config) or vault_lock_held_by_current_thread():
+                self._last_wakeup_skipped_due_to_lock = True
+                printer.warning(
+                    f"Skipping automatic Drive wake-up sync ({ev_name}) because configuration or vault lock is held "
+                    "on current thread; run 'connpy sync --once' or retry after releasing lock."
+                )
+                config_dir = self._config_dir_or_none()
+                if config_dir and not _is_mock_obj(self.config):
+                    with suppress(Exception), SyncPendingLock(config_dir, non_blocking=True):
+                        _write_pending_token_raw(
+                            config_dir,
+                            secrets.token_hex(16),
+                            reason=f"LockHeld:{ev_name}",
+                            retryable=True,
+                        )
+                return
+
+            self._last_wakeup_skipped_due_to_lock = False
+            if self.check_login_status() is not True:
+                return
+
+            def _wake_worker() -> None:
+                try:
+                    self.compress_and_upload(background=True, heal_malformed_pending=False)
+                except Exception as exc:  # noqa: BLE001
+                    printer.warning(f"Post-slot-update Drive wake-up sync deferred: {exc}")
+
+            worker = threading.Thread(target=_wake_worker, daemon=True)
+            self._wakeup_worker_thread = worker
+            worker.start()
+            worker.join(timeout=5.0)
+        except Exception as exc:  # noqa: BLE001
+            printer.warning(f"Post-slot-update Drive wake-up error isolated cleanly: {exc}")
 
     def _write_gtoken_atomic(self, content: str) -> None:
         if os.path.islink(self.token_file):
@@ -390,30 +649,136 @@ class SyncService(BaseService):
                 pass
         return True if creds.valid else "Invalid"
 
-    def list_backups(self):
-        """List files in Google Drive appDataFolder."""
+    def _call_list_backups_compat(self, **filters) -> list[dict[str, Any]]:
+        """Invoke self.list_backups safely even when tests stub it with a 0-arg callable."""
+        fn = self.list_backups
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            supported = {k: v for k, v in filters.items() if accepts_kw or k in params}
+            if supported:
+                return list(fn(**supported) or [])
+            return list(fn() or [])
+        except TypeError:
+            return list(fn() or [])
+
+    def list_backups(
+        self,
+        *,
+        scope: str | None = None,
+        sync_instance: str | None = None,
+        server_instance: str | None = None,
+        username: str | None = None,
+        remote_host: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List files in Google Drive appDataFolder with full pagination and scope filtering."""
         _, _, build, _, _, _, _, HttpError = _get_google_libs()
         creds = self.get_credentials()
         if not creds:
             printer.error("Not logged in to Google Drive.")
             return []
 
+        clauses = ["trashed = false"]
+        use_query = any(v is not None for v in (scope, sync_instance, server_instance, username, remote_host))
+        if scope is not None:
+            clauses.append(
+                f"appProperties has {{ key='scope' and value='{_escape_drive_query_literal(scope)}' }}"
+            )
+        if sync_instance is not None:
+            clauses.append(
+                f"appProperties has {{ key='sync_instance' and value='{_escape_drive_query_literal(sync_instance)}' }}"
+            )
+        if server_instance is not None:
+            clauses.append(
+                f"appProperties has {{ key='server_instance' and value='{_escape_drive_query_literal(server_instance)}' }}"
+            )
+        if username is not None:
+            u_prop = _encode_drive_username_prop(username)
+            clauses.append(
+                f"appProperties has {{ key='username' and value='{_escape_drive_query_literal(u_prop)}' }}"
+            )
+        if remote_host is not None:
+            h_prop = _encode_drive_remote_host_prop(remote_host)
+            clauses.append(
+                f"appProperties has {{ key='remote_host' and value='{_escape_drive_query_literal(h_prop)}' }}"
+            )
+
         try:
             service = build("drive", "v3", credentials=creds)
-            response = service.files().list(
-                spaces="appDataFolder",
-                fields="files(id, name, appProperties)",
-                pageSize=10,
-            ).execute()
+            files_info: list[dict[str, Any]] = []
+            page_token: str | None = None
+            seen_tokens: set[str] = set()
+            for _page in range(500):
+                req_kwargs: dict[str, Any] = {
+                    "spaces": "appDataFolder",
+                    "fields": "nextPageToken, files(id, name, appProperties)",
+                    "pageSize": 100,
+                }
+                if use_query:
+                    req_kwargs["q"] = " and ".join(clauses)
+                if page_token:
+                    req_kwargs["pageToken"] = page_token
+                response = service.files().list(**req_kwargs).execute()
+                for file in response.get("files", []):
+                    ap = file.get("appProperties") or {}
+                    item = {
+                        "name": file.get("name"),
+                        "id": file.get("id"),
+                        "date": ap.get("date"),
+                        "timestamp": ap.get("timestamp"),
+                        "schema": ap.get("schema"),
+                        "scope": ap.get("scope"),
+                        "sync_instance": ap.get("sync_instance"),
+                        "server_instance": ap.get("server_instance"),
+                        "username": ap.get("username"),
+                        "username_prop": ap.get("username"),
+                        "remote_host": ap.get("remote_host"),
+                        "remote_host_prop": ap.get("remote_host"),
+                        "host_fp": ap.get("host_fp"),
+                        "keyset_public_id": ap.get("keyset_public_id"),
+                        "portable_revision": ap.get("portable_revision"),
+                    }
+                    files_info.append(item)
+                nxt = response.get("nextPageToken")
+                if not isinstance(nxt, str) or not nxt or nxt in seen_tokens:
+                    break
+                seen_tokens.add(nxt)
+                page_token = nxt
 
-            files_info = []
-            for file in response.get("files", []):
-                files_info.append({
-                    "name": file.get("name"),
-                    "id": file.get("id"),
-                    "date": file.get("appProperties", {}).get("date"),
-                    "timestamp": file.get("appProperties", {}).get("timestamp")
-                })
+            # Client-side filter + exact-first disambiguation for mocks or encoded hash matches
+            if use_query:
+                expected_u_prop = _encode_drive_username_prop(username) if username is not None else None
+                expected_h_prop = _encode_drive_remote_host_prop(remote_host) if remote_host is not None else None
+                filtered: list[dict[str, Any]] = []
+                for it in files_info:
+                    if scope is not None and (it.get("scope") or "local") != scope:
+                        continue
+                    if sync_instance is not None and it.get("sync_instance") != sync_instance:
+                        continue
+                    if server_instance is not None and it.get("server_instance") != server_instance:
+                        continue
+                    if expected_u_prop is not None:
+                        iu = it.get("username")
+                        if iu != expected_u_prop and not (
+                            len(str(username).encode("utf-8")) <= DRIVE_USERNAME_PROP_MAX_BYTES and iu == username
+                        ):
+                            continue
+                    if expected_h_prop is not None:
+                        ih = it.get("remote_host")
+                        if ih != expected_h_prop and not (
+                            len(str(remote_host).encode("utf-8")) <= DRIVE_REMOTE_HOST_PROP_MAX_BYTES and ih == remote_host
+                        ):
+                            continue
+                    filtered.append(it)
+                if username is not None:
+                    filtered.sort(
+                        key=lambda x: (
+                            0 if x.get("username") == username else 1,
+                            -(int(x.get("timestamp") or 0) if str(x.get("timestamp") or "").isdigit() else 0),
+                        )
+                    )
+                return filtered
             return files_info
         except HttpError as error:
             printer.error(f"Google Drive API error: {error}")
@@ -545,16 +910,32 @@ class SyncService(BaseService):
         background: bool = False,
         heal_malformed_pending: bool | None = None,
         _http_timeout: float | None = None,
+        scope: str = "local",
+        sync_instance: str | None = None,
+        dry_run: bool = False,
     ):
-        """Compress config/portable keybag (NEVER .osk) cleanly in Phase A, upload lock-free, and clear pending in Phase B."""
+        """Compress config/portable keybag (NEVER .osk), upload first, then enforce exact-bucket retention."""
+        if scope not in _VALID_BACKUP_SCOPES:
+            raise InvalidConfigurationError(f"Unsupported backup scope: {scope!r}")
         eff_heal = (not background) if heal_malformed_pending is None else bool(heal_malformed_pending)
         is_mock = _is_mock_obj(self.config)
         config_dir = self._config_dir_or_none()
         observed_pending_token: str | None = None
         timestamp = int(time.time() * 1000)
+        is_v2 = False
+        portable_kb: dict[str, Any] | None = None
+        eff_sync_instance = (
+            validate_sync_instance(sync_instance) if sync_instance is not None else None
+        )
+        local_host_fp: str | None = None
 
         with tempfile.TemporaryDirectory() as tmp_dir:
-            zip_path = os.path.join(tmp_dir, f"connpy-backup-{timestamp}.zip")
+            zip_name = (
+                f"connpy-backup-{eff_sync_instance}-{timestamp}.zip"
+                if eff_sync_instance
+                else f"connpy-backup-{timestamp}.zip"
+            )
+            zip_path = os.path.join(tmp_dir, zip_name)
 
             if is_mock or not config_dir or not os.path.isdir(config_dir):
                 with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zipf:
@@ -572,69 +953,114 @@ class SyncService(BaseService):
                     "RSA key (.osk) excluded from Drive backup (local .osk preserved; Zero-Knowledge key sync arrives in SPEC-20)."
                 )
             else:
-                # Phase A: Hold _mutation_lock -> VaultFileLock (then leaf SyncPendingLock) to snapshot coherently.
-                with self.config._mutation_lock, VaultFileLock(config_dir, non_blocking=background):
-                    _assert_no_active_journals_locked(config_dir)
-                    is_v2 = self._is_v2_security_active_safe()
+                # Phase A: Acquire _mutation_lock (non-blocking in background so raw RLock never deadlocks) -> VaultFileLock
+                acquired_mut = self.config._mutation_lock.acquire(blocking=not background)
+                if not acquired_mut:
+                    raise VaultLockBusyError("Configuration mutation lock busy during background sync")
+                try:
+                    with VaultFileLock(config_dir, non_blocking=background):
+                        _assert_no_active_journals_locked(config_dir)
+                        is_v2 = self._is_v2_security_active_safe()
 
-                    with SyncPendingLock(config_dir, timeout=1.0, non_blocking=background):
-                        observed = _read_pending_token_raw(config_dir)
-                        if observed == "present_malformed" and eff_heal:
-                            healed_tok = secrets.token_hex(16)
-                            _write_pending_token_raw(
-                                config_dir,
-                                healed_tok,
-                                reason="healed_malformed",
-                                retryable=True,
-                            )
-                            observed_pending_token = healed_tok
+                        with SyncPendingLock(config_dir, timeout=1.0, non_blocking=background):
+                            observed = _read_pending_token_raw(config_dir)
+                            if observed == "present_malformed" and eff_heal:
+                                healed_tok = secrets.token_hex(16)
+                                _write_pending_token_raw(
+                                    config_dir,
+                                    healed_tok,
+                                    reason="healed_malformed",
+                                    retryable=True,
+                                )
+                                observed_pending_token = healed_tok
+                            else:
+                                observed_pending_token = observed
+
+                        if is_v2:
+                            store = getattr(self.config, "secret_store", None)
+                            if store is None:
+                                raise KeybagIntegrityError("enc:v2 is active without SecretStore")
+                            kb_hdr = read_keybag_public_header(store.keybag_path)
+                            consistency = store.check_vault_keyset_consistency()
+                            if not consistency.get("consistent"):
+                                raise KeybagIntegrityError(
+                                    f".vault.keyset consistency failure before sync: {consistency.get('reason')}"
+                                )
+                            portable_kb = store.export_portable_keybag()
+                            declared_kids = set(kb_hdr["deks"].keys()) | {kb_hdr["active_kid"]}
                         else:
-                            observed_pending_token = observed
+                            declared_kids = set()
 
-                    portable_kb: dict[str, Any] | None = None
-                    if is_v2:
-                        store = getattr(self.config, "secret_store", None)
-                        if store is None:
-                            raise KeybagIntegrityError("enc:v2 is active without SecretStore")
-                        kb_hdr = read_keybag_public_header(store.keybag_path)
-                        consistency = store.check_vault_keyset_consistency()
-                        if not consistency.get("consistent"):
-                            raise KeybagIntegrityError(
-                                f".vault.keyset consistency failure before sync: {consistency.get('reason')}"
+                        if remote_data is not None:
+                            _validate_inventory_dict_secrets(
+                                remote_data,
+                                v2_active=is_v2,
+                                declared_kids=declared_kids,
+                                is_remote=True,
                             )
-                        portable_kb = store.export_portable_keybag()
-                        declared_kids = set(kb_hdr["deks"].keys()) | {kb_hdr["active_kid"]}
-                    else:
-                        declared_kids = set()
+                            if eff_sync_instance is None:
+                                resolved_inst, _src = resolve_sync_instance_with_source(
+                                    remote_data.get("config") or {}
+                                )
+                                eff_sync_instance = resolved_inst
+                            snap_bytes = yaml.safe_dump(
+                                remote_data, default_flow_style=False, sort_keys=False
+                            ).encode("utf-8")
+                        else:
+                            snap_fp_before = file_fp(self.config.file)
+                            raw_cfg_text = _read_regular_0600_text(
+                                self.config.file,
+                                strict_mode=True,
+                                max_bytes=MAX_BACKUP_UNCOMPRESSED_BYTES,
+                            )
+                            parsed_cfg = yaml.safe_load(raw_cfg_text)
+                            _validate_inventory_dict_secrets(
+                                parsed_cfg,
+                                v2_active=is_v2,
+                                declared_kids=declared_kids,
+                                is_remote=False,
+                            )
+                            cfg_sec = parsed_cfg.get("config") if isinstance(parsed_cfg, dict) else {}
+                            if not isinstance(cfg_sec, dict):
+                                cfg_sec = {}
+                            if eff_sync_instance is None:
+                                resolved_inst, inst_src = resolve_sync_instance_with_source(cfg_sec)
+                                eff_sync_instance = resolved_inst
+                                if (
+                                    is_v2
+                                    and scope == "local"
+                                    and inst_src in ("hostname", "hostname_canonical")
+                                    and not getattr(self.config, "_is_remote_user_workspace", False)
+                                ):
+                                    self.config._ensure_in_memory_fresh_unlocked()
+                                    self.config.config["sync_instance"] = eff_sync_instance
+                                    self.config._saveconfig_unlocked(
+                                        self.config.file,
+                                        _raise_on_error=True,
+                                        expected_fingerprint=snap_fp_before[-4:],
+                                    )
+                                    snap_fp_before = file_fp(self.config.file)
+                                    raw_cfg_text = _read_regular_0600_text(
+                                        self.config.file,
+                                        strict_mode=True,
+                                        max_bytes=MAX_BACKUP_UNCOMPRESSED_BYTES,
+                                    )
+                                elif is_v2 and scope == "local" and inst_src in ("generic_hostname", "hostname_generic"):
+                                    printer.warning(
+                                        f"Generic hostname {socket.gethostname()!r} detected; not auto-pinning "
+                                        "'sync_instance'. Set a unique name with 'connpy config --sync-instance <name>'."
+                                    )
+                            snap_fp_after = file_fp(self.config.file)
+                            if snap_fp_after != snap_fp_before:
+                                raise InvalidConfigurationError(
+                                    "Snapshot changed concurrently during Phase A archive assembly"
+                                )
+                            snap_bytes = raw_cfg_text.encode("utf-8")
+                finally:
+                    self.config._mutation_lock.release()
 
-                    if remote_data is not None:
-                        _validate_inventory_dict_secrets(
-                            remote_data,
-                            v2_active=is_v2,
-                            declared_kids=declared_kids,
-                            is_remote=True,
-                        )
-                        snap_bytes = yaml.safe_dump(remote_data, default_flow_style=False, sort_keys=False).encode("utf-8")
-                    else:
-                        snap_fp_before = file_fp(self.config.file)
-                        raw_cfg_text = _read_regular_0600_text(
-                            self.config.file,
-                            strict_mode=True,
-                            max_bytes=MAX_BACKUP_UNCOMPRESSED_BYTES,
-                        )
-                        parsed_cfg = yaml.safe_load(raw_cfg_text)
-                        _validate_inventory_dict_secrets(
-                            parsed_cfg,
-                            v2_active=is_v2,
-                            declared_kids=declared_kids,
-                            is_remote=False,
-                        )
-                        snap_fp_after = file_fp(self.config.file)
-                        if snap_fp_after != snap_fp_before:
-                            raise InvalidConfigurationError(
-                                "Snapshot changed concurrently during Phase A archive assembly"
-                            )
-                        snap_bytes = raw_cfg_text.encode("utf-8")
+                if is_v2 and scope == "local":
+                    local_host_fp = self._get_or_compute_local_host_fp()
 
                 with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zipf:
                     zipf.writestr("config.yaml", snap_bytes)
@@ -643,24 +1069,70 @@ class SyncService(BaseService):
                             PORTABLE_KEYBAG_FILENAME,
                             json.dumps(portable_kb, indent=2, sort_keys=False),
                         )
+                        manifest_doc = {
+                            "schema": 2,
+                            "scope": scope,
+                            "sync_instance": eff_sync_instance or "",
+                            "host_fp": local_host_fp or "",
+                            "keyset_public_id": portable_kb["keyset_public_id"],
+                            "portable_revision": int(portable_kb["portable_revision"]),
+                            "created_at": datetime.datetime.now(tz=_UTC).isoformat(),
+                        }
+                        zipf.writestr(
+                            BACKUP_MANIFEST_FILENAME,
+                            json.dumps(manifest_doc, indent=2, sort_keys=True),
+                        )
 
                 if not is_v2:
                     printer.warning(
                         "RSA key (.osk) excluded from Drive backup (local .osk preserved; Zero-Knowledge key sync arrives in SPEC-20)."
                     )
 
+            if dry_run:
+                return True
+
             prev_timeout = getattr(self._active_http_timeout_tls, "seconds", None)
+            prev_props = getattr(self._upload_meta_tls, "pending_props", None)
             if _http_timeout is not None:
                 self._active_http_timeout_tls.seconds = float(_http_timeout)
+            date_str = datetime.datetime.fromtimestamp(timestamp / 1000, tz=_UTC).strftime("%Y-%m-%d %H:%M:%S")
+            if is_v2 and portable_kb is not None:
+                self._upload_meta_tls.pending_props = _build_drive_app_properties(
+                    timestamp=timestamp,
+                    date_str=date_str,
+                    is_v2=True,
+                    scope=scope,
+                    sync_instance=eff_sync_instance,
+                    host_fp=local_host_fp,
+                    keyset_public_id=portable_kb["keyset_public_id"],
+                    portable_revision=int(portable_kb["portable_revision"]),
+                )
+            else:
+                self._upload_meta_tls.pending_props = None
             try:
-                backups = self.list_backups()
-                if len(backups) >= 100:
-                    oldest = min(backups, key=lambda x: x["timestamp"] or "0")
-                    self.delete_backup(oldest["id"])
+                # Upload FIRST; prune old backups in the same exact v2 bucket AFTER upload succeeds
                 uploaded = bool(self.upload_file(zip_path, timestamp))
+                if uploaded and is_v2 and not is_mock:
+                    cfg_dict = getattr(self.config, "config", None)
+                    keep_n = get_effective_sync_retention(cfg_dict if isinstance(cfg_dict, dict) else {})
+                    with suppress(Exception):
+                        existing = self._call_list_backups_compat(
+                            scope=scope,
+                            sync_instance=eff_sync_instance,
+                        )
+                        if existing:
+                            self.prune_backups(
+                                scope=scope,
+                                sync_instance=eff_sync_instance,
+                                host_fp=local_host_fp,
+                                keep_count=keep_n,
+                                dry_run=False,
+                                _existing_backups=existing,
+                            )
             finally:
                 if _http_timeout is not None:
                     self._active_http_timeout_tls.seconds = prev_timeout
+                self._upload_meta_tls.pending_props = prev_props
 
         if (
             uploaded
@@ -707,14 +1179,17 @@ class SyncService(BaseService):
 
         service = self._build_drive_service(build, creds)
         date_str = datetime.datetime.fromtimestamp(timestamp / 1000, tz=_UTC).strftime("%Y-%m-%d %H:%M:%S")
+        tls_props = getattr(self._upload_meta_tls, "pending_props", None)
+        app_props = (
+            dict(tls_props)
+            if isinstance(tls_props, dict) and tls_props
+            else {"timestamp": str(timestamp), "date": date_str}
+        )
 
         file_metadata = {
             "name": os.path.basename(file_path),
             "parents": ["appDataFolder"],
-            "appProperties": {
-                "timestamp": str(timestamp),
-                "date": date_str,
-            },
+            "appProperties": app_props,
         }
         media = MediaFileUpload(file_path)
         try:
@@ -726,17 +1201,115 @@ class SyncService(BaseService):
             return False
 
     def delete_backup(self, file_id):
-        """Delete a backup from Drive."""
-        _, _, build, _, _, _, _, _ = _get_google_libs()
+        """Delete a backup from Drive cleanly (treating HTTP 404 as idempotent success)."""
+        _, _, build, _, _, _, _, HttpError = _get_google_libs()
         creds = self.get_credentials()
-        if not creds: return False
+        if not creds:
+            return False
         try:
             service = build("drive", "v3", credentials=creds)
             service.files().delete(fileId=file_id).execute()
             return True
         except Exception as e:
+            if isinstance(e, HttpError) or type(e).__name__ == "HttpError":
+                status = getattr(getattr(e, "resp", None), "status", None) or getattr(e, "status_code", None)
+                if int(status or 0) == 404:
+                    return True
             printer.error(f"Delete failed: {e}")
             return False
+
+    def prune_backups(
+        self,
+        *,
+        scope: str | None = None,
+        sync_instance: str | None = None,
+        server_instance: str | None = None,
+        username: str | None = None,
+        remote_host: str | None = None,
+        host_fp: str | None = None,
+        keep_count: int | None = None,
+        dry_run: bool = False,
+        all_scopes: bool = False,
+        _existing_backups: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Prune only v2 backups within exact scope/instance retention buckets (never legacy v1)."""
+        cfg_dict = getattr(self.config, "config", None)
+        keep = validate_sync_retention(
+            keep_count
+            if keep_count is not None
+            else get_effective_sync_retention(cfg_dict if isinstance(cfg_dict, dict) else {})
+        )
+        if _existing_backups is not None:
+            items = list(_existing_backups)
+        elif all_scopes:
+            items = self._call_list_backups_compat()
+        else:
+            items = self._call_list_backups_compat(
+                scope=scope,
+                sync_instance=sync_instance,
+                server_instance=server_instance,
+                username=username,
+                remote_host=remote_host,
+            )
+
+        target_bucket: tuple[str, ...] | None = None
+        if not all_scopes and scope is not None:
+            if scope == "local":
+                inst = sync_instance or ""
+                if not inst or inst in GENERIC_HOSTNAMES:
+                    eff_fp = host_fp if host_fp is not None else self._get_or_compute_local_host_fp()
+                    target_bucket = ("local", inst, eff_fp)
+                else:
+                    target_bucket = ("local", inst)
+            elif scope == "remote-user" and username is not None:
+                target_bucket = (
+                    "remote-user",
+                    _encode_drive_username_prop(username),
+                    _encode_drive_remote_host_prop(remote_host or ""),
+                )
+            elif scope == "server-admin" and server_instance is not None:
+                target_bucket = ("server-admin", server_instance)
+
+        buckets: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+        preserved_legacy: list[dict[str, Any]] = []
+        for item in items:
+            bkey = _retention_bucket_key(item)
+            if bkey is None:
+                preserved_legacy.append(item)
+                continue
+            if target_bucket is not None and bkey != target_bucket:
+                continue
+            buckets.setdefault(bkey, []).append(item)
+
+        would_delete: list[dict[str, Any]] = []
+        kept: list[dict[str, Any]] = []
+        deleted: list[dict[str, Any]] = []
+        for group in buckets.values():
+            ordered = sorted(
+                group,
+                key=lambda x: (
+                    int(x.get("timestamp") or 0) if str(x.get("timestamp") or "").isdigit() else 0,
+                    str(x.get("id") or ""),
+                ),
+                reverse=True,
+            )
+            kept.extend(ordered[:keep])
+            would_delete.extend(ordered[keep:])
+
+        if not dry_run:
+            for victim in would_delete:
+                vid = victim.get("id")
+                if vid and self.delete_backup(vid):
+                    deleted.append(victim)
+
+        return {
+            "dry_run": bool(dry_run),
+            "keep": keep,
+            "kept": kept,
+            "would_delete": would_delete,
+            "deleted": deleted,
+            "preserved_legacy": preserved_legacy,
+        }
 
     def restore_backup(
         self,
@@ -750,6 +1323,11 @@ class SyncService(BaseService):
         recovery_key: str | None = None,
         passphrase_provider=None,
         interactive: bool = True,
+        restore_ai: bool | None = None,
+        restore_mcp: bool | None = None,
+        allow_high_kdf_cost: bool = False,
+        scope: str | None = None,
+        sync_instance: str | None = None,
     ):
         """Download and restore a Drive backup atomically."""
         config_dir = self._config_dir_or_none()
@@ -757,7 +1335,10 @@ class SyncService(BaseService):
             with VaultFileLock(config_dir):
                 _assert_no_active_journals_locked(config_dir)
 
-        backups = self.list_backups()
+        backups = self._call_list_backups_compat(
+            scope=scope,
+            sync_instance=sync_instance,
+        )
         if not backups:
             printer.error("No backups found.")
             return None
@@ -783,6 +1364,9 @@ class SyncService(BaseService):
                     recovery_key=recovery_key,
                     passphrase_provider=passphrase_provider,
                     interactive=interactive,
+                    restore_ai=restore_ai,
+                    restore_mcp=restore_mcp,
+                    allow_high_kdf_cost=allow_high_kdf_cost,
                 )
         return False
 
@@ -915,14 +1499,43 @@ class SyncService(BaseService):
                 raise TypeError("Backup config payload must be a YAML mapping")
             return parsed, names
 
-    def _sanitize_restored_config(self, raw_cfg: object, local_config: dict) -> dict:
+    def _sanitize_restored_config(
+        self,
+        raw_cfg: object,
+        local_config: dict,
+        *,
+        restore_ai: bool = False,
+        restore_mcp: bool = False,
+        strip_host_local: bool = False,
+        include_scalars: bool = True,
+    ) -> dict:
         if not isinstance(raw_cfg, dict):
             return local_config
 
+        src_cfg = _strip_host_local_config_keys(raw_cfg) if strip_host_local else raw_cfg
         current_mode = local_config.get("service_mode", "local")
         current_remote = local_config.get("remote_host")
+        current_sync_instance = local_config.get("sync_instance")
+        current_sync_retention = local_config.get("sync_retention")
+        current_tls = deepcopy(local_config.get("tls")) if "tls" in local_config else None
+        current_cfgfolder = local_config.get("configfolder")
 
-        for k, v in raw_cfg.items():
+        for k, v in src_cfg.items():
+            if k in _HOST_LOCAL_CONFIG_STRIP_KEYS:
+                continue
+            if k == "ai":
+                if (restore_ai or restore_mcp) and isinstance(v, dict):
+                    local_config["ai"] = _sanitize_ai_section(
+                        v,
+                        local_config.get("ai"),
+                        include_ai_core=restore_ai,
+                        include_mcp=restore_mcp,
+                    )
+                elif include_scalars and not (restore_ai or restore_mcp):
+                    printer.warning(f"Ignoring non-restorable config key '{k}' from Drive backup for security.")
+                continue
+            if not include_scalars:
+                continue
             if k in _RESTORABLE_CONFIG_SCALAR_KEYS:
                 if k in ("case", "fzf", "sync", "sync_remote", "disable_fallback_on_insecure_hostkey"):
                     if isinstance(v, bool):
@@ -954,9 +1567,22 @@ class SyncService(BaseService):
             else:
                 printer.warning(f"Ignoring non-restorable config key '{k}' from Drive backup for security.")
 
-        local_config["service_mode"] = current_mode
-        if current_remote:
-            local_config["remote_host"] = current_remote
+        if strip_host_local:
+            for hk in _HOST_LOCAL_CONFIG_STRIP_KEYS:
+                local_config.pop(hk, None)
+        else:
+            local_config["service_mode"] = current_mode
+            if current_remote:
+                local_config["remote_host"] = current_remote
+            if current_sync_instance is not None:
+                local_config["sync_instance"] = current_sync_instance
+            if current_sync_retention is not None:
+                local_config["sync_retention"] = current_sync_retention
+            if current_tls is not None:
+                local_config["tls"] = current_tls
+            if current_cfgfolder is not None:
+                local_config["configfolder"] = current_cfgfolder
+
         validate_config_auth_settings(local_config)
         return local_config
 
@@ -972,11 +1598,20 @@ class SyncService(BaseService):
         recovery_key: str | None = None,
         passphrase_provider=None,
         interactive: bool = True,
+        restore_ai: bool | None = None,
+        restore_mcp: bool | None = None,
+        allow_high_kdf_cost: bool = False,
+        adopt_vault: bool = False,
+        _strip_host_local: bool = False,
+        _skip_sync_pending_lock: bool = False,
+        _expected_local_fp: tuple[Any, ...] | None = None,
+        _allow_zk_server_commit: bool = False,
         step1_hook=None,
         step2_hook=None,
         step3_hook=None,
     ):
         """Execute bounded, Zero-Knowledge, 5-file CAS transactional restoration."""
+        del _skip_sync_pending_lock
         is_mock = _is_mock_obj(self.config)
         config_dir = self._config_dir_or_none()
         if is_mock or not config_dir:
@@ -987,7 +1622,9 @@ class SyncService(BaseService):
                 app_instance=app_instance,
             )
 
-        if force_rekey and (
+        eff_force_rekey = bool(force_rekey or adopt_vault)
+        is_remote_ws = bool(getattr(self.config, "_is_remote_user_workspace", False))
+        if eff_force_rekey and not adopt_vault and not is_remote_ws and (
             (app_instance is not None and getattr(app_instance.services, "mode", "local") == "remote")
             or (
                 isinstance(getattr(self.config, "config", None), dict)
@@ -995,15 +1632,17 @@ class SyncService(BaseService):
             )
         ):
             raise InvalidConfigurationError(
-                "--force-rekey is not supported in remote mode before SPEC-22; "
-                "switch to local mode or restore locally first."
+                "--force-rekey in remote mode requires '--scope remote-user --adopt-vault' or '--remote-to-local --replace --adopt-vault'."
             )
 
         with VaultFileLock(config_dir):
             _assert_no_active_journals_locked(config_dir)
 
         try:
-            backup_data, names, portable_kb = self._load_backup_zip_with_portable_keybag(zip_path)
+            backup_data, names, portable_kb = self._load_backup_zip_with_portable_keybag(
+                zip_path,
+                allow_high_kdf_cost=allow_high_kdf_cost,
+            )
         except (ValueError, zipfile.BadZipFile, OSError, yaml.YAMLError) as exc:
             printer.error(f"Restoration failed: {exc}")
             return False
@@ -1045,6 +1684,12 @@ class SyncService(BaseService):
         proven_deks: dict[str, bytes] | None = None
 
         if portable_kb is None:
+            if restore_ai is True or restore_mcp is True:
+                raise LegacyCiphertextRejectedError(
+                    "Restoring AI/MCP configuration requires an enc:v2 Zero-Knowledge backup with keybag.portable.json"
+                )
+            eff_restore_ai = False
+            eff_restore_mcp = False
             if local_kb_exists or local_min_sec >= 2:
                 raise LegacyCiphertextRejectedError(
                     "Cannot restore a legacy v1 backup (missing keybag.portable.json) onto an enc:v2 vault"
@@ -1067,6 +1712,15 @@ class SyncService(BaseService):
             branch = "branch_0_v1"
         else:
             # Backup is enc:v2 ZK archive
+            eff_restore_ai = bool(restore_config) if restore_ai is None else bool(restore_ai)
+            eff_restore_mcp = bool(restore_config) if restore_mcp is None else bool(restore_mcp)
+            if VAULT_KEYSET_FILENAME in names:
+                with zipfile.ZipFile(zip_path, "r") as zipf:
+                    ks_in_zip = self._read_bounded_zip_entry_text(zipf, VAULT_KEYSET_FILENAME).strip()
+                if ks_in_zip and ks_in_zip != portable_kb["keyset_public_id"]:
+                    raise KeybagIntegrityError(
+                        "Backup .vault.keyset does not match keybag.portable.json keyset_public_id"
+                    )
             declared_backup_kids = set(portable_kb["deks"].keys()) | {portable_kb["active_kid"]}
             _validate_inventory_dict_secrets(
                 backup_data,
@@ -1076,25 +1730,42 @@ class SyncService(BaseService):
             )
             backup_pub = portable_kb["keyset_public_id"]
 
+            def _maybe_prove_kb(use_local_store: SecretStore | None) -> tuple[bytes | None, dict[str, bytes] | None, str]:
+                if _allow_zk_server_commit and passphrase is None and recovery_key is None:
+                    try:
+                        return _prove_portable_keybag_unlockability(
+                            portable_kb,
+                            local_store=use_local_store,
+                            passphrase=None,
+                            recovery_key=None,
+                            passphrase_provider=None,
+                            interactive=False,
+                            allow_high_kdf_cost=allow_high_kdf_cost,
+                        )
+                    except KeybagLockedError:
+                        return None, None, "zk_server_commit"
+                return _prove_portable_keybag_unlockability(
+                    portable_kb,
+                    local_store=use_local_store,
+                    passphrase=passphrase,
+                    recovery_key=recovery_key,
+                    passphrase_provider=passphrase_provider,
+                    interactive=interactive,
+                    allow_high_kdf_cost=allow_high_kdf_cost,
+                )
+
             if local_kb_hdr is not None:
                 local_pub = local_kb_hdr["keyset_public_id"]
                 if backup_pub == local_pub:
                     if (
                         int(portable_kb["portable_revision"]) < int(local_kb_hdr["portable_revision"])
-                        and not force_rekey
+                        and not eff_force_rekey
                     ):
                         raise KeybagSecurityFloorError(
                             f"Drive backup portable_revision ({portable_kb['portable_revision']}) "
                             f"is older than local ({local_kb_hdr['portable_revision']}); use --force-rekey if intentional."
                         )
-                    proven_vmk, proven_deks, unlock_kind = _prove_portable_keybag_unlockability(
-                        portable_kb,
-                        local_store=store,
-                        passphrase=passphrase,
-                        recovery_key=recovery_key,
-                        passphrase_provider=passphrase_provider,
-                        interactive=interactive,
-                    )
+                    proven_vmk, proven_deks, unlock_kind = _maybe_prove_kb(store)
                     new_keyset_public_id = backup_pub
                     target_osk_absent = True
                     if unlock_kind == "dek_only_sidecar":
@@ -1122,19 +1793,12 @@ class SyncService(BaseService):
                         target_keybag_dict = merged
                         target_pending_sidecar_dict = None
                 else:
-                    if not force_rekey:
+                    if not eff_force_rekey:
                         raise ActiveKeyMismatchError(
                             "Drive backup keyset_public_id does not match local vault keybag; "
                             "pass --force-rekey to replace the local keybag."
                         )
-                    proven_vmk, proven_deks, _uk = _prove_portable_keybag_unlockability(
-                        portable_kb,
-                        local_store=None,
-                        passphrase=passphrase,
-                        recovery_key=recovery_key,
-                        passphrase_provider=passphrase_provider,
-                        interactive=interactive,
-                    )
+                    proven_vmk, proven_deks, _uk = _maybe_prove_kb(None)
                     branch = "branch_3_replace_keyset"
                     old_keyset_public_id = local_pub
                     old_keyring_account = _extract_old_keyring_account(
@@ -1147,21 +1811,14 @@ class SyncService(BaseService):
                     target_osk_absent = True
             else:
                 if local_cfg_exists:
-                    if not force_rekey and _v1_config_has_user_secrets_or_nodes(local_disk_data or {}):
+                    if not eff_force_rekey and _v1_config_has_user_secrets_or_nodes(local_disk_data or {}):
                         raise InvalidConfigurationError(
                             "Local v1 vault exists with nodes/secrets; pass --force-rekey to replace with enc:v2 backup."
                         )
                     branch = "branch_4_v1_to_v2"
                 else:
                     branch = "branch_5_dr"
-                proven_vmk, proven_deks, _uk = _prove_portable_keybag_unlockability(
-                    portable_kb,
-                    local_store=None,
-                    passphrase=passphrase,
-                    recovery_key=recovery_key,
-                    passphrase_provider=passphrase_provider,
-                    interactive=interactive,
-                )
+                proven_vmk, proven_deks, _uk = _maybe_prove_kb(None)
                 new_keyset_public_id = backup_pub
                 target_keybag_dict = _portable_to_full_keybag_dict(portable_kb)
                 target_pending_sidecar_dict = None
@@ -1181,11 +1838,19 @@ class SyncService(BaseService):
             and all(isinstance(local_disk_data.get(k), dict) for k in ("config", "connections", "profiles"))
             else {"config": {"case": False, "idletime": 30, "fzf": False}, "connections": {}, "profiles": {}}
         )
-        if restore_config and "config" in backup_data:
+        eff_strip_local = bool(_strip_host_local or is_remote_ws)
+        if (restore_config or eff_restore_ai or eff_restore_mcp) and "config" in backup_data:
             base_doc["config"] = self._sanitize_restored_config(
                 backup_data.get("config"),
                 deepcopy(base_doc["config"]),
+                restore_ai=eff_restore_ai,
+                restore_mcp=eff_restore_mcp,
+                strip_host_local=eff_strip_local,
+                include_scalars=bool(restore_config),
             )
+        elif eff_strip_local:
+            for hk in ("sync_instance", "sync_retention"):
+                base_doc["config"].pop(hk, None)
         if restore_nodes and backup_data:
             has_conn = "connections" in backup_data
             has_prof = "profiles" in backup_data
@@ -1204,7 +1869,15 @@ class SyncService(BaseService):
             )
 
         if branch in ("branch_3_replace_keyset", "branch_4_v1_to_v2"):
-            cleared_fields = _clear_incompatible_ai_sso_secrets(base_doc["config"])
+            new_kids = (
+                (set(target_keybag_dict["deks"].keys()) | {target_keybag_dict["active_kid"]})
+                if target_keybag_dict is not None
+                else None
+            )
+            cleared_fields = _clear_incompatible_ai_sso_secrets(
+                base_doc["config"],
+                declared_kids=new_kids,
+            )
             if cleared_fields:
                 printer.warning(
                     "Cleared incompatible local AI/SSO secrets during keyset replacement restore "
@@ -1254,6 +1927,12 @@ class SyncService(BaseService):
         try:
             with VaultFileLock(config_dir):
                 _assert_no_active_journals_locked(config_dir)
+                if _expected_local_fp is not None:
+                    cur_fp = file_fp(self.config.file)
+                    if cur_fp != _expected_local_fp:
+                        raise InvalidConfigurationError(
+                            "Local config.yaml changed concurrently during restore preparation (CAS mismatch); please retry."
+                        )
                 # Re-verify keybag stamp has not raced since pre-check
                 if local_kb_hdr is not None:
                     cur_kb_hdr = read_keybag_public_header(os.path.join(config_dir, KEYBAG_FILENAME))
@@ -1453,7 +2132,7 @@ class SyncService(BaseService):
             return False
 
     def _load_backup_zip_with_portable_keybag(
-        self, zip_path: str
+        self, zip_path: str, *, allow_high_kdf_cost: bool = False
     ) -> tuple[dict, list[str], dict[str, Any] | None]:
         backup_data, names = self._load_backup_zip_safe(zip_path)
         portable_kb: dict[str, Any] | None = None
@@ -1466,8 +2145,885 @@ class SyncService(BaseService):
                 raise KeybagIntegrityError(
                     f"Corrupt {PORTABLE_KEYBAG_FILENAME} in Drive backup: {exc}"
                 ) from None
-            portable_kb = validate_portable_keybag_dict(parsed_kb)
+            portable_kb = validate_portable_keybag_dict(
+                parsed_kb,
+                enforce_untrusted_ceilings=not allow_high_kdf_cost,
+                allow_high_kdf_cost=allow_high_kdf_cost,
+            )
         return backup_data, names, portable_kb
+
+    def sync_remote_user_backup(
+        self,
+        app_instance,
+        *,
+        sync_instance: str | None = None,
+        dry_run: bool = False,
+    ) -> bool:
+        """Scope 2 (remote-user): Export remote user workspace over TLS and upload to Google Drive."""
+        cfg_remote = getattr(app_instance.services, "config_remote", None) or app_instance.services.config_svc
+        export_fn = getattr(cfg_remote, "export_user_backup", None) or getattr(
+            cfg_remote, "export_user_backup_bundle", None
+        )
+        if not callable(export_fn):
+            raise InvalidConfigurationError("Remote backup export RPC is not available.")
+        bundle = export_fn(issue_restore_challenge=False)
+        archive_bytes = bundle.get("archive_bytes") or b""
+        config_yaml_text = str(bundle.get("config_yaml") or "")
+        keybag_json_text = str(bundle.get("keybag_json") or "")
+        username = str(bundle.get("username") or "")
+        if not archive_bytes:
+            if not config_yaml_text:
+                raise InvalidConfigurationError("Remote user export returned empty archive and config_yaml")
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("config.yaml", config_yaml_text.encode("utf-8"))
+                if keybag_json_text:
+                    zf.writestr(PORTABLE_KEYBAG_FILENAME, keybag_json_text.encode("utf-8"))
+            archive_bytes = buf.getvalue()
+        if len(archive_bytes) > MAX_BACKUP_ZIP_BYTES:
+            raise InvalidConfigurationError("Remote user backup exceeds 16 MiB archive ceiling")
+
+        remote_host = str(getattr(app_instance.config, "config", {}).get("remote_host") or "")
+        eff_sync_inst = validate_sync_instance(sync_instance) if sync_instance else None
+        portable_kb = validate_portable_keybag_dict(json.loads(keybag_json_text)) if keybag_json_text else None
+        is_v2 = portable_kb is not None
+        timestamp = int(time.time() * 1000)
+        date_str = datetime.datetime.fromtimestamp(timestamp / 1000, tz=_UTC).strftime("%Y-%m-%d %H:%M:%S")
+        if dry_run:
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            zip_path = os.path.join(tmp_dir, f"connpy-remote-user-{timestamp}.zip")
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(zip_path, open_flags, 0o600)
+            with os.fdopen(fd, "wb") as fp:
+                os.fchmod(fp.fileno(), 0o600)
+                fp.write(archive_bytes)
+
+            prev_props = getattr(self._upload_meta_tls, "pending_props", None)
+            self._upload_meta_tls.pending_props = _build_drive_app_properties(
+                timestamp=timestamp,
+                date_str=date_str,
+                is_v2=is_v2,
+                scope="remote-user",
+                sync_instance=eff_sync_inst,
+                username=username,
+                remote_host=remote_host,
+                keyset_public_id=portable_kb["keyset_public_id"] if portable_kb else None,
+                portable_revision=int(portable_kb["portable_revision"]) if portable_kb else None,
+            )
+            try:
+                uploaded = bool(self.upload_file(zip_path, timestamp))
+                if uploaded and is_v2:
+                    cfg_dict = getattr(self.config, "config", None)
+                    keep_n = get_effective_sync_retention(cfg_dict if isinstance(cfg_dict, dict) else {})
+                    with suppress(Exception):
+                        existing = self._call_list_backups_compat(
+                            scope="remote-user",
+                            username=username,
+                            remote_host=remote_host or None,
+                        )
+                        if existing:
+                            self.prune_backups(
+                                scope="remote-user",
+                                username=username,
+                                remote_host=remote_host,
+                                keep_count=keep_n,
+                                dry_run=False,
+                                _existing_backups=existing,
+                            )
+                return uploaded
+            finally:
+                self._upload_meta_tls.pending_props = prev_props
+
+    def restore_remote_user_backup(
+        self,
+        app_instance,
+        *,
+        file_id: str | None = None,
+        from_user: str | None = None,
+        from_host: str | None = None,
+        force_rekey: bool = False,
+        passphrase: str | None = None,
+        recovery_key: str | None = None,
+        passphrase_provider=None,
+        interactive: bool = True,
+        allow_high_kdf_cost: bool = False,
+        adopt_vault: bool = False,
+        restore_config: bool = True,
+        restore_nodes: bool = True,
+        restore_ai: bool = False,
+        restore_mcp: bool = False,
+    ) -> bool:
+        """Scope 2 (remote-user): Verify JWT restore challenge & keybag locally, sanitize host keys, ship to server."""
+        cfg_remote = getattr(app_instance.services, "config_remote", None) or app_instance.services.config_svc
+        export_fn = getattr(cfg_remote, "export_user_backup", None) or getattr(
+            cfg_remote, "export_user_backup_bundle", None
+        )
+        import_fn = getattr(cfg_remote, "import_user_backup", None) or getattr(
+            cfg_remote, "import_user_backup_bundle", None
+        )
+        if not callable(export_fn) or not callable(import_fn):
+            raise InvalidConfigurationError("Remote user restore RPCs are not available.")
+
+        challenge_bundle = export_fn(issue_restore_challenge=True)
+        challenge_nonce = str(challenge_bundle.get("restore_challenge_nonce") or "")
+        if not challenge_nonce:
+            raise InvalidConfigurationError(
+                "Remote user restore requires interactive JWT session authentication (restore_challenge_nonce unavailable)."
+            )
+        target_username = from_user or str(challenge_bundle.get("username") or "")
+        target_host = from_host if from_host is not None else str(getattr(app_instance.config, "config", {}).get("remote_host") or "")
+        backups = self._call_list_backups_compat(
+            scope="remote-user",
+            username=target_username or None,
+            remote_host=target_host or None,
+        )
+        if not backups and from_host is None and target_host:
+            backups = self._call_list_backups_compat(scope="remote-user", username=target_username or None)
+        if not backups:
+            printer.error("No remote-user backups found.")
+            return False
+
+        if file_id:
+            selected = next((b for b in backups if b["id"] == file_id), None)
+            if not selected:
+                printer.error(f"Remote-user backup {file_id} not found.")
+                return False
+        else:
+            selected = backups[0] if target_username else max(backups, key=lambda x: x["timestamp"] or "0")
+            if not target_username:
+                selected = max(backups, key=lambda x: x["timestamp"] or "0")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            zip_path = os.path.join(tmp_dir, "remote_restore.zip")
+            if not self.download_file(selected["id"], zip_path):
+                return False
+            backup_data, _names, portable_kb = self._load_backup_zip_with_portable_keybag(
+                zip_path,
+                allow_high_kdf_cost=allow_high_kdf_cost,
+            )
+            if portable_kb is not None:
+                _prove_portable_keybag_unlockability(
+                    portable_kb,
+                    local_store=None,
+                    passphrase=passphrase,
+                    recovery_key=recovery_key,
+                    passphrase_provider=passphrase_provider,
+                    interactive=interactive,
+                    allow_high_kdf_cost=allow_high_kdf_cost,
+                )
+            sanitized_doc = deepcopy(backup_data) if isinstance(backup_data, dict) else {}
+            if isinstance(sanitized_doc.get("config"), dict):
+                sanitized_doc["config"] = _strip_host_local_config_keys(sanitized_doc["config"])
+            clean_zip_buf = io.BytesIO()
+            with zipfile.ZipFile(clean_zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "config.yaml",
+                    yaml.safe_dump(sanitized_doc, default_flow_style=False, sort_keys=False).encode("utf-8"),
+                )
+                if portable_kb is not None:
+                    zf.writestr(PORTABLE_KEYBAG_FILENAME, json.dumps(portable_kb, indent=2).encode("utf-8"))
+                    zf.writestr(VAULT_KEYSET_FILENAME, (portable_kb["keyset_public_id"] + "\n").encode("utf-8"))
+            clean_archive = clean_zip_buf.getvalue()
+            if len(clean_archive) > MAX_GRPC_TRANSFER_PAYLOAD_BYTES:
+                raise InvalidConfigurationError(
+                    "Remote-user restore payload exceeds 3 MiB gRPC ceiling; prune unneeded entries or restore locally first."
+                )
+
+            import_fn(
+                archive_bytes=clean_archive,
+                expected_inventory_sha256=str(challenge_bundle.get("inventory_sha256") or ""),
+                restore_config=bool(restore_config),
+                restore_nodes=bool(restore_nodes),
+                restore_ai=bool(restore_ai),
+                restore_mcp=bool(restore_mcp),
+                restore_challenge_nonce=challenge_nonce,
+                allow_high_kdf_cost=bool(allow_high_kdf_cost),
+                adopt_vault=bool(adopt_vault or force_rekey),
+            )
+        return True
+
+    def sync_server_admin_backup(
+        self,
+        *,
+        server_cfg=None,
+        app_instance=None,
+        passphrase: str,
+        server_instance: str | None = None,
+        dry_run: bool = False,
+    ) -> bool:
+        """Scope 3 (server-admin): Export AEAD server backup bundle and upload to Drive."""
+        if server_cfg is not None:
+            bundle = server_cfg.export_encrypted_server_backup(
+                passphrase,
+                server_instance=server_instance,
+            )
+        else:
+            cfg_remote = getattr(app_instance.services, "config_remote", None) if app_instance else None
+            if cfg_remote is None:
+                raise InvalidConfigurationError("Neither ServerConfig nor remote admin channel is available.")
+            bundle = cfg_remote.export_server_backup(
+                bundle_passphrase=passphrase,
+                server_instance=server_instance or "",
+            )
+        bundle_bytes = bytes(bundle["bundle_bytes"])
+        eff_inst = validate_sync_instance(bundle["server_instance"])
+        timestamp = int(time.time() * 1000)
+        date_str = datetime.datetime.fromtimestamp(timestamp / 1000, tz=_UTC).strftime("%Y-%m-%d %H:%M:%S")
+        if dry_run:
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            enc_path = os.path.join(tmp_dir, f"connpy-server-backup-{eff_inst}-{timestamp}.enc.tar.gz")
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(enc_path, open_flags, 0o600)
+            with os.fdopen(fd, "wb") as fp:
+                os.fchmod(fp.fileno(), 0o600)
+                fp.write(bundle_bytes)
+
+            prev_props = getattr(self._upload_meta_tls, "pending_props", None)
+            self._upload_meta_tls.pending_props = _build_drive_app_properties(
+                timestamp=timestamp,
+                date_str=date_str,
+                is_v2=True,
+                scope="server-admin",
+                server_instance=eff_inst,
+            )
+            try:
+                uploaded = bool(self.upload_file(enc_path, timestamp))
+                if uploaded:
+                    cfg_dict = getattr(self.config, "config", None)
+                    keep_n = get_effective_sync_retention(cfg_dict if isinstance(cfg_dict, dict) else {})
+                    with suppress(Exception):
+                        existing = self._call_list_backups_compat(
+                            scope="server-admin",
+                            server_instance=eff_inst,
+                        )
+                        if existing:
+                            self.prune_backups(
+                                scope="server-admin",
+                                server_instance=eff_inst,
+                                keep_count=keep_n,
+                                dry_run=False,
+                                _existing_backups=existing,
+                            )
+                return uploaded
+            finally:
+                self._upload_meta_tls.pending_props = prev_props
+
+    def restore_server_admin_backup(
+        self,
+        *,
+        server_cfg,
+        passphrase: str,
+        file_id: str | None = None,
+        server_instance: str | None = None,
+        allow_high_kdf_cost: bool = False,
+        _fault_hook=None,
+    ) -> dict[str, Any]:
+        """Scope 3 (server-admin): Download AEAD server bundle and restore locally via 3-pass journal."""
+        if server_cfg is None:
+            raise InvalidConfigurationError("Local ServerConfig instance required for server-admin restore.")
+        backups = self._call_list_backups_compat(
+            scope="server-admin",
+            server_instance=server_instance,
+        )
+        if not backups:
+            raise InvalidConfigurationError("No server-admin Drive backups found.")
+        if file_id:
+            selected = next((b for b in backups if b["id"] == file_id), None)
+            if not selected:
+                raise InvalidConfigurationError(f"Server backup {file_id} not found.")
+        else:
+            selected = max(backups, key=lambda x: x["timestamp"] or "0")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            bundle_path = os.path.join(tmp_dir, "server_restore.enc.tar.gz")
+            if not self.download_file(selected["id"], bundle_path):
+                raise InvalidConfigurationError(f"Failed to download server backup {selected['id']}")
+            with open(bundle_path, "rb") as fp:
+                bundle_bytes = fp.read(MAX_BACKUP_ZIP_BYTES + 1)
+        return server_cfg.restore_encrypted_server_backup(
+            bundle_bytes,
+            passphrase,
+            allow_high_kdf_cost=allow_high_kdf_cost,
+            _fault_hook=_fault_hook,
+        )
+
+    @staticmethod
+    def _decrypt_entity_tree(
+        connections: dict[str, Any],
+        profiles: dict[str, Any],
+        *,
+        store_obj: Any = None,
+        cfg_obj: Any = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Decrypt node/profile enc:v2 or RSA secrets into per-field plaintext copies."""
+
+        def _dec_scalar(val: Any, *, owner_scope: str, field_type: str) -> Any:
+            if not isinstance(val, str) or val in ("",):
+                return val
+            if (
+                not is_compose_expression(val)
+                and val.startswith("@")
+                and not val.startswith("@@")
+                and _PROFILE_REF_BODY_RE.fullmatch(val[1:])
+            ):
+                return val
+            if is_compose_expression(val):
+                tokens = _tokenize_compose_body(val[len("compose:"):])
+                rebuilt: list[str] = []
+                for tok_type, tok_val in tokens:
+                    if tok_type in ("escaped_lit", "profile_ref"):
+                        rebuilt.append("@" + tok_val)
+                    elif tok_type in ("bare_lit", "quoted_lit") and is_enc_v2_blob(tok_val):
+                        if store_obj is None:
+                            raise KeybagLockedError("Unlocked keybag required to decrypt compose secret")
+                        pt = store_obj.decrypt(tok_val, owner_scope=owner_scope, field_type="compose")
+                        escaped = pt.replace("\\", "\\\\").replace('"', '\\"')
+                        rebuilt.append(f'"{escaped}"')
+                    elif tok_type == "quoted_lit":
+                        escaped = tok_val.replace("\\", "\\\\").replace('"', '\\"')
+                        rebuilt.append(f'"{escaped}"')
+                    elif tok_type == "rsa_blob" and cfg_obj is not None and callable(getattr(cfg_obj, "_decrypt", None)):
+                        pt = str(cfg_obj._decrypt(tok_val))
+                        escaped = pt.replace("\\", "\\\\").replace('"', '\\"')
+                        rebuilt.append(f'"{escaped}"')
+                    else:
+                        rebuilt.append(tok_val)
+                return "compose:" + " + ".join(rebuilt)
+            if is_enc_v2_blob(val):
+                if store_obj is None:
+                    raise KeybagLockedError(f"Unlocked keybag required to decrypt {owner_scope} ({field_type})")
+                return store_obj.decrypt(val, owner_scope=owner_scope, field_type=field_type)
+            if is_rsa_blob(val) and cfg_obj is not None:
+                if callable(getattr(cfg_obj, "_decrypt", None)):
+                    return str(cfg_obj._decrypt(val))
+                if callable(getattr(cfg_obj, "decrypt", None)):
+                    return str(cfg_obj.decrypt(val))
+            return val
+
+        def _dec_fallback(raw_fb: Any, *, owner_scope: str) -> Any:
+            if raw_fb in (None, "", []):
+                return raw_fb
+            if isinstance(raw_fb, str):
+                s = raw_fb.strip()
+                if not s:
+                    return raw_fb
+                if (
+                    _PROFILE_REF_BODY_RE.fullmatch(s[1:])
+                    if s.startswith("@") and not s.startswith("@@")
+                    else False
+                ):
+                    return raw_fb
+                if not s.startswith(("[", "{")) or is_compose_expression(s):
+                    return _dec_scalar(raw_fb, owner_scope=owner_scope, field_type="node.fallback")
+            entries = validate_fallback_entries(raw_fb)
+            out_list: list[Any] = []
+            for item in entries:
+                if isinstance(item, str):
+                    out_list.append(_dec_scalar(item, owner_scope=owner_scope, field_type="node.fallback"))
+                elif isinstance(item, dict):
+                    nc = deepcopy(item)
+                    pw = nc.get("password")
+                    if isinstance(pw, list):
+                        nc["password"] = [
+                            _dec_scalar(p, owner_scope=owner_scope, field_type="node.fallback") for p in pw
+                        ]
+                    elif pw not in (None, ""):
+                        nc["password"] = _dec_scalar(pw, owner_scope=owner_scope, field_type="node.fallback")
+                    out_list.append(nc)
+            return out_list
+
+        def _dec_entity(entry: dict[str, Any], *, owner_scope: str) -> dict[str, Any]:
+            out = deepcopy(entry)
+            pw = out.get("password")
+            if isinstance(pw, list):
+                out["password"] = [_dec_scalar(p, owner_scope=owner_scope, field_type="node.password") for p in pw]
+            elif pw not in (None, ""):
+                out["password"] = _dec_scalar(pw, owner_scope=owner_scope, field_type="node.password")
+            if "fallback" in out and out["fallback"] not in (None, "", []):
+                out["fallback"] = _dec_fallback(out["fallback"], owner_scope=owner_scope)
+            if isinstance(out.get("tags"), dict):
+                for fk in ("fallback", "_fallback"):
+                    if fk in out["tags"] and out["tags"][fk] not in (None, "", []):
+                        out["tags"][fk] = _dec_fallback(out["tags"][fk], owner_scope=owner_scope)
+            return out
+
+        def _walk_conns(container: dict[str, Any]) -> dict[str, Any]:
+            res: dict[str, Any] = {}
+            for k, v in container.items():
+                if k == "type" or not isinstance(v, dict):
+                    res[k] = deepcopy(v)
+                    continue
+                t = v.get("type", "connection")
+                if t in ("folder", "subfolder"):
+                    res[k] = _walk_conns(v)
+                else:
+                    uid = v.get("unique_id") or ""
+                    scope = f"node:{uid}" if uid else f"node:{k}"
+                    res[k] = _dec_entity(v, owner_scope=scope)
+            return res
+
+        plain_conns = _walk_conns(connections if isinstance(connections, dict) else {})
+        plain_profs = {
+            pname: (_dec_entity(pval, owner_scope=f"profile:{pname}") if isinstance(pval, dict) else deepcopy(pval))
+            for pname, pval in (profiles if isinstance(profiles, dict) else {}).items()
+        }
+        return plain_conns, plain_profs
+
+    @staticmethod
+    def _merge_connections_tree(base_conns: dict[str, Any], incoming_conns: dict[str, Any]) -> dict[str, Any]:
+        out = deepcopy(base_conns) if isinstance(base_conns, dict) else {}
+        for k, v in (incoming_conns if isinstance(incoming_conns, dict) else {}).items():
+            if k == "type":
+                out["type"] = v
+                continue
+            if (
+                isinstance(v, dict)
+                and v.get("type") in ("folder", "subfolder")
+                and isinstance(out.get(k), dict)
+                and out[k].get("type") == v.get("type")
+            ):
+                out[k] = SyncService._merge_connections_tree(out[k], v)
+            else:
+                out[k] = deepcopy(v)
+        return out
+
+    @staticmethod
+    def _merge_profiles_with_policy(
+        local_profs: dict[str, Any],
+        remote_profs: dict[str, Any],
+        *,
+        policy: str,
+    ) -> dict[str, Any]:
+        if policy not in _VALID_PROFILE_COLLISION_MODES:
+            raise InvalidConfigurationError(
+                f"Invalid profile_collision policy {policy!r}; expected 'fail', 'keep-local', or 'take-remote'."
+            )
+        merged: dict[str, Any] = {}
+        all_names = list(dict.fromkeys(list(local_profs.keys()) + list(remote_profs.keys())))
+        for pname in all_names:
+            in_local = pname in local_profs
+            in_remote = pname in remote_profs
+            if in_local and in_remote:
+                if local_profs[pname] != remote_profs[pname]:
+                    if policy == "fail":
+                        raise InvalidConfigurationError(
+                            f"Profile collision on {pname!r}; rerun with --profile-collision keep-local or take-remote."
+                        )
+                    merged[pname] = deepcopy(local_profs[pname] if policy == "keep-local" else remote_profs[pname])
+                else:
+                    merged[pname] = deepcopy(local_profs[pname])
+            elif in_local:
+                merged[pname] = deepcopy(local_profs[pname])
+            else:
+                merged[pname] = deepcopy(remote_profs[pname])
+        return merged
+
+    def transfer_remote_to_local(
+        self,
+        app_instance,
+        *,
+        replace: bool = False,
+        merge: bool = False,
+        adopt_vault: bool = False,
+        profile_collision: str = "fail",
+        passphrase: str | None = None,
+        recovery_key: str | None = None,
+        passphrase_provider=None,
+        interactive: bool = True,
+        allow_high_kdf_cost: bool = False,
+        step1_hook=None,
+        step2_hook=None,
+        step3_hook=None,
+    ) -> dict[str, Any]:
+        """Part C: Transfer nodes & profiles from remote server workspace to local vault."""
+        if replace and merge:
+            raise InvalidConfigurationError("Cannot combine --replace and --merge in --remote-to-local.")
+        if not replace and not merge:
+            merge = True
+        if adopt_vault and not replace:
+            raise InvalidConfigurationError("--adopt-vault requires --replace.")
+        if profile_collision not in _VALID_PROFILE_COLLISION_MODES:
+            raise InvalidConfigurationError(
+                f"Invalid --profile-collision policy {profile_collision!r}; expected fail, keep-local, or take-remote."
+            )
+
+        config_dir = self._config_dir_or_none()
+        if not config_dir:
+            raise InvalidConfigurationError("Local config directory unavailable.")
+
+        # Phase 0: Capture local CAS fingerprint + disk state under brief VaultFileLock (0 locks during RPC/KDF)
+        with VaultFileLock(config_dir):
+            _assert_no_active_journals_locked(config_dir)
+            local_cas_before = file_fp(self.config.file)
+            local_raw_text = _read_regular_0600_text(
+                self.config.file,
+                strict_mode=True,
+                max_bytes=MAX_BACKUP_UNCOMPRESSED_BYTES,
+            )
+            local_disk_doc = yaml.safe_load(local_raw_text) or {}
+            if not isinstance(local_disk_doc, dict):
+                local_disk_doc = {}
+
+        local_conns_raw = deepcopy(local_disk_doc.get("connections") or {})
+        local_profs_raw = deepcopy(local_disk_doc.get("profiles") or {})
+
+        cfg_remote = getattr(app_instance.services, "config_remote", None) or getattr(
+            app_instance.services, "config_svc", None
+        )
+        remote_bundle: dict[str, Any] | None = None
+        if adopt_vault:
+            export_fn = getattr(cfg_remote, "export_user_backup", None) or getattr(
+                cfg_remote, "export_user_backup_bundle", None
+            )
+            if not callable(export_fn):
+                raise InvalidConfigurationError("--adopt-vault requires export_user_backup RPC support on remote server.")
+            remote_bundle = export_fn(issue_restore_challenge=False)
+            if not remote_bundle.get("has_enc_v2") or not remote_bundle.get("keybag_json"):
+                raise InvalidConfigurationError("--adopt-vault requires an enc:v2 remote workspace with portable keybag.")
+            remote_doc = yaml.safe_load(str(remote_bundle["config_yaml"])) or {}
+            portable_kb = validate_portable_keybag_dict(
+                json.loads(str(remote_bundle["keybag_json"])),
+                enforce_untrusted_ceilings=not allow_high_kdf_cost,
+                allow_high_kdf_cost=allow_high_kdf_cost,
+            )
+            local_preserved_cfg = deepcopy(local_disk_doc.get("config") or {})
+            local_preserved_cfg["min_security_version"] = 2
+            adopt_doc = {
+                "config": local_preserved_cfg,
+                "connections": deepcopy(remote_doc.get("connections") or {}),
+                "profiles": deepcopy(remote_doc.get("profiles") or {}),
+            }
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp_zip = os.path.join(tmp_dir, "adopt_vault.zip")
+                with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr(
+                        "config.yaml",
+                        yaml.safe_dump(adopt_doc, default_flow_style=False, sort_keys=False).encode("utf-8"),
+                    )
+                    zf.writestr(PORTABLE_KEYBAG_FILENAME, json.dumps(portable_kb, indent=2).encode("utf-8"))
+                    zf.writestr(VAULT_KEYSET_FILENAME, (portable_kb["keyset_public_id"] + "\n").encode("utf-8"))
+                    zf.writestr(
+                        BACKUP_MANIFEST_FILENAME,
+                        json.dumps({"schema": 2, "scope": "transfer-adopt-vault"}, indent=2).encode("utf-8"),
+                    )
+                ok = self.perform_restore(
+                    tmp_zip,
+                    restore_config=False,
+                    restore_nodes=True,
+                    force_rekey=True,
+                    adopt_vault=True,
+                    passphrase=passphrase,
+                    recovery_key=recovery_key,
+                    passphrase_provider=passphrase_provider,
+                    interactive=interactive,
+                    allow_high_kdf_cost=allow_high_kdf_cost,
+                    _expected_local_fp=local_cas_before,
+                    step1_hook=step1_hook,
+                    step2_hook=step2_hook,
+                    step3_hook=step3_hook,
+                )
+            return {"status": "transferred", "mode": "replace_adopt_vault", "ok": bool(ok)}
+
+        # Non-adopt-vault (--replace or --merge): fetch remote inventory lock-free & decrypt per-field plaintext
+        export_fn = getattr(cfg_remote, "export_user_backup", None) or getattr(
+            cfg_remote, "export_user_backup_bundle", None
+        )
+        remote_ephemeral_store = None
+        if callable(export_fn):
+            with suppress(Exception):
+                remote_bundle = export_fn(issue_restore_challenge=False)
+
+        if remote_bundle is not None and remote_bundle.get("config_yaml"):
+            remote_doc = yaml.safe_load(str(remote_bundle["config_yaml"])) or {}
+            remote_conns_raw = remote_doc.get("connections") or {}
+            remote_profs_raw = remote_doc.get("profiles") or {}
+            if remote_bundle.get("keybag_json"):
+                remote_pkb = validate_portable_keybag_dict(
+                    json.loads(str(remote_bundle["keybag_json"])),
+                    enforce_untrusted_ceilings=not allow_high_kdf_cost,
+                    allow_high_kdf_cost=allow_high_kdf_cost,
+                )
+                r_pw = passphrase
+                r_rec = recovery_key
+                if (
+                    not r_pw
+                    and not r_rec
+                    and interactive
+                    and _extract_enc_v2_tokens({"connections": remote_conns_raw, "profiles": remote_profs_raw})
+                ):
+                    prompt_fn = passphrase_provider or getpass.getpass
+                    entered = prompt_fn("Remote backup vault passphrase or recovery key: ")
+                    r_pw = entered
+                if _extract_enc_v2_tokens({"connections": remote_conns_raw, "profiles": remote_profs_raw}):
+                    try:
+                        remote_ephemeral_store = build_ephemeral_secret_store_from_keybag(
+                            remote_pkb,
+                            passphrase=r_pw,
+                            recovery_key=r_rec,
+                            allow_high_kdf_cost=allow_high_kdf_cost,
+                        )
+                    except KeybagLockedError:
+                        if r_pw and not r_rec and interactive:
+                            remote_ephemeral_store = build_ephemeral_secret_store_from_keybag(
+                                remote_pkb,
+                                recovery_key=r_pw,
+                                allow_high_kdf_cost=allow_high_kdf_cost,
+                            )
+                        else:
+                            raise
+            remote_conns_plain, remote_profs_plain = self._decrypt_entity_tree(
+                remote_conns_raw,
+                remote_profs_raw,
+                store_obj=remote_ephemeral_store,
+                cfg_obj=None,
+            )
+        else:
+            inv = app_instance.services.nodes.get_inventory()
+            remote_conns_raw = deepcopy(inv.get("connections") or {})
+            remote_profs_raw = deepcopy(inv.get("profiles") or {})
+            remote_conns_plain = remote_conns_raw
+            remote_profs_plain = remote_profs_raw
+
+        local_store = getattr(self.config, "secret_store", None)
+        local_is_v2 = self._is_v2_security_active_safe()
+        if local_is_v2 and local_store is not None:
+            local_store.ensure_unlocked(
+                interactive=interactive,
+                passphrase_provider=passphrase_provider,
+            )
+            local_conns_plain, local_profs_plain = self._decrypt_entity_tree(
+                local_conns_raw,
+                local_profs_raw,
+                store_obj=local_store,
+                cfg_obj=self.config,
+            )
+        else:
+            local_conns_plain, local_profs_plain = self._decrypt_entity_tree(
+                local_conns_raw,
+                local_profs_raw,
+                store_obj=None,
+                cfg_obj=self.config,
+            )
+
+        if replace:
+            merged_conns_plain = deepcopy(remote_conns_plain)
+            merged_profs_plain = deepcopy(remote_profs_plain)
+        else:
+            merged_conns_plain = self._merge_connections_tree(local_conns_plain, remote_conns_plain)
+            merged_profs_plain = self._merge_profiles_with_policy(
+                local_profs_plain,
+                remote_profs_plain,
+                policy=profile_collision,
+            )
+
+        # Phase 2: Atomic CAS verification -> reseal under local keyset -> RAM update with rollback
+        with self.config._mutation_lock, VaultFileLock(config_dir):
+            _assert_no_active_journals_locked(config_dir)
+            cur_cas = file_fp(self.config.file)
+            if cur_cas != local_cas_before:
+                raise InvalidConfigurationError(
+                    "Local config.yaml changed concurrently during remote-to-local transfer (CAS mismatch)."
+                )
+            prev_cfg = deepcopy(self.config.config)
+            prev_conns = deepcopy(self.config.connections)
+            prev_profs = deepcopy(self.config.profiles)
+
+            sealed_conns = deepcopy(merged_conns_plain)
+            sealed_profs = deepcopy(merged_profs_plain)
+            if local_is_v2:
+                def _seal_walk(container: dict[str, Any]) -> None:
+                    for ck, cv in list(container.items()):
+                        if ck == "type" or not isinstance(cv, dict):
+                            continue
+                        if cv.get("type", "connection") in ("folder", "subfolder"):
+                            _seal_walk(cv)
+                        else:
+                            uid = cv.get("unique_id") or generate_node_unique_id()
+                            cv["unique_id"] = uid
+                            container[ck] = validate_locked_vault_write_post_cas(
+                                self.config,
+                                cv,
+                                owner_scope=f"node:{uid}",
+                                existing_entry=None,
+                            )
+
+                _seal_walk(sealed_conns)
+                for pk, pv in list(sealed_profs.items()):
+                    if isinstance(pv, dict):
+                        sealed_profs[pk] = validate_locked_vault_write_post_cas(
+                            self.config,
+                            pv,
+                            owner_scope=f"profile:{pk}",
+                            existing_entry=None,
+                        )
+
+            try:
+                self.config.connections = sealed_conns
+                self.config.profiles = sealed_profs
+                self.config._rebuild_uid_index_unlocked(allow_dup_diag=False)
+                self.config._saveconfig_unlocked(
+                    self.config.file,
+                    _raise_on_error=True,
+                    expected_fingerprint=local_cas_before[-4:],
+                )
+            except Exception:
+                self.config.config = prev_cfg
+                self.config.connections = prev_conns
+                self.config.profiles = prev_profs
+                with suppress(Exception):
+                    self.config._rebuild_uid_index_unlocked(allow_dup_diag=True)
+                raise
+        return {"status": "transferred", "mode": "replace" if replace else "merge", "ok": True}
+
+    def transfer_local_to_remote(
+        self,
+        app_instance,
+        *,
+        replace: bool = False,
+        merge: bool = False,
+        adopt_vault: bool = False,
+        profile_collision: str = "fail",
+        interactive: bool = True,
+        passphrase_provider=None,
+        allow_high_kdf_cost: bool = False,
+        expected_remote_inventory_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Part C: Transfer local nodes & profiles to remote server workspace (0 local locks during TLS RPCs)."""
+        if replace and merge:
+            raise InvalidConfigurationError("Cannot combine --replace and --merge in --local-to-remote.")
+        if not replace and not merge:
+            merge = True
+        if adopt_vault and not replace:
+            raise InvalidConfigurationError("--adopt-vault requires --replace.")
+        if profile_collision not in _VALID_PROFILE_COLLISION_MODES:
+            raise InvalidConfigurationError(
+                f"Invalid --profile-collision policy {profile_collision!r}; expected fail, keep-local, or take-remote."
+            )
+
+        config_dir = self._config_dir_or_none()
+        if not config_dir:
+            raise InvalidConfigurationError("Local config directory unavailable.")
+
+        local_store = getattr(self.config, "secret_store", None)
+        local_is_v2 = self._is_v2_security_active_safe()
+        if local_is_v2 and local_store is not None and not adopt_vault:
+            local_store.ensure_unlocked(
+                interactive=interactive,
+                passphrase_provider=passphrase_provider,
+            )
+
+        # Snapshot local state cleanly under brief locks, then RELEASE all local locks BEFORE network RPCs
+        with self.config._mutation_lock, VaultFileLock(config_dir):
+            _assert_no_active_journals_locked(config_dir)
+            local_cas_before = file_fp(self.config.file)
+            local_raw_text = _read_regular_0600_text(
+                self.config.file,
+                strict_mode=True,
+                max_bytes=MAX_BACKUP_UNCOMPRESSED_BYTES,
+            )
+            local_disk_doc = yaml.safe_load(local_raw_text) or {}
+            if not isinstance(local_disk_doc, dict):
+                local_disk_doc = {}
+            local_conns_raw = deepcopy(local_disk_doc.get("connections") or {})
+            local_profs_raw = deepcopy(local_disk_doc.get("profiles") or {})
+            local_portable_kb = local_store.export_portable_keybag() if (local_is_v2 and local_store) else None
+            if not adopt_vault:
+                local_conns_plain, local_profs_plain = self._decrypt_entity_tree(
+                    local_conns_raw,
+                    local_profs_raw,
+                    store_obj=local_store,
+                    cfg_obj=self.config,
+                )
+            else:
+                local_conns_plain, local_profs_plain = local_conns_raw, local_profs_raw
+
+        # Zero local locks held from this point across all TLS gRPC calls!
+        cfg_remote = getattr(app_instance.services, "config_remote", None) or getattr(
+            app_instance.services, "config_svc", None
+        )
+        if adopt_vault:
+            export_fn = getattr(cfg_remote, "export_user_backup", None) or getattr(
+                cfg_remote, "export_user_backup_bundle", None
+            )
+            import_fn = getattr(cfg_remote, "import_user_backup", None) or getattr(
+                cfg_remote, "import_user_backup_bundle", None
+            )
+            if not callable(export_fn) or not callable(import_fn) or local_portable_kb is None:
+                raise InvalidConfigurationError("--adopt-vault requires an enc:v2 local vault and remote backup RPCs.")
+            challenge_bundle = export_fn(issue_restore_challenge=True)
+            nonce = str(challenge_bundle.get("restore_challenge_nonce") or "")
+            if not nonce:
+                raise InvalidConfigurationError(
+                    "--adopt-vault requires JWT session authentication (restore_challenge_nonce unavailable)."
+                )
+            if file_fp(self.config.file) != local_cas_before:
+                raise InvalidConfigurationError("Local config.yaml changed concurrently during transfer preparation.")
+            adopt_doc = {
+                "config": _strip_host_local_config_keys(local_disk_doc.get("config") or {}),
+                "connections": local_conns_raw,
+                "profiles": local_profs_raw,
+            }
+            adopt_doc["config"]["min_security_version"] = 2
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "config.yaml",
+                    yaml.safe_dump(adopt_doc, default_flow_style=False, sort_keys=False).encode("utf-8"),
+                )
+                zf.writestr(PORTABLE_KEYBAG_FILENAME, json.dumps(local_portable_kb, indent=2).encode("utf-8"))
+                zf.writestr(VAULT_KEYSET_FILENAME, (local_portable_kb["keyset_public_id"] + "\n").encode("utf-8"))
+            payload = zbuf.getvalue()
+            if len(payload) > MAX_GRPC_TRANSFER_PAYLOAD_BYTES:
+                raise InvalidConfigurationError("Local-to-remote adopt-vault payload exceeds 3 MiB gRPC ceiling.")
+            import_fn(
+                archive_bytes=payload,
+                expected_inventory_sha256=str(
+                    expected_remote_inventory_sha256 or challenge_bundle.get("inventory_sha256") or ""
+                ),
+                restore_config=False,
+                restore_nodes=True,
+                restore_ai=False,
+                restore_mcp=False,
+                restore_challenge_nonce=nonce,
+                allow_high_kdf_cost=bool(allow_high_kdf_cost),
+                adopt_vault=True,
+            )
+            return {"status": "transferred", "mode": "push_replace_adopt_vault", "ok": True}
+
+        remote_inv = app_instance.services.nodes.get_inventory()
+        remote_conns = remote_inv.get("connections") or {}
+        remote_profs = remote_inv.get("profiles") or {}
+        remote_sha = expected_remote_inventory_sha256 or str(
+            remote_inv.get("inventory_sha256") or canonical_inventory_sha256(remote_conns, remote_profs)
+        )
+        if replace:
+            target_conns = local_conns_plain
+            target_profs = local_profs_plain
+        else:
+            target_conns = self._merge_connections_tree(remote_conns, local_conns_plain)
+            target_profs = self._merge_profiles_with_policy(
+                local_profs_plain,
+                remote_profs,
+                policy=profile_collision,
+            )
+
+        # Pre-full_replace local CAS check (brief lock-free stat+sha check; fails before RPC write if local raced)
+        if file_fp(self.config.file) != local_cas_before:
+            raise InvalidConfigurationError(
+                "Local config.yaml changed concurrently before pushing inventory to remote server (CAS mismatch)."
+            )
+
+        app_instance.services.nodes.full_replace(
+            target_conns,
+            target_profs,
+            expected_inventory_sha256=remote_sha,
+            merge=False,
+        )
+        return {"status": "transferred", "mode": "push_replace" if replace else "push_merge", "ok": True}
 
     def analyze_backup_content(self, file_id=None):
         """Analyze a backup without restoring to provide info for confirmation."""
@@ -1675,25 +3231,57 @@ def _extract_enc_v2_tokens(obj: Any) -> list[str]:
     return tokens
 
 
-def _clear_incompatible_ai_sso_secrets(config_sec: dict[str, Any]) -> list[str]:
-    """Clear incompatible local AI/SSO secrets on keyset replacement, preserving empty/$ENV_VAR."""
+def _clear_incompatible_ai_sso_secrets(
+    config_sec: dict[str, Any],
+    *,
+    declared_kids: set[str] | None = None,
+) -> list[str]:
+    """Clear incompatible local AI/SSO secrets on keyset replacement, preserving $ENV_VAR & target-keyset tokens."""
     cleared_fields: list[str] = []
     if not isinstance(config_sec, dict):
         return cleared_fields
+
+    def _should_clear(val: Any) -> bool:
+        if val in (None, ""):
+            return False
+        if isinstance(val, str) and val.startswith("$"):
+            return False
+        if declared_kids is not None and isinstance(val, str) and is_enc_v2_blob(val):
+            with suppress(Exception):
+                if parse_enc_v2_header(val).get("kid") in declared_kids:
+                    return False
+        return True
+
     ai_sec = config_sec.get("ai")
     if isinstance(ai_sec, dict):
         for key in ("engineer_api_key", "architect_api_key"):
             val = ai_sec.get(key)
-            if val not in (None, "") and not (isinstance(val, str) and val.startswith("$")):
+            if _should_clear(val):
                 ai_sec[key] = ""
                 cleared_fields.append(f"config.ai.{key}")
         for auth_key in ("engineer_auth", "architect_auth"):
             auth_cfg = ai_sec.get(auth_key)
             if isinstance(auth_cfg, dict):
                 aval = auth_cfg.get("api_key")
-                if aval not in (None, "") and not (isinstance(aval, str) and aval.startswith("$")):
+                if _should_clear(aval):
                     auth_cfg["api_key"] = ""
                     cleared_fields.append(f"config.ai.{auth_key}.api_key")
+        mcp_srvs = ai_sec.get("mcp_servers")
+        if isinstance(mcp_srvs, dict):
+            for srv_name, srv_cfg in mcp_srvs.items():
+                if not isinstance(srv_cfg, dict):
+                    continue
+                for fk in ("token", "api_key", "bearer_token", "secret", "password"):
+                    sv = srv_cfg.get(fk)
+                    if _should_clear(sv):
+                        srv_cfg[fk] = ""
+                        cleared_fields.append(f"config.ai.mcp_servers.{srv_name}.{fk}")
+                hdrs = srv_cfg.get("headers")
+                if isinstance(hdrs, dict):
+                    for hk, hv in hdrs.items():
+                        if _should_clear(hv):
+                            hdrs[hk] = ""
+                            cleared_fields.append(f"config.ai.mcp_servers.{srv_name}.headers.{hk}")
     sso_sec = config_sec.get("sso")
     if isinstance(sso_sec, dict):
         providers = sso_sec.get("providers")
@@ -1701,7 +3289,7 @@ def _clear_incompatible_ai_sso_secrets(config_sec: dict[str, Any]) -> list[str]:
             for prov, pcfg in providers.items():
                 if isinstance(pcfg, dict):
                     sval = pcfg.get("secret")
-                    if sval not in (None, "") and not (isinstance(sval, str) and sval.startswith("$")):
+                    if _should_clear(sval):
                         pcfg["secret"] = ""
                         cleared_fields.append(f"config.sso.providers.{prov}.secret")
     return cleared_fields
@@ -1857,6 +3445,27 @@ def _validate_inventory_dict_secrets(
                         field_label,
                         allow_env_var=True,
                     )
+            mcp_srvs = ai_sec.get("mcp_servers")
+            if isinstance(mcp_srvs, dict):
+                for srv_name, srv_cfg in mcp_srvs.items():
+                    if not isinstance(srv_cfg, dict):
+                        continue
+                    for fk in ("token", "api_key", "bearer_token", "secret", "password"):
+                        _check_scalar(
+                            srv_cfg.get(fk),
+                            f"ai.mcp_servers.{srv_name}.{fk}",
+                            allow_env_var=True,
+                            allow_profile_ref=False,
+                        )
+                    hdrs = srv_cfg.get("headers")
+                    if isinstance(hdrs, dict):
+                        for hk, hv in hdrs.items():
+                            _check_scalar(
+                                hv,
+                                f"ai.mcp_servers.{srv_name}.headers.{hk}",
+                                allow_env_var=True,
+                                allow_profile_ref=False,
+                            )
         sso_sec = cfg_sec.get("sso")
         if isinstance(sso_sec, dict):
             providers = sso_sec.get("providers")
@@ -1924,6 +3533,7 @@ def _prove_portable_keybag_unlockability(
     recovery_key: str | None,
     passphrase_provider,
     interactive: bool,
+    allow_high_kdf_cost: bool = False,
 ) -> tuple[bytes | None, dict[str, bytes], str]:
     """Verify backup portable keybag is unlockable BEFORE modifying any live files."""
     if local_store is not None:
@@ -1947,58 +3557,38 @@ def _prove_portable_keybag_unlockability(
                     local_store._verify_canary_with_deks(portable_kb, ram_deks)
                     return None, ram_deks, "dek_only_sidecar"
 
-    tmp_store = SecretStore(local_store.config_dir if local_store is not None else ".")
-    pw_slots = [s for s in portable_kb["slots"] if s.get("type") == "passphrase"]
-    rec_slots = [s for s in portable_kb["slots"] if s.get("type") == "recovery"]
-
-    def _try_pw(secret_str: str) -> tuple[bytes, dict[str, bytes]]:
-        last_err: Exception | None = None
-        for slot in pw_slots:
-            try:
-                kdf = slot.get("kdf") or {}
-                salt = _b64u_decode(str(slot["salt"]))
-                kek32 = derive_argon2id_key(
-                    secret_str,
-                    salt,
-                    time_cost=int(kdf.get("time_cost", DEFAULT_ARGON2_TIME_COST)),
-                    memory_cost=int(kdf.get("memory_cost", DEFAULT_ARGON2_MEMORY_COST)),
-                    parallelism=int(kdf.get("parallelism", DEFAULT_ARGON2_PARALLELISM)),
+    validate_portable_keybag_dict(
+        portable_kb,
+        enforce_untrusted_ceilings=not allow_high_kdf_cost,
+        allow_high_kdf_cost=allow_high_kdf_cost,
+    )
+    if allow_high_kdf_cost:
+        for slot in portable_kb.get("slots", []):
+            kdf = slot.get("kdf") if isinstance(slot, dict) else None
+            if isinstance(kdf, dict) and (
+                int(kdf.get("memory_cost") or 0) > MAX_ARGON2_MEMORY_KIB
+                or int(kdf.get("time_cost") or 0) > MAX_ARGON2_TIME_COST
+                or int(kdf.get("parallelism") or 0) > MAX_ARGON2_PARALLELISM
+            ):
+                printer.warning(
+                    "[HIGH KDF MEMORY WARNING] Unlocking backup portable keybag with elevated "
+                    "Argon2id cost (capped at 2 GiB / t=30 / p=16)."
                 )
-                return tmp_store._try_unlock_from_slot_kek(portable_kb, slot, kek32)
-            except SecretStoreDependencyError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                last_err = exc
-        raise last_err or KeybagLockedError("Passphrase unlock failed for portable keybag")
-
-    def _try_rec(rec_str: str) -> tuple[bytes, dict[str, bytes]]:
-        norm = _normalize_recovery_key(rec_str)
-        if not norm:
-            raise KeybagLockedError("Recovery key cannot be empty")
-        last_err: Exception | None = None
-        for slot in rec_slots:
-            try:
-                kdf = slot.get("kdf") or {}
-                salt = _b64u_decode(str(slot["salt"]))
-                kek32 = derive_argon2id_key(
-                    norm,
-                    salt,
-                    time_cost=int(kdf.get("time_cost", DEFAULT_ARGON2_TIME_COST)),
-                    memory_cost=int(kdf.get("memory_cost", DEFAULT_ARGON2_MEMORY_COST)),
-                    parallelism=int(kdf.get("parallelism", DEFAULT_ARGON2_PARALLELISM)),
-                )
-                return tmp_store._try_unlock_from_slot_kek(portable_kb, slot, kek32)
-            except SecretStoreDependencyError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                last_err = exc
-        raise last_err or KeybagLockedError("Recovery key unlock failed for portable keybag")
+                break
 
     if passphrase:
-        vmk, deks = _try_pw(passphrase)
+        vmk, deks = unwrap_portable_keybag_ephemeral(
+            portable_kb,
+            passphrase=passphrase,
+            allow_high_kdf_cost=allow_high_kdf_cost,
+        )
         return vmk, deks, "passphrase"
     if recovery_key:
-        vmk, deks = _try_rec(recovery_key)
+        vmk, deks = unwrap_portable_keybag_ephemeral(
+            portable_kb,
+            recovery_key=recovery_key,
+            allow_high_kdf_cost=allow_high_kdf_cost,
+        )
         return vmk, deks, "recovery"
     if not interactive:
         raise KeybagLockedError(
@@ -2010,10 +3600,18 @@ def _prove_portable_keybag_unlockability(
     if not isinstance(entered, str) or not entered:
         raise KeybagLockedError("Empty passphrase/recovery key for Drive backup")
     try:
-        vmk, deks = _try_pw(entered)
+        vmk, deks = unwrap_portable_keybag_ephemeral(
+            portable_kb,
+            passphrase=entered,
+            allow_high_kdf_cost=allow_high_kdf_cost,
+        )
         return vmk, deks, "passphrase"
     except KeybagLockedError:
-        vmk, deks = _try_rec(entered)
+        vmk, deks = unwrap_portable_keybag_ephemeral(
+            portable_kb,
+            recovery_key=entered,
+            allow_high_kdf_cost=allow_high_kdf_cost,
+        )
         return vmk, deks, "recovery"
 
 
@@ -2113,6 +3711,8 @@ def _reload_after_journal_unlink(
                 elif not os.path.lexists(store.keybag_path):
                     store.lock(local_only=True)
                 else:
+                    if target_keybag_dict is not None:
+                        store.lock(local_only=True)
                     store.reload_metadata_unlocked()
         return reloaded
     except Exception as exc:  # noqa: BLE001

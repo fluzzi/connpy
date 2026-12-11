@@ -1,7 +1,10 @@
+import datetime
 import inspect
 from contextlib import suppress
 
 from .exceptions import InvalidConfigurationError
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 
 class RemoteStub:
@@ -23,6 +26,7 @@ class ServiceProvider:
         enforce_context: bool = True,
         *,
         allow_insecure_legacy: bool = False,
+        is_remote_user_workspace: bool = False,
     ):
         from ..auth_utils import AuthAttemptTracker
 
@@ -30,6 +34,7 @@ class ServiceProvider:
         self.config = config
         self.remote_host = remote_host
         self.enforce_context = bool(enforce_context)
+        self.is_remote_user_workspace = bool(is_remote_user_workspace)
         from ..auth_token_store import resolve_allow_insecure_legacy
 
         self.allow_insecure_legacy = bool(
@@ -77,7 +82,10 @@ class ServiceProvider:
 
         self.nodes = NodeService(self.config, enforce_context=self.enforce_context)
         self.profiles = ProfileService(self.config)
-        self.config_svc = ConfigService(self.config)
+        self.config_svc = ConfigService(
+            self.config,
+            is_remote_user_workspace=self.is_remote_user_workspace,
+        )
         self.plugins = PluginService(self.config)
         self.context = ContextService(self.config)
 
@@ -121,6 +129,7 @@ class ServiceProvider:
         # Surgical fix: Keep ConfigService local for mode/theme management, 
         # but delegate encryption to the server stub.
         config_remote = ConfigStub(channel, remote_host=self.remote_host)
+        self.config_remote = config_remote
         self.config_svc.encrypt_password = config_remote.encrypt_password
 
         self.nodes = NodeStub(channel, remote_host=self.remote_host, config=self.config)

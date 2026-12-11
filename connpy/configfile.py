@@ -15,6 +15,7 @@ import threading
 from contextlib import suppress
 from copy import deepcopy
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -46,6 +47,9 @@ from .secret_store import (
     SERVER_LOCK_FILENAME,
     SERVER_MIGRATE_JOURNAL_FILENAME,
     SERVER_MIGRATED_FILENAME,
+    SERVER_RESTART_REQUIRED_FILENAME,
+    SERVER_RESTORE_JOURNAL_FILENAME,
+    SERVER_SERVE_LOCK_FILENAME,
     SERVER_VAULT_KEYSET_FILENAME,
     SERVER_VAULT_LOCK_FILENAME,
     SYNC_PENDING_FILENAME,
@@ -81,6 +85,129 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _RSA_KEY_CACHE_LOCK = threading.Lock()
 _VALIDATED_RSA_KEY_CACHE: dict[bytes, tuple[int, int, int, int, int, int]] = {}
 _VALIDATED_RSA_KEY_CACHE_MAX = 256
+_mutation_lock_depth_tls = threading.local()
+
+SYNC_INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", re.ASCII)
+RESERVED_SYNC_INSTANCES: frozenset[str] = frozenset({
+    "default",
+    "local",
+    "remote",
+    "server",
+    "server-admin",
+    "remote-user",
+    "all",
+    "none",
+    "null",
+    "unnamed",
+})
+GENERIC_HOSTNAMES: frozenset[str] = frozenset({
+    "",
+    "localhost",
+    "localhost.localdomain",
+    "localhost4",
+    "localhost6",
+    "ubuntu",
+    "debian",
+    "alpine",
+    "fedora",
+    "arch",
+    "centos",
+    "rhel",
+    "docker",
+    "container",
+    "pod",
+    "connpy",
+    "unknown",
+})
+DEFAULT_SYNC_RETENTION_COUNT = 20
+MIN_SYNC_RETENTION_COUNT = 1
+MAX_SYNC_RETENTION_COUNT = 500
+
+
+def validate_sync_instance(value: Any) -> str:
+    """Strictly validate named sync_instance / server_instance identifier."""
+    if not isinstance(value, str):
+        raise TypeError("sync_instance must be a string")
+    cleaned = value.strip()
+    if not cleaned or cleaned != value:
+        raise ValueError("sync_instance must not be empty or contain surrounding whitespace")
+    if ".." in cleaned or not SYNC_INSTANCE_RE.fullmatch(cleaned):
+        raise ValueError(
+            "sync_instance must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without '..'"
+        )
+    if cleaned.lower() in RESERVED_SYNC_INSTANCES:
+        raise ValueError(f"sync_instance {cleaned!r} is reserved")
+    return cleaned.lower()
+
+
+def validate_sync_retention(value: Any) -> int:
+    """Strictly validate sync_retention integer count within [MIN_SYNC_RETENTION_COUNT, MAX_SYNC_RETENTION_COUNT]."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("sync_retention must be an integer")
+    if value < MIN_SYNC_RETENTION_COUNT or value > MAX_SYNC_RETENTION_COUNT:
+        raise ValueError(
+            f"sync_retention must be between {MIN_SYNC_RETENTION_COUNT} and {MAX_SYNC_RETENTION_COUNT}"
+        )
+    return value
+
+
+def is_generic_sync_hostname(hostname: str) -> bool:
+    """Return True if hostname is unset/generic (should NOT be auto-pinned in Phase U1)."""
+    if not isinstance(hostname, str):
+        return True
+    h = hostname.strip().lower().rstrip(".")
+    if not h or h in GENERIC_HOSTNAMES:
+        return True
+    short = h.split(".", 1)[0]
+    return short in GENERIC_HOSTNAMES or short in RESERVED_SYNC_INSTANCES or h in RESERVED_SYNC_INSTANCES
+
+
+def normalize_hostname_for_sync_instance(hostname: str) -> str | None:
+    """Derive a valid sync_instance name from a non-generic hostname, or None if generic/unusable."""
+    if is_generic_sync_hostname(hostname):
+        return None
+    raw = hostname.strip().lower().rstrip(".")
+    sanitized = re.sub(r"[^a-z0-9._-]+", "-", raw).strip("._-")
+    sanitized = re.sub(r"\.\.+", ".", sanitized)[:64].rstrip("._-")
+    if not sanitized or sanitized in RESERVED_SYNC_INSTANCES:
+        return None
+    try:
+        return validate_sync_instance(sanitized)
+    except ValueError:
+        return None
+
+
+def resolve_sync_instance_with_source(cfg_or_dict: Any) -> tuple[str | None, str]:
+    """Return (effective_instance, source) without performing disk writes."""
+    if isinstance(cfg_or_dict, dict):
+        cfg_sec = cfg_or_dict.get("config", cfg_or_dict) if isinstance(cfg_or_dict.get("config"), dict) else cfg_or_dict
+    else:
+        cfg_sec = getattr(cfg_or_dict, "config", None)
+    if isinstance(cfg_sec, dict):
+        pinned = cfg_sec.get("sync_instance")
+        if isinstance(pinned, str) and pinned.strip():
+            return validate_sync_instance(pinned), "config"
+    import socket
+
+    candidate = normalize_hostname_for_sync_instance(socket.gethostname())
+    if candidate:
+        return candidate, "hostname"
+    return None, "generic_hostname"
+
+
+def get_effective_sync_instance(cfg_or_dict: Any) -> str | None:
+    inst, _src = resolve_sync_instance_with_source(cfg_or_dict)
+    return inst
+
+
+def get_effective_sync_retention(cfg_or_dict: Any) -> int:
+    if isinstance(cfg_or_dict, dict):
+        cfg_sec = cfg_or_dict.get("config", cfg_or_dict) if isinstance(cfg_or_dict.get("config"), dict) else cfg_or_dict
+    else:
+        cfg_sec = getattr(cfg_or_dict, "config", None)
+    if isinstance(cfg_sec, dict) and cfg_sec.get("sync_retention") is not None:
+        return validate_sync_retention(cfg_sec["sync_retention"])
+    return DEFAULT_SYNC_RETENTION_COUNT
 
 
 def _safe_read_regular_file_bytes(
@@ -173,6 +300,37 @@ class _GuardedRLock:
         self.release()
 
 
+class _TrackedRLock(_GuardedRLock):
+    """Thread-depth-tracked _GuardedRLock enabling deadlock-free post-lock wake-up checks without private RLock hooks."""
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        acquired = super().acquire(blocking=blocking, timeout=timeout)
+        if acquired:
+            _mutation_lock_depth_tls.depth = int(getattr(_mutation_lock_depth_tls, "depth", 0)) + 1
+        return acquired
+
+    def release(self) -> None:
+        try:
+            super().release()
+        finally:
+            cur = int(getattr(_mutation_lock_depth_tls, "depth", 0))
+            _mutation_lock_depth_tls.depth = max(0, cur - 1)
+
+    def is_held_by_current_thread(self) -> bool:
+        return int(getattr(_mutation_lock_depth_tls, "depth", 0)) > 0
+
+
+def mutation_lock_held_by_current_thread(cfg_obj: Any = None) -> bool:
+    """Return True if current thread holds a _TrackedRLock (False cleanly for raw RLock / mocks)."""
+    if cfg_obj is None:
+        return int(getattr(_mutation_lock_depth_tls, "depth", 0)) > 0
+    lock = getattr(cfg_obj, "_mutation_lock", None)
+    checker = getattr(lock, "is_held_by_current_thread", None)
+    if not callable(checker):
+        return False
+    return bool(checker())
+
+
 def _build_cache_envelope(data_dict: dict, *, config_sha256: str) -> dict:
     return {
         "schema_version": 2,
@@ -250,7 +408,7 @@ class configfile:
         '''
 
     def __init__(self, conf = None, key = None, shared_config = None, *, recovery_mode = False):
-        self._mutation_lock = _GuardedRLock()
+        self._mutation_lock = _TrackedRLock()
         self._cache_dirty = False
         self._enforce_context = True
         self._shared_config = shared_config
@@ -437,6 +595,8 @@ class configfile:
 
     def _init_security_state(self, *, recovery_mode: bool = False):
         """Initialize shared v2 security, UID index, and crash-journal guards."""
+        if "_mutation_lock" not in self.__dict__:
+            self._mutation_lock = _TrackedRLock()
         self._recovery_mode = bool(recovery_mode)
         self._recovery_readonly = False
         self._allow_recovery_write = False
@@ -512,7 +672,7 @@ class configfile:
 
         inst = cls.__new__(cls)
         inst._readonly_snapshot = True
-        inst._mutation_lock = _GuardedRLock()
+        inst._mutation_lock = _TrackedRLock()
         inst._cache_dirty = False
         inst._enforce_context = True
         inst._shared_config = shared_config
@@ -554,6 +714,12 @@ class configfile:
         if not recovery_mode:
             inst._is_v2_security_active()
         return inst
+
+    def get_effective_sync_instance(self) -> str | None:
+        return get_effective_sync_instance(self)
+
+    def get_effective_sync_retention(self) -> int:
+        return get_effective_sync_retention(self)
 
     @property
     def config(self):
@@ -1115,6 +1281,10 @@ class configfile:
             msv = cfg_sec["min_security_version"]
             if isinstance(msv, bool) or not isinstance(msv, int) or msv < 1:
                 raise KeybagIntegrityError(f"Invalid min_security_version: {msv!r}")
+        if "sync_instance" in cfg_sec and cfg_sec["sync_instance"] is not None:
+            validate_sync_instance(cfg_sec["sync_instance"])
+        if "sync_retention" in cfg_sec and cfg_sec["sync_retention"] is not None:
+            validate_sync_retention(cfg_sec["sync_retention"])
         validate_config_auth_settings(cfg_sec)
         self._walk_connections_validate_unlocked(
             data["connections"],
@@ -1769,10 +1939,13 @@ class configfile:
                     os.path.join(base, SERVER_CONFIG_FILENAME),
                     os.path.join(base, SERVER_MIGRATED_FILENAME),
                     os.path.join(base, SERVER_LOCK_FILENAME),
+                    os.path.join(base, SERVER_SERVE_LOCK_FILENAME),
                     os.path.join(base, SERVER_KEYBAG_FILENAME),
                     os.path.join(base, SERVER_VAULT_KEYSET_FILENAME),
                     os.path.join(base, SERVER_VAULT_LOCK_FILENAME),
                     os.path.join(base, SERVER_MIGRATE_JOURNAL_FILENAME),
+                    os.path.join(base, SERVER_RESTORE_JOURNAL_FILENAME),
+                    os.path.join(base, SERVER_RESTART_REQUIRED_FILENAME),
                     os.path.join(base, SYNC_PENDING_FILENAME),
                     os.path.join(base, SYNC_PENDING_LOCK_FILENAME),
                     os.path.join(base, PORTABLE_KEYBAG_PENDING_FILENAME),

@@ -267,6 +267,7 @@ def test_sso_admin_blocked_pwd_admin_allowed_pat_unknown_and_live_demotion(tmp_p
                 "providers": {
                     "google": {
                         "secret": "sso-signing-secret-at-least-32-bytes",
+                        "issuer": "https://accounts.google.com",
                         "username_claim": "email",
                         "algorithms": ["HS256"],
                     }
@@ -320,8 +321,20 @@ def test_sso_admin_blocked_pwd_admin_allowed_pat_unknown_and_live_demotion(tmp_p
             node_stub = NodeStub(ch, f"127.0.0.1:{port}")
 
             # 1) Login as fluzzi via SSO -> receives amr=="sso" JWT
+            usvc.bind_sso(
+                "fluzzi",
+                provider="google",
+                sub="sub-fluzzi",
+                iss="https://accounts.google.com",
+            )
             id_tok = jwt.encode(
-                {"email": "fluzzi@corp.test", "exp": datetime.datetime.now(_UTC) + datetime.timedelta(minutes=10)},
+                {
+                    "email": "fluzzi@corp.test",
+                    "sub": "sub-fluzzi",
+                    "iss": "https://accounts.google.com",
+                    "email_verified": True,
+                    "exp": datetime.datetime.now(_UTC) + datetime.timedelta(minutes=10),
+                },
                 "sso-signing-secret-at-least-32-bytes",
                 algorithm="HS256",
             )

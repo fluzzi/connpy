@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import sys
 from copy import deepcopy
 from typing import Any
@@ -12,6 +13,13 @@ import yaml
 
 from .. import printer
 from ..auth_token_store import _is_mock_obj, mask_cli_display_data
+from ..configfile import validate_sync_instance
+from ..secret_store import (
+    SERVER_MIGRATE_JOURNAL_FILENAME,
+    SERVER_RESTART_REQUIRED_FILENAME,
+    SERVER_RESTORE_JOURNAL_FILENAME,
+    SERVER_SERVE_LOCK_FILENAME,
+)
 from ..server_config import (
     ALLOWED_SERVER_TLS_KEYS,
     ServerConfig,
@@ -120,12 +128,19 @@ class ServerHandler:
                 )
             if sub == "migrate":
                 return self.migrate(server_root, args)
+            if sub == "restore-recover":
+                return self.restore_recover(server_root, args)
+            if sub == "bind-sso":
+                return self.bind_sso(server_root, args)
+            if sub == "rename-legacy-user":
+                return self.rename_legacy_user(server_root, args)
 
             has_updates = any(
                 getattr(args, attr, None) not in (None, False, [])
                 for attr in (
                     "require_auth",
                     "allow_remote_admin_backup",
+                    "server_instance",
                     "tls_cert",
                     "tls_key",
                     "tls_client_ca_cert",
@@ -160,18 +175,108 @@ class ServerHandler:
     def show(self, server_root: str, *, json_output: bool = False) -> dict[str, Any]:
         srv_cfg, _, _ = self._open_server_config(server_root)
         masked = mask_cli_display_data(deepcopy(srv_cfg.config))
+        quarantined_legacy: list[str] = []
+        unlinked_sso: list[str] = []
+        try:
+            from ..services.user_service import UserService
+
+            summary = UserService(server_root).get_sso_status_summary()
+            quarantined_legacy = list(summary.get("quarantined_legacy_users", []))
+            unlinked_sso = list(summary.get("unlinked_sso_users", []))
+        except Exception as exc:  # noqa: BLE001
+            printer.warning(f"Unable to read SSO user status summary: {exc}")
+
+        sentinels = {
+            "restore_journal": os.path.lexists(os.path.join(server_root, SERVER_RESTORE_JOURNAL_FILENAME)),
+            "restart_required": os.path.lexists(os.path.join(server_root, SERVER_RESTART_REQUIRED_FILENAME)),
+            "migrate_journal": os.path.lexists(os.path.join(server_root, SERVER_MIGRATE_JOURNAL_FILENAME)),
+            "serve_lock": os.path.lexists(os.path.join(server_root, SERVER_SERVE_LOCK_FILENAME)),
+        }
+        sso_notes = [
+            (
+                "Strict TOFU requires boolean email_verified is True and exact issuer match; "
+                "IdPs omitting email_verified or returning string 'true' (e.g., certain Azure AD / Cognito tenants) "
+                "must bind accounts explicitly with: connpy server bind-sso <username> --provider <p> --sub <sub> [--iss <iss>]."
+            ),
+            (
+                "Multi-tenant deployments enabling allow_legacy_tofu_binding should set per-provider allowed_domains."
+            ),
+        ]
         payload = {
             "state": srv_cfg.state,
             "server_yaml": srv_cfg.server_file,
             "shared_plugins_dir": srv_cfg.shared_plugins_dir,
+            "effective_server_instance": srv_cfg.get_effective_server_instance(),
             "vault_v2_active": srv_cfg.is_v2_security_active(),
+            "quarantined_legacy_users": quarantined_legacy,
+            "unlinked_sso_users": unlinked_sso,
+            "sentinels": sentinels,
+            "sso_notes": sso_notes,
             "config": masked,
         }
         if json_output:
             printer.write_json_stdout(payload)
         else:
             printer.data("Server Configuration", yaml.dump(payload, sort_keys=False, default_flow_style=False))
+            if quarantined_legacy:
+                printer.warning(
+                    "Quarantined legacy reserved users detected: "
+                    + ", ".join(quarantined_legacy)
+                    + ". Migrate with: connpy server rename-legacy-user <old_name> <new_name>"
+                )
         return payload
+
+    def restore_recover(self, server_root: str, args: Any) -> dict[str, Any]:
+        resume = getattr(args, "resume", False) is True
+        rollback = getattr(args, "rollback", False) is True
+        if resume == rollback:
+            raise InvalidConfigurationError(
+                "Specify exactly one of '--resume' or '--rollback' for 'connpy server restore-recover'."
+            )
+        try:
+            has_mode_b, _ = self._load_mode_b_and_fp(server_root)
+        except Exception as exc:  # noqa: BLE001
+            printer.warning(f"Proceeding with server recovery under degraded registry check: {exc}")
+            has_mode_b = False
+        srv_cfg = ServerConfig(
+            server_root,
+            has_mode_b_at_root=has_mode_b,
+            raise_on_error=False,
+            recovery_mode=True,
+        )
+        res = srv_cfg.recover_server_restore(resume=resume, rollback=rollback)
+        printer.success(f"Server restore recovery ({res.get('status')}) completed.")
+        return res
+
+    def bind_sso(self, server_root: str, args: Any) -> dict[str, Any]:
+        username = getattr(args, "username", None)
+        provider = getattr(args, "provider", None)
+        sub = getattr(args, "sub", None)
+        iss = getattr(args, "iss", None)
+        if not username or not provider or not sub:
+            raise InvalidConfigurationError(
+                "bind-sso requires <username>, --provider <provider>, and --sub <sub>."
+            )
+        from ..services.user_service import UserService
+
+        usvc = UserService(server_root)
+        entry = usvc.bind_sso(str(username), provider=str(provider), sub=str(sub), iss=iss)
+        printer.success(f"Bound user '{username}' to SSO provider '{provider}' (sub='{sub}').")
+        return {"username": username, "sso_binding": entry.get("sso_binding")}
+
+    def rename_legacy_user(self, server_root: str, args: Any) -> dict[str, Any]:
+        old_name = getattr(args, "old_name", None)
+        new_name = getattr(args, "new_name", None)
+        if not old_name or not new_name:
+            raise InvalidConfigurationError(
+                "rename-legacy-user requires <old_name> and <new_name>."
+            )
+        from ..services.user_service import UserService
+
+        usvc = UserService(server_root)
+        entry = usvc.rename_legacy_user(str(old_name), str(new_name))
+        printer.success(f"Renamed quarantined legacy user '{old_name}' to '{new_name}'.")
+        return {"old_name": old_name, "new_name": new_name, "user": entry}
 
     def init_vault(
         self,
@@ -266,6 +371,7 @@ class ServerHandler:
         raw_updates = {
             "require_auth": getattr(args, "require_auth", None),
             "allow_remote_admin_backup": getattr(args, "allow_remote_admin_backup", None),
+            "server_instance": getattr(args, "server_instance", None),
             "cert": getattr(args, "tls_cert", None),
             "key": getattr(args, "tls_key", None),
             "client_ca_cert": getattr(args, "tls_client_ca_cert", None),
@@ -293,6 +399,8 @@ class ServerHandler:
                     raw_updates["allow_remote_admin_backup"],
                     name="allow_remote_admin_backup",
                 )
+            if raw_updates["server_instance"] is not None:
+                doc["server_instance"] = validate_sync_instance(raw_updates["server_instance"])
 
             tls_sec = doc.setdefault("tls", {})
             if not isinstance(tls_sec, dict):

@@ -7,11 +7,14 @@ import errno
 import fcntl
 import getpass
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
+import socket
 import stat
+import tarfile
 import threading
 import time
 import urllib.parse
@@ -26,17 +29,32 @@ import yaml
 from . import printer
 from .auth_token_store import TokenStore, _is_mock_obj
 from .auth_utils import is_enc_v2_blob, is_rsa_blob
-from .configfile import ConcurrentModificationError
+from .configfile import (
+    ConcurrentModificationError,
+    normalize_hostname_for_sync_instance,
+    validate_sync_instance,
+    validate_sync_retention,
+)
 from .secret_store import (
     KEYRING_SERVICE_NAME,
+    MAX_SERVER_BACKUP_TAR_BYTES,
     MIN_PASSPHRASE_STRIPPED_LEN,
+    SERVER_BACKUP_BLOCKED_FILENAMES,
     SERVER_CONFIG_FILENAME,
     SERVER_KEYBAG_FILENAME,
     SERVER_LOCK_FILENAME,
     SERVER_MIGRATE_JOURNAL_FILENAME,
     SERVER_MIGRATED_FILENAME,
+    SERVER_PRE_RESTORE_BAK_FILENAME,
+    SERVER_RESTART_REQUIRED_FILENAME,
+    SERVER_RESTORE_ARTIFACTS,
+    SERVER_RESTORE_JOURNAL_FILENAME,
+    SERVER_RESTORE_STAGED_DIRNAME,
+    SERVER_SERVE_LOCK_FILENAME,
     SERVER_VAULT_KEYSET_FILENAME,
+    RegistryFileLock,
     SecretStore,
+    ServerRestoreFenceError,
     VaultFileLock,
     _aead_decrypt_raw,
     _atomic_write_0600_bytes,
@@ -45,12 +63,18 @@ from .secret_store import (
     _fsync_dir,
     _sync_vault_keyset_locked,
     _unwrap_bytes_with_kek,
+    check_server_restore_fence_locked,
     compute_dir_hash16,
     delete_keyring_entry,
+    enter_server_recovery_write_scope,
+    open_server_backup_bundle,
     purge_configdir_session_caches,
     read_keybag_public_header,
+    read_server_restore_journal_strict,
+    seal_server_backup_bundle,
     seal_value_with_raw_dek,
     sha256_or_none,
+    sha256_or_none_tree,
     validate_client_aad_pair,
     validate_sso_provider_name,
 )
@@ -80,6 +104,8 @@ ALLOWED_SERVER_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "min_security_version",
         "require_auth",
         "allow_remote_admin_backup",
+        "server_instance",
+        "sync_retention",
         "tls",
         "sso",
         "ai",
@@ -101,6 +127,9 @@ POST_MIGRATION_EVIDENCE_NAMES: tuple[str, ...] = (
     SERVER_VAULT_KEYSET_FILENAME,
     SHARED_PLUGINS_DIRNAME,
     SERVER_MIGRATE_JOURNAL_FILENAME,
+    SERVER_RESTORE_JOURNAL_FILENAME,
+    SERVER_PRE_RESTORE_BAK_FILENAME,
+    SERVER_RESTART_REQUIRED_FILENAME,
 )
 
 _SSO_PROVIDER_NAME_RE = re.compile(r"^[^\s:/\\\x00-\x1f\x7f]{1,128}$")
@@ -158,12 +187,17 @@ class ServerFileLock:
         *,
         timeout: float = DEFAULT_SERVER_LOCK_TIMEOUT_SECONDS,
         non_blocking: bool = False,
+        lock_filename: str = SERVER_LOCK_FILENAME,
     ) -> None:
         self.server_root = os.path.abspath(server_root)
         self.timeout = float(timeout)
         self.non_blocking = bool(non_blocking)
-        self._lock_key = os.path.realpath(self.server_root)
-        self._lock_path = os.path.join(self.server_root, SERVER_LOCK_FILENAME)
+        allowed_lock_filenames = {SERVER_LOCK_FILENAME, SERVER_SERVE_LOCK_FILENAME}
+        if not isinstance(lock_filename, str) or lock_filename not in allowed_lock_filenames:
+            raise ValueError(f"Unsupported server lock filename: {lock_filename!r}")
+        self.lock_filename = lock_filename
+        self._lock_key = f"{os.path.realpath(self.server_root)}::{lock_filename}"
+        self._lock_path = os.path.join(self.server_root, lock_filename)
         self._entry: _ServerLockEntry | None = None
         self._fd: int | None = None
         self._reentrant = False
@@ -626,6 +660,14 @@ def validate_server_doc(
     if not isinstance(allow_backup, bool):
         raise ServerConfigError("server.yaml 'allow_remote_admin_backup' must be a boolean")
 
+    srv_instance = doc.get("server_instance")
+    if srv_instance is not None:
+        srv_instance = validate_sync_instance(srv_instance)
+
+    sync_ret = doc.get("sync_retention")
+    if sync_ret is not None:
+        sync_ret = validate_sync_retention(sync_ret)
+
     keybag_path = os.path.join(os.path.abspath(server_root), SERVER_KEYBAG_FILENAME)
     keybag_exists = os.path.lexists(keybag_path)
     v2_active = bool(keybag_exists or msv >= 2 or _has_any_enc_v2_in_obj(doc))
@@ -649,6 +691,10 @@ def validate_server_doc(
         "tls": clean_tls,
         "sso": clean_sso,
     }
+    if srv_instance is not None:
+        normalized["server_instance"] = srv_instance
+    if sync_ret is not None:
+        normalized["sync_retention"] = sync_ret
     if clean_ai is not None:
         normalized["ai"] = clean_ai
     return normalized
@@ -816,12 +862,16 @@ class ServerConfig:
         ever_loaded_state_a: bool = False,
         raise_on_error: bool = True,
         preloaded_bytes: bytes | None = None,
+        recovery_mode: bool = False,
     ) -> None:
         self.defaultdir = os.path.abspath(server_root)
         self.anchor_path = self.defaultdir
         self.server_file = os.path.join(self.defaultdir, SERVER_CONFIG_FILENAME)
         self.migrated_marker_path = os.path.join(self.defaultdir, SERVER_MIGRATED_FILENAME)
         self.migrate_journal_path = os.path.join(self.defaultdir, SERVER_MIGRATE_JOURNAL_FILENAME)
+        self.restore_journal_path = os.path.join(self.defaultdir, SERVER_RESTORE_JOURNAL_FILENAME)
+        self.pre_restore_bak_path = os.path.join(self.defaultdir, SERVER_PRE_RESTORE_BAK_FILENAME)
+        self.restart_required_path = os.path.join(self.defaultdir, SERVER_RESTART_REQUIRED_FILENAME)
         self.shared_plugins_dir = os.path.join(self.defaultdir, SHARED_PLUGINS_DIRNAME)
         self.keybag_path = os.path.join(self.defaultdir, SERVER_KEYBAG_FILENAME)
         self.personal_config_path = os.path.join(self.defaultdir, PERSONAL_CONFIG_FILENAME)
@@ -831,6 +881,7 @@ class ServerConfig:
         self.connections: MappingProxyType[str, Any] = MappingProxyType({})
         self.profiles: MappingProxyType[str, Any] = MappingProxyType({})
 
+        self._recovery_mode: bool = bool(recovery_mode)
         self._has_mode_b_at_root: bool = bool(has_mode_b_at_root)
         self._ever_loaded_state_a: bool = bool(ever_loaded_state_a)
         self._state: Literal["A", "B", "C"] = "B"
@@ -932,11 +983,17 @@ class ServerConfig:
             _stat_fp_or_none(self.keybag_path),
             _stat_fp_or_none(os.path.join(self.defaultdir, SERVER_VAULT_KEYSET_FILENAME)),
             os.path.lexists(self.migrate_journal_path),
+            os.path.lexists(self.restore_journal_path),
+            os.path.lexists(self.pre_restore_bak_path),
+            os.path.lexists(self.restart_required_path),
             os.path.lexists(self.shared_plugins_dir),
             _stat_fp_or_none(self.personal_config_path),
             bool(self._has_mode_b_at_root),
             bool(self._ever_loaded_state_a),
         )
+
+    def _check_restore_fence_locked(self) -> None:
+        check_server_restore_fence_locked(self.defaultdir, recovery_mode=self._recovery_mode)
 
     def _reconcile_secret_store_on_reload(self) -> None:
         if not os.path.lexists(self.keybag_path):
@@ -990,6 +1047,7 @@ class ServerConfig:
                 f"Interrupted server config migration detected ({self.migrate_journal_path}). "
                 "Run 'connpy server migrate --resume' or 'connpy server migrate --rollback'."
             )
+        self._check_restore_fence_locked()
 
         if os.path.lexists(self.server_file):
             raw_bytes = (
@@ -1137,6 +1195,7 @@ class ServerConfig:
                 f"Interrupted server config migration detected ({self.migrate_journal_path}). "
                 "Run 'connpy server migrate --resume' or 'connpy server migrate --rollback'."
             )
+        self._check_restore_fence_locked()
         if not os.path.lexists(self.server_file):
             if self._ever_loaded_state_a or has_post_migration_evidence(self.defaultdir):
                 raise ServerConfigError(
@@ -2288,6 +2347,525 @@ class ServerConfig:
                     return _do_rollback()
             with VaultFileLock(self.defaultdir, vault_domain="user"):
                 return _do_rollback()
+
+    def get_effective_server_instance(self) -> str | None:
+        """Return pinned server_instance from server.yaml or non-generic host-derived name."""
+        with self._lock:
+            pinned = self._config.get("server_instance")
+            if isinstance(pinned, str) and pinned.strip():
+                return validate_sync_instance(pinned)
+        return normalize_hostname_for_sync_instance(socket.gethostname())
+
+    def is_server_vault_ready_noninteractive(self) -> bool:
+        """Return True iff server is healthy in State A with server.keybag.json unlocked/unlockable non-interactively."""
+        with self._lock:
+            try:
+                self._check_restore_fence_locked()
+            except ServerRestoreFenceError:
+                return False
+            if self._state != "A" or not os.path.lexists(self.keybag_path):
+                return False
+            try:
+                return bool(self._secret_store.ensure_unlocked(interactive=False))
+            except Exception:  # noqa: BLE001
+                return False
+
+    @staticmethod
+    def _clear_dir_preserving_lock(dir_path: str, *, keep_names: frozenset[str] = frozenset()) -> None:
+        if not os.path.lexists(dir_path):
+            return
+        st = os.lstat(dir_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            _rmtree_safe(dir_path)
+            return
+        for entry in list(os.listdir(dir_path)):
+            if entry in keep_names:
+                continue
+            _rmtree_safe(os.path.join(dir_path, entry))
+        if not keep_names or not os.listdir(dir_path):
+            _rmtree_safe(dir_path)
+
+    @staticmethod
+    def _copy_tree_filtered(src_dir: str, dst_dir: str) -> None:
+        if not os.path.lexists(src_dir):
+            return
+        src_st = os.lstat(src_dir)
+        if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISDIR(src_st.st_mode):
+            raise ServerConfigError(f"Expected non-symlink directory: {src_dir}")
+        os.makedirs(dst_dir, mode=0o700, exist_ok=True)
+        with suppress(OSError):
+            os.chmod(dst_dir, 0o700)
+        for name in sorted(os.listdir(src_dir)):
+            if name == "__pycache__" or name.endswith((".pyc", ".pyo")) or name in SERVER_BACKUP_BLOCKED_FILENAMES:
+                continue
+            s_item = os.path.join(src_dir, name)
+            d_item = os.path.join(dst_dir, name)
+            st = os.lstat(s_item)
+            if stat.S_ISLNK(st.st_mode):
+                raise ServerConfigError(f"Symlink forbidden inside server backup tree: {s_item}")
+            if stat.S_ISDIR(st.st_mode):
+                ServerConfig._copy_tree_filtered(s_item, d_item)
+            elif stat.S_ISREG(st.st_mode):
+                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(s_item, open_flags)
+                with os.fdopen(fd, "rb") as fp:
+                    _atomic_write_0600_bytes(d_item, fp.read())
+            else:
+                raise ServerConfigError(f"Unsupported non-regular file inside server tree: {s_item}")
+        _fsync_dir(dst_dir)
+
+    @staticmethod
+    def _append_path_to_tar(tf: tarfile.TarFile, disk_path: str, arc_prefix: str) -> None:
+        st = os.lstat(disk_path)
+        if stat.S_ISLNK(st.st_mode):
+            raise ServerConfigError(f"Symlink forbidden inside server backup export: {disk_path}")
+        if stat.S_ISDIR(st.st_mode):
+            d_info = tarfile.TarInfo(name=arc_prefix)
+            d_info.type = tarfile.DIRTYPE
+            d_info.mode = 0o700
+            d_info.uid = 0
+            d_info.gid = 0
+            d_info.uname = ""
+            d_info.gname = ""
+            d_info.mtime = 0
+            tf.addfile(d_info)
+            for name in sorted(os.listdir(disk_path)):
+                if name == "__pycache__" or name.endswith((".pyc", ".pyo")) or name in SERVER_BACKUP_BLOCKED_FILENAMES:
+                    continue
+                ServerConfig._append_path_to_tar(
+                    tf,
+                    os.path.join(disk_path, name),
+                    f"{arc_prefix}/{name}",
+                )
+        elif stat.S_ISREG(st.st_mode):
+            open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(disk_path, open_flags)
+            with os.fdopen(fd, "rb") as fp:
+                raw = fp.read()
+            f_info = tarfile.TarInfo(name=arc_prefix)
+            f_info.type = tarfile.REGTYPE
+            f_info.size = len(raw)
+            f_info.mode = 0o600
+            f_info.uid = 0
+            f_info.gid = 0
+            f_info.uname = ""
+            f_info.gname = ""
+            f_info.mtime = 0
+            tf.addfile(f_info, io.BytesIO(raw))
+        else:
+            raise ServerConfigError(f"Unsupported file type in server backup export: {disk_path}")
+
+    def export_encrypted_server_backup(
+        self,
+        passphrase: str,
+        *,
+        server_instance: str | None = None,
+        kdf_params: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        """Snapshot allowlisted server artifacts in RAM (<= 4 MiB, ignoring __pycache__) and seal with Argon2id."""
+        with self._lock, ServerFileLock(self.defaultdir):
+            self._check_restore_fence_locked()
+            if os.path.lexists(self.migrate_journal_path):
+                raise ServerConfigError(
+                    f"Interrupted server config migration detected ({self.migrate_journal_path})."
+                )
+            self.refresh_if_needed()
+            if self._state != "A":
+                raise ServerConfigError(
+                    f"Server backup export requires healthy State A server.yaml (current state={self._state})"
+                )
+            eff_inst = (
+                validate_sync_instance(server_instance)
+                if server_instance is not None
+                else self.get_effective_server_instance()
+            )
+            tar_buf = io.BytesIO()
+            with tarfile.open(fileobj=tar_buf, mode="w:") as tf:
+                for rel in (
+                    SERVER_CONFIG_FILENAME,
+                    SERVER_KEYBAG_FILENAME,
+                    SERVER_VAULT_KEYSET_FILENAME,
+                    SERVER_MIGRATED_FILENAME,
+                    "users",
+                    SHARED_PLUGINS_DIRNAME,
+                    "certs",
+                ):
+                    p = os.path.join(self.defaultdir, rel)
+                    if os.path.lexists(p):
+                        self._append_path_to_tar(tf, p, rel)
+            tar_bytes = tar_buf.getvalue()
+            if len(tar_bytes) > MAX_SERVER_BACKUP_TAR_BYTES:
+                raise InvalidConfigurationError(
+                    f"Server backup tar payload size ({len(tar_bytes)} bytes) exceeds 4 MiB "
+                    f"({MAX_SERVER_BACKUP_TAR_BYTES} bytes) limit before sealing"
+                )
+            created_epoch = int(time.time())
+            manifest = {
+                "schema_version": 1,
+                "scope": "server-admin",
+                "server_instance": eff_inst,
+                "tar_bytes": len(tar_bytes),
+                "created_epoch": created_epoch,
+            }
+            bundle_bytes = seal_server_backup_bundle(
+                tar_bytes,
+                passphrase,
+                kdf_params=kdf_params,
+                aad_meta=manifest,
+            )
+            bundle_sha256 = hashlib.sha256(bundle_bytes).hexdigest()
+            return {
+                "bundle_bytes": bundle_bytes,
+                "bundle_sha256": bundle_sha256,
+                "manifest": manifest,
+                "server_instance": eff_inst or "",
+                "created_epoch": created_epoch,
+            }
+
+    @staticmethod
+    def _materialize_staged_dir(staged_dir: str, entries: list[tuple[tarfile.TarInfo, bytes]]) -> None:
+        _rmtree_safe(staged_dir)
+        os.makedirs(staged_dir, mode=0o700, exist_ok=True)
+        for member, data in entries:
+            rel = member.name
+            target = os.path.join(staged_dir, *rel.split("/"))
+            if member.isdir():
+                os.makedirs(target, mode=0o700, exist_ok=True)
+                with suppress(OSError):
+                    os.chmod(target, 0o700)
+            else:
+                parent = os.path.dirname(target)
+                os.makedirs(parent, mode=0o700, exist_ok=True)
+                _atomic_write_0600_bytes(target, data)
+        _fsync_dir(staged_dir)
+
+    def _run_server_restore_pass2_and_pass3_locked(
+        self,
+        journal: dict[str, Any],
+        *,
+        _fault_hook: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        staged_dir = os.path.join(self.defaultdir, SERVER_RESTORE_STAGED_DIRNAME)
+        bak_dir = os.path.join(self.defaultdir, SERVER_PRE_RESTORE_BAK_FILENAME)
+        state = journal["state"]
+
+        if state == "committing":
+            for art, _ek, _pk, fname, is_dir in SERVER_RESTORE_ARTIFACTS:
+                st_path = os.path.join(staged_dir, fname)
+                live_path = os.path.join(self.defaultdir, fname)
+                t_sha = journal[f"target_{art}_sha256"]
+                hash_fn = sha256_or_none_tree if is_dir else sha256_or_none
+                if t_sha is None:
+                    if os.path.lexists(live_path):
+                        if fname == "users":
+                            self._clear_dir_preserving_lock(live_path, keep_names=frozenset({".registry.lock"}))
+                        elif is_dir:
+                            _rmtree_safe(live_path)
+                        else:
+                            with suppress(FileNotFoundError):
+                                os.unlink(live_path)
+                else:
+                    if hash_fn(st_path) != t_sha:
+                        raise KeybagIntegrityError(
+                            f"Staged server restore artifact corrupted for {fname} (expected {t_sha})"
+                        )
+                    if is_dir:
+                        if fname == "users":
+                            self._clear_dir_preserving_lock(live_path, keep_names=frozenset({".registry.lock"}))
+                        elif os.path.lexists(live_path):
+                            _rmtree_safe(live_path)
+                        self._copy_tree_filtered(st_path, live_path)
+                    else:
+                        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                        fd = os.open(st_path, open_flags)
+                        with os.fdopen(fd, "rb") as fp:
+                            _atomic_write_0600_bytes(live_path, fp.read())
+                if _fault_hook is not None:
+                    _fault_hook(f"pass2_after_{art}")
+
+            restart_payload = json.dumps(
+                {
+                    "version": 1,
+                    "restored_at": datetime.datetime.now(_UTC).isoformat(),
+                    "server_instance": journal.get("server_instance"),
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+            _atomic_write_0600_bytes(self.restart_required_path, restart_payload)
+            if _fault_hook is not None:
+                _fault_hook("pass2_after_restart_marker")
+
+            journal["state"] = "post_commit_cleanup"
+            journal["updated_at"] = datetime.datetime.now(_UTC).isoformat()
+            _atomic_write_0600_bytes(
+                self.restore_journal_path,
+                json.dumps(journal, indent=2, sort_keys=False).encode("utf-8"),
+            )
+            if _fault_hook is not None:
+                _fault_hook("pass2_after_post_commit_journal")
+
+        # Pass 3: Idempotent cleanup of .bak and staged dirs (NEVER removes .server_restart_required!)
+        _rmtree_safe(bak_dir)
+        if _fault_hook is not None:
+            _fault_hook("pass3_after_bak_cleanup")
+        _rmtree_safe(staged_dir)
+        self._secret_store.lock(local_only=True)
+        self._last_keybag_stamp = None
+        _fsync_dir(self.defaultdir)
+        with suppress(FileNotFoundError):
+            os.unlink(self.restore_journal_path)
+        _fsync_dir(self.defaultdir)
+        if _fault_hook is not None:
+            _fault_hook("pass3_after_journal_unlink")
+
+        with enter_server_recovery_write_scope(self.defaultdir):
+            self._load_unlocked()
+        return {
+            "status": "restored",
+            "restart_required": os.path.lexists(self.restart_required_path),
+            "server_instance": self.get_effective_server_instance(),
+        }
+
+    def restore_encrypted_server_backup(
+        self,
+        bundle_bytes: bytes,
+        passphrase: str,
+        *,
+        allow_high_kdf_cost: bool = False,
+        _fault_hook: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Restore server-admin DR bundle in 3 crash-safe passes under ServerFileLock -> RegistryFileLock -> VaultFileLock."""
+        meta, entries = open_server_backup_bundle(
+            bundle_bytes,
+            passphrase,
+            allow_high_kdf_cost=allow_high_kdf_cost,
+        )
+        entry_map = {m.name: (m, data) for m, data in entries}
+        srv_yaml_pair = entry_map.get(SERVER_CONFIG_FILENAME)
+        if srv_yaml_pair is None or srv_yaml_pair[0].isdir():
+            raise KeybagIntegrityError("Server backup bundle missing server.yaml")
+        try:
+            parsed_srv = yaml.safe_load(srv_yaml_pair[1].decode("utf-8"))
+        except (UnicodeDecodeError, yaml.YAMLError) as exc:
+            raise ServerConfigError(f"Invalid server.yaml in backup bundle: {exc}") from None
+        validate_server_doc(parsed_srv, server_root=self.defaultdir, check_keybag_header=False)
+        kb_pair = entry_map.get(SERVER_KEYBAG_FILENAME)
+        if kb_pair is not None:
+            try:
+                kb_doc = json.loads(kb_pair[1].decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise KeybagIntegrityError(f"Invalid server.keybag.json in backup bundle: {exc}") from None
+            if not isinstance(kb_doc, dict) or "slots" not in kb_doc or "deks" not in kb_doc:
+                raise KeybagIntegrityError("Malformed server.keybag.json in backup bundle")
+
+        staged_dir = os.path.join(self.defaultdir, SERVER_RESTORE_STAGED_DIRNAME)
+        bak_dir = os.path.join(self.defaultdir, SERVER_PRE_RESTORE_BAK_FILENAME)
+        users_dir = os.path.join(self.defaultdir, "users")
+
+        with (
+            enter_server_recovery_write_scope(self.defaultdir),
+            self._lock,
+            ServerFileLock(self.defaultdir),
+        ):
+            users_initially_existed = os.path.lexists(users_dir)
+            with RegistryFileLock(users_dir), VaultFileLock(self.defaultdir, vault_domain="server"):
+                if os.path.lexists(self.migrate_journal_path):
+                    raise ServerConfigError(
+                        f"Interrupted server config migration detected ({self.migrate_journal_path})."
+                    )
+                if os.path.lexists(self.restore_journal_path) or os.path.lexists(bak_dir):
+                    raise ServerRestoreFenceError(
+                        "Existing interrupted server restore artifacts detected; run 'connpy server restore-recover --resume' or '--rollback'."
+                    )
+
+                _ensure_secure_0700_dir(self.defaultdir)
+                self._materialize_staged_dir(staged_dir, entries)
+
+                journal: dict[str, Any] = {
+                    "schema_version": 1,
+                    "state": "staging",
+                    "server_instance": meta.get("server_instance"),
+                    "created_at": datetime.datetime.now(_UTC).isoformat(),
+                }
+                for art, existed_key, pre_sha_key, fname, is_dir in SERVER_RESTORE_ARTIFACTS:
+                    live_p = os.path.join(self.defaultdir, fname)
+                    st_p = os.path.join(staged_dir, fname)
+                    hash_fn = sha256_or_none_tree if is_dir else sha256_or_none
+                    pre_existed = users_initially_existed if fname == "users" else os.path.lexists(live_p)
+                    journal[existed_key] = pre_existed
+                    journal[pre_sha_key] = hash_fn(live_p) if pre_existed else None
+                    journal[f"target_{art}_sha256"] = hash_fn(st_p) if os.path.lexists(st_p) else None
+
+                _atomic_write_0600_bytes(
+                    self.restore_journal_path,
+                    json.dumps(journal, indent=2, sort_keys=False).encode("utf-8"),
+                )
+                if _fault_hook is not None:
+                    _fault_hook("pass1_after_staging_journal")
+
+                _rmtree_safe(bak_dir)
+                os.makedirs(bak_dir, mode=0o700, exist_ok=True)
+                for art, existed_key, _pre_sha_key, fname, is_dir in SERVER_RESTORE_ARTIFACTS:
+                    if not journal[existed_key]:
+                        continue
+                    live_p = os.path.join(self.defaultdir, fname)
+                    bak_p = os.path.join(bak_dir, fname)
+                    if is_dir:
+                        self._copy_tree_filtered(live_p, bak_p)
+                    else:
+                        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                        fd = os.open(live_p, open_flags)
+                        with os.fdopen(fd, "rb") as fp:
+                            _atomic_write_0600_bytes(bak_p, fp.read())
+                _fsync_dir(bak_dir)
+                if _fault_hook is not None:
+                    _fault_hook("pass1_after_bak_snapshot")
+
+                journal["state"] = "committing"
+                journal["updated_at"] = datetime.datetime.now(_UTC).isoformat()
+                _atomic_write_0600_bytes(
+                    self.restore_journal_path,
+                    json.dumps(journal, indent=2, sort_keys=False).encode("utf-8"),
+                )
+                if _fault_hook is not None:
+                    _fault_hook("pass1_after_committing_journal")
+
+                return self._run_server_restore_pass2_and_pass3_locked(journal, _fault_hook=_fault_hook)
+
+    def recover_server_restore(
+        self,
+        *,
+        resume: bool = False,
+        rollback: bool = False,
+        clear_restart_marker: bool = True,
+        _fault_hook: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Recover an interrupted server restore (--resume or --rollback) and manage .server_restart_required."""
+        if resume and rollback:
+            raise InvalidConfigurationError("Specify at most one of --resume or --rollback")
+
+        staged_dir = os.path.join(self.defaultdir, SERVER_RESTORE_STAGED_DIRNAME)
+        bak_dir = os.path.join(self.defaultdir, SERVER_PRE_RESTORE_BAK_FILENAME)
+        users_dir = os.path.join(self.defaultdir, "users")
+
+        with (
+            enter_server_recovery_write_scope(self.defaultdir),
+            self._lock,
+            ServerFileLock(self.defaultdir),
+            RegistryFileLock(users_dir),
+            VaultFileLock(self.defaultdir, vault_domain="server"),
+        ):
+            has_journal = os.path.lexists(self.restore_journal_path)
+            has_bak = os.path.lexists(bak_dir)
+            has_restart = os.path.lexists(self.restart_required_path)
+            need_clear = False
+            need_lock_reload = False
+            res_out: dict[str, Any] = {"status": "clean"}
+
+            for _ in (0,):
+                if not has_journal:
+                    if has_bak:
+                        if rollback:
+                            _rmtree_safe(bak_dir)
+                            _rmtree_safe(staged_dir)
+                            need_clear = True
+                            res_out = {"status": "cleaned_orphan_bak"}
+                            break
+                        raise KeybagIntegrityError(
+                            f"Orphan {SERVER_PRE_RESTORE_BAK_FILENAME} exists without {SERVER_RESTORE_JOURNAL_FILENAME}; pass --rollback."
+                        )
+                    if has_restart:
+                        if rollback:
+                            raise InvalidConfigurationError(
+                                "Server restore already committed; cannot --rollback .server_restart_required"
+                            )
+                        if clear_restart_marker:
+                            need_clear = True
+                            need_lock_reload = True
+                            res_out = {"status": "cleared_restart_required"}
+                    break
+
+                journal = read_server_restore_journal_strict(
+                    self.restore_journal_path,
+                    server_root=self.defaultdir,
+                    for_rollback=rollback,
+                )
+                state = journal["state"]
+
+                if rollback:
+                    already_restored = dict(journal.get("_already_restored") or {})
+                    for art, existed_key, _pre_sha_key, fname, is_dir in SERVER_RESTORE_ARTIFACTS:
+                        if already_restored.get(art):
+                            continue
+                        live_p = os.path.join(self.defaultdir, fname)
+                        bak_p = os.path.join(bak_dir, fname)
+                        if not journal[existed_key]:
+                            if fname == "users":
+                                self._clear_dir_preserving_lock(live_p, keep_names=frozenset({".registry.lock"}))
+                            elif is_dir:
+                                _rmtree_safe(live_p)
+                            else:
+                                with suppress(FileNotFoundError):
+                                    os.unlink(live_p)
+                        else:
+                            if is_dir:
+                                if fname == "users":
+                                    self._clear_dir_preserving_lock(live_p, keep_names=frozenset({".registry.lock"}))
+                                else:
+                                    _rmtree_safe(live_p)
+                                self._copy_tree_filtered(bak_p, live_p)
+                            else:
+                                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                                fd = os.open(bak_p, open_flags)
+                                with os.fdopen(fd, "rb") as fp:
+                                    _atomic_write_0600_bytes(live_p, fp.read())
+                        if _fault_hook is not None:
+                            _fault_hook(f"rollback_after_{art}")
+
+                    _rmtree_safe(bak_dir)
+                    _rmtree_safe(staged_dir)
+                    _fsync_dir(self.defaultdir)
+                    if _fault_hook is not None:
+                        _fault_hook("rollback_after_bak_cleanup")
+                    with suppress(FileNotFoundError):
+                        os.unlink(self.restore_journal_path)
+                    need_clear = True
+                    need_lock_reload = True
+                    res_out = {"status": "rolled_back", "state": state}
+                    break
+
+                if not resume:
+                    raise ServerRestoreFenceError(
+                        f"Interrupted server restore (state={state}); specify --resume or --rollback."
+                    )
+
+                if state == "staging":
+                    raise InvalidConfigurationError(
+                        "Server restore interrupted before pre-image snapshot completed (state=staging); "
+                        "run 'connpy server restore-recover --rollback'."
+                    )
+
+                res_out = self._run_server_restore_pass2_and_pass3_locked(journal, _fault_hook=_fault_hook)
+                res_out["status"] = "resumed"
+                need_clear = True
+                if clear_restart_marker:
+                    res_out["restart_required"] = False
+
+            if need_clear and clear_restart_marker:
+                with suppress(FileNotFoundError):
+                    os.unlink(self.restart_required_path)
+                _fsync_dir(self.defaultdir)
+                if need_lock_reload:
+                    self._secret_store.lock(local_only=True)
+                    self._last_keybag_stamp = None
+                self._load_unlocked()
+            elif need_clear:
+                _fsync_dir(self.defaultdir)
+                if need_lock_reload:
+                    self._secret_store.lock(local_only=True)
+                    self._last_keybag_stamp = None
+                self._load_unlocked()
+            return res_out
 
 
 def _has_server_ai_secrets(ai_dict: dict[str, Any]) -> bool:

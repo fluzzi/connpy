@@ -1,9 +1,38 @@
+import contextlib
+import datetime
+import hashlib
 import inspect
+import json
 import re
 import string
 import sys
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any, ClassVar
+
+_UTC = datetime.timezone.utc  # noqa: UP017
+
+
+def _canonicalize_for_json(obj: Any) -> Any:
+    if isinstance(obj, Mapping):
+        return {str(k): _canonicalize_for_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_canonicalize_for_json(x) for x in obj]
+    if isinstance(obj, tuple):
+        return [_canonicalize_for_json(x) for x in obj]
+    if isinstance(obj, str):
+        return str(obj)
+    return obj
+
+
+def canonical_inventory_sha256(connections: Any, profiles: Any) -> str:
+    """Compute deterministic canonical SHA-256 hex digest of (connections, profiles)."""
+    payload = {
+        "connections": _canonicalize_for_json(connections or {}),
+        "profiles": _canonicalize_for_json(profiles or {}),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 from ..auth_token_store import _is_mock_obj
 from ..auth_utils import (
@@ -1394,10 +1423,36 @@ class NodeService(BaseService):
             raise
         return count
 
-    def full_replace(self, connections, profiles):
-        """Replace all connections and profiles with new data."""
+    def full_replace(
+        self,
+        connections,
+        profiles,
+        *,
+        expected_inventory_sha256: str | None = None,
+        merge: bool = False,
+    ):
+        """Replace (or merge when merge=True) all connections and profiles with optional CAS check."""
         from ..auth_utils import SanitizedAuthError
         from ..secret_store import validate_profile_name
+
+        def _merge_connections_tree(dst: Any, incoming: Any) -> dict[str, Any]:
+            out = deepcopy(dst) if isinstance(dst, dict) else {}
+            if not isinstance(incoming, dict):
+                return out
+            for k, v in incoming.items():
+                if k == "type":
+                    out["type"] = v
+                    continue
+                if (
+                    isinstance(v, dict)
+                    and v.get("type") in ("folder", "subfolder")
+                    and isinstance(out.get(k), dict)
+                    and out[k].get("type") == v.get("type")
+                ):
+                    out[k] = _merge_connections_tree(out[k], v)
+                else:
+                    out[k] = deepcopy(v)
+            return out
 
         def _collect_by_uid(conns_dict: dict[str, Any]) -> dict[str, dict[str, Any]]:
             by_uid: dict[str, dict[str, Any]] = {}
@@ -1429,6 +1484,14 @@ class NodeService(BaseService):
             return by_uid
 
         def _enforce_replace(cfg, new_conns, new_profs):
+            if merge:
+                merged_conns = _merge_connections_tree(cfg.connections, new_conns)
+                merged_profs = deepcopy(cfg.profiles) if isinstance(cfg.profiles, dict) else {}
+                if isinstance(new_profs, dict):
+                    merged_profs.update(deepcopy(new_profs))
+                new_conns = merged_conns
+                new_profs = merged_profs
+
             if not self._is_v2_active(cfg):
                 return new_conns, new_profs
             old_by_uid = _collect_by_uid(cfg.connections)
@@ -1481,6 +1544,12 @@ class NodeService(BaseService):
 
         if _supports_transactional_update(self.config):
             def _mut(cfg):
+                if expected_inventory_sha256:
+                    cur_sha = canonical_inventory_sha256(cfg.connections, cfg.profiles)
+                    if cur_sha != expected_inventory_sha256:
+                        raise InvalidConfigurationError(
+                            "Target inventory changed concurrently (expected_inventory_sha256 CAS mismatch)"
+                        )
                 new_c, new_p = _enforce_replace(cfg, deepcopy(connections), deepcopy(profiles))
                 cfg.connections.clear()
                 cfg.connections.update(new_c)
@@ -1495,14 +1564,31 @@ class NodeService(BaseService):
                 raise InvalidConfigurationError(str(exc)) from None
             return
 
+        if expected_inventory_sha256:
+            cur_sha = canonical_inventory_sha256(self.config.connections, self.config.profiles)
+            if cur_sha != expected_inventory_sha256:
+                raise InvalidConfigurationError(
+                    "Target inventory changed concurrently (expected_inventory_sha256 CAS mismatch)"
+                )
         new_c, new_p = _enforce_replace(self.config, deepcopy(connections), deepcopy(profiles))
         self.config.connections = new_c
         self.config.profiles = new_p
         self.config._saveconfig(self.config.file)
 
     def get_inventory(self):
-        """Return a full snapshot of connections and profiles."""
+        """Return a full snapshot of connections, profiles, and canonical inventory_sha256."""
+        cfg = self.config
+        lock = (
+            getattr(cfg, "_mutation_lock", None)
+            if (cfg is not None and not _is_mock_obj(cfg) and hasattr(cfg, "_mutation_lock"))
+            else None
+        )
+        ctx = lock if lock is not None else contextlib.nullcontext()
+        with ctx:
+            conns = deepcopy(cfg.connections)
+            profs = deepcopy(cfg.profiles)
         return {
-            "connections": self.config.connections,
-            "profiles": self.config.profiles
+            "connections": conns,
+            "profiles": profs,
+            "inventory_sha256": canonical_inventory_sha256(conns, profs),
         }

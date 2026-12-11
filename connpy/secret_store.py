@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextvars
 import ctypes
 import ctypes.util
 import datetime
@@ -10,16 +11,20 @@ import errno
 import fcntl
 import getpass
 import hashlib
+import io
 import json
 import os
 import re
 import secrets
 import stat
 import sys
+import tarfile
 import threading
 import time
-from collections.abc import Callable
-from contextlib import suppress
+import unicodedata
+import zlib
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from typing import Any, Literal
 
@@ -47,6 +52,7 @@ from .services.exceptions import (
     PlaintextSecretRejectedError,
     SecretKeyMismatchError,
     SecretStoreDependencyError,
+    SecretStoreError,
     UnsupportedKeySlotError,
     VaultLockBusyError,
 )
@@ -60,17 +66,61 @@ VAULT_KEYSET_FILENAME = ".vault.keyset"
 VAULT_LOCK_FILENAME = ".vault.lock"
 MIGRATE_JOURNAL_FILENAME = ".migrate.journal.json"
 RESTORE_JOURNAL_FILENAME = ".restore.journal.json"
+SYNC_PENDING_FILENAME = ".sync.pending"
+SYNC_PENDING_LOCK_FILENAME = ".sync.pending.lock"
+PORTABLE_KEYBAG_PENDING_FILENAME = ".keybag.portable.pending.json"
 SERVER_CONFIG_FILENAME = "server.yaml"
 SERVER_MIGRATED_FILENAME = ".server_migrated"
 SERVER_LOCK_FILENAME = ".server.lock"
+SERVER_SERVE_LOCK_FILENAME = ".server.serve.lock"
 SERVER_KEYBAG_FILENAME = "server.keybag.json"
 SERVER_VAULT_KEYSET_FILENAME = ".server.vault.keyset"
 SERVER_VAULT_LOCK_FILENAME = ".server.vault.lock"
 SERVER_MIGRATE_JOURNAL_FILENAME = ".server_migrate.journal.json"
-SYNC_PENDING_FILENAME = ".sync.pending"
-SYNC_PENDING_LOCK_FILENAME = ".sync.pending.lock"
-PORTABLE_KEYBAG_PENDING_FILENAME = ".keybag.portable.pending.json"
+SERVER_RESTORE_JOURNAL_FILENAME = ".server_restore.journal.json"
+SERVER_PRE_RESTORE_BAK_FILENAME = ".server_pre_restore.bak"
+SERVER_RESTART_REQUIRED_FILENAME = ".server_restart_required"
+SERVER_RESTORE_STAGED_DIRNAME = ".server_restore.staged"
+SERVER_BACKUP_MAGIC = b"CONNPY-SRV-BKP-V1\n"
+MAX_SERVER_BACKUP_TAR_BYTES = 4 * 1024 * 1024
+SERVER_BACKUP_TOPLEVEL_ALLOWLIST = frozenset({
+    SERVER_CONFIG_FILENAME,
+    SERVER_KEYBAG_FILENAME,
+    SERVER_VAULT_KEYSET_FILENAME,
+    SERVER_MIGRATED_FILENAME,
+    "users",
+    "shared_plugins",
+    "certs",
+})
+SERVER_BACKUP_BLOCKED_FILENAMES = frozenset({
+    SERVER_LOCK_FILENAME,
+    SERVER_SERVE_LOCK_FILENAME,
+    SERVER_VAULT_LOCK_FILENAME,
+    SERVER_MIGRATE_JOURNAL_FILENAME,
+    SERVER_RESTORE_JOURNAL_FILENAME,
+    SERVER_PRE_RESTORE_BAK_FILENAME,
+    SERVER_RESTART_REQUIRED_FILENAME,
+    SERVER_RESTORE_STAGED_DIRNAME,
+    ".vault.lock",
+    ".registry.lock",
+    ".rename_from.tmp",
+    RESTORE_JOURNAL_FILENAME,
+    MIGRATE_JOURNAL_FILENAME,
+    SYNC_PENDING_FILENAME,
+    SYNC_PENDING_LOCK_FILENAME,
+})
+RESERVED_USERS_DIR_NAMES_FOLDED = frozenset({
+    "registry.yaml",
+    ".registry.lock",
+    ".initialized",
+})
 KEYRING_SERVICE_NAME = "connpy"
+
+
+class ServerRestoreFenceError(SecretStoreError):
+    """Raised when live server state is fenced by an active or unfinalized server restore."""
+
+    error_code: str = "SERVER_RESTORE_FENCE"
 
 
 def _validate_vault_domain(vault_domain: str) -> str:
@@ -123,18 +173,34 @@ RESTORE_ARTIFACT_FILENAMES: tuple[tuple[str, str], ...] = (
 _SYNC_PENDING_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$", re.ASCII)
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _sync_pending_lock_held_tls = threading.local()
+_vault_lock_depth_tls = threading.local()
+_server_recovery_write_scope: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "connpy_server_recovery_write_scope",
+    default=frozenset(),
+)
 _SYNC_PENDING_LOCK_REGISTRY_LOCK = threading.Lock()
 _SYNC_PENDING_LOCK_REGISTRY: dict[str, _VaultLockEntry] = {}
+_REGISTRY_LOCK_REGISTRY_LOCK = threading.Lock()
+_REGISTRY_LOCK_REGISTRY: dict[str, _VaultLockEntry] = {}
+_PORTABLE_SLOT_UPDATED_HOOKS_LOCK = threading.Lock()
+_PORTABLE_SLOT_UPDATED_HOOKS: list[Callable[..., Any]] = []
 
 DEFAULT_ARGON2_TIME_COST = 3
 DEFAULT_ARGON2_MEMORY_COST = 65536
 DEFAULT_ARGON2_PARALLELISM = 4
 MIN_ARGON2_TIME_COST = 1
-MAX_ARGON2_TIME_COST = 20
+MAX_ARGON2_TIME_COST = 10
 MIN_ARGON2_MEMORY_COST = 8192
 MAX_ARGON2_MEMORY_COST = 524288
+MAX_ARGON2_MEMORY_KIB = MAX_ARGON2_MEMORY_COST
 MIN_ARGON2_PARALLELISM = 1
-MAX_ARGON2_PARALLELISM = 16
+MAX_ARGON2_PARALLELISM = 8
+MAX_ARGON2_HIGH_OVERRIDE_MEMORY_KIB = 2097152
+MAX_ARGON2_HIGH_OVERRIDE_TIME_COST = 30
+MAX_ARGON2_HIGH_OVERRIDE_PARALLELISM = 16
+MIN_SERVER_ADMIN_ARGON2_MEMORY_KIB = 65536
+MIN_SERVER_ADMIN_ARGON2_TIME_COST = 3
+MIN_SERVER_ADMIN_ARGON2_PARALLELISM = 2
 
 KEY_SPEC_SESSION_KEYRING = -3
 KEY_SPEC_USER_SESSION_KEYRING = -5
@@ -524,6 +590,20 @@ def parse_cli_bootstrap_args(
         "--query",
         "--ttl",
         "--kek-dir",
+        "--sync-instance",
+        "--sync-retention",
+        "--server-instance",
+        "--from-user",
+        "--from-instance",
+        "--from-host",
+        "--scope",
+        "--sync-scope",
+        "--provider",
+        "--sub",
+        "--iss",
+        "--role",
+        "--target",
+        "--profile-collision",
     }
 
     while i < len(tokens):
@@ -531,7 +611,7 @@ def parse_cli_bootstrap_args(
         if tok == "--":
             positional.extend(str(x) for x in tokens[i + 1 :])
             break
-        if tok == "--restore" or tok.startswith("--restore="):
+        if tok == "--restore" or tok.startswith("--restore=") or tok == "restore":
             has_restore_flag = True
         if tok == "--resume" or tok.startswith("--resume="):
             has_resume_flag = True
@@ -592,7 +672,10 @@ def parse_cli_bootstrap_args(
     is_sec = bool(positional and positional[0] == "security")
     is_srv = bool(positional and positional[0] == "server")
     srv_recovery = is_srv and (
-        (len(positional) >= 2 and positional[1] == "show")
+        (
+            len(positional) >= 2
+            and positional[1] in {"show", "restore-recover", "bind-sso", "rename-legacy-user"}
+        )
         or (
             len(positional) >= 2
             and positional[1] == "migrate"
@@ -644,6 +727,56 @@ def is_argon2_available() -> bool:
     return _load_libargon2() is not None
 
 
+def validate_keybag_kdf_params(
+    kdf: Any,
+    *,
+    enforce_untrusted_ceilings: bool = True,
+    allow_high_kdf_cost: bool | None = None,
+) -> dict[str, int]:
+    """Validate Argon2id KDF parameters before allocation, enforcing untrusted vs 2 GiB ceilings."""
+    if allow_high_kdf_cost is not None:
+        enforce_untrusted_ceilings = not bool(allow_high_kdf_cost)
+    if not isinstance(kdf, dict):
+        raise KeybagIntegrityError("Invalid Argon2id KDF metadata")
+    alg = kdf.get("alg", "argon2id")
+    if alg != "argon2id":
+        raise KeybagIntegrityError(f"Unsupported Argon2id KDF alg: {alg!r}")
+
+    time_cost = kdf.get("time_cost")
+    memory_cost = kdf.get("memory_cost")
+    parallelism = kdf.get("parallelism")
+
+    for name, val, lo, hi in (
+        ("time_cost", time_cost, MIN_ARGON2_TIME_COST, MAX_ARGON2_HIGH_OVERRIDE_TIME_COST),
+        ("memory_cost", memory_cost, MIN_ARGON2_MEMORY_COST, MAX_ARGON2_HIGH_OVERRIDE_MEMORY_KIB),
+        ("parallelism", parallelism, MIN_ARGON2_PARALLELISM, MAX_ARGON2_HIGH_OVERRIDE_PARALLELISM),
+    ):
+        if type(val) is not int or val < lo:
+            raise KeybagIntegrityError(f"Invalid Argon2id {name}: {val!r}")
+        if val > hi:
+            raise KeybagIntegrityError(
+                f"Argon2id {name}={val} exceeds hard OOM safety ceiling {hi} "
+                f"(max {MAX_ARGON2_HIGH_OVERRIDE_MEMORY_KIB} KiB / t={MAX_ARGON2_HIGH_OVERRIDE_TIME_COST} / p={MAX_ARGON2_HIGH_OVERRIDE_PARALLELISM})"
+            )
+
+    if enforce_untrusted_ceilings and (
+        time_cost > MAX_ARGON2_TIME_COST
+        or memory_cost > MAX_ARGON2_MEMORY_KIB
+        or parallelism > MAX_ARGON2_PARALLELISM
+    ):
+        raise KeybagIntegrityError(
+            f"Untrusted Argon2id cost (memory_cost={memory_cost} KiB, time_cost={time_cost}, parallelism={parallelism}) "
+            f"exceeds default ceiling ({MAX_ARGON2_MEMORY_KIB} KiB / t={MAX_ARGON2_TIME_COST} / p={MAX_ARGON2_PARALLELISM}); "
+            "pass '--allow-high-kdf-cost' if restoring your own high-cost archive."
+        )
+
+    return {
+        "time_cost": time_cost,
+        "memory_cost": memory_cost,
+        "parallelism": parallelism,
+    }
+
+
 def derive_argon2id_key(
     secret: bytes | str,
     salt: bytes,
@@ -652,15 +785,41 @@ def derive_argon2id_key(
     memory_cost: int = DEFAULT_ARGON2_MEMORY_COST,
     parallelism: int = DEFAULT_ARGON2_PARALLELISM,
     hash_len: int = 32,
+    enforce_untrusted_ceilings: bool = False,
+    allow_high_kdf_cost: bool | None = None,
 ) -> bytes:
     """Derive a raw 256-bit key using Argon2id via argon2-cffi or libargon2.so.1."""
+    if allow_high_kdf_cost is not None:
+        enforce_untrusted_ceilings = not bool(allow_high_kdf_cost)
+    max_t = MAX_ARGON2_TIME_COST if enforce_untrusted_ceilings else MAX_ARGON2_HIGH_OVERRIDE_TIME_COST
+    max_m = MAX_ARGON2_MEMORY_KIB if enforce_untrusted_ceilings else MAX_ARGON2_HIGH_OVERRIDE_MEMORY_KIB
+    max_p = MAX_ARGON2_PARALLELISM if enforce_untrusted_ceilings else MAX_ARGON2_HIGH_OVERRIDE_PARALLELISM
     for name, val, lo, hi in (
-        ("time_cost", time_cost, MIN_ARGON2_TIME_COST, MAX_ARGON2_TIME_COST),
-        ("memory_cost", memory_cost, MIN_ARGON2_MEMORY_COST, MAX_ARGON2_MEMORY_COST),
-        ("parallelism", parallelism, MIN_ARGON2_PARALLELISM, MAX_ARGON2_PARALLELISM),
+        ("time_cost", time_cost, MIN_ARGON2_TIME_COST, max_t),
+        ("memory_cost", memory_cost, MIN_ARGON2_MEMORY_COST, max_m),
+        ("parallelism", parallelism, MIN_ARGON2_PARALLELISM, max_p),
         ("hash_len", hash_len, 16, 64),
     ):
         if type(val) is not int or val < lo or val > hi:
+            if (
+                enforce_untrusted_ceilings
+                and type(val) is int
+                and val >= lo
+                and name in {"time_cost", "memory_cost", "parallelism"}
+                and (
+                    val <= MAX_ARGON2_HIGH_OVERRIDE_MEMORY_KIB
+                    if name == "memory_cost"
+                    else val
+                    <= (
+                        MAX_ARGON2_HIGH_OVERRIDE_TIME_COST
+                        if name == "time_cost"
+                        else MAX_ARGON2_HIGH_OVERRIDE_PARALLELISM
+                    )
+                )
+            ):
+                raise KeybagIntegrityError(
+                    f"Argon2id {name}={val!r} exceeds untrusted ceiling ({hi}); pass '--allow-high-kdf-cost' to override"
+                )
             raise KeybagIntegrityError(f"Invalid Argon2id {name}: {val!r}")
     if not isinstance(salt, (bytes, bytearray)) or len(salt) < 8:
         raise KeybagIntegrityError("Invalid Argon2id salt")
@@ -1116,6 +1275,7 @@ class VaultFileLock:
         if entry.owner_tid == tid:
             entry.depth += 1
             self._reentrant = True
+            _vault_lock_depth_tls.depth = int(getattr(_vault_lock_depth_tls, "depth", 0)) + 1
             return self
 
         acquired_thread_lock = False
@@ -1166,6 +1326,7 @@ class VaultFileLock:
                         self._fd = fd
                         entry.owner_tid = tid
                         entry.depth = 1
+                        _vault_lock_depth_tls.depth = int(getattr(_vault_lock_depth_tls, "depth", 0)) + 1
                         return self
                 except BaseException:
                     with suppress(OSError):
@@ -1219,7 +1380,241 @@ class VaultFileLock:
                 entry.depth = 0
                 entry.thread_lock.release()
         finally:
+            try:
+                cur_depth = int(getattr(_vault_lock_depth_tls, "depth", 0))
+                _vault_lock_depth_tls.depth = max(0, cur_depth - 1)
+            finally:
+                self._release_registry_ref()
+
+
+def vault_lock_held_by_current_thread() -> bool:
+    """Return True conservatively if this thread currently holds ANY VaultFileLock (.vault.lock or .server.vault.lock)."""
+    return int(getattr(_vault_lock_depth_tls, "depth", 0)) > 0
+
+
+@contextmanager
+def enter_server_recovery_write_scope(server_root: str) -> Iterator[None]:
+    """Authorize controlled server recovery writes inside server_root for the current context."""
+    abs_root = os.path.abspath(server_root)
+    real_root = os.path.realpath(abs_root)
+    cur = _server_recovery_write_scope.get()
+    token = _server_recovery_write_scope.set(cur | frozenset({abs_root, real_root}))
+    try:
+        yield
+    finally:
+        _server_recovery_write_scope.reset(token)
+
+
+def is_in_server_recovery_write_scope(server_root: str) -> bool:
+    """Return True if the current ContextVar scope authorizes recovery writes on server_root."""
+    abs_root = os.path.abspath(server_root)
+    real_root = os.path.realpath(abs_root)
+    scoped = _server_recovery_write_scope.get()
+    return abs_root in scoped or real_root in scoped
+
+
+def check_server_restore_fence_locked(server_root: str, *, recovery_mode: bool = False) -> None:
+    """Fail closed with ServerRestoreFenceError if a server restore/restart fence exists."""
+    if recovery_mode or is_in_server_recovery_write_scope(server_root):
+        return
+    abs_root = os.path.abspath(server_root)
+    if os.path.lexists(os.path.join(abs_root, SERVER_RESTORE_JOURNAL_FILENAME)) or os.path.lexists(
+        os.path.join(abs_root, SERVER_PRE_RESTORE_BAK_FILENAME)
+    ):
+        raise ServerRestoreFenceError(
+            "Server restore in progress or interrupted; run 'connpy server restore-recover --resume' or '--rollback'."
+        )
+    if os.path.lexists(os.path.join(abs_root, SERVER_RESTART_REQUIRED_FILENAME)):
+        raise ServerRestoreFenceError(
+            "Server restore completed and requires restart; restart 'connpy serve' or run 'connpy server restore-recover' to clear .server_restart_required."
+        )
+
+
+class RegistryFileLock:
+    """Bounded-timeout, post-flock inode-verified, reentrant lock for users/.registry.lock."""
+
+    def __init__(
+        self,
+        users_dir: str,
+        *,
+        timeout: float = DEFAULT_VAULT_LOCK_TIMEOUT_SECONDS,
+        non_blocking: bool = False,
+    ) -> None:
+        self.users_dir = os.path.abspath(users_dir)
+        self.timeout = float(timeout)
+        self.non_blocking = bool(non_blocking)
+        self._lock_path = os.path.join(self.users_dir, ".registry.lock")
+        self._lock_key = os.path.realpath(self.users_dir)
+        self._entry: _VaultLockEntry | None = None
+        self._fd: int | None = None
+        self._reentrant = False
+
+    def __enter__(self) -> RegistryFileLock:  # noqa: PYI034
+        if is_sync_pending_lock_held():
+            raise RuntimeError(
+                "Leaf SyncPendingLock held: acquiring RegistryFileLock is forbidden"
+            )
+        os.makedirs(self.users_dir, mode=0o700, exist_ok=True)
+        self._lock_key = os.path.realpath(self.users_dir)
+        deadline = time.monotonic() + (0.0 if self.non_blocking else max(0.0, self.timeout))
+        with _REGISTRY_LOCK_REGISTRY_LOCK:
+            entry = _REGISTRY_LOCK_REGISTRY.get(self._lock_key)
+            if entry is None:
+                entry = _VaultLockEntry(self._lock_path)
+                _REGISTRY_LOCK_REGISTRY[self._lock_key] = entry
+            entry.refcount += 1
+            self._entry = entry
+
+        tid = threading.get_ident()
+        if entry.owner_tid == tid:
+            entry.depth += 1
+            self._reentrant = True
+            return self
+
+        acquired_thread_lock = False
+        try:
+            if self.non_blocking:
+                acquired_thread_lock = entry.thread_lock.acquire(blocking=False)
+            else:
+                remaining = max(0.0, deadline - time.monotonic())
+                acquired_thread_lock = entry.thread_lock.acquire(timeout=remaining)
+            if not acquired_thread_lock:
+                raise VaultLockBusyError(
+                    f"Timed out waiting for registry lock on {self.users_dir}"
+                )
+
+            open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            while True:
+                fd = os.open(self._lock_path, open_flags, 0o600)
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode) or fst.st_uid != os.getuid():
+                        raise KeybagIntegrityError(f"Unsafe .registry.lock file at {self._lock_path}")
+                    if (fst.st_mode & 0o077) != 0:
+                        os.fchmod(fd, 0o600)
+                    while True:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except OSError as exc:
+                            if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                                raise
+                            if self.non_blocking or time.monotonic() >= deadline:
+                                raise VaultLockBusyError(
+                                    f"Registry lock is busy on {self.users_dir}"
+                                ) from None
+                            time.sleep(min(0.02, max(0.001, deadline - time.monotonic())))
+                    try:
+                        lst = os.lstat(self._lock_path)
+                    except FileNotFoundError:
+                        lst = None
+                    if (
+                        lst is not None
+                        and not stat.S_ISLNK(lst.st_mode)
+                        and stat.S_ISREG(lst.st_mode)
+                        and (lst.st_dev, lst.st_ino) == (fst.st_dev, fst.st_ino)
+                    ):
+                        self._fd = fd
+                        entry.owner_tid = tid
+                        entry.depth = 1
+                        return self
+                except BaseException:
+                    with suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    with suppress(OSError):
+                        os.close(fd)
+                    raise
+                with suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                with suppress(OSError):
+                    os.close(fd)
+                if self.non_blocking or time.monotonic() >= deadline:
+                    raise VaultLockBusyError(
+                        f"Timed out re-verifying registry lock inode on {self.users_dir}"
+                    )
+        except BaseException:
+            if acquired_thread_lock:
+                entry.owner_tid = None
+                entry.depth = 0
+                entry.thread_lock.release()
             self._release_registry_ref()
+            raise
+
+    def _release_registry_ref(self) -> None:
+        entry = self._entry
+        if entry is None:
+            return
+        with _REGISTRY_LOCK_REGISTRY_LOCK:
+            entry.refcount = max(0, entry.refcount - 1)
+            if entry.refcount == 0 and _REGISTRY_LOCK_REGISTRY.get(self._lock_key) is entry:
+                _REGISTRY_LOCK_REGISTRY.pop(self._lock_key, None)
+        self._entry = None
+
+    def __exit__(self, *_exc: object) -> None:
+        entry = self._entry
+        if entry is None:
+            return
+        try:
+            if self._reentrant:
+                entry.depth = max(0, entry.depth - 1)
+            else:
+                if self._fd is not None:
+                    with suppress(OSError):
+                        fcntl.flock(self._fd, fcntl.LOCK_UN)
+                    with suppress(OSError):
+                        os.close(self._fd)
+                    self._fd = None
+                entry.owner_tid = None
+                entry.depth = 0
+                entry.thread_lock.release()
+        finally:
+            self._release_registry_ref()
+
+
+def _fold_username_nfc(username: str) -> str:
+    """Normalize Unicode NFC and apply casefold() for filesystem/registry equivalence checks."""
+    return unicodedata.normalize("NFC", username).casefold()
+
+
+def is_reserved_users_dir_name(username: str) -> bool:
+    """Return True if username collides with internal users/ directory files or patterns (NFC+casefold)."""
+    if not isinstance(username, str) or not username:
+        return True
+    if username in {".", ".."} or "/" in username or "\\" in username or "\x00" in username:
+        return True
+    uf = _fold_username_nfc(username)
+    if uf in RESERVED_USERS_DIR_NAMES_FOLDED:
+        return True
+    if uf.startswith(".") or ".tmp." in uf:
+        return True
+    return uf.endswith((".tmp", ".bak", ".staged", ".lock"))
+
+
+def validate_registry_username_security(username: Any) -> str:
+    """Validate structural path/control-character safety without rejecting legacy reserved names."""
+    if not isinstance(username, str) or not username:
+        raise ValueError("Username cannot be empty")
+    if username in {".", ".."} or "/" in username or "\\" in username or "\x00" in username:
+        raise ValueError(f"Unsafe path character in username: {username!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in username):
+        raise ValueError(f"Unsafe control character in username: {username!r}")
+    return username
+
+
+def validate_registry_username_safe(username: Any, *, allow_legacy_reserved: bool = False) -> str:
+    """Validate username for registry/workspace operations, quarantining reserved or non-standard names unless allowed."""
+    validate_registry_username_security(username)
+    if not allow_legacy_reserved:
+        if is_reserved_users_dir_name(username):
+            raise ValueError(
+                f"Username {username!r} is reserved or conflicts with internal registry files"
+            )
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", username):
+            raise ValueError(
+                f"Username {username!r} is quarantined: must match ^[a-zA-Z0-9_-]{{1,64}}$; "
+                "migrate with 'connpy server rename-legacy-user'"
+            )
+    return username
 
 
 def is_sync_pending_lock_held() -> bool:
@@ -1504,6 +1899,7 @@ def _assert_no_active_journals_locked(
     *,
     allow_migrate_journal: bool = False,
     allow_server_migrate_journal: bool = False,
+    allow_server_restore_fence: bool = False,
     vault_domain: str = "user",
 ) -> None:
     """Universal fail-closed journal gate checking domain migration/restore journals."""
@@ -1517,6 +1913,8 @@ def _assert_no_active_journals_locked(
                     f"Interrupted server config migration detected ({srv_journal}). "
                     "Run 'connpy server migrate --resume' or 'connpy server migrate --rollback'."
                 )
+        if not allow_server_restore_fence:
+            check_server_restore_fence_locked(abs_dir)
         return
     restore_journal = os.path.join(abs_dir, RESTORE_JOURNAL_FILENAME)
     if os.path.lexists(restore_journal):
@@ -1544,6 +1942,353 @@ def sha256_or_none(path: str) -> str | None:
     fd = os.open(path, open_flags)
     with os.fdopen(fd, "rb") as fp:
         return hashlib.sha256(fp.read()).hexdigest()
+
+
+def _is_ignored_tree_artifact(name: str, is_dir: bool) -> bool:
+    if name == "__pycache__":
+        return True
+    if not is_dir and name.endswith((".pyc", ".pyo")):
+        return True
+    return name in {".registry.lock", ".vault.lock", ".rename_from.tmp"}
+
+
+def sha256_or_none_tree(dir_path: str) -> str | None:
+    """Compute deterministic SHA-256 digest of a directory tree, ignoring __pycache__/ & *.pyc/*.pyo."""
+    if not os.path.lexists(dir_path):
+        return None
+    root_st = os.lstat(dir_path)
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise KeybagIntegrityError(f"Expected non-symlink directory for tree hash: {dir_path}")
+
+    entries: list[tuple[str, str, bytes]] = []
+
+    def _walk(cur_dir: str, rel_prefix: str) -> None:
+        names = sorted(os.listdir(cur_dir))
+        for name in names:
+            full = os.path.join(cur_dir, name)
+            st = os.lstat(full)
+            if stat.S_ISLNK(st.st_mode):
+                raise KeybagIntegrityError(f"Symlink forbidden inside tree hash: {full}")
+            is_dir = stat.S_ISDIR(st.st_mode)
+            if _is_ignored_tree_artifact(name, is_dir):
+                continue
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if is_dir:
+                entries.append(("D", rel, b""))
+                _walk(full, rel)
+            elif stat.S_ISREG(st.st_mode):
+                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(full, open_flags)
+                with os.fdopen(fd, "rb") as fp:
+                    file_sha = hashlib.sha256(fp.read()).hexdigest().encode("ascii")
+                entries.append(("F", rel, file_sha))
+            else:
+                raise KeybagIntegrityError(f"Unsupported non-regular entry in tree: {full}")
+
+    _walk(dir_path, "")
+    h = hashlib.sha256()
+    for kind, rel, val in entries:
+        h.update(f"{kind}:{rel}:".encode())
+        h.update(val)
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+SERVER_RESTORE_JOURNAL_STATES: frozenset[str] = frozenset({
+    "staging",
+    "committing",
+    "post_commit_cleanup",
+})
+SERVER_RESTORE_ARTIFACTS: tuple[tuple[str, str, str, str, bool], ...] = (
+    ("server_yaml", "server_yaml_pre_existed", "pre_server_yaml_sha256", SERVER_CONFIG_FILENAME, False),
+    ("server_keybag", "server_keybag_pre_existed", "pre_server_keybag_sha256", SERVER_KEYBAG_FILENAME, False),
+    ("server_keyset", "server_keyset_pre_existed", "pre_server_keyset_sha256", SERVER_VAULT_KEYSET_FILENAME, False),
+    ("server_migrated", "server_migrated_pre_existed", "pre_server_migrated_sha256", SERVER_MIGRATED_FILENAME, False),
+    ("users", "users_pre_existed", "pre_users_sha256", "users", True),
+    ("shared_plugins", "shared_plugins_pre_existed", "pre_shared_plugins_sha256", "shared_plugins", True),
+    ("certs", "certs_pre_existed", "pre_certs_sha256", "certs", True),
+)
+
+
+def read_server_restore_journal_strict(
+    journal_path: str,
+    *,
+    server_root: str | None = None,
+    for_rollback: bool = False,
+) -> dict[str, Any]:
+    """Strictly validate .server_restore.journal.json schema, pre_*_sha256 digests, and double-crash state."""
+    eff_root = os.path.abspath(server_root or os.path.dirname(os.path.abspath(journal_path)))
+    try:
+        raw_text = _read_regular_0600_text(journal_path, strict_mode=True, max_bytes=262144)
+    except FileNotFoundError:
+        raise KeybagIntegrityError(f"Server restore journal not found: {journal_path}") from None
+    try:
+        doc = json.loads(raw_text)
+    except ValueError as exc:
+        raise KeybagIntegrityError(f"Corrupt server restore journal JSON: {exc}") from None
+    if not isinstance(doc, dict):
+        raise KeybagIntegrityError("Server restore journal root must be a JSON object")
+    if type(doc.get("schema_version")) is not int or doc["schema_version"] != 1:
+        raise KeybagIntegrityError(
+            f"Unsupported server restore journal schema_version: {doc.get('schema_version')!r}"
+        )
+    state = doc.get("state")
+    if state not in SERVER_RESTORE_JOURNAL_STATES:
+        raise KeybagIntegrityError(f"Invalid server restore journal state: {state!r}")
+
+    for art, existed_key, pre_sha_key, _fname, _is_dir in SERVER_RESTORE_ARTIFACTS:
+        existed = doc.get(existed_key)
+        if type(existed) is not bool:
+            raise KeybagIntegrityError(f"Missing/invalid boolean {existed_key} in server restore journal")
+        pre_sha = doc.get(pre_sha_key)
+        if existed:
+            if not isinstance(pre_sha, str) or not _SHA256_HEX_RE.fullmatch(pre_sha):
+                raise KeybagIntegrityError(f"Missing/invalid {pre_sha_key} in server restore journal")
+        elif pre_sha is not None:
+            raise KeybagIntegrityError(f"Expected null {pre_sha_key} when {existed_key}=False")
+        t_sha_key = f"target_{art}_sha256"
+        if t_sha_key not in doc:
+            raise KeybagIntegrityError(f"Missing {t_sha_key} in server restore journal")
+        t_sha = doc[t_sha_key]
+        if t_sha is not None and (not isinstance(t_sha, str) or not _SHA256_HEX_RE.fullmatch(t_sha)):
+            raise KeybagIntegrityError(f"Invalid {t_sha_key} in server restore journal")
+
+    if for_rollback and state == "post_commit_cleanup":
+        raise InvalidConfigurationError(
+            "Cannot rollback server restore after commit completed (state=post_commit_cleanup); "
+            "run 'connpy server restore-recover --resume'."
+        )
+
+    if state == "post_commit_cleanup":
+        return doc
+
+    bak_dir = os.path.join(eff_root, SERVER_PRE_RESTORE_BAK_FILENAME)
+    if for_rollback and state in {"staging", "committing"}:
+        already_restored: dict[str, bool] = {}
+        for art, existed_key, pre_sha_key, fname, is_dir in SERVER_RESTORE_ARTIFACTS:
+            if not doc[existed_key]:
+                already_restored[art] = False
+                continue
+            bak_path = os.path.join(bak_dir, fname)
+            live_path = os.path.join(eff_root, fname)
+            expected_sha = doc[pre_sha_key]
+            hash_fn = sha256_or_none_tree if is_dir else sha256_or_none
+            if os.path.lexists(bak_path):
+                if hash_fn(bak_path) != expected_sha:
+                    raise KeybagIntegrityError(
+                        f"Server pre-restore backup digest mismatch for {fname}"
+                    )
+                already_restored[art] = False
+            else:
+                if hash_fn(live_path) != expected_sha:
+                    raise KeybagIntegrityError(
+                        f"Missing {SERVER_PRE_RESTORE_BAK_FILENAME}/{fname} and live {fname} does not match {pre_sha_key}"
+                    )
+                already_restored[art] = True
+        out = dict(doc)
+        out["_already_restored"] = already_restored
+        return out
+
+    return doc
+
+
+def _validate_server_tar_member(member: tarfile.TarInfo) -> str:
+    raw_name = member.name
+    if not isinstance(raw_name, str) or not raw_name or "\x00" in raw_name:
+        raise KeybagIntegrityError(f"Invalid server backup tar member name: {raw_name!r}")
+    if member.issym() or member.islnk() or member.ischr() or member.isblk() or member.isfifo():
+        raise KeybagIntegrityError(f"Forbidden non-regular/symlink server backup member: {raw_name!r}")
+    if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+        raise KeybagIntegrityError(f"Unsupported tar member type {member.type!r}: {raw_name!r}")
+    norm = raw_name
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if member.isdir():
+        norm = norm.rstrip("/")
+    if not norm or norm == ".":
+        if member.isdir():
+            return "."
+        raise KeybagIntegrityError("Invalid root regular file in server backup tar")
+    if norm.startswith("/") or "\\" in norm:
+        raise KeybagIntegrityError(f"Absolute or backslash path forbidden in server backup: {raw_name!r}")
+    parts = norm.split("/")
+    if any(p in ("", ".", "..") or p == "__pycache__" for p in parts):
+        raise KeybagIntegrityError(f"Invalid path component in server backup: {raw_name!r}")
+    if any(any(ord(c) < 32 or ord(c) == 127 for c in p) for p in parts):
+        raise KeybagIntegrityError(f"Control character forbidden in server backup path: {raw_name!r}")
+    top = parts[0]
+    if top not in SERVER_BACKUP_TOPLEVEL_ALLOWLIST:
+        raise KeybagIntegrityError(f"Non-allowlisted top-level path in server backup: {raw_name!r}")
+    base = parts[-1]
+    if base in SERVER_BACKUP_BLOCKED_FILENAMES or base.endswith((".pyc", ".pyo")):
+        raise KeybagIntegrityError(f"Blocked runtime/cache file in server backup: {raw_name!r}")
+    if member.isdir():
+        if top not in {"users", "shared_plugins", "certs"}:
+            raise KeybagIntegrityError(f"Directory forbidden for scalar config artifact: {raw_name!r}")
+    elif top in {
+        SERVER_CONFIG_FILENAME,
+        SERVER_KEYBAG_FILENAME,
+        SERVER_VAULT_KEYSET_FILENAME,
+        SERVER_MIGRATED_FILENAME,
+    } and len(parts) != 1:
+        raise KeybagIntegrityError(f"Unexpected nested member under {top}: {raw_name!r}")
+    if member.size < 0 or member.size > MAX_SERVER_BACKUP_TAR_BYTES:
+        raise KeybagIntegrityError(f"Server backup member size exceeds cap: {raw_name!r}")
+    return norm
+
+
+def seal_server_backup_bundle(
+    tar_bytes: bytes,
+    passphrase: str,
+    *,
+    kdf_params: dict[str, int] | None = None,
+    aad_meta: dict[str, Any] | None = None,
+) -> bytes:
+    """Encrypt an in-RAM <= 4 MiB server backup tar with Argon2id (MIN_SERVER_ADMIN_ARGON2_*) + AES-256-GCM."""
+    if not isinstance(passphrase, str) or len(passphrase.strip()) < MIN_PASSPHRASE_STRIPPED_LEN:
+        raise InvalidConfigurationError(
+            f"Server backup passphrase must contain at least {MIN_PASSPHRASE_STRIPPED_LEN} non-whitespace characters"
+        )
+    if not isinstance(tar_bytes, (bytes, bytearray)) or len(tar_bytes) > MAX_SERVER_BACKUP_TAR_BYTES:
+        raise InvalidConfigurationError(
+            f"Server backup tar payload exceeds {MAX_SERVER_BACKUP_TAR_BYTES} bytes cap"
+        )
+    params = {
+        "alg": "argon2id",
+        "time_cost": int((kdf_params or {}).get("time_cost", MIN_SERVER_ADMIN_ARGON2_TIME_COST)),
+        "memory_cost": int((kdf_params or {}).get("memory_cost", MIN_SERVER_ADMIN_ARGON2_MEMORY_KIB)),
+        "parallelism": int((kdf_params or {}).get("parallelism", MIN_SERVER_ADMIN_ARGON2_PARALLELISM)),
+    }
+    validate_keybag_kdf_params(params, enforce_untrusted_ceilings=False)
+    if (
+        params["memory_cost"] < MIN_SERVER_ADMIN_ARGON2_MEMORY_KIB
+        or params["time_cost"] < MIN_SERVER_ADMIN_ARGON2_TIME_COST
+        or params["parallelism"] < MIN_SERVER_ADMIN_ARGON2_PARALLELISM
+    ):
+        raise InvalidConfigurationError(
+            f"Server admin backup Argon2id cost below minimum floor "
+            f"({MIN_SERVER_ADMIN_ARGON2_MEMORY_KIB} KiB / t={MIN_SERVER_ADMIN_ARGON2_TIME_COST} / p={MIN_SERVER_ADMIN_ARGON2_PARALLELISM})"
+        )
+
+    compressed = zlib.compress(bytes(tar_bytes), level=6)
+    salt = secrets.token_bytes(16)
+    kek = derive_argon2id_key(
+        passphrase,
+        salt,
+        time_cost=params["time_cost"],
+        memory_cost=params["memory_cost"],
+        parallelism=params["parallelism"],
+        enforce_untrusted_ceilings=False,
+    )
+    header_meta = dict(aad_meta or {})
+    header = {
+        "schema_version": 1,
+        "scope": "server-admin",
+        "kdf": params,
+        "salt": _b64u_encode(salt),
+        "meta": header_meta,
+    }
+    header_bytes = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    aad = b"connpy:server-backup:v1:" + hashlib.sha256(header_bytes).digest()
+    nonce, ciphertext, tag = _aead_encrypt_raw(kek, compressed, aad)
+    envelope = {
+        "header": header,
+        "nonce": _b64u_encode(nonce),
+        "tag": _b64u_encode(tag),
+        "ciphertext": _b64u_encode(ciphertext),
+    }
+    return SERVER_BACKUP_MAGIC + json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def open_server_backup_bundle(
+    bundle_bytes: bytes,
+    passphrase: str,
+    *,
+    allow_high_kdf_cost: bool = False,
+) -> tuple[dict[str, Any], list[tuple[tarfile.TarInfo, bytes]]]:
+    """Decrypt and verify a server-admin backup bundle IN RAM, enforcing Argon2id ceilings & TarInfo allowlist."""
+    if not isinstance(bundle_bytes, (bytes, bytearray)) or not bytes(bundle_bytes).startswith(SERVER_BACKUP_MAGIC):
+        raise KeybagIntegrityError("Invalid server backup bundle header")
+    if not isinstance(passphrase, str) or not passphrase:
+        raise KeybagLockedError("Server backup passphrase is required")
+    try:
+        envelope = json.loads(bytes(bundle_bytes)[len(SERVER_BACKUP_MAGIC) :].decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, TypeError) as exc:
+        raise KeybagIntegrityError(f"Corrupt server backup bundle JSON: {exc}") from None
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("header"), dict):
+        raise KeybagIntegrityError("Malformed server backup bundle envelope")
+
+    header = envelope["header"]
+    if header.get("schema_version") != 1 or header.get("scope") != "server-admin":
+        raise KeybagIntegrityError("Unsupported server backup schema/scope")
+    kdf = validate_keybag_kdf_params(
+        header.get("kdf"),
+        enforce_untrusted_ceilings=not allow_high_kdf_cost,
+    )
+    try:
+        salt = _b64u_decode(str(header["salt"]))
+        nonce = _b64u_decode(str(envelope["nonce"]))
+        tag = _b64u_decode(str(envelope["tag"]))
+        ciphertext = _b64u_decode(str(envelope["ciphertext"]))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise KeybagIntegrityError(f"Corrupt binary encoding in server backup bundle: {exc}") from None
+
+    header_bytes = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    aad = b"connpy:server-backup:v1:" + hashlib.sha256(header_bytes).digest()
+    kek = derive_argon2id_key(
+        passphrase,
+        salt,
+        time_cost=kdf["time_cost"],
+        memory_cost=kdf["memory_cost"],
+        parallelism=kdf["parallelism"],
+        enforce_untrusted_ceilings=not allow_high_kdf_cost,
+    )
+    try:
+        compressed = _aead_decrypt_raw(kek, nonce, ciphertext, tag, aad)
+    except (ValueError, KeyError, TypeError):
+        raise KeybagLockedError("Invalid server backup passphrase or tampered ciphertext") from None
+
+    dec = zlib.decompressobj()
+    try:
+        tar_bytes = dec.decompress(compressed, MAX_SERVER_BACKUP_TAR_BYTES + 1)
+    except zlib.error as exc:
+        raise KeybagIntegrityError(f"Corrupt compressed server backup stream: {exc}") from None
+    if len(tar_bytes) > MAX_SERVER_BACKUP_TAR_BYTES or dec.unconsumed_tail:
+        raise KeybagIntegrityError(
+            f"Decompressed server backup exceeds {MAX_SERVER_BACKUP_TAR_BYTES} bytes cap"
+        )
+    tail = dec.flush()
+    if len(tar_bytes) + len(tail) > MAX_SERVER_BACKUP_TAR_BYTES:
+        raise KeybagIntegrityError(
+            f"Decompressed server backup exceeds {MAX_SERVER_BACKUP_TAR_BYTES} bytes cap"
+        )
+    tar_bytes += tail
+
+    entries: list[tuple[tarfile.TarInfo, bytes]] = []
+    cumulative_bytes = 0
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+        for member in tf.getmembers():
+            norm = _validate_server_tar_member(member)
+            if norm == ".":
+                continue
+            member_copy = deepcopy(member)
+            member_copy.name = norm
+            if member.isdir():
+                entries.append((member_copy, b""))
+                continue
+            cumulative_bytes += int(member.size)
+            if cumulative_bytes > MAX_SERVER_BACKUP_TAR_BYTES:
+                raise KeybagIntegrityError("Aggregate server backup tar members exceed 4 MiB ceiling")
+            extracted = tf.extractfile(member)
+            if extracted is None:
+                raise KeybagIntegrityError(f"Failed to read server backup tar member: {norm}")
+            data = extracted.read(MAX_SERVER_BACKUP_TAR_BYTES + 1)
+            if len(data) > MAX_SERVER_BACKUP_TAR_BYTES:
+                raise KeybagIntegrityError(f"Server backup tar member exceeds 4 MiB ceiling: {norm}")
+            entries.append((member_copy, data))
+
+    meta = dict(header.get("meta") or {}) if isinstance(header.get("meta"), dict) else {}
+    return meta, entries
 
 
 def file_fp(path: str) -> tuple[Any, ...]:
@@ -1701,8 +2446,15 @@ def read_restore_journal_strict(
     return doc
 
 
-def validate_portable_keybag_dict(data: Any) -> dict[str, Any]:
+def validate_portable_keybag_dict(
+    data: Any,
+    *,
+    enforce_untrusted_ceilings: bool = False,
+    allow_high_kdf_cost: bool | None = None,
+) -> dict[str, Any]:
     """Validate a portable Zero-Knowledge keybag dict (no keyring/k8s device slots allowed)."""
+    if allow_high_kdf_cost is not None:
+        enforce_untrusted_ceilings = not bool(allow_high_kdf_cost)
     if not isinstance(data, dict):
         raise KeybagIntegrityError("Portable keybag root must be a JSON object")
     if type(data.get("version")) is not int or data["version"] != 2:
@@ -1738,6 +2490,10 @@ def validate_portable_keybag_dict(data: Any) -> dict[str, Any]:
             raise UnsupportedKeySlotError(
                 f"Portable keybag contains non-portable or unsupported slot type: {stype!r}"
             )
+        validate_keybag_kdf_params(
+            slot.get("kdf"),
+            enforce_untrusted_ceilings=enforce_untrusted_ceilings,
+        )
 
     rev = data.get("revision")
     prev = data.get("portable_revision")
@@ -1792,6 +2548,120 @@ def write_portable_keybag_atomic(path: str, doc: dict[str, Any]) -> None:
     """Validate and atomically write a 0o600 portable keybag sidecar."""
     clean = validate_portable_keybag_dict(doc)
     _atomic_write_0600_bytes(path, json.dumps(clean, indent=2, sort_keys=False).encode("utf-8"))
+
+
+class _EphemeralSecretStore:
+    """Lock-free in-RAM enc:v2 keybag store for validating/decrypting untrusted portable archives."""
+
+    def __init__(self, header: dict[str, Any], deks: dict[str, bytes]) -> None:
+        self.header = deepcopy(header)
+        self.keyset_public_id = str(header["keyset_public_id"])
+        self.active_kid = str(header["active_kid"])
+        self._deks = dict(deks)
+
+    def decrypt(self, token: str, *, owner_scope: str, field_type: str) -> str:
+        parsed = parse_enc_v2_header(token)
+        kid = parsed["kid"]
+        dek = self._deks.get(kid)
+        if dek is None:
+            raise KeybagIntegrityError(f"Ephemeral portable keybag missing DEK for kid {kid!r}")
+        aad = _format_aad_bytes(self.keyset_public_id, kid, owner_scope, field_type)
+        pt = _aead_decrypt_raw(dek, parsed["nonce"], parsed["ciphertext"], parsed["tag"], aad)
+        return pt.decode("utf-8")
+
+
+def unwrap_portable_keybag_ephemeral(
+    portable_keybag: dict[str, Any],
+    *,
+    passphrase: str | None = None,
+    recovery_key: str | None = None,
+    allow_high_kdf_cost: bool = False,
+) -> tuple[bytes, dict[str, bytes]]:
+    """Unwrap portable keybag VMK & DEKs in RAM, enforcing untrusted (512 MiB) vs --allow-high-kdf-cost (2 GiB) caps."""
+    hdr = validate_portable_keybag_dict(
+        portable_keybag,
+        enforce_untrusted_ceilings=not allow_high_kdf_cost,
+        allow_high_kdf_cost=allow_high_kdf_cost,
+    )
+    if not passphrase and not recovery_key:
+        raise KeybagLockedError("Passphrase or recovery key required to unwrap portable keybag")
+
+    candidates: list[tuple[str, str]] = []
+    if passphrase:
+        candidates.append(("passphrase", passphrase))
+    if recovery_key:
+        candidates.append(("recovery", _normalize_recovery_key(recovery_key)))
+
+    pub_id = hdr["keyset_public_id"]
+    last_err: Exception | None = None
+    for slot_type, secret_val in candidates:
+        for slot in hdr["slots"]:
+            if slot.get("type") != slot_type:
+                continue
+            kdf = validate_keybag_kdf_params(
+                slot.get("kdf"),
+                enforce_untrusted_ceilings=not allow_high_kdf_cost,
+            )
+            try:
+                salt = _b64u_decode(str(slot["salt"]))
+                kek32 = derive_argon2id_key(
+                    secret_val,
+                    salt,
+                    time_cost=kdf["time_cost"],
+                    memory_cost=kdf["memory_cost"],
+                    parallelism=kdf["parallelism"],
+                    enforce_untrusted_ceilings=not allow_high_kdf_cost,
+                )
+                slot_id = str(slot["slot_id"])
+                aad = f"connpy:keybag:slot:{pub_id}:{slot_type}:{slot_id}"
+                vmk = _unwrap_bytes_with_kek(kek32, slot["wrapped_vmk"], aad_str=aad)
+                deks: dict[str, bytes] = {}
+                for kid, entry in hdr["deks"].items():
+                    deks[kid] = _unwrap_bytes_with_kek(
+                        vmk,
+                        entry,
+                        aad_str=f"connpy:keybag:dek:{pub_id}:{kid}",
+                    )
+                c_parsed = parse_enc_v2_header(hdr["canary"])
+                c_dek = deks.get(c_parsed["kid"])
+                if c_dek is None:
+                    raise KeybagIntegrityError("Canary DEK missing from portable keybag")
+                c_aad = _format_aad_bytes(
+                    pub_id,
+                    c_parsed["kid"],
+                    _INTERNAL_CANARY_SCOPE,
+                    _INTERNAL_CANARY_FIELD,
+                )
+                c_pt = _aead_decrypt_raw(c_dek, c_parsed["nonce"], c_parsed["ciphertext"], c_parsed["tag"], c_aad)
+                if c_pt != b"connpy:v2:canary":
+                    raise KeybagIntegrityError("Portable keybag canary mismatch")
+                return vmk, deks
+            except SecretStoreDependencyError:
+                raise
+            except KeybagIntegrityError as exc:
+                last_err = exc
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+    if isinstance(last_err, KeybagIntegrityError):
+        raise last_err
+    raise KeybagLockedError("Invalid passphrase or recovery key for portable keybag")
+
+
+def build_ephemeral_secret_store_from_keybag(
+    portable_keybag: dict[str, Any],
+    *,
+    passphrase: str | None = None,
+    recovery_key: str | None = None,
+    allow_high_kdf_cost: bool = False,
+) -> _EphemeralSecretStore:
+    """Create a lock-free ephemeral store capable of decrypting imported/transferred enc:v2 payloads."""
+    _vmk, deks = unwrap_portable_keybag_ephemeral(
+        portable_keybag,
+        passphrase=passphrase,
+        recovery_key=recovery_key,
+        allow_high_kdf_cost=allow_high_kdf_cost,
+    )
+    return _EphemeralSecretStore(portable_keybag, deks)
 
 
 def verify_live_vault_structural_coherence(config_dir: str) -> dict[str, Any]:
@@ -3654,6 +4524,49 @@ class SecretStore:
                 return _do_commit()
         return _do_commit()
 
+    @classmethod
+    def register_on_portable_slot_updated(cls, callback: Callable[..., Any]) -> None:
+        with _PORTABLE_SLOT_UPDATED_HOOKS_LOCK:
+            if callback not in _PORTABLE_SLOT_UPDATED_HOOKS:
+                _PORTABLE_SLOT_UPDATED_HOOKS.append(callback)
+
+    @classmethod
+    def unregister_on_portable_slot_updated(cls, callback: Callable[..., Any]) -> None:
+        with _PORTABLE_SLOT_UPDATED_HOOKS_LOCK:
+            _PORTABLE_SLOT_UPDATED_HOOKS[:] = [
+                cb for cb in _PORTABLE_SLOT_UPDATED_HOOKS if cb != callback
+            ]
+
+    def _emit_portable_slot_updated(
+        self,
+        *,
+        config_obj: Any,
+        event: dict[str, Any],
+        extra_callback: Callable[..., Any] | None = None,
+    ) -> None:
+        callbacks: list[Callable[..., Any]] = []
+        if extra_callback is not None:
+            callbacks.append(extra_callback)
+        cfg_cb = getattr(config_obj, "_on_portable_slot_updated", None) if config_obj is not None else None
+        if callable(cfg_cb) and cfg_cb not in callbacks:
+            callbacks.append(cfg_cb)
+        with _PORTABLE_SLOT_UPDATED_HOOKS_LOCK:
+            for cb in _PORTABLE_SLOT_UPDATED_HOOKS:
+                if cb not in callbacks:
+                    callbacks.append(cb)
+        for cb in callbacks:
+            try:
+                cb(self, config_obj, event)
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    from . import printer
+
+                    printer.warning(
+                        f"Post-slot-update sync hook warning: {sanitize_log_message(str(exc))}"
+                    )
+                except Exception as warn_exc:  # noqa: BLE001
+                    sys.stderr.write(f"Post-slot-update warning error: {warn_exc}\n")
+
     def change_passphrase(
         self,
         new_passphrase: str | None = None,
@@ -3663,6 +4576,7 @@ class SecretStore:
         passphrase_provider: Callable[[str], str] | None = None,
         new_passphrase_provider: Callable[[], str] | None = None,
         kdf_params: dict[str, int] | None = None,
+        on_portable_slot_updated: Callable[..., Any] | None = None,
     ) -> dict[str, Any]:
         """Two-phase lock-free passphrase rotation (all prompts and Argon2id KDF before locks)."""
         pre_stamp = self._require_maintenance_vmk_phase1(
@@ -3740,8 +4654,15 @@ class SecretStore:
 
         if cfg_lock is not None:
             with cfg_lock:
-                return _do_commit()
-        return _do_commit()
+                res = _do_commit()
+        else:
+            res = _do_commit()
+        self._emit_portable_slot_updated(
+            config_obj=config_obj,
+            event={"slot_type": "passphrase", **res},
+            extra_callback=on_portable_slot_updated,
+        )
+        return res
 
     def rotate_recovery(
         self,
@@ -3751,6 +4672,7 @@ class SecretStore:
         passphrase_provider: Callable[[str], str] | None = None,
         confirm_provider: Callable[[str], str] | None = None,
         kdf_params: dict[str, int] | None = None,
+        on_portable_slot_updated: Callable[..., Any] | None = None,
     ) -> dict[str, Any]:
         """Two-phase lock-free recovery key rotation (all prompts and Argon2id KDF before locks)."""
         pre_stamp = self._require_maintenance_vmk_phase1(
@@ -3818,8 +4740,20 @@ class SecretStore:
 
         if cfg_lock is not None:
             with cfg_lock:
-                return _do_commit()
-        return _do_commit()
+                res = _do_commit()
+        else:
+            res = _do_commit()
+        self._emit_portable_slot_updated(
+            config_obj=config_obj,
+            event={
+                "slot_type": "recovery",
+                "revision": res["revision"],
+                "portable_revision": res["portable_revision"],
+                "keyset_public_id": res["keyset_public_id"],
+            },
+            extra_callback=on_portable_slot_updated,
+        )
+        return res
 
     def get_status(self, *, repair_keyset: bool = False) -> dict[str, Any]:
         """Return non-secret vault security status, optionally self-repairing vault keyset marker."""

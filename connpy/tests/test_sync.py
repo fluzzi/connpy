@@ -425,3 +425,118 @@ class TestSyncService:
                 sync_service.__getattr__("non_existent_attr")
             mock_silence.assert_not_called()
             assert "non_existent_attr" not in sync_service.__dict__
+
+    def test_v2_upload_includes_backup_manifest_app_properties_and_upload_before_prune(self, tmp_path):
+        """SPEC-22: v2 compress_and_upload includes backup_manifest.json, <=124B appProperties, and uploads before pruning."""
+        d = tmp_path / "zk_spec22"
+        d.mkdir(mode=0o700)
+        bundle = SecretStore.build_initial_migration_bundle(
+            dir_hash16="0" * 16,
+            passphrase="TestPassphrase2026!",
+            kdf_params={"time_cost": 1, "memory_cost": 8192, "parallelism": 1},
+            include_keyring_slot=False,
+        )
+        (d / KEYBAG_FILENAME).write_text(json.dumps(bundle["keybag_dict"], indent=2))
+        os.chmod(d / KEYBAG_FILENAME, 0o600)
+        (d / VAULT_KEYSET_FILENAME).write_text(bundle["keyset_public_id"] + "\n")
+        os.chmod(d / VAULT_KEYSET_FILENAME, 0o600)
+        uid = generate_node_unique_id()
+        cfg_doc = {
+            "config": {
+                "case": False,
+                "idletime": 30,
+                "fzf": False,
+                "sync": True,
+                "min_security_version": 2,
+                "sync_instance": "workstation-1",
+                "sync_retention": 2,
+            },
+            "connections": {"n1": {"type": "connection", "host": "10.0.0.1", "unique_id": uid}},
+            "profiles": {"default": {}},
+        }
+        (d / "config.yaml").write_text(yaml.safe_dump(cfg_doc, sort_keys=False))
+        os.chmod(d / "config.yaml", 0o600)
+        cfg = configfile(conf=str(d / "config.yaml"))
+        svc = SyncService(cfg)
+
+        events: list[str] = []
+        uploaded_names: list[str] = []
+        uploaded_props: list[dict[str, str]] = []
+
+        fake_drive = MagicMock()
+        existing_files = [
+            {
+                "id": "old_1",
+                "name": "b1.zip",
+                "appProperties": {
+                    "timestamp": "100",
+                    "date": "2024-01-01 00:00:00",
+                    "schema": "2",
+                    "scope": "local",
+                    "sync_instance": "workstation-1",
+                },
+            },
+            {
+                "id": "old_2",
+                "name": "b2.zip",
+                "appProperties": {
+                    "timestamp": "200",
+                    "date": "2024-01-01 00:01:00",
+                    "schema": "2",
+                    "scope": "local",
+                    "sync_instance": "workstation-1",
+                },
+            },
+            {
+                "id": "old_3",
+                "name": "b3.zip",
+                "appProperties": {
+                    "timestamp": "300",
+                    "date": "2024-01-01 00:02:00",
+                    "schema": "2",
+                    "scope": "local",
+                    "sync_instance": "workstation-1",
+                },
+            },
+        ]
+
+        def _fake_create(body, media_body, fields):
+            events.append("upload")
+            uploaded_props.append(dict(body.get("appProperties") or {}))
+            with zipfile.ZipFile(media_body._filename, "r") as zf:
+                uploaded_names.extend(zf.namelist())
+            return MagicMock(execute=lambda: {"id": "new_4"})
+
+        def _fake_delete(fileId):
+            events.append(f"delete:{fileId}")
+            return MagicMock(execute=lambda: None)
+
+        fake_drive.files.return_value.list.return_value.execute.return_value = {"files": existing_files}
+        fake_drive.files.return_value.create.side_effect = _fake_create
+        fake_drive.files.return_value.delete.side_effect = _fake_delete
+
+        with (
+            patch.object(svc, "get_credentials", return_value=MagicMock()),
+            patch(
+                "connpy.services.sync_service._get_google_libs",
+                return_value=(
+                    MagicMock(),
+                    MagicMock(),
+                    lambda *_a, **_kw: fake_drive,
+                    MagicMock(),
+                    MagicMock(),
+                    lambda fp: SimpleNamespace(_filename=fp),
+                    MagicMock(),
+                    Exception,
+                ),
+            ),
+        ):
+            assert svc.compress_and_upload() is True
+
+        assert sync_service.BACKUP_MANIFEST_FILENAME in uploaded_names
+        assert events[0] == "upload"
+        assert "delete:old_1" in events[1:]
+        assert uploaded_props and all(
+            len((k + v).encode("utf-8")) <= 124 for k, v in uploaded_props[0].items()
+        )
+

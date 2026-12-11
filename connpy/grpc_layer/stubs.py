@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import json
 import math
 import queue
@@ -11,13 +12,14 @@ import grpc
 from google.protobuf.empty_pb2 import Empty
 
 from .. import printer
-from ..auth_utils import MAX_REMOTE_FILTER_NODES, sanitize_log_message
+from ..auth_utils import MAX_REMOTE_FILTER_NODES, is_rsa_blob, sanitize_log_message
 from ..hooks import MethodHook
-from ..secret_store import is_enc_v2_blob
+from ..secret_store import ServerRestoreFenceError, is_enc_v2_blob
 from ..services.exceptions import (
     AADOwnerMismatchError,
     ActiveKeyMismatchError,
     ConnpyError,
+    InvalidConfigurationError,
     KeybagIntegrityError,
     KeybagLockedError,
     KeybagSecurityFloorError,
@@ -33,6 +35,9 @@ from ..services.exceptions import (
 from . import connpy_pb2, connpy_pb2_grpc, remote_plugin_pb2, remote_plugin_pb2_grpc
 from .utils import from_struct, from_value, to_struct, to_value
 
+_UTC = datetime.timezone.utc  # noqa: UP017
+MAX_GRPC_PAYLOAD_BYTES = 3 * 1024 * 1024
+
 _RPC_ERR_PREFIX_MAP: tuple[tuple[str, type[ConnpyError]], ...] = (
     ("[VAULT_LOCKED]", KeybagLockedError),
     ("[VAULT_LOCK_BUSY]", VaultLockBusyError),
@@ -46,6 +51,7 @@ _RPC_ERR_PREFIX_MAP: tuple[tuple[str, type[ConnpyError]], ...] = (
     ("[KEYBAG_INTEGRITY]", KeybagIntegrityError),
     ("[KEYBAG_SECURITY_FLOOR]", KeybagSecurityFloorError),
     ("[SECRET_STORE_DEPENDENCY]", SecretStoreDependencyError),
+    ("[SERVER_RESTORE_FENCE]", ServerRestoreFenceError),
 )
 
 
@@ -102,6 +108,7 @@ class NodeStub:
         self.stub = connpy_pb2_grpc.NodeServiceStub(channel)
         self.remote_host = remote_host
         self.config = config
+        self._last_observed_inventory_sha256: str | None = None
 
     def _get_context_service(self):
         if not getattr(self.config, "_enforce_context", True):
@@ -690,21 +697,90 @@ class NodeStub:
         self.stub.set_reserved_names(connpy_pb2.ListRequest(items=names))
         self._trigger_local_cache_sync()
 
+    @staticmethod
+    def _scan_inventory_secret_formats(connections, profiles) -> tuple[bool, bool]:
+        has_v2 = False
+        has_rsa = False
+
+        def _check_val(val) -> None:
+            nonlocal has_v2, has_rsa
+            if isinstance(val, str):
+                if is_enc_v2_blob(val):
+                    has_v2 = True
+                elif is_rsa_blob(val):
+                    has_rsa = True
+            elif isinstance(val, list):
+                for item in val:
+                    _check_val(item)
+            elif isinstance(val, dict):
+                for sub in val.values():
+                    _check_val(sub)
+
+        _check_val(connections)
+        _check_val(profiles)
+        return has_v2, has_rsa
+
     @handle_errors
-    def full_replace(self, connections, profiles):
+    def full_replace(
+        self,
+        connections,
+        profiles,
+        *,
+        expected_inventory_sha256: str = "",
+        merge: bool = False,
+    ):
+        if (expected_inventory_sha256 or merge) and self._last_observed_inventory_sha256 == "":
+            raise SecretFormatSkewError(
+                "Remote server omitted inventory_sha256 in get_inventory(); upgrade server before CAS or merge full_replace"
+            )
+        has_v2, has_rsa = self._scan_inventory_secret_formats(connections, profiles)
+        if has_v2 or has_rsa:
+            remote_v2: bool | None = None
+            with suppress(Exception):
+                remote_v2 = ConfigStub(self._channel, self.remote_host).is_v2_security_active()
+            if remote_v2 is True and has_rsa:
+                raise SecretFormatSkewError(
+                    "Remote vault is enc:v2; legacy RSA ciphertext cannot be pushed via full_replace"
+                )
+            if remote_v2 is False and has_v2:
+                raise SecretFormatSkewError(
+                    "Remote vault is legacy v1; enc:v2 ciphertext cannot be pushed via full_replace"
+                )
+            if (
+                has_v2
+                and remote_v2 is True
+                and not expected_inventory_sha256
+                and not self._last_observed_inventory_sha256
+            ):
+                raise SecretFormatSkewError(
+                    "Refusing enc:v2 ciphertext full_replace without observed/expected remote inventory CAS or plaintext streaming"
+                )
+
         req = connpy_pb2.FullReplaceRequest(
             connections=to_struct(connections),
-            profiles=to_struct(profiles)
+            profiles=to_struct(profiles),
+            expected_inventory_sha256=str(expected_inventory_sha256 or ""),
+            merge=bool(merge),
         )
+        if req.ByteSize() > MAX_GRPC_PAYLOAD_BYTES:
+            raise InvalidConfigurationError(
+                f"full_replace payload ({req.ByteSize()} bytes) exceeds 3 MiB gRPC ceiling; split folders or use encrypted Drive backup"
+            )
         self.stub.full_replace(req)
+        self._last_observed_inventory_sha256 = None
         self._trigger_local_cache_sync()
 
     @handle_errors
     def get_inventory(self):
         resp = self.stub.get_inventory(Empty())
+        conns = from_struct(resp.connections)
+        profs = from_struct(resp.profiles)
+        inv_sha = str(getattr(resp, "inventory_sha256", "") or "")
+        self._last_observed_inventory_sha256 = inv_sha
         return {
-            "connections": from_struct(resp.connections),
-            "profiles": from_struct(resp.profiles)
+            "connections": conns,
+            "profiles": profs,
+            "inventory_sha256": inv_sha,
         }
 
 
@@ -798,6 +874,95 @@ class ConfigStub:
                 "Remote server returned legacy ciphertext instead of enc:v2 envelope"
             )
         return val
+
+    @handle_errors
+    def export_user_backup(
+        self,
+        *,
+        issue_restore_challenge: bool = False,
+        include_ai_sessions: bool = False,
+        include_plugins: bool = False,
+    ) -> dict[str, object]:
+        req = connpy_pb2.ExportUserBackupRequest(
+            issue_restore_challenge=bool(issue_restore_challenge),
+            include_ai_sessions=bool(include_ai_sessions),
+            include_plugins=bool(include_plugins),
+        )
+        resp = self.stub.export_user_backup(req)
+        return {
+            "archive_bytes": bytes(resp.archive_bytes),
+            "config_yaml": str(resp.config_yaml),
+            "keybag_json": str(resp.keybag_json),
+            "vault_keyset_json": str(resp.vault_keyset_json),
+            "manifest_json": str(resp.manifest_json),
+            "inventory_sha256": str(resp.inventory_sha256),
+            "security_mode": str(resp.security_mode),
+            "username": str(resp.username),
+            "effective_sync_instance": str(resp.effective_sync_instance),
+            "has_enc_v2": bool(resp.has_enc_v2),
+            "restore_challenge_nonce": str(resp.restore_challenge_nonce),
+        }
+
+    @handle_errors
+    def import_user_backup(
+        self,
+        *,
+        archive_bytes: bytes = b"",
+        config_yaml: str = "",
+        keybag_json: str = "",
+        vault_keyset_json: str = "",
+        expected_inventory_sha256: str = "",
+        restore_config: bool = True,
+        restore_nodes: bool = True,
+        restore_ai: bool = False,
+        restore_mcp: bool = False,
+        restore_challenge_nonce: str = "",
+        allow_high_kdf_cost: bool = False,
+        adopt_vault: bool = False,
+    ) -> None:
+        req = connpy_pb2.ImportUserBackupRequest(
+            archive_bytes=bytes(archive_bytes or b""),
+            config_yaml=str(config_yaml or ""),
+            keybag_json=str(keybag_json or ""),
+            vault_keyset_json=str(vault_keyset_json or ""),
+            expected_inventory_sha256=str(expected_inventory_sha256 or ""),
+            restore_config=bool(restore_config),
+            restore_nodes=bool(restore_nodes),
+            restore_ai=bool(restore_ai),
+            restore_challenge_nonce=str(restore_challenge_nonce or ""),
+            restore_mcp=bool(restore_mcp),
+            allow_high_kdf_cost=bool(allow_high_kdf_cost),
+            adopt_vault=bool(adopt_vault),
+        )
+        if req.ByteSize() > MAX_GRPC_PAYLOAD_BYTES:
+            raise InvalidConfigurationError(
+                f"import_user_backup payload ({req.ByteSize()} bytes) exceeds 3 MiB gRPC ceiling"
+            )
+        self.stub.import_user_backup(req)
+
+    @handle_errors
+    def export_server_backup(
+        self,
+        *,
+        bundle_passphrase: str,
+        server_instance: str = "",
+    ) -> dict[str, object]:
+        req = connpy_pb2.ExportServerBackupRequest(
+            server_instance=str(server_instance or ""),
+            bundle_passphrase=str(bundle_passphrase or ""),
+        )
+        if req.ByteSize() > MAX_GRPC_PAYLOAD_BYTES:
+            raise InvalidConfigurationError(
+                f"export_server_backup request ({req.ByteSize()} bytes) exceeds 3 MiB gRPC ceiling"
+            )
+        resp = self.stub.export_server_backup(req)
+        return {
+            "bundle_bytes": bytes(resp.bundle_bytes),
+            "manifest_json": str(resp.manifest_json),
+            "server_instance": str(resp.server_instance),
+            "bundle_sha256": str(resp.bundle_sha256),
+            "created_epoch": int(resp.created_epoch),
+        }
 
 class PluginStub:
     def __init__(self, channel, remote_host):
