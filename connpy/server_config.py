@@ -35,6 +35,7 @@ from .configfile import (
     validate_sync_instance,
     validate_sync_retention,
 )
+from .login_rate_limit import validate_login_rate_limit_section
 from .secret_store import (
     KEYRING_SERVICE_NAME,
     MAX_SERVER_BACKUP_TAR_BYTES,
@@ -109,6 +110,7 @@ ALLOWED_SERVER_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "tls",
         "sso",
         "ai",
+        "login_rate_limit",
     }
 )
 ALLOWED_SERVER_TLS_KEYS: frozenset[str] = frozenset(
@@ -119,7 +121,7 @@ ALLOWED_CLIENT_TLS_KEYS: frozenset[str] = frozenset(
 )
 LEGACY_SERVER_TOP_LEVEL_KEYS: frozenset[str] = frozenset({"require_auth", "sso"})
 SERVER_ONLY_SETTING_KEYS: frozenset[str] = frozenset(
-    {"require_auth", "sso", "allow_remote_admin_backup"}
+    {"require_auth", "sso", "allow_remote_admin_backup", "login_rate_limit"}
 )
 POST_MIGRATION_EVIDENCE_NAMES: tuple[str, ...] = (
     SERVER_MIGRATED_FILENAME,
@@ -682,6 +684,12 @@ def validate_server_doc(
     clean_tls = _validate_tls_section(doc.get("tls"))
     clean_sso = _validate_sso_section(doc.get("sso"), require_v2=v2_active)
     clean_ai = _validate_ai_section(doc.get("ai"), require_v2=v2_active)
+    raw_lrl = doc.get("login_rate_limit")
+    clean_lrl = (
+        validate_login_rate_limit_section(raw_lrl, error_cls=ServerConfigError)
+        if raw_lrl is not None
+        else None
+    )
 
     normalized: dict[str, Any] = {
         "schema_version": 1,
@@ -697,6 +705,8 @@ def validate_server_doc(
         normalized["sync_retention"] = sync_ret
     if clean_ai is not None:
         normalized["ai"] = clean_ai
+    if clean_lrl is not None:
+        normalized["login_rate_limit"] = clean_lrl
     return normalized
 
 
@@ -740,6 +750,8 @@ def extract_legacy_daemon_keys_from_config_dict(raw_root_doc: dict[str, Any] | N
         extracted["sso"] = deepcopy(cfg_sec["sso"]) if isinstance(cfg_sec["sso"], dict) else {}
     if "allow_remote_admin_backup" in cfg_sec:
         present.append("allow_remote_admin_backup")
+    if "login_rate_limit" in cfg_sec:
+        present.append("login_rate_limit")
     tls_sec = cfg_sec.get("tls")
     if isinstance(tls_sec, dict):
         srv_tls = {k: tls_sec[k] for k in ALLOWED_SERVER_TLS_KEYS if k in tls_sec}
@@ -752,7 +764,7 @@ def extract_legacy_daemon_keys_from_config_dict(raw_root_doc: dict[str, Any] | N
 def strip_legacy_daemon_keys_in_place(cfg_sec: dict[str, Any], *, strip_ai: bool = False) -> bool:
     """Remove server-daemon keys (and optionally shared ai) from a personal config dict. Return True if changed."""
     changed = False
-    for k in ("require_auth", "sso", "allow_remote_admin_backup"):
+    for k in ("require_auth", "sso", "allow_remote_admin_backup", "login_rate_limit"):
         if k in cfg_sec:
             cfg_sec.pop(k, None)
             changed = True

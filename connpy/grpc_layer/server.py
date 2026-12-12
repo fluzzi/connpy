@@ -7,10 +7,13 @@ import os
 import secrets
 import stat
 import threading
+import time
 import weakref
 from collections import deque
+from collections.abc import Callable
 from concurrent import futures
 from contextlib import suppress
+from typing import Any
 
 import grpc
 import yaml
@@ -40,6 +43,17 @@ from ..auth_utils import (
     validate_auth_budget_tags,
     validate_fallback_entries,
     validate_json_depth_and_size,
+)
+from ..login_rate_limit import (
+    POLICY_REFRESH_INTERVAL_SECONDS,
+    TRUSTED_CONCURRENT_RESERVE,
+    LoginRateLimiter,
+    build_login_rate_limit_config,
+    extract_peer_rate_limit_key,
+    normalize_username_rate_limit_key,
+    parse_login_rate_limit_env,
+    resolve_login_rate_limit_config,
+    validate_login_rate_limit_section,
 )
 from ..secret_store import (
     MAX_ENCRYPT_VALUE_BYTES,
@@ -82,6 +96,7 @@ _current_auth_type = contextvars.ContextVar("current_auth_type", default=None)
 _current_auth_amr = contextvars.ContextVar("current_auth_amr", default=None)
 _BULK_ADDED_COUNT_META_KEY = "x-connpy-bulk-added-count"
 MAX_GRPC_MESSAGE_APP_BYTES = 3 * 1024 * 1024
+SERVER_GRPC_MAX_WORKERS = 10
 MAX_RESTORE_CHALLENGES_PER_USER = 8
 _RESTORE_CHALLENGE_TTL_SECONDS = 600.0
 
@@ -2183,28 +2198,261 @@ class SystemServicer(connpy_pb2_grpc.SystemServiceServicer):
         return connpy_pb2.BoolResponse(value=self.service.get_api_status())
 
 class AuthServicer(connpy_pb2_grpc.AuthServiceServicer):
-    def __init__(self, registry):
+    def __init__(
+        self,
+        registry,
+        *,
+        rate_limiter: LoginRateLimiter | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
         self.registry = registry
+        self._clock = clock or time.monotonic
+        self._custom_rate_limiter = rate_limiter is not None
+        self._rate_limiter = (
+            rate_limiter
+            if rate_limiter is not None
+            else LoginRateLimiter(clock=self._clock)
+        )
+        self._policy_sync_lock = threading.Lock()
+        self._next_policy_refresh_mono: float | None = None
+        self._last_good_yaml_section: dict[str, Any] | None = None
+        if not self._custom_rate_limiter:
+            self._sync_policy_if_due(abort_context=None)
+
+    def _sync_policy_if_due(
+        self,
+        *,
+        abort_context: Any = None,
+        now: float | None = None,
+    ) -> bool:
+        if self._custom_rate_limiter:
+            return True
+        cur_now = self._clock() if now is None else now
+        if (
+            self._next_policy_refresh_mono is not None
+            and cur_now < self._next_policy_refresh_mono
+        ):
+            return True
+
+        must_block = self._next_policy_refresh_mono is None
+        if must_block:
+            self._policy_sync_lock.acquire()
+        elif not self._policy_sync_lock.acquire(blocking=False):
+            return True
+
+        try:
+            now_locked = self._clock()
+            if (
+                self._next_policy_refresh_mono is not None
+                and now_locked < self._next_policy_refresh_mono
+            ):
+                return True
+
+            try:
+                env_overrides = parse_login_rate_limit_env(os.environ)
+            except InvalidConfigurationError as exc:
+                self._next_policy_refresh_mono = None
+                printer.error(
+                    f"Invalid login rate-limit configuration: "
+                    f"{sanitize_log_message(str(exc))}"
+                )
+                if abort_context is not None:
+                    abort_context.abort(
+                        grpc.StatusCode.UNAVAILABLE,
+                        "Authentication service unavailable",
+                    )
+                return False
+
+            srv_cfg = None
+            get_srv_cfg = getattr(self.registry, "get_server_config", None)
+            if callable(get_srv_cfg):
+                try:
+                    srv_cfg = get_srv_cfg()
+                except (
+                    ServerConfigError,
+                    KeybagIntegrityError,
+                    ServerRestoreFenceError,
+                    RegistryCorruptionError,
+                    OSError,
+                    yaml.YAMLError,
+                    ValueError,
+                    TypeError,
+                ):
+                    srv_cfg = None
+
+            srv_state = getattr(srv_cfg, "state", None)
+            raw_cfg = getattr(srv_cfg, "config", None)
+            if srv_state == "A" and isinstance(raw_cfg, dict):
+                try:
+                    yaml_sec = validate_login_rate_limit_section(
+                        raw_cfg.get("login_rate_limit")
+                    )
+                    self._last_good_yaml_section = yaml_sec
+                except InvalidConfigurationError as exc:
+                    printer.error(
+                        f"Invalid server.yaml login_rate_limit configuration "
+                        f"(retaining previous policy): {sanitize_log_message(str(exc))}"
+                    )
+            elif srv_state == "B":
+                self._last_good_yaml_section = None
+
+            merged = dict(self._last_good_yaml_section or {})
+            merged.update(env_overrides)
+            try:
+                policy = build_login_rate_limit_config(merged)
+            except InvalidConfigurationError as exc:
+                self._next_policy_refresh_mono = None
+                printer.error(
+                    f"Invalid login rate-limit configuration: "
+                    f"{sanitize_log_message(str(exc))}"
+                )
+                if abort_context is not None:
+                    abort_context.abort(
+                        grpc.StatusCode.UNAVAILABLE,
+                        "Authentication service unavailable",
+                    )
+                return False
+
+            self._rate_limiter.update_policy(policy)
+            self._next_policy_refresh_mono = (
+                now_locked + POLICY_REFRESH_INTERVAL_SECONDS
+            )
+            return True
+        finally:
+            self._policy_sync_lock.release()
 
     @handle_errors
     def login(self, request, context):
         username = request.username
         password = request.password
 
-        try:
-            if not self.registry.user_service.authenticate(username, password):
-                context.abort(grpc.StatusCode.UNAUTHENTICATED, "Invalid username or password")
+        now = self._clock()
+        if (
+            not self._custom_rate_limiter
+            and (
+                self._next_policy_refresh_mono is None
+                or now >= self._next_policy_refresh_mono
+            )
+            and not self._sync_policy_if_due(abort_context=context, now=now)
+        ):
+            return connpy_pb2.LoginResponse()
 
-            token = self.registry.user_service.generate_jwt(username, amr="pwd")
-        except (RegistryCorruptionError, InvalidJwtSecretError) as exc:
-            printer.error(
-                f"Login failed due to authentication service error: "
-                f"{sanitize_log_message(str(exc))}"
-            )
+        peer_key = extract_peer_rate_limit_key(context)
+        user_key = normalize_username_rate_limit_key(username)
+        decision = self._rate_limiter.check_and_acquire(peer_key, user_key)
+        if not decision.allowed:
+            if decision.should_log:
+                secret_args = (
+                    (password,)
+                    if isinstance(password, str) and password
+                    else ()
+                )
+                safe_user = sanitize_log_message(
+                    (username if isinstance(username, str) else "")[:64],
+                    secrets=secret_args,
+                )
+                printer.warning(
+                    f"Rate-limited /connpy.AuthService/login ({decision.reason}) "
+                    f"for peer={decision.peer_key} user='{safe_user}' "
+                    f"retry_after={decision.retry_after_seconds}s"
+                )
+            with suppress(Exception):
+                context.set_trailing_metadata(
+                    (("retry-after", str(decision.retry_after_seconds)),)
+                )
             context.abort(
-                grpc.StatusCode.UNAVAILABLE,
-                "Authentication service unavailable",
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                f"Too many login attempts; please retry in {decision.retry_after_seconds}s",
             )
+            return connpy_pb2.LoginResponse()
+
+        try:
+            if not isinstance(password, str):
+                self._rate_limiter.record_failure(peer_key, user_key)
+                context.abort(
+                    grpc.StatusCode.UNAUTHENTICATED,
+                    "Invalid username or password",
+                )
+                return connpy_pb2.LoginResponse()
+            try:
+                pw_bytes = password.encode("utf-8")
+            except UnicodeEncodeError:
+                self._rate_limiter.record_failure(peer_key, user_key)
+                context.abort(
+                    grpc.StatusCode.UNAUTHENTICATED,
+                    "Invalid username or password",
+                )
+                return connpy_pb2.LoginResponse()
+            if len(pw_bytes) > 72:
+                self._rate_limiter.record_failure(peer_key, user_key)
+                context.abort(
+                    grpc.StatusCode.UNAUTHENTICATED,
+                    "Invalid username or password",
+                )
+                return connpy_pb2.LoginResponse()
+
+            try:
+                authed = self.registry.user_service.authenticate(username, password)
+            except ServerRestoreFenceError:
+                raise
+            except (
+                RegistryCorruptionError,
+                InvalidJwtSecretError,
+                OSError,
+                yaml.YAMLError,
+                UnicodeError,
+                json.JSONDecodeError,
+            ) as exc:
+                printer.error(
+                    f"Login failed due to authentication service error: "
+                    f"{sanitize_log_message(str(exc))}"
+                )
+                context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    "Authentication service unavailable",
+                )
+                return connpy_pb2.LoginResponse()
+
+            if not authed:
+                self._rate_limiter.record_failure(peer_key, user_key)
+                context.abort(
+                    grpc.StatusCode.UNAUTHENTICATED,
+                    "Invalid username or password",
+                )
+                return connpy_pb2.LoginResponse()
+
+            try:
+                token = self.registry.user_service.generate_jwt(username, amr="pwd")
+            except ServerRestoreFenceError:
+                raise
+            except (
+                RegistryCorruptionError,
+                InvalidJwtSecretError,
+                OSError,
+                yaml.YAMLError,
+                UnicodeError,
+                json.JSONDecodeError,
+            ) as exc:
+                printer.error(
+                    f"Login failed due to authentication service error: "
+                    f"{sanitize_log_message(str(exc))}"
+                )
+                context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    "Authentication service unavailable",
+                )
+                return connpy_pb2.LoginResponse()
+            except ValueError:
+                context.abort(
+                    grpc.StatusCode.UNAUTHENTICATED,
+                    "Invalid username or password",
+                )
+                return connpy_pb2.LoginResponse()
+
+            self._rate_limiter.record_success(peer_key, user_key)
+        finally:
+            self._rate_limiter.release_inflight(decision)
+
         expires_at = int((datetime.datetime.now(_UTC) + datetime.timedelta(hours=12)).timestamp())
 
         return connpy_pb2.LoginResponse(
@@ -2756,7 +3004,6 @@ class LoggingInterceptor(grpc.ServerInterceptor):
         self.console = Console(theme=connpy_theme, file=get_original_stdout())
 
     def intercept_service(self, continuation, handler_call_details):
-        import time
         method = handler_call_details.method
         self.console.print(f"[debug][DEBUG][/debug] gRPC Incoming Request: [bold cyan]{method}[/bold cyan]")
         
@@ -2843,6 +3090,28 @@ def _build_and_start_grpc_server(config, port=8048, debug=False, bind_host="[::]
     registry = UserRegistry(config.defaultdir)
     server_cfg = registry.get_server_config()
 
+    initial_lrl = resolve_login_rate_limit_config(server_config=server_cfg)
+    if not initial_lrl.enabled and not is_loopback_bind:
+        printer.warning(
+            "Login rate limiting on /connpy.AuthService/login is disabled on a non-loopback bind; "
+            "enable login_rate_limit in server.yaml or ensure an upstream gateway enforces pre-auth rate limiting."
+        )
+    if (
+        initial_lrl.enabled
+        and (initial_lrl.global_max_concurrent + TRUSTED_CONCURRENT_RESERVE)
+        >= SERVER_GRPC_MAX_WORKERS
+    ):
+        max_safe_concurrent = max(
+            1, SERVER_GRPC_MAX_WORKERS - TRUSTED_CONCURRENT_RESERVE - 1
+        )
+        printer.warning(
+            f"login_rate_limit.global_max_concurrent ({initial_lrl.global_max_concurrent}) + "
+            f"TRUSTED_CONCURRENT_RESERVE ({TRUSTED_CONCURRENT_RESERVE}) >= "
+            f"SERVER_GRPC_MAX_WORKERS ({SERVER_GRPC_MAX_WORKERS}); "
+            f"set global_max_concurrent <= {max_safe_concurrent} so concurrent bcrypt calls "
+            "cannot saturate all gRPC worker threads."
+        )
+
     try:
         if registry.has_users() and registry.user_service.count_admins() == 0:
             users_list = registry.user_service.list_users()
@@ -2874,7 +3143,7 @@ def _build_and_start_grpc_server(config, port=8048, debug=False, bind_host="[::]
         interceptors.append(LoggingInterceptor())
     interceptors.append(AuthInterceptor(registry, require_auth_on_empty=require_auth_on_empty))
 
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=10), interceptors=interceptors)
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=SERVER_GRPC_MAX_WORKERS), interceptors=interceptors)
 
     connpy_pb2_grpc.add_NodeServiceServicer_to_server(NodeServicer(fallback_provider, registry=registry, debug=debug), server)
     connpy_pb2_grpc.add_ProfileServiceServicer_to_server(ProfileServicer(fallback_provider, registry=registry), server)
