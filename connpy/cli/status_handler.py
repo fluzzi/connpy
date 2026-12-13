@@ -1134,7 +1134,7 @@ class StatusHandler:
                             f"Server TLS leaf certificate expires in {max(0, int(cert_days))}d",
                             None,
                         )
-            except (ConnpyError, InvalidConfigurationError, Exception) as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 tls_probe = {"tls_enabled": endpoint.scheme != "grpc", "error": sanitize_log_message(str(exc))}
                 self._add_finding(
                     findings,

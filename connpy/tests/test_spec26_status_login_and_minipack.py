@@ -777,10 +777,23 @@ def test_status_diagnostic_matrix_local_and_check_remote(tmp_path: Path, monkeyp
         (_make_jwt({"sub": "a", "exp": "nan"}), "Unparseable local session token"),
         (_make_jwt({"sub": "a", "exp": 1e20}), "Unparseable local session token"),
         (_make_jwt({"sub": "a", "exp": 1000}), "expired"),
-        (_make_jwt({"sub": "a", "exp": time.time() + 1800}), "expires in"),
+        ("__EXPIRING_SOON__", "expires in"),
+    ],
+    ids=[
+        "non_jwt",
+        "bad_b64",
+        "not_json",
+        "list_payload",
+        "bool_exp",
+        "nan_exp",
+        "overflow_exp",
+        "expired",
+        "expiring_soon",
     ],
 )
 def test_status_malformed_and_expiring_jwt_tokens(tmp_path: Path, monkeypatch, bad_tok: str, expected_sub: str):
+    if bad_tok == "__EXPIRING_SOON__":
+        bad_tok = _make_jwt({"sub": "a", "exp": time.time() + 1800})
     d = _mkdir_0700(tmp_path / "jwt_diag")
     cfg_path, _ = _write_v2_dir(d, service_mode="remote", remote_host="grpcs://127.0.0.1:8048")
     monkeypatch.setenv("CONNPY_TOKEN", bad_tok)
@@ -988,7 +1001,7 @@ def test_login_onboarding_interactive_prepersist_failures_dry_run_and_hints(tmp_
         server.stop(grace=0)
 
 
-def test_login_onboarding_unreadable_prior_snapshot_fails_closed_before_pat(tmp_path: Path):
+def test_login_onboarding_unreadable_prior_snapshot_fails_closed_before_pat(tmp_path: Path, recorded_printer):
     d = _mkdir_0700(tmp_path / "snap_unreadable")
     ca_pem, leaf_pem, leaf_key, _ = _make_ca_and_leaf()
     ca_path = tmp_path / "ca.crt"
@@ -1007,6 +1020,7 @@ def test_login_onboarding_unreadable_prior_snapshot_fails_closed_before_pat(tmp_
         dot_tok = d / ".token"
         dot_tok.write_text(_ALT_PAT, encoding="utf-8")
         os.chmod(dot_tok, 0o644)
+        recorded_printer.clear()
         with (
             patch.object(TokenStore, "_get_secure_keyring_backend", return_value=None),
             patch.object(TokenStore, "save_token", side_effect=AssertionError("must not call save_token")),
@@ -1037,6 +1051,10 @@ def test_login_onboarding_unreadable_prior_snapshot_fails_closed_before_pat(tmp_
         assert servicer.create_calls == []
         assert dot_tok.read_text(encoding="utf-8") == _ALT_PAT
         assert cfg_path.read_bytes() == orig_bytes
+        snap_out = "\n".join(m for _, m in recorded_printer)
+        assert "chmod 600" in snap_out
+        assert "unsafe/oversized/malformed .token file" in snap_out
+        assert "without onboarding flags" in snap_out
 
         # Case B: Hung keyring timeout during snapshot -> fail-closed BEFORE login/create_api_token
         dot_tok.unlink()
@@ -1165,6 +1183,109 @@ def test_login_onboarding_step6_exact_backend_rollback_matrix(
 
         if mode == "create_token":
             assert servicer.revoked_ids == ["tok_rb_1"]
+
+        with patch.object(TokenStore, "_get_secure_keyring_backend", return_value=mem_kr):
+            restored_tok, restored_src = store.resolve_token_with_source(target, include_env=False)
+        if prior_src == "OS keyring":
+            assert (restored_tok, restored_src) == (prior_tok, "OS keyring")
+        elif prior_src == ".token":
+            assert (restored_tok, restored_src) == (prior_tok, store.token_file)
+            assert ("connpy", scope_uri) not in mem_kr.data
+        else:
+            assert (restored_tok, restored_src) == (None, None)
+            assert ("connpy", scope_uri) not in mem_kr.data
+    finally:
+        server.stop(grace=0)
+
+
+@pytest.mark.parametrize("prior_src", ["OS keyring", ".token", None])
+@pytest.mark.parametrize("fail_kind", ["exception", "sigint"])
+def test_login_onboarding_save_token_midwrite_failure_and_sigint_rollback(
+    tmp_path: Path, monkeypatch, prior_src: str | None, fail_kind: str
+):
+    d = _mkdir_0700(tmp_path / f"savemb_{prior_src}_{fail_kind}")
+    ca_pem, leaf_pem, leaf_key, _ = _make_ca_and_leaf()
+    ca_path = tmp_path / "ca.crt"
+    ca_path.write_bytes(ca_pem)
+    cfg_path, _ = _write_v2_dir(d, service_mode="local", remote_host=None)
+    orig_bytes = cfg_path.read_bytes()
+
+    servicer = _TestAuthServicer(pat_raw=_SAMPLE_PAT, pat_id="tok_savemb_1")
+    server, port = _start_tls_grpc_server(servicer, leaf_pem, leaf_key)
+    target = f"grpcs://127.0.0.1:{port}"
+    scope_uri, _ = canonicalize_token_scope(target)
+
+    mem_kr = _MemoryKeyring()
+    store = TokenStore(str(d))
+    prior_tok = "prior-save-tok"
+    orig_save_token = TokenStore.save_token
+    fail_armed = True
+
+    def _midwrite_failing_save(
+        self_store: TokenStore,
+        token: str,
+        remote_host: str | None = None,
+        *,
+        allow_file_store: bool = False,
+        force_backend: str | None = None,
+    ) -> str:
+        nonlocal fail_armed
+        res = orig_save_token(
+            self_store,
+            token,
+            remote_host,
+            allow_file_store=allow_file_store,
+            force_backend=force_backend,
+        )
+        if fail_armed and token == _SAMPLE_PAT and force_backend is None:
+            fail_armed = False
+            if fail_kind == "sigint":
+                raise KeyboardInterrupt()
+            raise OSError(errno.EIO, "Injected failure after writing new token")
+        return res
+
+    try:
+        if prior_src == "OS keyring":
+            mem_kr.set_password("connpy", scope_uri, prior_tok)
+        elif prior_src == ".token":
+            store.save_token(prior_tok, target, allow_file_store=True, force_backend="file")
+            TokenStore.clear_ram_cache()
+        else:
+            monkeypatch.setenv("CONNPY_TOKEN", "env-admin-jwt")
+
+        cfg = configfile(conf=str(cfg_path))
+        orig_cfg_ram = dict(cfg.config)
+        app = SimpleNamespace(config=cfg, services=SimpleNamespace(mode="local", remote_host=None, auth=None))
+
+        with (
+            patch.object(TokenStore, "_get_secure_keyring_backend", return_value=mem_kr),
+            patch.object(TokenStore, "save_token", autospec=True, side_effect=_midwrite_failing_save),
+            pytest.raises(SystemExit) as ex,
+        ):
+            LoginHandler(app).login(
+                SimpleNamespace(
+                    action="login",
+                    username=None,
+                    status=False,
+                    with_token=False,
+                    create_token="ci",
+                    list_tokens=False,
+                    revoke_token=None,
+                    expires_days=None,
+                    permanent=False,
+                    save_token=True,
+                    print_token=False,
+                    allow_file_store=True,
+                    remote_host=target,
+                    tls_ca_cert=str(ca_path),
+                    switch_remote=True,
+                    dry_run=False,
+                )
+            )
+        assert ex.value.code == (130 if fail_kind == "sigint" else 1)
+        assert cfg_path.read_bytes() == orig_bytes
+        assert cfg.config == orig_cfg_ram
+        assert servicer.revoked_ids == ["tok_savemb_1"]
 
         with patch.object(TokenStore, "_get_secure_keyring_backend", return_value=mem_kr):
             restored_tok, restored_src = store.resolve_token_with_source(target, include_env=False)
@@ -1382,3 +1503,55 @@ def test_completion_dunder_nodes_and_status_login_flags(tmp_path: Path):
         with pytest.raises(SystemExit) as ex_m:
             app._type_node(meta)
         assert ex_m.value.code == 2
+
+
+def test_main_non_status_lazy_imports_skip_status_handler(tmp_path: Path):
+    d = _mkdir_0700(tmp_path / "lazy_main")
+    _write_v2_dir(d, service_mode="local")
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    script = f"""
+import json, sys
+from unittest.mock import patch
+import connpy.__main__ as m
+
+with patch.object(m, "run_shell_fastpath", return_value=None):
+    sys.argv = ["connpy", "--config-dir", {str(d)!r}, "shell"]
+    m.main()
+
+print(json.dumps({{
+    "status_handler": "connpy.cli.status_handler" in sys.modules,
+    "tls": "connpy.grpc_layer.tls" in sys.modules,
+    "grpc": "grpc" in sys.modules,
+}}))
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=repo_root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    loaded = json.loads(res.stdout.strip())
+    assert loaded == {"status_handler": False, "tls": False, "grpc": False}
+
+
+def test_token_store_nonfinite_keyring_timeout_and_expired_breaker_purge(tmp_path: Path):
+    d = _mkdir_0700(tmp_path / "kt_breaker")
+    store = TokenStore(str(d))
+    host = "grpcs://breaker-purge.example:8048"
+    scope_uri, _ = canonicalize_token_scope(host)
+    cache_key = (store._cache_dir_key, scope_uri)
+
+    mem_kr = _MemoryKeyring()
+    mem_kr.set_password("connpy", scope_uri, "fresh-tok")
+
+    with patch.object(TokenStore, "_get_secure_keyring_backend", return_value=mem_kr):
+        for bad_to in (float("inf"), float("-inf"), float("nan"), 1e20, -1.0, True):
+            with pytest.raises(TokenStoreError, match="Invalid keyring_timeout"):
+                store.resolve_token(host, keyring_timeout=bad_to)
+        assert not ats._INFLIGHT
+
+        # Expired _BREAKER_UNTIL entry is purged cleanly on lookup and allows fresh resolution
+        ats._BREAKER_UNTIL[cache_key] = time.monotonic() - 1.0
+        assert store.resolve_token(host) == "fresh-tok"
+        assert cache_key not in ats._BREAKER_UNTIL

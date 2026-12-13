@@ -7,6 +7,7 @@ import errno
 import fcntl
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -925,13 +926,18 @@ class TokenStore:
         if cached is not None and now < cached.expires_monotonic and cached.token is not None:
             return True, cached.token, cached.source
 
-        if now < _BREAKER_UNTIL.get(cache_key, 0.0):
-            raise TokenStoreError("OS keyring lookup timed out")
+        breaker_until = _BREAKER_UNTIL.get(cache_key)
+        if breaker_until is not None:
+            if now < breaker_until:
+                raise TokenStoreError("OS keyring lookup timed out")
+            _BREAKER_UNTIL.pop(cache_key, None)
 
-        if cached is not None and now < cached.expires_monotonic:
-            if cached.error_msg is not None:
-                raise TokenStoreError(cached.error_msg)
-            return True, None, None
+        if cached is not None:
+            if now < cached.expires_monotonic:
+                if cached.error_msg is not None:
+                    raise TokenStoreError(cached.error_msg)
+                return True, None, None
+            _RAM_CACHE.pop(cache_key, None)
 
         return False, None, None
 
@@ -950,11 +956,19 @@ class TokenStore:
         *,
         keyring_timeout: float | None = None,
     ) -> str | None:
-        eff_timeout = (
-            KEYRING_RESOLVE_TIMEOUT_SECONDS
-            if keyring_timeout is None
-            else max(0.001, float(keyring_timeout))
-        )
+        if keyring_timeout is None:
+            eff_timeout = KEYRING_RESOLVE_TIMEOUT_SECONDS
+        else:
+            if isinstance(keyring_timeout, bool) or not isinstance(keyring_timeout, (int, float)):
+                raise TokenStoreError(
+                    f"Invalid keyring_timeout: expected finite number > 0, got {keyring_timeout!r}"
+                )
+            raw_timeout = float(keyring_timeout)
+            if not math.isfinite(raw_timeout) or raw_timeout <= 0 or raw_timeout > 86400.0:
+                raise TokenStoreError(
+                    f"Invalid keyring_timeout: expected finite number in (0, 86400], got {keyring_timeout!r}"
+                )
+            eff_timeout = max(0.001, raw_timeout)
         inflight_key = (KEYRING_SERVICE_NAME, scope_uri)
         for _attempt in range(8):
             with _RAM_LOCK:

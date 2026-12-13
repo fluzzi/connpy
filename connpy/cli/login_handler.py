@@ -529,7 +529,7 @@ class LoginHandler:
                 ca_cert_override=ca_override,
                 timeout=5.0,
             )
-        except (ConnpyError, InvalidConfigurationError, Exception) as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             hinted = tls.format_tls_error_hint(str(exc), endpoint)
             printer.error(
                 f"TLS handshake validation failed for {escape(sanitize_log_message(target_scope))}: "
@@ -603,8 +603,11 @@ class LoginHandler:
                 f"{safe_err}"
             )
             if isinstance(snap_exc, TokenStoreSecurityError) and store.token_file:
+                safe_tok_path = escape(sanitize_log_message(store.token_file))
                 printer.info(
-                    f"Hint: Repair permissions via: chmod 600 {escape(sanitize_log_message(store.token_file))}"
+                    f"Hint: Repair permissions (chmod 600 {safe_tok_path}) or remove the "
+                    f"unsafe/oversized/malformed .token file ({safe_tok_path}), or run 'connpy login' "
+                    "without onboarding flags after configuring your remote host."
                 )
             else:
                 printer.info(
@@ -622,11 +625,85 @@ class LoginHandler:
 
         new_token: str | None = None
         created_token_id: str | None = None
+        local_store_touched = False
+        auth_tok: str | None = None
         expires_days = 0
         owned_channel = None
         cand_auth_stub = None
         username = getattr(args, "username", None)
         tok_name = str(getattr(args, "create_token", "") or "")
+        cfg_obj = getattr(self.app, "config", None)
+
+        def _secrets_to_scrub() -> tuple[str, ...]:
+            return tuple(s for s in (new_token, prior_state[1]) if s)
+
+        def _apply_onboarding_mutations(cfg_target) -> None:
+            cfg_map = cfg_target.config
+            if raw_ca is not None:
+                cur_tls = cfg_map.get("tls")
+                updated_tls = dict(cur_tls) if isinstance(cur_tls, dict) else {}
+                if ca_is_clear:
+                    updated_tls.pop("ca_cert", None)
+                    if updated_tls:
+                        cfg_map["tls"] = updated_tls
+                    else:
+                        cfg_map.pop("tls", None)
+                else:
+                    updated_tls["ca_cert"] = abs_ca_path
+                    cfg_map["tls"] = updated_tls
+            if raw_remote is not None or switch_remote:
+                cfg_map["remote_host"] = target_scope
+            if switch_remote:
+                cfg_map["service_mode"] = "remote"
+
+        def _run_shielded(fn) -> tuple[bool, BaseException | None]:
+            for attempt in range(2):
+                try:
+                    fn()
+                    return True, None
+                except KeyboardInterrupt:
+                    if attempt == 0:
+                        continue
+                    return False, KeyboardInterrupt()
+                except Exception as exc:  # noqa: BLE001
+                    return False, exc
+            return False, None
+
+        def _rollback_onboarding_credentials() -> None:
+            secrets_tuple = _secrets_to_scrub()
+            if created_token_id is not None and cand_auth_stub is not None:
+                ok_rev, rev_err = _run_shielded(
+                    lambda: cand_auth_stub.revoke_api_token(created_token_id)
+                )
+                if not ok_rev:
+                    safe_rev = escape(sanitize_log_message(str(rev_err), secrets=secrets_tuple))
+                    printer.warning(
+                        f"Rollback warning: failed to revoke token "
+                        f"'{escape(sanitize_log_message(created_token_id))}' on server ({safe_rev})."
+                    )
+
+            if local_store_touched:
+                ok_clr, clr_err = _run_shielded(lambda: store.clear_credentials(target_scope))
+                if not ok_clr:
+                    safe_clr = escape(sanitize_log_message(str(clr_err), secrets=secrets_tuple))
+                    printer.warning(f"Rollback warning: failed to clear staged credentials ({safe_clr}).")
+
+                if prior_state[0] == "present":
+                    _, prior_tok, prior_backend = prior_state
+                    assert prior_tok is not None and prior_backend in ("keyring", "file")
+                    ok_rest, rest_err = _run_shielded(
+                        lambda: store.save_token(
+                            prior_tok,
+                            target_scope,
+                            allow_file_store=(prior_backend == "file"),
+                            force_backend=prior_backend,
+                        )
+                    )
+                    if not ok_rest:
+                        safe_rest = escape(sanitize_log_message(str(rest_err), secrets=secrets_tuple))
+                        printer.warning(f"Rollback warning: failed to restore prior credential ({safe_rest}).")
+
+                _run_shielded(lambda: store.invalidate(target_scope))
 
         try:
             if has_with_token:
@@ -675,9 +752,6 @@ class LoginHandler:
                         ca_cert_override=ca_override,
                     )
                     cand_auth_stub = AuthStub(ch, remote_host=target_scope)
-                    res = cand_auth_stub.create_api_token(tok_name, expires_in_days=expires_days)
-                    new_token = res["raw_token"]
-                    created_token_id = res["token_id"]
                 except Exception as exc:  # noqa: BLE001
                     hinted = tls.format_tls_error_hint(str(exc), endpoint)
                     printer.error(
@@ -717,111 +791,22 @@ class LoginHandler:
                     printer.error(f"Login failed: {escape(sanitize_log_message(hinted))}")
                     sys.exit(1)
 
-            assert new_token is not None
             try:
+                if has_create:
+                    assert cand_auth_stub is not None
+                    res = cand_auth_stub.create_api_token(tok_name, expires_in_days=expires_days)
+                    created_token_id = res["token_id"]
+                    new_token = res["raw_token"]
+
+                assert new_token is not None
+                local_store_touched = True
                 save_target = store.save_token(
                     new_token,
                     target_scope,
                     allow_file_store=allow_file_store,
                 )
-            except InsecureKeyringError as exc:
-                if created_token_id is not None and cand_auth_stub is not None:
-                    with suppress(Exception):
-                        cand_auth_stub.revoke_api_token(created_token_id)
-                self._handle_insecure_keyring_error(exc)
-                sys.exit(1)
-            except Exception as save_exc:  # noqa: BLE001
-                safe_save_err = escape(sanitize_log_message(str(save_exc), secrets=(new_token,)))
-                if created_token_id is not None and cand_auth_stub is not None:
-                    try:
-                        cand_auth_stub.revoke_api_token(created_token_id)
-                    except Exception as rev_exc:  # noqa: BLE001
-                        safe_rev = escape(sanitize_log_message(str(rev_exc), secrets=(new_token,)))
-                        printer.error(
-                            f"Failed to save token locally ({safe_save_err}) AND failed to revoke token "
-                            f"'{escape(sanitize_log_message(created_token_id))}' on server ({safe_rev}). "
-                            f"Revoke '{escape(sanitize_log_message(created_token_id))}' manually."
-                        )
-                        sys.exit(1)
-                    printer.error(
-                        f"Failed to save token locally ({safe_save_err}); token "
-                        f"'{escape(sanitize_log_message(created_token_id))}' was rolled back and revoked."
-                    )
-                    sys.exit(1)
-                printer.error(f"Failed to store token: {safe_save_err}")
-                sys.exit(1)
 
-            # Step 6: Single atomic transactional_update with KeyboardInterrupt-safe exact-backend rollback
-            cfg_obj = getattr(self.app, "config", None)
-            secrets_to_scrub = tuple(s for s in (new_token, prior_state[1]) if s)
-
-            def _apply_onboarding_mutations(cfg_target) -> None:
-                cfg_map = cfg_target.config
-                if raw_ca is not None:
-                    cur_tls = cfg_map.get("tls")
-                    updated_tls = dict(cur_tls) if isinstance(cur_tls, dict) else {}
-                    if ca_is_clear:
-                        updated_tls.pop("ca_cert", None)
-                        if updated_tls:
-                            cfg_map["tls"] = updated_tls
-                        else:
-                            cfg_map.pop("tls", None)
-                    else:
-                        updated_tls["ca_cert"] = abs_ca_path
-                        cfg_map["tls"] = updated_tls
-                if raw_remote is not None or switch_remote:
-                    cfg_map["remote_host"] = target_scope
-                if switch_remote:
-                    cfg_map["service_mode"] = "remote"
-
-            def _run_shielded(fn) -> tuple[bool, BaseException | None]:
-                for attempt in range(2):
-                    try:
-                        fn()
-                        return True, None
-                    except KeyboardInterrupt:
-                        if attempt == 0:
-                            continue
-                        return False, KeyboardInterrupt()
-                    except Exception as exc:  # noqa: BLE001
-                        return False, exc
-                return False, None
-
-            def _rollback_onboarding_credentials() -> None:
-                if created_token_id is not None and cand_auth_stub is not None:
-                    ok_rev, rev_err = _run_shielded(
-                        lambda: cand_auth_stub.revoke_api_token(created_token_id)
-                    )
-                    if not ok_rev:
-                        safe_rev = escape(sanitize_log_message(str(rev_err), secrets=secrets_to_scrub))
-                        printer.warning(
-                            f"Rollback warning: failed to revoke token "
-                            f"'{escape(sanitize_log_message(created_token_id))}' on server ({safe_rev})."
-                        )
-
-                ok_clr, clr_err = _run_shielded(lambda: store.clear_credentials(target_scope))
-                if not ok_clr:
-                    safe_clr = escape(sanitize_log_message(str(clr_err), secrets=secrets_to_scrub))
-                    printer.warning(f"Rollback warning: failed to clear staged credentials ({safe_clr}).")
-
-                if prior_state[0] == "present":
-                    _, prior_tok, prior_backend = prior_state
-                    assert prior_tok is not None and prior_backend in ("keyring", "file")
-                    ok_rest, rest_err = _run_shielded(
-                        lambda: store.save_token(
-                            prior_tok,
-                            target_scope,
-                            allow_file_store=(prior_backend == "file"),
-                            force_backend=prior_backend,
-                        )
-                    )
-                    if not ok_rest:
-                        safe_rest = escape(sanitize_log_message(str(rest_err), secrets=secrets_to_scrub))
-                        printer.warning(f"Rollback warning: failed to restore prior credential ({safe_rest}).")
-
-                _run_shielded(lambda: store.invalidate(target_scope))
-
-            try:
+                # Step 6: Single atomic transactional_update
                 if (
                     cfg_obj is not None
                     and not _is_mock_obj(cfg_obj)
@@ -846,13 +831,24 @@ class LoginHandler:
                             cfg_obj.config.clear()
                             cfg_obj.config.update(snap_cfg)
                         raise
-            except BaseException as tx_exc:  # noqa: BLE001
+            except SystemExit:
+                raise
+            except BaseException as exc:  # noqa: BLE001
                 _rollback_onboarding_credentials()
-                if isinstance(tx_exc, KeyboardInterrupt):
+                if isinstance(exc, InsecureKeyringError):
+                    self._handle_insecure_keyring_error(exc)
+                    sys.exit(1)
+                if isinstance(exc, KeyboardInterrupt):
                     printer.warning("\nOperation cancelled by user; onboarding changes rolled back.")
                     sys.exit(130)
-                safe_tx = escape(sanitize_log_message(str(tx_exc), secrets=secrets_to_scrub))
-                printer.error(f"Failed to persist configuration ({safe_tx}); credentials rolled back.")
+                if created_token_id is None and has_create and not local_store_touched:
+                    hinted = tls.format_tls_error_hint(str(exc), endpoint)
+                    auth_secrets = (auth_tok,) if auth_tok else ()
+                    safe_err = escape(sanitize_log_message(hinted, secrets=auth_secrets))
+                    printer.error(f"Failed to create token: {safe_err}")
+                else:
+                    safe_err = escape(sanitize_log_message(str(exc), secrets=_secrets_to_scrub()))
+                    printer.error(f"Failed to complete onboarding ({safe_err}); credentials rolled back.")
                 sys.exit(1)
 
             # Non-fatal fzf cache refresh strictly AFTER transactional_update succeeds
@@ -884,7 +880,7 @@ class LoginHandler:
                 except Exception as cache_exc:  # noqa: BLE001
                     printer.warning(
                         f"Note: Could not synchronize fzf cache: "
-                        f"{escape(sanitize_log_message(str(cache_exc), secrets=secrets_to_scrub))}"
+                        f"{escape(sanitize_log_message(str(cache_exc), secrets=_secrets_to_scrub()))}"
                     )
                 finally:
                     if cache_sp is not None and hasattr(cache_sp, "close"):
