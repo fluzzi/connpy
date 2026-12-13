@@ -1,5 +1,6 @@
 import argparse
 import datetime
+import json
 import os
 import sys
 
@@ -21,11 +22,17 @@ mdprint = console.print
 class _ServeArgumentParser(argparse.ArgumentParser):
     """Strict non-abbreviating argument parser for `connpy ai --mcp serve`."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        prog: str = "connpy ai --mcp serve",
+        epilog: str | None = None,
+    ) -> None:
         super().__init__(
-            prog="connpy ai --mcp serve",
+            prog=prog,
             add_help=False,
             allow_abbrev=False,
+            epilog=epilog,
         )
         self.add_argument("--help", action="store_true", dest="help_flag")
         self.add_argument("--sse", action="store_true", dest="sse")
@@ -184,40 +191,45 @@ _SERVE_VALUE_FLAGS = frozenset({
 })
 
 
-def _parse_serve_cli_args(raw_tokens: list[str], *, base_trust: bool = False):
-    bare_transport: str | None = None
-    bare_trust = False
-    filtered: list[str] = []
-    idx = 0
-    while idx < len(raw_tokens):
-        tok = raw_tokens[idx]
-        if tok in _SERVE_VALUE_FLAGS:
-            filtered.append(tok)
-            if idx + 1 < len(raw_tokens):
-                filtered.append(raw_tokens[idx + 1])
-                idx += 2
-            else:
-                idx += 1
-            continue
-        if tok in ("sse", "stdio", "http", "streamable-http"):
-            norm_tok = "streamable-http" if tok in ("http", "streamable-http") else tok
-            if bare_transport is not None and bare_transport != norm_tok:
-                raise ValueError(
-                    f"Conflicting transport flags: {bare_transport} and {norm_tok}"
-                )
-            bare_transport = norm_tok
-        elif tok == "trust":
-            bare_trust = True
-        else:
-            filtered.append(tok)
-        idx += 1
+class _ExplainArgumentParser(_ServeArgumentParser):
+    """Strict intermixed argument parser for `connpy ai --mcp explain`."""
 
-    parser = _ServeArgumentParser()
-    ns = parser.parse_args(filtered)
-    if ns.help_flag:
-        parser.print_help(file=printer.get_original_stderr())
-        sys.exit(0)
+    def __init__(self) -> None:
+        super().__init__(
+            prog="connpy ai --mcp explain",
+            epilog=(
+                "Usage: connpy ai --mcp explain <target> \"<cmd>\" "
+                "[serve flags] [--os <OS>] [--json]"
+            ),
+        )
+        self.add_argument(
+            "--json",
+            action="store_true",
+            default=False,
+            dest="json_output",
+            help="Emit pure UTF-8 JSON policy decision output",
+        )
+        self.add_argument(
+            "--os",
+            default=None,
+            dest="os_override",
+            help="Optional OS override for command classification",
+        )
+        self.add_argument(
+            "positional",
+            nargs="*",
+            help="<target> \"<cmd>\"",
+        )
 
+
+def _validate_and_extract_serve_options(
+    ns: argparse.Namespace,
+    *,
+    bare_transport: str | None = None,
+    bare_trust: bool = False,
+    base_trust: bool = False,
+) -> tuple[str, str, int, bool, dict[str, object]]:
+    """Validate parsed serve namespace flags and return normalized transport & policy overrides."""
     selected_transports: set[str] = set()
     if bare_transport is not None:
         selected_transports.add(bare_transport)
@@ -235,6 +247,12 @@ def _parse_serve_cli_args(raw_tokens: list[str], *, base_trust: bool = False):
         )
 
     transport = next(iter(selected_transports)) if selected_transports else "stdio"
+    if (
+        not isinstance(ns.host, str)
+        or not ns.host.strip()
+        or any(ch.isspace() or ord(ch) < 32 for ch in ns.host)
+    ):
+        raise ValueError(f"Invalid host value: {ns.host!r}")
     if not (1 <= ns.port <= 65535):
         raise ValueError(f"Invalid port {ns.port}: must be in 1..65535")
 
@@ -290,6 +308,146 @@ def _parse_serve_cli_args(raw_tokens: list[str], *, base_trust: bool = False):
         policy_overrides["block_jumphosts"] = eff_block_jumphosts
 
     return transport, ns.host, ns.port, eff_trust, policy_overrides
+
+
+def _parse_serve_cli_args(
+    raw_tokens: list[str],
+    *,
+    base_trust: bool = False,
+    prog: str = "connpy ai --mcp serve",
+    epilog: str | None = None,
+):
+    bare_transport: str | None = None
+    bare_trust = False
+    filtered: list[str] = []
+    idx = 0
+    while idx < len(raw_tokens):
+        tok = raw_tokens[idx]
+        if tok in _SERVE_VALUE_FLAGS:
+            filtered.append(tok)
+            if idx + 1 < len(raw_tokens):
+                filtered.append(raw_tokens[idx + 1])
+                idx += 2
+            else:
+                idx += 1
+            continue
+        if tok in ("sse", "stdio", "http", "streamable-http"):
+            norm_tok = "streamable-http" if tok in ("http", "streamable-http") else tok
+            if bare_transport is not None and bare_transport != norm_tok:
+                raise ValueError(
+                    f"Conflicting transport flags: {bare_transport} and {norm_tok}"
+                )
+            bare_transport = norm_tok
+        elif tok == "trust":
+            bare_trust = True
+        else:
+            filtered.append(tok)
+        idx += 1
+
+    parser = _ServeArgumentParser(prog=prog, epilog=epilog)
+    ns = parser.parse_args(filtered)
+    if ns.help_flag:
+        parser.print_help(file=printer.get_original_stderr())
+        sys.exit(0)
+
+    return _validate_and_extract_serve_options(
+        ns,
+        bare_transport=bare_transport,
+        bare_trust=bare_trust,
+        base_trust=base_trust,
+    )
+
+
+def _parse_explain_cli_args(
+    raw_tokens: list[str],
+    *,
+    base_trust: bool = False,
+) -> tuple[argparse.Namespace, str, str, bool, dict[str, object]]:
+    """Parse intermixed flags and `<target> \"<cmd>\"` positionals for `ai --mcp explain`."""
+    parser = _ExplainArgumentParser()
+    ns = parser.parse_intermixed_args(raw_tokens)
+    if ns.help_flag:
+        parser.print_help(file=printer.get_original_stderr())
+        sys.exit(0)
+
+    if len(ns.positional) != 2 or not str(ns.positional[0]).strip() or not str(ns.positional[1]).strip():
+        raise ValueError(
+            "Usage: connpy ai --mcp explain <target> \"<cmd>\" [serve flags] [--os <OS>] [--json]"
+        )
+
+    _, _, _, eff_trust, policy_overrides = _validate_and_extract_serve_options(
+        ns,
+        bare_transport=None,
+        bare_trust=False,
+        base_trust=base_trust,
+    )
+    return ns, str(ns.positional[0]), str(ns.positional[1]), eff_trust, policy_overrides
+
+
+_CANONICAL_BOOL_POLICY_FLAGS: tuple[tuple[str, str, str], ...] = (
+    ("trust_requested", "--trust", "--no-trust"),
+    ("allow_inventory_delete", "--allow-inventory-delete", "--no-allow-inventory-delete"),
+    ("allow_destructive", "--allow-destructive", "--no-allow-destructive"),
+    ("allow_folder_targets", "--allow-folder-targets", "--no-allow-folder-targets"),
+    ("allow_wildcards", "--allow-wildcards", "--no-allow-wildcards"),
+    ("block_jumphosts", "--block-jumphosts", "--no-block-jumphosts"),
+    ("audit_fail_closed", "--audit-fail-closed", "--no-audit-fail-closed"),
+    ("allow_os_retag", "--allow-os-retag", "--no-allow-os-retag"),
+)
+
+_CANONICAL_VALUE_POLICY_FLAGS: tuple[tuple[str, str], ...] = (
+    ("inventory_mode", "--inventory-mode"),
+    ("approval_mode", "--approval-mode"),
+    ("backup_dir", "--backup-dir"),
+    ("backup_keep", "--backup-keep"),
+    ("device_mode", "--device-mode"),
+    ("max_target_nodes", "--max-target-nodes"),
+    ("audit_log_path", "--audit-log"),
+    ("proposal_dir", "--proposal-dir"),
+    ("proposal_key_file", "--proposal-key-file"),
+    ("proposal_ttl_seconds", "--proposal-ttl"),
+    ("max_pending_proposals", "--max-pending-proposals"),
+    ("elicit_write_folders", "--elicit-write-folders"),
+    ("elicit_timeout_seconds", "--elicit-timeout"),
+)
+
+
+def _build_canonical_serve_args(
+    args: object,
+    *,
+    transport: str,
+    host: str,
+    port: int,
+    policy_overrides: dict[str, object],
+) -> tuple[list[str], str | None]:
+    """Construct canonical CLI serve args and optional HTTP/SSE endpoint URL."""
+    serve_args: list[str] = []
+    raw_cfg_dir = getattr(args, "config_dir", None)
+    if isinstance(raw_cfg_dir, (list, tuple)):
+        raw_cfg_dir = raw_cfg_dir[0] if raw_cfg_dir else None
+    if isinstance(raw_cfg_dir, str) and raw_cfg_dir.strip() and not _is_mock_obj(raw_cfg_dir):
+        serve_args.extend(["--config-dir", os.path.abspath(os.path.expanduser(raw_cfg_dir.strip()))])
+
+    serve_args.extend(["ai", "--mcp", "serve"])
+    url: str | None = None
+    if transport == "stdio":
+        serve_args.append("--stdio")
+    else:
+        flag = "--sse" if transport == "sse" else "--streamable-http"
+        suffix = "/sse" if transport == "sse" else "/mcp"
+        url_host = f"[{host}]" if (":" in host and not (host.startswith("[") and host.endswith("]"))) else host
+        serve_args.extend([flag, "--host", host, "--port", str(port)])
+        url = f"http://{url_host}:{port}{suffix}"
+
+    for key, pos_flag, neg_flag in _CANONICAL_BOOL_POLICY_FLAGS:
+        if key in policy_overrides:
+            serve_args.append(pos_flag if policy_overrides[key] else neg_flag)
+
+    for key, flag in _CANONICAL_VALUE_POLICY_FLAGS:
+        if key in policy_overrides and policy_overrides[key] is not None:
+            serve_args.extend([flag, str(policy_overrides[key])])
+
+    return serve_args, url
 
 
 class _ProposalsArgumentParser(argparse.ArgumentParser):
@@ -701,15 +859,22 @@ class AIHandler:
                     sys.exit(2)
                 return server.run(transport=transport, host=host, port=port)
 
+            elif action == "print-config":
+                return self._handle_mcp_print_config(args, list(mcp_args[1:]))
+
+            elif action == "explain":
+                return self._handle_mcp_explain(args, list(mcp_args[1:]))
+
             elif action == "proposals":
                 return self._handle_proposals_cli(list(mcp_args[1:]))
 
             else:
-                printer.error(f"Unknown MCP action: {action}")
-                printer.info(
-                    "Available actions: list, add, remove, enable, disable, serve, proposals"
-                )
-                return
+                with printer.redirect_stdout_to_stderr():
+                    printer.error(f"Unknown MCP action: {sanitize_log_message(action)}")
+                    printer.info(
+                        "Available actions: list, add, remove, enable, disable, serve, print-config, explain, proposals"
+                    )
+                sys.exit(2)
 
         # 2. Interactive Wizard Mode (if no arguments provided)
         # Import forms dynamically to avoid circular dependencies if any
@@ -1139,6 +1304,280 @@ class AIHandler:
             else:
                 printer.error(err_msg)
             sys.exit(2)
+
+    def _handle_mcp_print_config(self, args, raw_tokens: list[str]) -> None:
+        """Validate serve/policy flags and emit a clean MCP client `mcpServers` JSON snippet."""
+        if getattr(args, "ask", None):
+            printer.error("Unexpected positional arguments before '--mcp'.")
+            sys.exit(2)
+
+        from ..mcp_core.policy import PolicyEngine
+        from ..mcp_core.proposals import ProposalError
+
+        epilog = (
+            "Environment notice: active CONNPY_MCP_* variables are NOT embedded into "
+            "generated mcpServers JSON; pass explicit CLI flags or configure mcp.policy in config.yaml."
+        )
+        with printer.redirect_stdout_to_stderr():
+            try:
+                transport, host, port, eff_trust, policy_overrides = _parse_serve_cli_args(
+                    raw_tokens,
+                    base_trust=bool(getattr(args, "trust", False)),
+                    prog="connpy ai --mcp print-config",
+                    epilog=epilog,
+                )
+                PolicyEngine.from_sources(
+                    config=self.app.config,
+                    trust=eff_trust,
+                    policy=policy_overrides or None,
+                )
+            except (ValueError, InvalidConfigurationError, ProposalError, OSError) as exc:
+                printer.error(sanitize_log_message(str(exc)))
+                sys.exit(2)
+
+            active_mcp_env = sorted(
+                k for k in os.environ
+                if k.startswith("CONNPY_MCP_") and k != "CONNPY_MCP_SERVER_ACTIVE"
+            )
+            if active_mcp_env:
+                safe_names = ", ".join(sanitize_log_message(k) for k in active_mcp_env)
+                printer.warning(
+                    f"Ambient CONNPY_MCP_* environment variables detected ({safe_names}); "
+                    "values are never exported into print-config JSON. Pass explicit flags or persist mcp.policy in config.yaml."
+                )
+
+            serve_args, url = _build_canonical_serve_args(
+                args,
+                transport=transport,
+                host=host,
+                port=port,
+                policy_overrides=policy_overrides,
+            )
+
+        entry: dict[str, object] = {
+            "command": "connpy",
+            "args": serve_args,
+        }
+        if transport in ("sse", "streamable-http") and url is not None:
+            entry["transport"] = transport
+            entry["url"] = url
+
+        payload = {"mcpServers": {"connpy": entry}}
+        out = printer.get_original_stdout()
+        out.write(json.dumps(payload, indent=2) + "\n")
+        out.flush()
+
+    def _handle_mcp_explain(self, args, raw_tokens: list[str]) -> None:
+        """Dry-run Axis B MCP policy evaluation without threads, disk writes, or device sessions."""
+        if getattr(args, "ask", None):
+            printer.error("Unexpected positional arguments before '--mcp'.")
+            sys.exit(2)
+
+        from ..mcp_core.policy import _normalize_os_raw_with_validity
+        from ..mcp_core.proposals import ProposalError, _sanitize_cli_display
+        from ..mcp_core.redactor import collect_node_known_secrets, redact_output
+        from ..mcp_server import ConnpyMCPServer
+
+        with printer.redirect_stdout_to_stderr():
+            try:
+                ns, target_raw, cmd_raw, eff_trust, policy_overrides = _parse_explain_cli_args(
+                    raw_tokens,
+                    base_trust=bool(getattr(args, "trust", False)),
+                )
+                server = ConnpyMCPServer(
+                    config=self.app.config,
+                    services=self.app.services,
+                    trust=eff_trust,
+                    policy=policy_overrides or None,
+                    dry_run=True,
+                )
+            except (ValueError, InvalidConfigurationError, ProposalError, OSError) as exc:
+                printer.error(sanitize_log_message(str(exc)))
+                sys.exit(2)
+
+            pol = server.policy_engine.config
+            policy_summary = {
+                "device_mode": pol.device_mode,
+                "inventory_mode": pol.inventory_mode,
+                "allow_destructive": bool(pol.allow_destructive),
+                "allow_folder_targets": bool(pol.allow_folder_targets),
+                "allow_wildcards": bool(pol.allow_wildcards),
+                "block_jumphosts": bool(pol.block_jumphosts),
+                "max_target_nodes": int(pol.max_target_nodes),
+                "elicit_write_folders": list(pol.elicit_write_folders),
+                "trust_requested": bool(pol.trust_requested),
+            }
+            redact_on = bool(server.output_config.redact_secrets)
+
+            def _emit_explain_error(err_msg: str, cmds: list[str]) -> None:
+                if ns.json_output:
+                    printer.write_json_stdout(
+                        {
+                            "status": "error",
+                            "success": False,
+                            "mode": "explain",
+                            "dry_run": True,
+                            "target": target_raw,
+                            "os_override": ns.os_override,
+                            "commands": cmds,
+                            "allowed": False,
+                            "decision": "error",
+                            "requires_elicitation": False,
+                            "resolved_nodes": [],
+                            "tiers": [],
+                            "reason": err_msg,
+                            "evaluations": [],
+                            "policy": policy_summary,
+                            "error": err_msg,
+                        }
+                    )
+                else:
+                    printer.error(_sanitize_cli_display(err_msg, single_line=True))
+                sys.exit(1)
+
+            try:
+                parsed_cmds = server._parse_json_list_or_lines(cmd_raw, allow_empty_str=False)
+            except ValueError as exc:
+                _emit_explain_error(sanitize_log_message(str(exc)), [])
+
+            if not parsed_cmds:
+                _emit_explain_error("Parameter 'commands' must contain at least one command", [])
+
+            redacted_cmds = [
+                redact_output(str(c), known_secrets=(), enabled=redact_on)[0]
+                for c in parsed_cmds
+            ]
+
+            if ns.os_override is not None:
+                _, os_valid = _normalize_os_raw_with_validity(ns.os_override)
+                if not os_valid:
+                    _emit_explain_error(
+                        f"Invalid --os override: {ns.os_override!r}",
+                        redacted_cmds,
+                    )
+
+            raw_res = server.explain_policy(
+                nodes_filter=target_raw,
+                commands=parsed_cmds,
+                os_name=ns.os_override or "",
+            )
+
+            resolved_nodes = list(raw_res.get("resolved_nodes") or [])
+            evaluations = list(raw_res.get("evaluations") or [])
+            if redact_on and resolved_nodes and self.app.config is not None:
+                known_secs: set[str] = set()
+                for nid in resolved_nodes:
+                    known_secs.update(
+                        collect_node_known_secrets(nid, self.app.config, decrypt_secrets=False)
+                    )
+                redacted_cmds = [
+                    redact_output(str(c), known_secrets=known_secs, enabled=redact_on)[0]
+                    for c in parsed_cmds
+                ]
+
+            if evaluations:
+                raw_tiers = [str(ev.get("tier") or "") for ev in evaluations if ev.get("tier")]
+            else:
+                eff_os = ns.os_override or "unknown"
+                raw_tiers = [
+                    d.tier.value
+                    for d in server.policy_engine.evaluate_commands(parsed_cmds, os_name=eff_os)
+                ]
+            unique_tiers = list(dict.fromkeys(raw_tiers))
+
+            decision = str(raw_res.get("decision") or "error")
+            if raw_res.get("error"):
+                primary_reason = str(raw_res["error"])
+            elif evaluations:
+                non_allow = next(
+                    (ev.get("reason") for ev in evaluations if ev.get("decision") != "allowed" and ev.get("reason")),
+                    None,
+                )
+                primary_reason = str(non_allow or evaluations[0].get("reason") or "Policy allows execution")
+            else:
+                primary_reason = (
+                    "Policy allows execution"
+                    if raw_res.get("allowed")
+                    else "Policy denies execution"
+                )
+
+            payload = {
+                "status": str(raw_res.get("status") or "error"),
+                "success": raw_res.get("status") == "success",
+                "mode": "explain",
+                "dry_run": True,
+                "target": target_raw,
+                "os_override": ns.os_override,
+                "commands": redacted_cmds,
+                "allowed": bool(raw_res.get("allowed", False)),
+                "decision": decision,
+                "requires_elicitation": bool(raw_res.get("requires_elicitation", False)),
+                "resolved_nodes": resolved_nodes,
+                "tiers": unique_tiers,
+                "reason": primary_reason,
+                "evaluations": evaluations,
+                "policy": policy_summary,
+                "error": raw_res.get("error"),
+            }
+
+        if ns.json_output:
+            printer.write_json_stdout(payload)
+            if payload["status"] == "error":
+                sys.exit(1)
+            return
+
+        if payload["status"] == "error":
+            printer.error(_sanitize_cli_display(primary_reason, single_line=True))
+            sys.exit(1)
+
+        border_style = (
+            "green"
+            if decision == "allowed"
+            else ("yellow" if decision == "elicit_required" else "red")
+        )
+        nodes_preview = ", ".join(resolved_nodes[:10]) if resolved_nodes else "-"
+        if len(resolved_nodes) > 10:
+            nodes_preview += f" (+{len(resolved_nodes) - 10} more)"
+        summary_lines = [
+            f"[bold]Decision:[/bold] {_sanitize_cli_display(decision, single_line=True)}",
+            f"[bold]Target:[/bold] {_sanitize_cli_display(target_raw, single_line=True)}",
+            f"[bold]Resolved Nodes ({len(resolved_nodes)}):[/bold] {_sanitize_cli_display(nodes_preview, single_line=True)}",
+            f"[bold]Commands:[/bold] {_sanitize_cli_display(', '.join(redacted_cmds), single_line=True)}",
+            f"[bold]Tiers:[/bold] {_sanitize_cli_display(', '.join(unique_tiers) or '-', single_line=True)}",
+            (
+                "[bold]Policy:[/bold] "
+                f"device_mode={_sanitize_cli_display(pol.device_mode, single_line=True)}, "
+                f"allow_destructive={bool(pol.allow_destructive)}, "
+                f"allow_folder_targets={bool(pol.allow_folder_targets)}, "
+                f"allow_wildcards={bool(pol.allow_wildcards)}"
+            ),
+            f"[bold]Reason:[/bold] {_sanitize_cli_display(primary_reason, single_line=True)}",
+        ]
+        mdprint(
+            Panel(
+                "\n".join(summary_lines),
+                title="MCP Policy Explain (Dry-Run)",
+                border_style=border_style,
+                expand=False,
+            )
+        )
+        if evaluations:
+            table_rows = [
+                [
+                    _sanitize_cli_display(ev.get("node") or "", single_line=True),
+                    _sanitize_cli_display(ev.get("normalized_os") or "", single_line=True),
+                    _sanitize_cli_display(ev.get("command") or "", single_line=True),
+                    _sanitize_cli_display(ev.get("tier") or "", single_line=True),
+                    _sanitize_cli_display(ev.get("decision") or "", single_line=True),
+                    _sanitize_cli_display(ev.get("reason") or "", single_line=True),
+                ]
+                for ev in evaluations
+            ]
+            printer.table(
+                "Command Policy Evaluations",
+                ["Node", "OS", "Command", "Tier", "Decision", "Reason"],
+                table_rows,
+            )
 
     def _parse_auth_value(self, value):
         if not value or value.lower() in ["none", "clear"]:

@@ -38,6 +38,8 @@ from ..auth_token_store import _is_mock_obj
 from ..auth_utils import (
     _tokenize_compose_body,
     is_compose_expression,
+    is_rsa_blob,
+    sanitize_log_message,
     validate_fallback_entries,
 )
 from ..secret_store import (
@@ -120,6 +122,35 @@ def validate_safe_format_str(format_str: str) -> None:
                 raise InvalidConfigurationError(
                     f"Format width '{width_digits}' exceeds maximum 256. Allowed fields: {allowed_msg}"
                 )
+
+
+def _scrub_public_field(val: Any) -> str:
+    """Convert public metadata value to a sanitized single-line string, redacting leaked secrets."""
+    if val is None:
+        return ""
+    s = str(val)[:1024]
+    s = s.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+    if (
+        is_enc_v2_blob(s)
+        or is_compose_expression(s)
+        or is_rsa_blob(s)
+        or s.startswith("ENC:")
+    ):
+        return "[REDACTED]"
+    return sanitize_log_message(s)[:1024]
+
+
+def format_host_port_display(host: str, port: str) -> str:
+    """Format host and port for display (IPv6-safe; '-' when host is empty)."""
+    h = str(host or "").strip()
+    p = str(port or "").strip()
+    if not h:
+        return "-"
+    if not p:
+        return h
+    if ":" in h and not (h.startswith("[") and h.endswith("]")):
+        return f"[{h}]:{p}"
+    return f"{h}:{p}"
 
 
 def _supports_transactional_update(cfg):
@@ -683,20 +714,94 @@ class NodeService(BaseService):
         }
 
     def list_nodes(self, filter_str=None, format_str=None):
-        """Return a listed filtered by regex match and formatted if needed."""
+        """Return a list of nodes filtered by regex or tag match and formatted if needed."""
         if format_str:
             validate_safe_format_str(format_str)
 
         nodes = self.config._getallnodes()
-        case_sensitive = self.config.config.get("case", False)
-
-        if filter_str:
-            flags = re.IGNORECASE if not case_sensitive else 0
-            nodes = [n for n in nodes if re.search(filter_str, n, flags)]
+        cfg_dict = getattr(self.config, "config", None)
+        case_sensitive = bool(cfg_dict.get("case", False)) if isinstance(cfg_dict, dict) else False
 
         ctx_svc = self._get_context_service()
         if ctx_svc is not None and not ctx_svc.is_default_all_context():
             nodes = ctx_svc.filter_node_list(result=nodes)
+
+        if filter_str:
+            f_str = str(filter_str)
+            f_strip = f_str.strip()
+            if f_strip.lower().startswith("tag:"):
+                expr = f_strip[4:]
+                if not expr:
+                    raise InvalidConfigurationError(
+                        "Invalid tag filter 'tag:': expected 'tag:<key>' or 'tag:<key>=<value>'"
+                    )
+                raw_key, sep, raw_val = expr.partition("=")
+                tag_key = raw_key.strip()
+                from ..mcp_core.models import is_sensitive_key
+                from ..mcp_core.policy import normalize_os_alias
+
+                if not tag_key or tag_key.startswith("_") or is_sensitive_key(tag_key):
+                    raise InvalidConfigurationError(
+                        f"Tag key '{tag_key}' is invalid or restricted and cannot be queried."
+                    )
+                if sep == "=" and raw_val.strip() == "":
+                    raise InvalidConfigurationError(
+                        "Tag filter value after '=' cannot be empty."
+                    )
+
+                tag_key_low = tag_key.lower()
+                raw_val_strip = raw_val.strip()
+                target_norm_os = (
+                    normalize_os_alias(raw_val_strip)
+                    if (sep == "=" and tag_key_low == "os")
+                    else "unknown"
+                )
+                matched_nodes: list[str] = []
+                for n_id in nodes:
+                    try:
+                        public_meta = self.resolve_public_node_metadata(n_id)
+                    except NodeNotFoundError:
+                        continue
+                    public_tags = public_meta.get("tags")
+                    if not isinstance(public_tags, dict):
+                        continue
+                    key_found = False
+                    found_val = None
+                    if case_sensitive:
+                        if tag_key in public_tags:
+                            key_found = True
+                            found_val = public_tags[tag_key]
+                    else:
+                        for tk, tv in public_tags.items():
+                            if str(tk).lower() == tag_key_low:
+                                key_found = True
+                                found_val = tv
+                                break
+                    if not key_found:
+                        continue
+                    if sep == "":
+                        matched_nodes.append(n_id)
+                        continue
+                    val_str = "" if found_val is None else str(found_val)
+                    if tag_key_low == "os":
+                        if val_str.strip().lower() == raw_val_strip.lower() or (
+                            target_norm_os != "unknown"
+                            and normalize_os_alias(val_str) == target_norm_os
+                        ):
+                            matched_nodes.append(n_id)
+                    elif case_sensitive:
+                        if val_str == raw_val:
+                            matched_nodes.append(n_id)
+                    elif val_str.lower() == raw_val.lower():
+                        matched_nodes.append(n_id)
+                nodes = matched_nodes
+            else:
+                flags = re.IGNORECASE if not case_sensitive else 0
+                try:
+                    pat = re.compile(f_str, flags)
+                except re.error as exc:
+                    raise InvalidConfigurationError(f"Invalid filter regex: {exc}") from None
+                nodes = [n for n in nodes if pat.search(n)]
 
         if not format_str:
             return nodes
@@ -713,18 +818,24 @@ class NodeService(BaseService):
 
             safe_context: dict[str, str] = {k: "" for k in _ALLOWED_FORMAT_LOWER}
             for key in ("host", "port", "protocol", "user", "jumphost"):
-                val = public_meta.get(key, "")
-                safe_context[key] = "" if val is None else str(val)[:1024]
+                safe_context[key] = _scrub_public_field(public_meta.get(key, ""))
+            if not safe_context["protocol"]:
+                safe_context["protocol"] = "ssh"
 
-            safe_context["name"] = name[:1024]
-            safe_context["location"] = location[:1024]
-            safe_context["os"] = str(public_meta.get("os") or "unknown")[:1024]
+            safe_context["name"] = name.replace("\t", " ").replace("\r", " ").replace("\n", " ")[:1024]
+            safe_context["location"] = location.replace("\t", " ").replace("\r", " ").replace("\n", " ")[:1024]
+            safe_context["os"] = _scrub_public_field(public_meta.get("os") or "unknown") or "unknown"
 
             uniques = self.config._explode_unique(n_id)
             if isinstance(uniques, dict):
                 for key in ("id", "folder", "subfolder"):
                     if key in uniques and uniques[key] is not None:
-                        safe_context[key] = str(uniques[key])[:1024]
+                        safe_context[key] = (
+                            str(uniques[key])
+                            .replace("\t", " ")
+                            .replace("\r", " ")
+                            .replace("\n", " ")[:1024]
+                        )
 
             for key in _ALLOWED_FORMAT_LOWER:
                 safe_context[key.upper()] = safe_context[key].upper()
@@ -735,11 +846,39 @@ class NodeService(BaseService):
                 formatted_nodes.append(n_id)
         return formatted_nodes
 
+    def list_nodes_wide(self, filter_str: str | None = None) -> list[dict[str, str]]:
+        """Return extended sanitized public node metadata dicts without unlocking secrets."""
+        matched_ids = self.list_nodes(filter_str=filter_str)
+        rows: list[dict[str, str]] = []
+        for n_id in matched_ids:
+            try:
+                public_meta = self.resolve_public_node_metadata(n_id)
+            except NodeNotFoundError:
+                continue
+            host_s = _scrub_public_field(public_meta.get("host", ""))
+            port_s = _scrub_public_field(public_meta.get("port", ""))
+            proto_s = _scrub_public_field(public_meta.get("protocol", "ssh") or "ssh") or "ssh"
+            user_s = _scrub_public_field(public_meta.get("user", ""))
+            os_s = _scrub_public_field(public_meta.get("os", "unknown") or "unknown") or "unknown"
+            jh_s = _scrub_public_field(public_meta.get("jumphost", ""))
+            rows.append({
+                "node": n_id,
+                "host": host_s,
+                "port": port_s,
+                "host_port": format_host_port_display(host_s, port_s),
+                "protocol": proto_s,
+                "user": user_s,
+                "os": os_s,
+                "jumphost": jh_s,
+            })
+        return rows
+
     def list_folders(self, filter_str=None):
         """Return all unique folders, optionally filtered by regex."""
         folders = self.config._getallfolders()
-        case_sensitive = self.config.config.get("case", False)
-        
+        cfg_dict = getattr(self.config, "config", None)
+        case_sensitive = bool(cfg_dict.get("case", False)) if isinstance(cfg_dict, dict) else False
+
         if filter_str:
             if filter_str.startswith("@"):
                 if not case_sensitive:
@@ -748,7 +887,11 @@ class NodeService(BaseService):
                     folders = [f for f in folders if f == filter_str]
             else:
                 flags = re.IGNORECASE if not case_sensitive else 0
-                folders = [f for f in folders if re.search(filter_str, f, flags)]
+                try:
+                    pat = re.compile(filter_str, flags)
+                except re.error as exc:
+                    raise InvalidConfigurationError(f"Invalid filter regex: {exc}") from None
+                folders = [f for f in folders if pat.search(f)]
         ctx_svc = self._get_context_service()
         if ctx_svc is not None and not ctx_svc.is_default_all_context():
             folders = ctx_svc.filter_node_list(result=folders)

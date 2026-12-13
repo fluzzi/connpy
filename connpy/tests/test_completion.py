@@ -10,7 +10,11 @@ from unittest.mock import patch
 import pytest
 
 import connpy.completion as completion_mod
-from connpy.cli.ai_handler import _ProposalsArgumentParser, _ServeArgumentParser
+from connpy.cli.ai_handler import (
+    _ExplainArgumentParser,
+    _ProposalsArgumentParser,
+    _ServeArgumentParser,
+)
 from connpy.completion import (
     _build_tree,
     _get_plugins,
@@ -412,7 +416,17 @@ def _parser_ctx(populated_config, tmp_path, monkeypatch):
     builtins = {k: v for k, v in _sub_act(dp).choices.items() if k not in app.plugins.plugin_parsers}
     tree = _build_tree(["router1"], ["@office"], ["default"], {}, str(tmp_path))
     sec, srv = _sub_act(builtins["security"]), _sub_act(builtins["server"])
-    parsers = [(dp, [], ()), *[(sp, [c], ()) for c, sp in builtins.items()], *[(sp, ["security", c], {"--server"} if c == "migrate" else ()) for c, sp in sec.choices.items()], *[(sp, ["server", c], ()) for c, sp in srv.choices.items()], (_ServeArgumentParser(), ["ai", "--mcp", "serve"], ())]
+    parsers = [
+        (dp, [], ()),
+        *[(sp, [c], ()) for c, sp in builtins.items()],
+        *[(sp, ["security", c], {"--server"} if c == "migrate" else ()) for c, sp in sec.choices.items()],
+        *[(sp, ["server", c], ()) for c, sp in srv.choices.items()],
+        (_ServeArgumentParser(), ["ai", "--mcp", "serve"], ()),
+        (_ServeArgumentParser(), ["ai", "--mcp", "print-config"], ()),
+        (_ExplainArgumentParser(), ["ai", "--mcp", "explain"], ()),
+        (_ExplainArgumentParser(), ["ai", "--mcp", "explain", "router1"], ()),
+        (_ExplainArgumentParser(), ["ai", "--mcp", "explain", "router1", "show ver"], ()),
+    ]
     return builtins, sec, srv, parsers, tree
 
 
@@ -444,8 +458,17 @@ class TestArgparseCompletionParity:
         for p, pfx, incl in parsers:
             _chk(p, pfx, incl)
         for c in ("list", "ls"):
-            for r in ("profiles", "nodes", "folders"):
-                _chk(builtins[c], [c, r])
+            _chk(builtins[c], [c, "nodes"])
+            la, _, _ = _flags(builtins[c])
+            for r in ("profiles", "folders"):
+                comp = rc([c, r, ""], tree)
+                nd = _walk(tree, [c, r])
+                assert {x for x in comp if x.startswith("--")} == {"--filter", "--json", "--help"}
+                assert "--wide" not in comp and "-l" not in nd and "--format" not in comp
+                for a in la:
+                    for o in a.option_strings:
+                        if o in ("--filter", "--json", "--help"):
+                            _arity(tree, [c, r], a, o)
         _chk(srv.choices["bind-sso"], ["server", "bind-sso", "alice"])
         pa, plong, pshort = _flags(_ProposalsArgumentParser())
         pl, pt = rc(["ai", "--mcp", "proposals", "list", ""], tree), rc(["ai", "--mcp", "proposals", "approve", "p1", ""], tree)
@@ -546,9 +569,29 @@ class TestStatefulMultiFlagLoops:
             ("sync --restore", "--full --include-host-tools --config", "--restore"), ("sync --restore --full", "--include-host-tools --yes", "--full"),
             ("ai --list --all --session s --debug", "--delete --help", "!"), ("ai --mcp serve --host 0.0.0.0 -p 8080", "--sse --help", "! --port"),
             ("api --start", "--help", ""), ("api --restart", "--help", ""), ("shell --command u --debug", "--capture --help", "!"),
-            ("list --json nodes --filter r.*", "--format --help", "!"), ("list nodes --filter router.*", "--format --json --help", "!"),
+            ("list --json nodes --filter r.*", "--format --help", "!"), ("list nodes --filter router.*", "--format --json --wide --help", "!"),
+            ("ls nodes -l", "--json --filter --help", "--wide"),
+            ("ls profiles", "--filter --json --help", "--wide --format"),
+            ("run r1 --resolve --confirm-over 2 -y", "--json --help", "--yes --confirm-over"),
+            ("ai --mcp print-config --host 0.0.0.0 -p 8080", "--sse --help", "! --port"),
             ("bulk --file b.txt", "--help", "!"), ("user --add a --admin --path /s", "--help", "--admin --path"), ("user --admin --path /s --add a", "--help", "!"),
         ])
+        t_exp = _build_tree(["router1"], ["@office"], [], {}, "/tmp")
+        before_target = resolve_completion(["ai", "--mcp", "explain", ""], t_exp)
+        assert {"router1", "@office", "--json", "--os", "--device-mode"} <= set(before_target)
+        after_target = resolve_completion(["ai", "--mcp", "explain", "router1", ""], t_exp)
+        assert {"--json", "--os", "--device-mode", "--help"} <= set(after_target)
+        assert "router1" not in after_target and "@office" not in after_target
+        after_intermixed_os = resolve_completion(["ai", "--mcp", "explain", "router1", "--os", "junos", ""], t_exp)
+        assert "--json" in after_intermixed_os and "--os" not in after_intermixed_os
+        assert "router1" not in after_intermixed_os and "@office" not in after_intermixed_os
+        after_cmd = resolve_completion(["ai", "--mcp", "explain", "router1", "show ver", ""], t_exp)
+        assert {"--json", "--os", "--device-mode", "--help"} <= set(after_cmd)
+        assert resolve_completion(["ai", "--mcp", "explain", "router1", "show ver", "extra", ""], t_exp) == []
+        assert "--json" not in resolve_completion(["ai", "--mcp", "explain", "router1", "--json", "show ver", ""], t_exp)
+        assert resolve_completion(["ai", "--mcp", "explain", "router1", "--json", "show ver", ""], t_exp) == resolve_completion(
+            ["ai", "--mcp", "explain", "router1", "show ver", "--json", ""], t_exp
+        )
         dp, _ = connapp(populated_config).get_parser()
         with pytest.raises(SystemExit):
             dp.parse_args(["list", "nodes", "router.*"])

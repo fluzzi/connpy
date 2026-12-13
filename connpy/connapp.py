@@ -91,8 +91,19 @@ _ALLOW_INSECURE_SKIP_NEXT_FLAGS = frozenset(
         "--provider",
         "--sub",
         "--iss",
+        "--confirm-over",
     }
 )
+
+
+def _parse_non_negative_int(raw: str) -> int:
+    """Strictly parse a non-negative ASCII integer CLI argument (>= 0)."""
+    if not isinstance(raw, str):
+        raise argparse.ArgumentTypeError(f"invalid non-negative integer value: {raw!r}")
+    cleaned = raw.strip()
+    if not re.fullmatch(r"[0-9]+", cleaned, re.ASCII):
+        raise argparse.ArgumentTypeError(f"invalid non-negative integer value: {raw!r}")
+    return int(cleaned)
 
 
 console = printer.console
@@ -311,7 +322,15 @@ class connapp:
             self.services.context.config._getallfolders.register_post_hook(self.services.context.filter_node_list)
             self.services.context.config._getallnodesfull.register_post_hook(self.services.context.filter_node_dict)
             if hasattr(self.services.nodes, "list_nodes") and hasattr(self.services.nodes.list_nodes, "register_post_hook"):
-                self.services.nodes.list_nodes.register_post_hook(self.services.context.filter_node_list)
+                def _list_nodes_context_hook(*args, **kwargs):
+                    fmt = kwargs.get("format_str")
+                    if fmt is None and len(args) >= 3:
+                        fmt = args[2]
+                    if fmt:
+                        return kwargs.get("result")
+                    return self.services.context.filter_node_list(*args, **kwargs)
+
+                self.services.nodes.list_nodes.register_post_hook(_list_nodes_context_hook)
             if hasattr(self.services.nodes, "list_folders") and hasattr(self.services.nodes.list_folders, "register_post_hook"):
                 self.services.nodes.list_folders.register_post_hook(self.services.context.filter_node_list)
 
@@ -497,7 +516,22 @@ class connapp:
         lsparser.error = self._custom_error
         lsparser.add_argument("ls", action=self._store_type, choices=["profiles","nodes","folders"], help="List profiles, nodes or folders", default=False)
         lsparser.add_argument("--filter", nargs=1, help="Filter results")
-        lsparser.add_argument("--format", nargs=1, help="Format of the output of nodes using {name}, {NAME}, {location}, {LOCATION}, {host} and {HOST}")
+        lsparser.add_argument(
+            "--format",
+            nargs=1,
+            help=(
+                "Format node output using {name}, {location}, {id}, {folder}, {subfolder}, "
+                "{host}, {port}, {protocol}, {user}, {os}, {jumphost} (and uppercase equivalents)"
+            ),
+        )
+        lsparser.add_argument(
+            "-l",
+            "--wide",
+            dest="wide",
+            action="store_true",
+            default=False,
+            help="Display extended node metadata table (Node, Host:Port, Proto, User, OS, Jumphost)",
+        )
         lsparser.add_argument("--json", dest="json_output", action="store_true", help="Output results as clean machine-readable JSON")
         lsparser.set_defaults(func=self._ls)
         #BULKPARSER
@@ -534,7 +568,16 @@ class connapp:
         aiparser.add_argument("--session", nargs=1, help="Resume a specific AI session by ID")
         aiparser.add_argument("--resume", action="store_true", help="Resume the most recent AI session")
         aiparser.add_argument("--delete", "--delete-session", dest="delete_session", nargs=1, help="Delete an AI session by ID")
-        aiparser.add_argument("--mcp", nargs=argparse.REMAINDER, metavar=('ACTION', 'NAME'), help="Manage MCP servers and proposals. Actions: list, add, remove, enable, disable, serve, proposals. Leave empty for interactive wizard.")
+        aiparser.add_argument(
+            "--mcp",
+            nargs=argparse.REMAINDER,
+            metavar=('ACTION', 'NAME'),
+            help=(
+                "Manage MCP servers, print client config, explain policy, and approve proposals. "
+                "Actions: list, add, remove, enable, disable, serve, print-config, explain, proposals. "
+                "Leave empty for interactive wizard."
+            ),
+        )
         aiparser.set_defaults(func=self._ai.dispatch)
         #RUNPARSER
         runparser = subparsers.add_parser("run", help="Run scripts or commands on nodes", description="Run scripts or commands on nodes", formatter_class=RichHelpFormatter) 
@@ -547,6 +590,29 @@ class connapp:
         runparser.add_argument("--preflight-ai", action="store_true", help="Simulate and predict command execution on devices using AI preventively")
         runparser.add_argument("--json", dest="json_output", action="store_true", help="Output results as clean machine-readable JSON")
         runparser.add_argument("--no-redact", dest="no_redact", action="store_true", help="Disable automatic secret redaction in local CLI --json output")
+        runparser.add_argument(
+            "--resolve",
+            dest="resolve_only",
+            action="store_true",
+            default=False,
+            help="Dry-run target resolution showing matched nodes, order, and context without device execution",
+        )
+        runparser.add_argument(
+            "--confirm-over",
+            dest="confirm_over",
+            type=_parse_non_negative_int,
+            default=None,
+            metavar="N",
+            help="Require interactive confirmation when matched node count exceeds N",
+        )
+        runparser.add_argument(
+            "-y",
+            "--yes",
+            dest="yes",
+            action="store_true",
+            default=False,
+            help="Skip interactive confirmation when --confirm-over threshold is exceeded",
+        )
         runparser.set_defaults(func=self._run.dispatch)
         #APIPARSER
         apiparser = subparsers.add_parser("api", help="Start and stop connpy API", description="Start and stop connpy API", formatter_class=RichHelpFormatter) 
@@ -1207,28 +1273,50 @@ class connapp:
     def _ls(self, args):
         filter_str = args.filter[0] if args.filter else None
         format_str = args.format[0] if args.format else None
+        wide = getattr(args, "wide", False) is True
         json_output = getattr(args, "json_output", False) is True
+
+        if wide and args.data != "nodes":
+            printer.error("-l/--wide is only supported with 'list nodes' / 'ls nodes'.")
+            sys.exit(2)
+        if wide and format_str is not None:
+            printer.error("-l/--wide cannot be combined with --format.")
+            sys.exit(2)
+        if format_str is not None and args.data != "nodes":
+            printer.error("--format is only supported with 'list nodes' / 'ls nodes'.")
+            sys.exit(2)
 
         if json_output:
             from .auth_utils import sanitize_log_message
 
             with printer.redirect_stdout_to_stderr():
                 try:
-                    if args.data == "nodes":
-                        items = self.services.nodes.list_nodes(filter_str, format_str)
-                    elif args.data == "folders":
-                        items = self.services.nodes.list_folders(filter_str)
-                    elif args.data == "profiles":
-                        items = self.services.profiles.list_profiles(filter_str)
+                    if wide:
+                        items = self.services.nodes.list_nodes_wide(filter_str)
+                        printer.write_json_stdout({
+                            "status": "success",
+                            "success": True,
+                            "resource": "nodes",
+                            "wide": True,
+                            "count": len(items),
+                            "items": items,
+                        })
                     else:
-                        items = []
-                    printer.write_json_stdout({
-                        "status": "success",
-                        "success": True,
-                        "resource": args.data,
-                        "count": len(items),
-                        "items": items,
-                    })
+                        if args.data == "nodes":
+                            items = self.services.nodes.list_nodes(filter_str, format_str)
+                        elif args.data == "folders":
+                            items = self.services.nodes.list_folders(filter_str)
+                        elif args.data == "profiles":
+                            items = self.services.profiles.list_profiles(filter_str)
+                        else:
+                            items = []
+                        printer.write_json_stdout({
+                            "status": "success",
+                            "success": True,
+                            "resource": args.data,
+                            "count": len(items),
+                            "items": items,
+                        })
                 except Exception as e:  # noqa: BLE001
                     safe_err = sanitize_log_message(str(e))
                     printer.write_json_stdout({
@@ -1241,7 +1329,38 @@ class connapp:
                     sys.exit(1)
             return
 
+        from rich.markup import escape
+
+        from .auth_utils import sanitize_log_message
+        from .mcp_core.proposals import _sanitize_cli_display
+
         try:
+            if wide:
+                rows = self.services.nodes.list_nodes_wide(filter_str)
+                if rows:
+                    table_rows = [
+                        [
+                            _sanitize_cli_display(r.get("node", ""), single_line=True),
+                            _sanitize_cli_display(r.get("host_port") or "-", single_line=True),
+                            _sanitize_cli_display(r.get("protocol") or "ssh", single_line=True),
+                            _sanitize_cli_display(r.get("user") or "-", single_line=True),
+                            _sanitize_cli_display(r.get("os") or "unknown", single_line=True),
+                            _sanitize_cli_display(r.get("jumphost") or "-", single_line=True),
+                        ]
+                        for r in rows
+                    ]
+                    printer.table(
+                        "Nodes",
+                        ["Node", "Host:Port", "Proto", "User", "OS", "Jumphost"],
+                        table_rows,
+                    )
+                else:
+                    msg = "No nodes found"
+                    if filter_str:
+                        msg += f" matching filter: {_sanitize_cli_display(filter_str, single_line=True)}"
+                    printer.warning(msg)
+                return
+
             if args.data == "nodes":
                 items = self.services.nodes.list_nodes(filter_str, format_str)
             elif args.data == "folders":
@@ -1257,10 +1376,11 @@ class connapp:
             else:
                 msg = f"No {args.data} found"
                 if filter_str:
-                    msg += f" matching filter: {filter_str}"
+                    msg += f" matching filter: {_sanitize_cli_display(filter_str, single_line=True)}"
                 printer.warning(msg)
-        except Exception as e:
-            printer.error(str(e))
+        except Exception as e:  # noqa: BLE001
+            printer.error(escape(sanitize_log_message(str(e))))
+            sys.exit(1)
 
     def _mvcp(self, args):
         src, dst = args.data[0], args.data[1]

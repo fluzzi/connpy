@@ -367,10 +367,14 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
     # --- Stateful/Looping Nodes ---
     
     # list nodes / folders / profiles
-    list_nodes, list_folders, list_profiles = _loop(), _loop(), _loop()
-    for _ld in (list_nodes, list_folders, list_profiles):
-        _vl(_ld, "--format", "--filter")
-        _ld["--json"] = _ld
+    list_nodes = _loop([("--wide", "-l")])
+    _vl(list_nodes, "--format", "--filter")
+    _bl(list_nodes, "--json", "--wide", "-l")
+
+    list_folders, list_profiles = _loop(), _loop()
+    for _ld in (list_folders, list_profiles):
+        _vl(_ld, "--filter")
+        _bl(_ld, "--json")
 
     # export / import / run loops
     export_dict = {"--help": None, "-h": None}
@@ -388,12 +392,12 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
     # --- Run Loop ---
     # After the first positional argument (Node filter or YAML file), 
     # we stop suggesting nodes and only allow flags or commands.
-    _run_aliases = [("--test", "-t"), ("--generate", "-g")]
+    _run_aliases = [("--test", "-t"), ("--generate", "-g"), ("--yes", "-y")]
     run_after_node = _loop(_run_aliases)
     run_analyze_after = {"__takes_value__": "optional", **_loop(_run_aliases), "*": run_after_node}
     for _d in (run_after_node, run_analyze_after):
-        _vl(_d, "--test", "-t", target=run_after_node)
-        for _bf in ("--preflight-ai", "--json", "--no-redact"):
+        _vl(_d, "--test", "-t", "--confirm-over", target=run_after_node)
+        for _bf in ("--preflight-ai", "--json", "--no-redact", "--resolve", "--yes", "-y"):
             _d[_bf] = run_after_node
     run_after_node["--analyze"] = run_analyze_after
     run_after_node["*"] = run_after_node  # Consume commands
@@ -401,24 +405,56 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
         run_after_node[_g] = {"__takes_value__": False, "__extra__": lambda w, _o=_g: get_cwd(w, _o), "*": run_after_node, "--help": None, "-h": None}
 
     run_dict = {**_loop(_run_aliases), "--analyze": run_analyze_after, "__extra__": lambda w: get_cwd(w, "run") + list(nodes), "*": run_after_node}
-    _vl(run_dict, "--test", "-t")
-    _bl(run_dict, "--preflight-ai", "--json", "--no-redact")
+    _vl(run_dict, "--test", "-t", "--confirm-over")
+    _bl(run_dict, "--preflight-ai", "--json", "--no-redact", "--resolve", "--yes", "-y")
     for _g in ("--generate", "-g", "--generate-ai"):
         run_dict[_g] = run_after_node[_g]
 
     # State Machine Definitions
-    serve_dict = _loop([("--port", "-p"), ("--host", "-h"), ("--http", "--streamable-http")])
-    _bl(serve_dict, "--sse", "--stdio", "--http", "--streamable-http", "--trust", "--no-trust", "--allow-inventory-delete", "--no-allow-inventory-delete", "--allow-destructive", "--no-allow-destructive", "--allow-folder-targets", "--no-allow-folder-targets", "--allow-wildcards", "--no-allow-wildcards", "--block-jumphosts", "--no-block-jumphosts", "--allow-jumphost-targets", "--audit-fail-closed", "--no-audit-fail-closed", "--allow-os-retag", "--no-allow-os-retag")
-    _vl(serve_dict, "--port", "-p", "--host", "-h", "--backup-keep", "--max-target-nodes", "--proposal-ttl", "--max-pending-proposals", "--elicit-timeout")
-    _dl(serve_dict, "--backup-dir", "--proposal-dir", folderonly=True)
-    _dl(serve_dict, "--proposal-key-file")
-    serve_dict.update({
-        "--inventory-mode": C(["readonly", "approval", "readwrite"], serve_dict),
-        "--approval-mode": C(["cli-signed", "hybrid"], serve_dict),
-        "--device-mode": C(["readonly", "configure", "full"], serve_dict),
-        "--audit-log": _audit(serve_dict),
-        "--elicit-write-folders": V(serve_dict, extra=_folders),
-    })
+    def _populate_serve_flags(d):
+        _bl(d, "--sse", "--stdio", "--http", "--streamable-http", "--trust", "--no-trust", "--allow-inventory-delete", "--no-allow-inventory-delete", "--allow-destructive", "--no-allow-destructive", "--allow-folder-targets", "--no-allow-folder-targets", "--allow-wildcards", "--no-allow-wildcards", "--block-jumphosts", "--no-block-jumphosts", "--allow-jumphost-targets", "--audit-fail-closed", "--no-audit-fail-closed", "--allow-os-retag", "--no-allow-os-retag")
+        _vl(d, "--port", "-p", "--host", "-h", "--backup-keep", "--max-target-nodes", "--proposal-ttl", "--max-pending-proposals", "--elicit-timeout")
+        _dl(d, "--backup-dir", "--proposal-dir", folderonly=True)
+        _dl(d, "--proposal-key-file")
+        d.update({
+            "--inventory-mode": C(["readonly", "approval", "readwrite"], d),
+            "--approval-mode": C(["cli-signed", "hybrid"], d),
+            "--device-mode": C(["readonly", "configure", "full"], d),
+            "--audit-log": _audit(d),
+            "--elicit-write-folders": V(d, extra=_folders),
+        })
+        return d
+
+    serve_dict = _populate_serve_flags(
+        _loop([("--port", "-p"), ("--host", "-h"), ("--http", "--streamable-http")])
+    )
+
+    _os_choices = (
+        "6wind",
+        "arista",
+        "cisco",
+        "eos",
+        "iosxe",
+        "iosxr",
+        "junos",
+        "linux",
+        "nos_6wind",
+        "nos_arista",
+        "nos_cisco",
+        "nos_junos",
+        "nxos",
+    )
+    _serve_aliases = [("--port", "-p"), ("--host", "-h"), ("--http", "--streamable-http")]
+    explain_after_cmd = _loop(_serve_aliases)
+    explain_after_target = _loop(_serve_aliases)
+    explain_dict = _loop(_serve_aliases)
+    for _ed in (explain_dict, explain_after_target, explain_after_cmd):
+        _populate_serve_flags(_ed)
+        _bl(_ed, "--json")
+        _ed["--os"] = V(_ed, extra=lambda w=None: list(_os_choices))
+    explain_after_target["*"] = explain_after_cmd
+    explain_dict["__extra__"] = _nodes_folders
+    explain_dict["*"] = explain_after_target
 
     proposals_list_dict = _loop()
     proposals_list_dict["--status"] = C(["pending", "pending_unlock", "applying", "approved", "rejected", "expired", "failed"], proposals_list_dict)
@@ -451,6 +487,8 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
         "enable": {"*": None},
         "disable": {"*": None},
         "serve": serve_dict,
+        "print-config": serve_dict,
+        "explain": explain_dict,
         "proposals": proposals_dict,
         "--help": None, "-h": None
     }
@@ -524,9 +562,9 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
     _bl(cp_done, "--strip-secrets")
     _bl(cp_mid, "--strip-secrets")
     _bl(cp_state, "--strip-secrets")
-    ls_state = {**_loop(), "profiles": list_profiles, "nodes": list_nodes, "folders": list_folders}
+    ls_state = {**_loop([("--wide", "-l")]), "profiles": list_profiles, "nodes": list_nodes, "folders": list_folders}
     _vl(ls_state, "--format", "--filter")
-    ls_state["--json"] = ls_state
+    _bl(ls_state, "--json", "--wide", "-l")
 
     _done = {"__takes_value__": False, "--help": None, "-h": None}
     bulk_dict = {**_loop([("--file", "-f")]), "--file": D("--file", _done), "-f": D("-f", _done)}

@@ -348,7 +348,9 @@ class ConnpyMCPServer:
         trust: bool = False,
         *,
         policy: PolicyConfig | dict[str, Any] | None = None,
+        dry_run: bool = False,
     ):
+        self._dry_run = bool(dry_run)
         self.config = config
         self.services = services
         if self.services is None and self.config is not None:
@@ -376,13 +378,18 @@ class ConnpyMCPServer:
         self.proposal_store: ProposalStore | None = None
         self.host_locker = HostExecutionLocker()
         self.output_config = OutputConfig.from_config(self.config)
-        try:
-            self.output_cache: OutputCache | None = OutputCache(self.output_config)
-        except OSError as exc:
-            logger.warning("OutputCache unavailable (%s); falling back to inline truncation", exc)
-            with contextlib.suppress(Exception):
-                printer.warning(f"OutputCache unavailable: {exc}")
+        if self._dry_run:
             self.output_cache = None
+        else:
+            try:
+                self.output_cache: OutputCache | None = OutputCache(self.output_config)
+            except OSError as exc:
+                logger.warning(
+                    "OutputCache unavailable (%s); falling back to inline truncation", exc
+                )
+                with contextlib.suppress(Exception):
+                    printer.warning(f"OutputCache unavailable: {exc}")
+                self.output_cache = None
 
         # Step 1: Build startup-frozen PolicyEngine (validates types, regexes, trusted_commands canaries)
         self.policy_engine = PolicyEngine.from_sources(
@@ -395,27 +402,30 @@ class ConnpyMCPServer:
             self.policy_engine.config.trusted_commands
         )
 
-        # Step 2: Instantiate AuditLogger and verify writability
-        self.audit_logger = AuditLogger(
-            audit_log_path=self.policy_engine.config.audit_log_path,
-            fail_closed=self.policy_engine.config.audit_fail_closed,
-        )
-        try:
-            self.audit_logger.verify_writable()
-        except OSError as exc:
-            if self.policy_engine.config.audit_fail_closed:
-                raise
-            logger.warning(
-                "Audit log unavailable (%s); consider '--audit-log stderr' or a writable path",
-                sanitize_log_message(str(exc)),
+        # Step 2: Instantiate AuditLogger and verify writability (skipped in dry_run)
+        if self._dry_run:
+            self.audit_logger = AuditLogger(audit_log_path=None, fail_closed=False)
+        else:
+            self.audit_logger = AuditLogger(
+                audit_log_path=self.policy_engine.config.audit_log_path,
+                fail_closed=self.policy_engine.config.audit_fail_closed,
             )
-            with contextlib.suppress(Exception):
-                printer.warning(
-                    f"Audit log unavailable ({sanitize_log_message(str(exc))}); use --audit-log stderr"
+            try:
+                self.audit_logger.verify_writable()
+            except OSError as exc:
+                if self.policy_engine.config.audit_fail_closed:
+                    raise
+                logger.warning(
+                    "Audit log unavailable (%s); consider '--audit-log stderr' or a writable path",
+                    sanitize_log_message(str(exc)),
                 )
+                with contextlib.suppress(Exception):
+                    printer.warning(
+                        f"Audit log unavailable ({sanitize_log_message(str(exc))}); use --audit-log stderr"
+                    )
 
-        # Step 2b: Instantiate and verify durable ProposalStore strictly in approval mode
-        if self.policy_engine.config.inventory_mode == "approval":
+        # Step 2b: Instantiate and verify durable ProposalStore strictly in approval mode (skipped in dry_run)
+        if not self._dry_run and self.policy_engine.config.inventory_mode == "approval":
             pol_cfg = self.policy_engine.config
             cfg_dir_str = getattr(self.config, "defaultdir", None)
             self.proposal_store = ProposalStore(
@@ -437,6 +447,10 @@ class ConnpyMCPServer:
             inv_hash_fn=self._compute_memory_inventory_hash,
             on_publish=self._on_snapshot_published,
         )
+
+        if self._dry_run:
+            self.server = None
+            return
 
         # Step 4: Deprecation warning + startup audit event when trust_requested=True
         if self.policy_engine.config.trust_requested:
@@ -1446,21 +1460,22 @@ class ConnpyMCPServer:
                 "error": err_msg,
             }
         snap = self.reloader.current_snapshot
-        with contextlib.suppress(OSError):
-            self.audit_logger.log(
-                event_type="reload",
-                tool="reload_inventory",
-                decision="allowed" if res["success"] else "error",
-                reason=str(res.get("error") or ("reloaded" if res.get("reloaded") else "unchanged")),
-                policy_mode="native_2axis",
-                policy_hash=self.policy_engine.policy_hash,
-                device_mode=self.policy_engine.config.device_mode,
-                inventory_mode=self.policy_engine.config.inventory_mode,
-                inventory_hash=snap.inventory_hash,
-                revision=snap.revision,
-                stale=snap.stale,
-                status=res["status"],
-            )
+        if not getattr(self, "_dry_run", False):
+            with contextlib.suppress(OSError):
+                self.audit_logger.log(
+                    event_type="reload",
+                    tool="reload_inventory",
+                    decision="allowed" if res["success"] else "error",
+                    reason=str(res.get("error") or ("reloaded" if res.get("reloaded") else "unchanged")),
+                    policy_mode="native_2axis",
+                    policy_hash=self.policy_engine.policy_hash,
+                    device_mode=self.policy_engine.config.device_mode,
+                    inventory_mode=self.policy_engine.config.inventory_mode,
+                    inventory_hash=snap.inventory_hash,
+                    revision=snap.revision,
+                    stale=snap.stale,
+                    status=res["status"],
+                )
         return res
 
     # -------------------------------------------------------------------------
@@ -1484,6 +1499,8 @@ class ConnpyMCPServer:
         decided_by: str | None = None,
         known_secrets: Iterable[str] = (),
     ) -> None:
+        if getattr(self, "_dry_run", False):
+            return
         cur = snap if snap is not None else self.reloader.current_snapshot
         log_kwargs: dict[str, Any] = {
             "event_type": event_type,
@@ -1510,6 +1527,8 @@ class ConnpyMCPServer:
         self.audit_logger.log(**log_kwargs)
 
     def _safe_audit_nonfatal(self, **kwargs: Any) -> None:
+        if getattr(self, "_dry_run", False):
+            return
         with contextlib.suppress(OSError):
             self._emit_audit(**kwargs)
 
@@ -1998,6 +2017,15 @@ class ConnpyMCPServer:
                         "",
                         {},
                         "Permission denied: empty wildcard filter disallowed when allow_wildcards=False",
+                        frozenset(),
+                    )
+                if p_strip.lower().startswith("tag:"):
+                    return (
+                        "denied",
+                        [],
+                        "",
+                        {},
+                        f"Permission denied: tag target '{pat}' disallowed when allow_wildcards=False",
                         frozenset(),
                     )
                 if any(ch in _WILDCARD_META_CHARS for ch in pat):
@@ -9017,6 +9045,8 @@ class ConnpyMCPServer:
 
     def run(self, transport: str = "stdio", host: str = "127.0.0.1", port: int = 8000, **kwargs):
         """Run the MCP server using stdio, sse, or streamable-http transport."""
+        if getattr(self, "_dry_run", False):
+            raise RuntimeError("Cannot call run() on a dry-run ConnpyMCPServer instance")
         if not self.server:
             raise RuntimeError("MCP server cannot start: 'mcp' package is not installed.")
 

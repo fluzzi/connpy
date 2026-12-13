@@ -5,6 +5,7 @@ import math
 import queue
 import re
 import threading
+from collections.abc import Sequence
 from contextlib import suppress
 from functools import wraps
 
@@ -37,6 +38,40 @@ from .utils import from_struct, from_value, to_struct, to_value
 
 _UTC = datetime.timezone.utc  # noqa: UP017
 MAX_GRPC_PAYLOAD_BYTES = 3 * 1024 * 1024
+MAX_PINNED_REGEX_CHARS = 65_536
+_WIDE_RPC_FORMAT = "{id}\t{subfolder}\t{folder}\t{host}\t{port}\t{protocol}\t{user}\t{os}\t{jumphost}"
+_PINNED_EXACT_RE = re.compile(r"\A\(\?-i:\\A(.+)\\Z\)\Z", re.DOTALL)
+
+
+def _chunk_pinned_node_regexes(node_ids: Sequence[str]) -> list[str]:
+    """Partition node IDs into bounded anchored regexes respecting node-count and char caps."""
+    if not node_ids:
+        return []
+    chunks: list[str] = []
+    cur_escaped: list[str] = []
+    # 8-byte wrapper overhead for r"\A(?:" + r")\Z"
+    cur_bytes = 8
+    for raw_nid in node_ids:
+        esc = re.escape(str(raw_nid))
+        esc_bytes = len(esc.encode("utf-8"))
+        if 8 + esc_bytes > MAX_PINNED_REGEX_CHARS:
+            raise InvalidConfigurationError(
+                "Pinned target filter exceeds maximum safe regex/gRPC bound"
+            )
+        sep_bytes = 1 if cur_escaped else 0
+        if cur_escaped and (
+            len(cur_escaped) >= MAX_REMOTE_FILTER_NODES
+            or cur_bytes + sep_bytes + esc_bytes > MAX_PINNED_REGEX_CHARS
+        ):
+            chunks.append(rf"\A(?:{'|'.join(cur_escaped)})\Z")
+            cur_escaped = [esc]
+            cur_bytes = 8 + esc_bytes
+        else:
+            cur_escaped.append(esc)
+            cur_bytes += sep_bytes + esc_bytes
+    if cur_escaped:
+        chunks.append(rf"\A(?:{'|'.join(cur_escaped)})\Z")
+    return chunks
 
 _RPC_ERR_PREFIX_MAP: tuple[tuple[str, type[ConnpyError]], ...] = (
     ("[VAULT_LOCKED]", KeybagLockedError),
@@ -564,6 +599,27 @@ class NodeStub:
     @MethodHook
     @handle_errors
     def list_nodes(self, filter_str=None, format_str=None):
+        if format_str:
+            from ..services.node_service import validate_safe_format_str
+
+            validate_safe_format_str(format_str)
+            ctx_svc = self._get_context_service()
+            if ctx_svc is not None and not ctx_svc.is_default_all_context():
+                raw_req = connpy_pb2.FilterRequest(filter_str=filter_str or "", format_str="")
+                raw_ids = from_value(self.stub.list_nodes(raw_req).data) or []
+                ctx_ids = ctx_svc.filter_node_list(result=raw_ids)
+                if not ctx_ids:
+                    return []
+                formatted: list[str] = []
+                for batch_re in _chunk_pinned_node_regexes(ctx_ids):
+                    batch_req = connpy_pb2.FilterRequest(
+                        filter_str=batch_re,
+                        format_str=format_str,
+                    )
+                    batch_items = from_value(self.stub.list_nodes(batch_req).data) or []
+                    formatted.extend(batch_items)
+                return formatted
+
         req = connpy_pb2.FilterRequest(filter_str=filter_str or "", format_str=format_str or "")
         nodes = from_value(self.stub.list_nodes(req).data) or []
         if not format_str:
@@ -571,6 +627,65 @@ class NodeStub:
             if ctx_svc is not None and not ctx_svc.is_default_all_context():
                 nodes = ctx_svc.filter_node_list(result=nodes)
         return nodes
+
+    @handle_errors
+    def _fetch_wide_for_ids(self, matched_ids: Sequence[str]) -> list[dict[str, str]]:
+        """Fetch sanitized wide node metadata dicts for already-resolved node IDs."""
+        if not matched_ids:
+            return []
+        from ..services.node_service import (
+            _scrub_public_field,
+            format_host_port_display,
+        )
+
+        cfg_dict = getattr(self.config, "config", None)
+        case_sensitive = bool(cfg_dict.get("case", False)) if isinstance(cfg_dict, dict) else False
+        row_by_key: dict[str, dict[str, str]] = {}
+
+        for batch_re in _chunk_pinned_node_regexes(matched_ids):
+            req = connpy_pb2.FilterRequest(filter_str=batch_re, format_str=_WIDE_RPC_FORMAT)
+            lines = from_value(self.stub.list_nodes(req).data) or []
+            for line in lines:
+                parts = str(line).split("\t", 8)
+                if len(parts) < 9:
+                    continue
+                id_s, sub_s, fld_s, host_s, port_s, proto_s, user_s, os_s, jh_s = parts
+                if sub_s and fld_s:
+                    server_nid = f"{id_s}@{sub_s}@{fld_s}"
+                elif fld_s:
+                    server_nid = f"{id_s}@{fld_s}"
+                else:
+                    server_nid = id_s
+                key = server_nid if case_sensitive else server_nid.lower()
+                host_clean = _scrub_public_field(host_s)
+                port_clean = _scrub_public_field(port_s)
+                proto_clean = _scrub_public_field(proto_s) or "ssh"
+                user_clean = _scrub_public_field(user_s)
+                os_clean = _scrub_public_field(os_s) or "unknown"
+                jh_clean = _scrub_public_field(jh_s)
+                row_by_key[key] = {
+                    "node": server_nid,
+                    "host": host_clean,
+                    "port": port_clean,
+                    "host_port": format_host_port_display(host_clean, port_clean),
+                    "protocol": proto_clean,
+                    "user": user_clean,
+                    "os": os_clean,
+                    "jumphost": jh_clean,
+                }
+
+        ordered: list[dict[str, str]] = []
+        for nid in matched_ids:
+            k = nid if case_sensitive else nid.lower()
+            if k in row_by_key:
+                ordered.append(row_by_key[k])
+        return ordered
+
+    @handle_errors
+    def list_nodes_wide(self, filter_str=None) -> list[dict[str, str]]:
+        """Fetch sanitized extended node metadata over existing FilterRequest RPC."""
+        matched_ids = self.list_nodes(filter_str=filter_str)
+        return self._fetch_wide_for_ids(matched_ids)
 
     @MethodHook
     @handle_errors
@@ -1088,6 +1203,8 @@ class ExecutionStub:
     def _filter_candidates_by_filter_str(self, candidates: list[str], nodes_filter: str) -> list[str]:
         if not nodes_filter:
             return list(candidates)
+        if isinstance(nodes_filter, str) and nodes_filter.strip().lower().startswith("tag:"):
+            return list(candidates)
         cfg_dict = getattr(self.config, "config", None)
         case = cfg_dict.get("case", False) if isinstance(cfg_dict, dict) else False
         flags = 0 if case else re.IGNORECASE
@@ -1097,15 +1214,35 @@ class ExecutionStub:
         ctx_svc = self._get_context_service()
         if ctx_svc is not None and not ctx_svc.is_default_all_context():
             if isinstance(nodes_filter, (list, tuple)):
-                permitted = ctx_svc.filter_node_list(result=list(nodes_filter))
-            else:
-                candidates = (
-                    self.node_stub.list_nodes(filter_str=nodes_filter)
-                    if self.node_stub is not None
-                    else []
-                )
-                candidates = self._filter_candidates_by_filter_str(candidates, nodes_filter)
-                permitted = ctx_svc.filter_node_list(result=candidates)
+                raw_items = list(nodes_filter)
+                pinned_matches = [
+                    (_PINNED_EXACT_RE.fullmatch(item) if isinstance(item, str) else None)
+                    for item in raw_items
+                ]
+                if raw_items and all(m is not None for m in pinned_matches):
+                    patterns: list[str] = []
+                    for item, match in zip(raw_items, pinned_matches, strict=True):
+                        inner_nid = re.sub(r"\\(.)", r"\1", match.group(1), flags=re.DOTALL)
+                        if ctx_svc.matches_active_context(inner_nid):
+                            patterns.append(item)
+                    if not patterns:
+                        raise ConnpyError(f"No nodes found matching filter: {nodes_filter}")
+                else:
+                    permitted = ctx_svc.filter_node_list(result=raw_items)
+                    if not permitted:
+                        raise ConnpyError(f"No nodes found matching filter: {nodes_filter}")
+                    patterns = [f"^{re.escape(n)}$" for n in permitted]
+                return [
+                    patterns[i : i + MAX_REMOTE_FILTER_NODES]
+                    for i in range(0, len(patterns), MAX_REMOTE_FILTER_NODES)
+                ]
+            candidates = (
+                self.node_stub.list_nodes(filter_str=nodes_filter)
+                if self.node_stub is not None
+                else []
+            )
+            candidates = self._filter_candidates_by_filter_str(candidates, nodes_filter)
+            permitted = ctx_svc.filter_node_list(result=candidates)
             if not permitted:
                 raise ConnpyError(f"No nodes found matching filter: {nodes_filter}")
             patterns = [f"^{re.escape(n)}$" for n in permitted]
@@ -1113,7 +1250,15 @@ class ExecutionStub:
                 patterns[i : i + MAX_REMOTE_FILTER_NODES]
                 for i in range(0, len(patterns), MAX_REMOTE_FILTER_NODES)
             ]
-        return [[nodes_filter] if isinstance(nodes_filter, str) else list(nodes_filter)]
+        if isinstance(nodes_filter, (list, tuple)):
+            items = list(nodes_filter)
+            if not items:
+                return [[]]
+            return [
+                items[i : i + MAX_REMOTE_FILTER_NODES]
+                for i in range(0, len(items), MAX_REMOTE_FILTER_NODES)
+            ]
+        return [[nodes_filter]]
 
     @handle_errors
     def run_commands(self, nodes_filter, commands, variables=None, parallel=10, timeout=10, folder=None, prompt=None, **kwargs):
@@ -1133,6 +1278,10 @@ class ExecutionStub:
             )
             if variables is not None:
                 req.vars.CopyFrom(to_struct(variables))
+            if req.ByteSize() > MAX_GRPC_PAYLOAD_BYTES:
+                raise InvalidConfigurationError(
+                    "gRPC execution request exceeds maximum payload size (3 MiB)"
+                )
 
             for response in self.stub.run_commands(req):
                 if on_complete:
@@ -1163,6 +1312,10 @@ class ExecutionStub:
             )
             if variables is not None:
                 req.vars.CopyFrom(to_struct(variables))
+            if req.ByteSize() > MAX_GRPC_PAYLOAD_BYTES:
+                raise InvalidConfigurationError(
+                    "gRPC execution request exceeds maximum payload size (3 MiB)"
+                )
 
             for response in self.stub.test_commands(req):
                 result_dict = from_struct(response.test_result) if response.HasField("test_result") else {}
