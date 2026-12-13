@@ -11,12 +11,14 @@ import threading
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
 from Crypto.PublicKey import RSA
 
+import connpy.cli.run_handler as rh_mod
 from connpy.cli.ai_handler import _parse_serve_cli_args
 from connpy.configfile import configfile
 from connpy.connapp import connapp
@@ -28,6 +30,9 @@ from connpy.grpc_layer.stubs import (
     _chunk_pinned_node_regexes,
 )
 from connpy.grpc_layer.utils import to_value
+from connpy.mcp_core.proposals import (
+    _sanitize_cli_display as mcp_sanitize_cli_display,
+)
 from connpy.mcp_server import ConnpyMCPServer
 from connpy.services.exceptions import InvalidConfigurationError, NodeNotFoundError
 from connpy.services.node_service import (
@@ -1215,3 +1220,222 @@ class TestAiMcpPrintConfigAndExplain:
             assert p_ok["status"] == "success"
             assert mock_run.call_count == 2
             assert mock_test.call_count == 1
+
+
+# =============================================================================
+# 4. Lazy Import Isolation & Pinned-Regex Bound Helpers in `RunHandler`
+# =============================================================================
+
+
+class TestRunHandlerLazyImports:
+    """Verify RunHandler defers heavy imports while preserving runtime parity."""
+
+    def test_pinned_regex_cap_parity_and_dynamic_positive_override(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert rh_mod._DEFAULT_MAX_PINNED_REGEX_CHARS == MAX_PINNED_REGEX_CHARS == 65536
+        assert rh_mod._get_max_pinned_regex_chars() == MAX_PINNED_REGEX_CHARS
+
+        monkeypatch.setattr("connpy.grpc_layer.stubs.MAX_PINNED_REGEX_CHARS", 32)
+        assert rh_mod._get_max_pinned_regex_chars() == 32
+        assert rh_mod.RunHandler._pin_confirmed_targets(["a"]) == [r"(?-i:\Aa\Z)"]
+        with pytest.raises(InvalidConfigurationError):
+            rh_mod.RunHandler._pin_confirmed_targets(["a" * 64])
+
+    @pytest.mark.parametrize(
+        "bad_limit",
+        [False, True, 0, -5, "65536", None],
+        ids=["bool_false", "bool_true", "zero", "negative", "str_num", "none"],
+    )
+    def test_pinned_regex_cap_malformed_values_fallback_to_default(
+        self, monkeypatch: pytest.MonkeyPatch, bad_limit: Any
+    ) -> None:
+        monkeypatch.setattr("connpy.grpc_layer.stubs.MAX_PINNED_REGEX_CHARS", bad_limit)
+        assert rh_mod._get_max_pinned_regex_chars() == 65536
+        assert rh_mod.RunHandler._pin_confirmed_targets(["a" * 40000]) == [
+            rf"(?-i:\A{'a' * 40000}\Z)"
+        ]
+        with pytest.raises(InvalidConfigurationError):
+            rh_mod.RunHandler._pin_confirmed_targets(["a" * 65540])
+
+    def test_pinned_regex_cap_without_loaded_stubs_does_not_import_stubs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delitem(sys.modules, "connpy.grpc_layer.stubs", raising=False)
+        assert rh_mod._get_max_pinned_regex_chars() == 65536
+        assert rh_mod.RunHandler._pin_confirmed_targets(["a" * 40000]) == [
+            rf"(?-i:\A{'a' * 40000}\Z)"
+        ]
+        with pytest.raises(InvalidConfigurationError):
+            rh_mod.RunHandler._pin_confirmed_targets(["a" * 65540])
+        assert "connpy.grpc_layer.stubs" not in sys.modules
+
+    def test_deferred_import_branches_functional_parity(self, qol_config: configfile) -> None:
+        class _ResolverNodesSvc:
+            def resolve_public_node_metadata(self, _nid: str) -> dict[str, Any]:
+                return {
+                    "host": "2001:db8::10\x1b[31m",
+                    "port": "830",
+                    "protocol": "netconf",
+                    "os": "iosxe",
+                    "jumphost": "enc:v2:secret",
+                }
+
+        class _WideOnlyNodesSvc:
+            def list_nodes_wide(self, _raw_filter: str) -> list[dict[str, Any]]:
+                return [
+                    {
+                        "node": "edge10",
+                        "host": "2001:db8::10\x1b[31m",
+                        "port": "830",
+                        "protocol": "netconf",
+                        "os": "iosxe",
+                        "jumphost": "ENC:legacy",
+                    }
+                ]
+
+        handler_res = rh_mod.RunHandler(
+            SimpleNamespace(services=SimpleNamespace(nodes=_ResolverNodesSvc()), config=None)
+        )
+        resolved_rows = handler_res._resolve_public_nodes_info(["edge10"])
+        assert len(resolved_rows) == 1
+        assert (
+            resolved_rows[0]["host"]
+            == _scrub_public_field("2001:db8::10\x1b[31m")
+            == "2001:db8::10"
+        )
+        assert (
+            resolved_rows[0]["host_port"]
+            == format_host_port_display(resolved_rows[0]["host"], "830")
+            == "[2001:db8::10]:830"
+        )
+        assert resolved_rows[0]["jumphost"] == "[REDACTED]"
+
+        handler_wide = rh_mod.RunHandler(
+            SimpleNamespace(services=SimpleNamespace(nodes=_WideOnlyNodesSvc()), config=None)
+        )
+        wide_rows = handler_wide._resolve_public_nodes_info(["edge10"], raw_filter="edge10")
+        assert len(wide_rows) == 1
+        assert wide_rows[0]["host"] == "2001:db8::10"
+        assert wide_rows[0]["host_port"] == "[2001:db8::10]:830"
+        assert wide_rows[0]["jumphost"] == "[REDACTED]"
+
+        handler_cfg = rh_mod.RunHandler(SimpleNamespace(services=None, config=qol_config))
+        assert handler_cfg._resolve_cli_node_meta_and_secrets("edge10", redact_enabled=False) == (
+            {},
+            set(),
+        )
+        meta_on, secrets_on = handler_cfg._resolve_cli_node_meta_and_secrets(
+            "edge10", redact_enabled=True
+        )
+        assert meta_on == {}
+        assert "secret-password-edge10" in secrets_on
+
+        assert (
+            handler_cfg._build_cli_results_list(
+                {}, commands=["show version"], is_test=False, redact_enabled=False
+            )
+            == []
+        )
+        built = handler_cfg._build_cli_results_list(
+            {"edge10": {"output": "ok", "status": 0}},
+            commands=["show version"],
+            is_test=False,
+            redact_enabled=False,
+        )
+        assert len(built) == 1
+        assert built[0]["node"] == "edge10"
+        assert built[0]["returncode"] == 0
+        assert built[0]["stdout"] == "ok"
+        assert rh_mod.RunHandler._compute_cli_status(built, is_test=False) == "success"
+
+        built_redacted = handler_cfg._build_cli_results_list(
+            {"edge10": {"output": "pw=secret-password-edge10", "status": 0}},
+            commands=["show version"],
+            is_test=False,
+            redact_enabled=True,
+        )
+        assert len(built_redacted) == 1
+        assert built_redacted[0]["redacted_secrets_count"] >= 1
+        assert "secret-password-edge10" not in built_redacted[0]["stdout"]
+
+    def test_lazy_sanitize_cli_display_parity_and_keyword_only(self) -> None:
+        for sample in ("\x1b[31m[bold]node\n1[/bold]", None):
+            for single_line in (False, True):
+                assert rh_mod._sanitize_cli_display(sample, single_line=single_line) == (
+                    mcp_sanitize_cli_display(sample, single_line=single_line)
+                )
+
+        with pytest.raises(TypeError):
+            rh_mod._sanitize_cli_display("x", True)
+
+    def test_concurrent_lazy_helpers_thread_safe(self) -> None:
+        workers = 8
+        barrier = threading.Barrier(workers)
+        outcomes: list[tuple[int, list[str], str]] = []
+        lock = threading.Lock()
+
+        def _worker() -> None:
+            barrier.wait(timeout=5.0)
+            cap = rh_mod._get_max_pinned_regex_chars()
+            pinned = rh_mod.RunHandler._pin_confirmed_targets(["router1"])
+            san = rh_mod._sanitize_cli_display("\x1b[31m[bold]x\ny[/bold]", single_line=True)
+            with lock:
+                outcomes.append((cap, pinned, san))
+
+        threads = [threading.Thread(target=_worker) for _ in range(workers)]
+        for thr in threads:
+            thr.start()
+        for thr in threads:
+            thr.join(timeout=5.0)
+
+        assert len(outcomes) == workers
+        expected_san = mcp_sanitize_cli_display("\x1b[31m[bold]x\ny[/bold]", single_line=True)
+        assert all(
+            cap == 65536 and pinned == [r"(?-i:\Arouter1\Z)"] and san == expected_san
+            for cap, pinned, san in outcomes
+        )
+
+    def test_isolated_subprocess_run_handler_lazy_import_skips_heavy_modules(
+        self, tmp_path: Path
+    ) -> None:
+        repo_root = str(Path(__file__).resolve().parents[2])
+        env = _worktree_subprocess_env(repo_root)
+        env["HOME"] = str(tmp_path)
+        env["XDG_CONFIG_HOME"] = str(tmp_path / ".config")
+        script = (
+            "import sys; "
+            "from types import SimpleNamespace; "
+            "import connpy.cli.run_handler as rh; "
+            "assert rh.RunHandler._pin_confirmed_targets(['router1']) "
+            "== [r'(?-i:\\Arouter1\\Z)']; "
+            "h = rh.RunHandler(SimpleNamespace(services=None, config=None)); "
+            "assert h._resolve_public_nodes_info([]) == []; "
+            "assert h._resolve_public_nodes_info(['router1'])[0]['host_port'] == '-'; "
+            "assert h._resolve_cli_node_meta_and_secrets("
+            "'router1', redact_enabled=False) == ({}, set()); "
+            "assert h._build_cli_results_list("
+            "{}, commands=['id'], is_test=False, redact_enabled=False) == []; "
+            "forbidden = ("
+            "'grpc', "
+            "'connpy.grpc_layer.stubs', "
+            "'connpy.services', "
+            "'connpy.services.node_service', "
+            "'connpy.mcp_core', "
+            "'connpy.mcp_core.models', "
+            "'connpy.mcp_core.redactor', "
+            "'connpy.mcp_core.proposals'"
+            "); "
+            "loaded = [m for m in forbidden if m in sys.modules]; "
+            "assert not loaded, f'Unexpected heavy modules loaded: {loaded}'"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

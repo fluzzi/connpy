@@ -11,17 +11,31 @@ from rich.rule import Rule
 from .. import printer
 from ..auth_token_store import _is_mock_obj
 from ..auth_utils import sanitize_log_message
-from ..grpc_layer.stubs import MAX_PINNED_REGEX_CHARS
-from ..mcp_core.models import build_node_execution_result
-from ..mcp_core.proposals import _sanitize_cli_display
-from ..mcp_core.redactor import collect_node_known_secrets
 from ..services.exceptions import (
     ConnpyError,
     InvalidConfigurationError,
     NodeNotFoundError,
 )
-from ..services.node_service import _scrub_public_field, format_host_port_display
 from .help_text import get_instructions
+
+_DEFAULT_MAX_PINNED_REGEX_CHARS = 65536
+
+
+def _get_max_pinned_regex_chars() -> int:
+    """Return active pinned-regex char cap from loaded gRPC stubs or default."""
+    stubs_mod = sys.modules.get("connpy.grpc_layer.stubs")
+    if stubs_mod is not None:
+        val = getattr(stubs_mod, "MAX_PINNED_REGEX_CHARS", None)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return _DEFAULT_MAX_PINNED_REGEX_CHARS
+
+
+def _sanitize_cli_display(text: Any, *, single_line: bool = False) -> str:
+    """Lazily delegate CLI display sanitization to mcp_core.proposals."""
+    from ..mcp_core.proposals import _sanitize_cli_display as _impl
+
+    return _impl(text, single_line=single_line)
 
 
 class RunHandler:
@@ -147,10 +161,11 @@ class RunHandler:
 
     @staticmethod
     def _pin_confirmed_targets(exec_targets: list[str]) -> list[str]:
+        max_chars = _get_max_pinned_regex_chars()
         pinned: list[str] = []
         for nid in exec_targets:
             pat = rf"(?-i:\A{re.escape(str(nid))}\Z)"
-            if len(pat.encode("utf-8")) > MAX_PINNED_REGEX_CHARS:
+            if len(pat.encode("utf-8")) > max_chars:
                 raise InvalidConfigurationError(
                     "Pinned target filter exceeds maximum safe regex/gRPC bound"
                 )
@@ -164,6 +179,11 @@ class RunHandler:
             return []
         nodes_svc = getattr(getattr(self.app, "services", None), "nodes", None)
         if nodes_svc is not None and not _is_mock_obj(nodes_svc):
+            from ..services.node_service import (
+                _scrub_public_field,
+                format_host_port_display,
+            )
+
             resolver = getattr(nodes_svc, "resolve_public_node_metadata", None)
             if callable(resolver) and not _is_mock_obj(resolver):
                 out: list[dict[str, Any]] = []
@@ -637,11 +657,14 @@ class RunHandler:
                     public_meta = candidate
             except Exception:  # noqa: BLE001
                 public_meta = {}
-        known_secrets = (
-            collect_node_known_secrets(node_name, getattr(self.app, "config", None))
-            if redact_enabled
-            else set()
-        )
+        if redact_enabled:
+            from ..mcp_core.redactor import collect_node_known_secrets
+
+            known_secrets = collect_node_known_secrets(
+                node_name, getattr(self.app, "config", None)
+            )
+        else:
+            known_secrets = set()
         return public_meta, known_secrets
 
     def _get_cli_durations_map(self) -> dict[str, int]:
@@ -677,8 +700,9 @@ class RunHandler:
         durations_map = self._get_cli_durations_map()
         default_dur_ms = self._get_cli_default_duration_ms()
         items: list[dict[str, Any]] = []
-        if not isinstance(raw_results, dict):
+        if not isinstance(raw_results, dict) or not raw_results:
             return items
+        from ..mcp_core.models import build_node_execution_result
 
         for node_name, val in raw_results.items():
             public_meta, known_secrets = self._resolve_cli_node_meta_and_secrets(
