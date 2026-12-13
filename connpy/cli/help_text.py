@@ -160,7 +160,8 @@ compdef _connpy_autocomplete connpy
 '''
     if type == "fzf_wrapper_bash":
         return '''\n#Here starts bash 0ms fzf wrapper for connpy
-connpy() {
+unalias connpy conn c 2>/dev/null || true
+function connpy {
     if [ $# -eq 0 ]; then
         local selected
         local configdir=$(cat ~/.config/conn/.folder 2>/dev/null || echo ~/.config/conn)
@@ -177,12 +178,18 @@ connpy() {
         command connpy "$@"
     fi
 }
-alias c="connpy"
+function conn {
+    connpy "$@"
+}
+function c {
+    connpy "$@"
+}
 #Here ends bash 0ms fzf wrapper for connpy
 '''
     if type == "fzf_wrapper_zsh":
         return '''\n#Here starts zsh 0ms fzf wrapper for connpy
-connpy() {
+unalias connpy conn c 2>/dev/null || true
+function connpy {
     if [ $# -eq 0 ]; then
         local selected
         local configdir=$(cat ~/.config/conn/.folder 2>/dev/null || echo ~/.config/conn)
@@ -199,7 +206,12 @@ connpy() {
         command connpy "$@"
     fi
 }
-alias c="connpy"
+function conn {
+    connpy "$@"
+}
+function c {
+    connpy "$@"
+}
 #Here ends zsh 0ms fzf wrapper for connpy
 '''
     if type == "run":

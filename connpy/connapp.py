@@ -462,7 +462,14 @@ class connapp:
         from .plugins import Plugins
 
         #DEFAULTPARSER
-        defaultparser = argparse.ArgumentParser(prog = "connpy", description = "SSH and Telnet connection manager", formatter_class=RichHelpFormatter)
+        defaultparser = argparse.ArgumentParser(
+            prog="connpy",
+            description=(
+                "Multi-protocol connection manager and network automation platform "
+                "with hardened gRPC, zero-knowledge enc:v2 vault, AI Copilot, and MCP server"
+            ),
+            formatter_class=RichHelpFormatter,
+        )
         defaultparser.error = self._custom_error
         # We add the node options to defaultparser purely so they show up in connpy --help, since 'node' is the default command.
         defaultparser.add_argument("-v","--version", dest="action", action="store_const", help="Show version", const="version", default="connect")
@@ -618,9 +625,9 @@ class connapp:
         apiparser = subparsers.add_parser("api", help="Start and stop connpy API", description="Start and stop connpy API", formatter_class=RichHelpFormatter) 
         apiparser.error = self._custom_error
         apicrud = apiparser.add_mutually_exclusive_group(required=True)
-        apicrud.add_argument("-s","--start", dest="start", nargs="?", action=self._store_type, help="Start conppy api", type=int, default=8048, metavar="PORT")
-        apicrud.add_argument("-r","--restart", dest="restart", nargs=0, action=self._store_type, help="Restart conppy api")
-        apicrud.add_argument("-x","--stop", dest="stop", nargs=0, action=self._store_type, help="Stop conppy api")
+        apicrud.add_argument("-s","--start", dest="start", nargs="?", action=self._store_type, help="Start connpy api", type=int, default=8048, metavar="PORT")
+        apicrud.add_argument("-r","--restart", dest="restart", nargs=0, action=self._store_type, help="Restart connpy api")
+        apicrud.add_argument("-x","--stop", dest="stop", nargs=0, action=self._store_type, help="Stop connpy api")
         apicrud.add_argument("-d", "--debug", dest="debug", nargs="?", action=self._store_type, help="Run connpy server on debug mode", type=int, default=8048, metavar="PORT")
         apiparser.set_defaults(func=self._api.dispatch)
         #CONTEXTPARSER

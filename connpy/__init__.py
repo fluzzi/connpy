@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-'''
+r'''
 <p align="center">
   <img src="https://nginx.gederico.dynu.net/images/CONNPY-resized.png" alt="App Logo">
 </p>
@@ -15,114 +15,157 @@
 [![](https://img.shields.io/badge/MCP-compatible-orange?style=flat-square)](https://modelcontextprotocol.io)
 [![](https://img.shields.io/pypi/l/connpy.svg?style=flat-square)](https://github.com/fluzzi/connpy/blob/main/LICENSE)
 
-**Connpy** is a powerful Connection Manager and Network Automation Platform for Linux, Mac, and Docker. It provides a unified interface for **SSH, SFTP, Mosh, Telnet, kubectl, Docker pods, and AWS SSM**.
+**Connpy** is a multi-protocol connection manager and network automation platform for Linux, macOS, and Docker. It provides a unified interface for **SSH, SFTP, Mosh, Telnet, kubectl, Docker pods, and AWS SSM**, paired with a **Zero-Knowledge `enc:v2` Vault**, a **Hardened Direct-TLS Multi-User gRPC Server (port `8048`)**, **Multi-Scope Google Drive Sync**, an **AI Copilot & Playbook Engine**, and a **Native 2-Axis Policy-Governed MCP Server**.
 
-The v6 release introduces a comprehensive **AI Copilot** and **AI Playbook Engine**, transforming your terminal into an interactive network assistant that understands your device outputs, configures parameters safely, and runs simulations.
+### Quick Diagnostics (`conn status`)
+Run `conn status` at any time for a fast, lockless, strictly read-only diagnostic summary across vault encryption (`enc:v2` keybag & session unlock cache), remote auth/TLS, Google Drive sync (`.sync.pending` & recovery journals), and MCP policy posture:
+```bash
+conn status
+conn status --check        # Actively verify remote auth and TLS; exits non-zero on FAIL
+conn status --json         # Emit single-line UTF-8 JSON diagnostic report
+```
 
 
 ---
 
-## 1. 🤖 AI System
+## 1. 🤖 AI System & MCP Integration
 
 ### 1a. Terminal Copilot (Ctrl+Space)
-Invoke the context-aware AI Copilot directly inside any active terminal session by pressing **`Ctrl + Space`**. 
-* **Context Modes**: Cycles through `LINES` (sends raw scroll buffer), `SINGLE` (captures exactly one command + output block), and `RANGE` (logical group of recent commands) using **`Ctrl+Up/Down`**.
-* **Slash Commands (`/`)**: Control the AI persona, safety settings, and mission mode:
+Invoke the context-aware AI Copilot directly inside any active terminal session by pressing **`Ctrl + Space`**.
+* **Context Modes**: Cycles through `LINES` (sends raw scroll buffer), `SINGLE` (captures one command + output block), and `RANGE` (logical group of recent commands) using **`Ctrl+Up/Down`**.
+* **Slash Commands (`/`)**: Control AI persona, safety settings, and autonomous mission mode:
   * `/mission [objective]`: Start an autonomous multi-step investigation mission with human approval.
   * `/cancel`: Abort active mission.
-  * `/architect` / `/engineer`: Swaps the agent between high-level strategist and technical executor.
-  * `/trust` / `/untrust`: Configures auto-run behavior for suggested non-destructive commands.
-  * `/os [system]`: Manually overrides target OS parsing rules (e.g. `/os cisco_ios`).
-  * `/prompt [regex]`: Overrides command prompt detection bounds.
+  * `/architect` / `/engineer`: Swap between high-level strategist and technical executor.
+  * `/trust` / `/untrust`: Configure auto-run behavior for suggested non-destructive commands.
+  * `/os [system]`: Manually override target OS parsing rules (e.g., `/os cisco_ios`).
+  * `/prompt [regex]`: Override command prompt detection bounds.
   * `/clear`: Clear context history.
 
-### 1b. AI Chat (conn ai)
-Start a standalone persistent session with the AI Copilot. Manage sessions using `--list`, `--resume`, `--session <id>` (to restore a specific history), `--delete <id>`, or send a quick single-shot question directly from the terminal prompt:
+### 1b. AI Chat (`conn ai`)
+Start a standalone persistent session with the AI Copilot. Manage sessions using `--list`, `--resume`, `--session <id>`, `--delete <id>`, or send a single-shot query directly from the terminal:
 ```bash
 conn ai "how do i check bgp summary on cisco?"
+conn ai --list --all
+conn ai --resume
 ```
 
 ### 1c. MCP Integration (Client & Server)
-Connect to external data sources and tools dynamically, or expose `connpy` as a native MCP server for external agents (Claude Desktop, Cursor, IDEs):
+Connect to external MCP servers dynamically or expose `connpy` as a native MCP server for AI agents (Claude Desktop, Cursor, IDEs):
 ```bash
 # MCP Client: Manage connected MCP servers
-conn ai --mcp                        # Interactive configuration wizard
-conn ai --mcp list                   # List configured MCP servers
-conn ai --mcp add <name> <url> [os]  # Add a remote SSE MCP server
+conn ai --mcp
+conn ai --mcp list
+conn ai --mcp add netbox https://netbox.example.com/mcp
+conn ai --mcp enable netbox
+conn ai --mcp disable netbox
+conn ai --mcp remove netbox
 
 # MCP Server: Serve connpy inventory, diagnostic tools, and playbooks
 conn ai --mcp serve                                                      # Default safe mode (stdio, readonly inventory & devices)
-conn ai --mcp serve --sse --host 127.0.0.1 --port 8080                   # Remote SSE mode
-conn ai --mcp serve --http --host 127.0.0.1 --port 8080                  # Remote Streamable HTTP mode (/mcp)
-conn ai --mcp serve --device-mode configure --inventory-mode approval    # Explicit 2-axis policy (approval workflow for CRUD)
+conn ai --mcp serve --sse --host 127.0.0.1 --port 8000                   # SSE transport (/sse)
+conn ai --mcp serve --http --host 127.0.0.1 --port 8000                  # Streamable HTTP transport (/mcp)
+conn ai --mcp serve --streamable-http --host 127.0.0.1 --port 8000       # Explicit Streamable HTTP flag
+conn ai --mcp serve --device-mode configure --inventory-mode approval    # Explicit 2-axis policy
 conn ai --mcp serve --audit-log stderr --audit-fail-closed               # K8s JSONL audit logging to stderr
+
+# Dry-Run Client Config & Policy Introspection
+conn ai --mcp print-config --device-mode configure --inventory-mode approval
+conn ai --mcp print-config --http --host 127.0.0.1 --port 8080
+conn ai --mcp explain router1 "show ip bgp summary" --device-mode readonly --json
+conn ai --mcp explain @prod "reload" --allow-folder-targets --os cisco
 ```
-* **2-Axis Startup-Frozen Policy Engine & Command Classifier**: Separates **device execution** (`--device-mode readonly|configure|full`, `--allow-destructive`, `--max-target-nodes`, `--allow-folder-targets`, `--allow-wildcards`, `--block-jumphosts` / `--allow-jumphost-targets`) from **inventory mutations** (`--inventory-mode readonly|approval|readwrite`, `--allow-inventory-delete`, `--backup-dir`, `--backup-keep`, `--allow-os-retag`), configurable via CLI flags or `CONNPY_MCP_*` environment variables. Includes an OS-aware deterministic command classifier (`6wind`, `cisco`, `junos`, `arista`, `linux`), safe pipe allowlisting, and `explain_policy` dry-run introspection (legacy `--trust` / `CONNPY_MCP_TRUST` is deprecated).
-* **Structured Output Cache, Redaction & Tools**: Bounded head+tail inline truncation backed by an ephemeral POSIX-hardened `OutputCache` (`mcp.output.*` config) and automatic secret redaction across responses. Includes `search_nodes`, `validate_playbook`, `query_output`, `diff_outputs`, `clone_node`, `reload_inventory`, and `explain_policy`.
+* **Client JIT Authentication Headers**: External `mcp_servers` definitions support provenance-aware JIT runtime authentication (`headers`, `bearer_token`/`token`, `api_key`) decrypted in RAM from `enc:v2` envelopes or expanded from `$ENV_VAR` references. Embedded URL userinfo credentials (`https://user:pass@...`) are rejected fail-closed under `enc:v2`.
+* **2-Axis Startup-Frozen `PolicyEngine` & Command Classifier**:
+  * **Axis B (Device Execution)**: `--device-mode readonly|configure|full`, `--allow-destructive`, `--max-target-nodes`, `--allow-folder-targets`, `--allow-wildcards` (also governs `tag:` selectors in MCP tools), `--block-jumphosts` / `--allow-jumphost-targets`, `--elicit-write-folders`, and `--elicit-timeout` (`1..86400`, default `3600`, `0` waits indefinitely). Includes an OS-aware deterministic command classifier (`6wind`, `cisco`/`iosxe`/`iosxr`/`nxos`, `junos`, `arista`/`eos`, `linux`) with NOS configuration-block and config-mode `show` awareness, safe pipe allowlisting, and `explain_policy` dry-run introspection (legacy `--trust` / `CONNPY_MCP_TRUST` is deprecated).
+  * **Axis A (Inventory Mutations)**: `--inventory-mode readonly|approval|readwrite`, `--approval-mode cli-signed|hybrid`, `--allow-inventory-delete`, `--allow-os-retag`, `--backup-dir`, `--backup-keep`, `--proposal-dir`, `--proposal-key-file`, `--proposal-ttl`, and `--max-pending-proposals`.
+* **Minimalist Markdown Elicitation with Dynamic Backtick Fencing**: Both Axis A (`--approval-mode hybrid` inventory proposals) and Axis B (`--elicit-write-folders` device execution) render human-in-the-loop prompts in sanitized minimalist Markdown using dynamic code-fence lengths (`max(3, max_backtick_run + 1)`) so device commands or diffs containing triple backticks cannot break out of fences.
+* **Bounded Output Cache, Secret Redaction & Tools (`mcp.output.*`)**: `mcp.output.max_inline_chars`, `mcp.output.cache_ttl_seconds`, `mcp.output.max_file_bytes`, `mcp.output.max_total_cache_bytes`, `mcp.output.redact_secrets`, and `mcp.output.cache_dir` back `query_output` and `diff_outputs`. Exposes `search_nodes`, `validate_playbook`, `run_commands`, `test_commands`, `query_output`, `diff_outputs`, `clone_node`, `reload_inventory`, `explain_policy`, `list_proposals`, and `get_proposal`.
 * **Kubernetes-Safe Auto-Reload & Audit Logging**: Lock-free fingerprinting and Copy-on-Write inventory reload supporting atomic ConfigMap `..data` symlink swaps, per-host execution locking, and secret-redacted JSONL audit logging (`--audit-log stderr|<path>`).
-* **Offline Proposal Store & CLI Approval Workflow**: In `--inventory-mode approval`, MCP CRUD calls stage HMAC-SHA256-signed proposals (`--proposal-dir`, `--proposal-key-file`, `--proposal-ttl`, `--max-pending-proposals`) instead of modifying `config.yaml`. Agents can only inspect proposals (`list_proposals`, `get_proposal`); operators review and commit them out-of-band with WYSIWYS masked diffs and mandatory backups (`-y`/`--yes` is blocked when `CONNPY_MCP_SERVER_ACTIVE=1`):
+* **Offline Proposal Store & CLI Approval Workflow**: In `--inventory-mode approval`, MCP CRUD calls stage HMAC-SHA256-signed proposals instead of editing `config.yaml`. Agents can only inspect proposals; operators review and apply them out-of-band with WYSIWYS masked diffs and mandatory backups (`-y`/`--yes` is blocked when `CONNPY_MCP_SERVER_ACTIVE=1`):
   ```bash
-  conn ai --mcp proposals list [--status pending] [--json]
-  conn ai --mcp proposals show <proposal_id> [--json]
-  conn ai --mcp proposals approve <proposal_id> [--reason "..."] [-y] [--json]
-  conn ai --mcp proposals reject <proposal_id> [--reason "..."] [--json]
+  conn ai --mcp proposals list --status pending --json
+  conn ai --mcp proposals show <proposal_id> --json
+  conn ai --mcp proposals approve <proposal_id> --reason "Reviewed change" -y --json
+  conn ai --mcp proposals reject <proposal_id> --reason "Rejected change" --json
   ```
 
-### 1d. Local Interactive Shell (conn shell)
-Launch a local interactive shell with AI Copilot support enabled directly on your host machine:
+### 1d. Local Interactive Shell (`conn shell`)
+Launch a local interactive shell (with sub-50ms startup fast-path) and AI Copilot support directly on your host machine:
 ```bash
-conn shell                     # Start local shell (default: $SHELL or /bin/bash)
-conn shell -c /bin/zsh         # Override shell executable
-conn shell --capture session.log # Log session output to file
+conn shell
+conn shell -c /bin/zsh
+conn shell --capture session.log
 ```
-* **Nested Sessions & Passthrough**: Supports running nested `conn` / `connpy` connections inside `conn shell`. Automatically detects foreground `conn` processes and forwards `Ctrl+Space` down to the active device connection instead of triggering the local Copilot.
-* **Shell Configuration**: Configure default shell command, prompt regex, or OS type via `conn config`:
-```bash
-conn config --shell-command /bin/zsh
-conn config --shell-prompt "\$\s*$"
-conn config --shell-os ubuntu
-```
+* **Nested Sessions & Passthrough**: Supports nested `conn` / `connpy` sessions inside `conn shell`, forwarding `Ctrl+Space` to the active foreground device connection.
+* **Shell Configuration**: Configure default shell command, prompt regex, or OS hint via `conn config`:
+  ```bash
+  conn config --shell-command /bin/zsh
+  conn config --shell-prompt "\$\s*$"
+  conn config --shell-os ubuntu
+  ```
 
 
 ---
 
 ## 2. ⚙️ Automation & Playbooks
 
-### 2a. Quick Run (conn run)
-Run commands in parallel directly on target nodes or folder structures:
+### 2a. Quick Run, Dry-Run Resolution & Batch Confirmation (`conn run`)
+Run commands across exact nodes, regex filters, `@folder` scopes, or `tag:` selectors, preview matched targets before execution with `--resolve`, and enforce TOCTOU-pinned batch confirmation with `--confirm-over N` (`-y`/`--yes` skips the interactive prompt):
 ```bash
 conn run router1 "show interface"
+conn run @office "show version" --resolve
+conn run "tag:os=6wind" "show state" --resolve --json
+conn run @prod "write memory" --confirm-over 5
+conn run example_playbook.yaml --confirm-over 10 --yes
 ```
 
 ### 2b. YAML Playbook Engine
-Execute complex structured automation playbooks defined in YAML configuration files. Supports multi-task execution, variables (using global, per-node, or regex matching definitions), timeouts, and variable parallel execution bounds.
-
+Execute structured multi-task playbooks defined under a root `tasks:` dictionary. Each task requires `name`, `action` (`run`, `test`, or `configure`), `nodes` (string or list of strings), `commands`, and `output` (`stdout`, `null`, or `/abs/path`), plus `expected` when `action` is `test`, and optional `variables` (`__global__` and per-node overrides) and `options` (`prompt`, `parallel`, `timeout`):
 ```yaml
 # example_playbook.yaml
-- name: Verify Network Operations
-  hosts: "@office"
-  parallel: true
-  tasks:
-    - name: Get interface brief
-      run: "show ip interface brief"
-    - name: Check OSPF state
-      run: "show ip ospf neighbor"
-      test: "FULL"
+tasks:
+  - name: "Verify Interfaces"
+    action: "run"
+    nodes:
+      - "@office"
+      - "router1@core"
+    commands:
+      - "show ip interface brief"
+    output: "stdout"
+    options:
+      parallel: 10
+      timeout: 20
+
+  - name: "Check OSPF Adjacency"
+    action: "test"
+    nodes: "@office"
+    commands:
+      - "show ip ospf neighbor"
+    expected: "FULL"
+    output: null
 ```
-Execute using the playbooks runner:
+Execute the playbook or dry-run resolve its targets:
 ```bash
+conn run example_playbook.yaml --resolve
 conn run example_playbook.yaml
 ```
 
 ### 2c. AI-Assisted Automation
-Leverage AI to generate playbook templates (`--generate-ai`), simulate command changes before execution (`--preflight-ai`), or analyze consolidated execution logs post-run (`--analyze`). Use `--test "expected text1" "expected text2"` to specify assert-style output validations.
-* *To generate an empty template:* `conn run --generate`
+Generate empty templates (`conn run --generate`), create playbooks interactively with AI (`conn run --generate-ai`), simulate command execution preventively (`--preflight-ai`), analyze execution logs (`--analyze`), or assert expected output inline (`-t` / `--test`):
+```bash
+conn run --generate
+conn run router1 "show ip ospf neighbor" --test "FULL"
+conn run example_playbook.yaml --preflight-ai
+conn run example_playbook.yaml --analyze
+```
 
 ### 2d. Machine-Readable JSON Output & Secret Redaction
-Run commands, playbooks, or inventory queries with `--json` to emit clean structured JSON envelopes to `stdout` (redirecting console logs to `stderr`) with automatic secret redaction enabled by default (opt-out locally via `--no-redact`):
+Run commands, playbooks, or inventory queries with `--json` to emit structured JSON envelopes to `stdout` (redirecting status logs to `stderr`) with automatic secret redaction enabled by default (opt out locally via `--no-redact`):
 ```bash
 conn run router1 "show ip int brief" --json
 conn run example_playbook.yaml --json --no-redact
+conn ls nodes -l --json
 conn list nodes --json
 conn list folders --json
 conn list profiles --json
@@ -134,37 +177,52 @@ conn list profiles --json
 ## 3. 📂 Inventory Management
 
 ### 3a. Nodes
-Manage connections using standard commands: add (`conn --add node1`), edit (`conn --mod node1`), delete (`conn --del node1`), show configuration (`conn --show node1`), or connect (`conn node1`).
+Manage connections using standard commands:
+```bash
+conn --add node1
+conn --mod node1
+conn --del node1
+conn --show node1
+conn node1
+```
 
 ### 3b. Profiles
-Define credentials and templates globally and reference them inside node fields using the `@profile_name` placeholder. Manage profiles interactively or via commands:
+Define reusable credentials and templates globally and reference them inside node fields using `@profile_name`:
 ```bash
 conn profile -a profile_name
-# Or equivalently:
 conn -a profile profile_name
 ```
-During the interactive `conn --add` prompt, you can input `@profile_name` in the **username** or **password** fields to reference it.
+During interactive `conn --add`, input `@profile_name` in username or password fields to inherit profile settings.
 
-### 3c. Folders, Move, Copy, List
-Organize nodes into logical folder hierarchies (`@office`, `@datacenter@office`). Move items (`conn move [src] [dst]`), copy (`conn copy [src] [dst]`), or list items with custom filters and formatting:
+### 3c. Folders, Move, Copy, List (`conn ls` / `conn list`)
+Organize nodes into hierarchical folders (`@office`, `@datacenter@office`). List inventory with `-l` / `--wide` metadata tables (`Node | Host:Port | Proto | User | OS | Jumphost`, zero vault unlock), `tag:<key>[=<val>]` filtering (including OS alias matching such as `tag:os=cisco` or `tag:os=6wind`), `--strip-secrets` on `conn copy`, or the closed 11-field safe `--format` allowlist (`{name}`, `{location}`, `{id}`, `{folder}`, `{subfolder}`, `{host}`, `{port}`, `{protocol}`, `{user}`, `{os}`, `{jumphost}` and uppercase equivalents):
 ```bash
-conn list nodes --filter ".*-prod" --format "{name} ({host}) runs {protocol}"
+conn ls nodes -l
+conn ls nodes -l --filter "tag:os=cisco" --json
+conn ls nodes --filter ".*-prod" --format "{name} ({host}:{port}) [{protocol}/{os}] via {jumphost}"
+conn move router1@lab router1@prod
+conn copy router1@lab router2@lab --strip-secrets
 ```
 
 ### 3d. Bulk, Export, Import
-Bulk import connections from formatted text files (`conn bulk -f nodes.txt`), or export/import connection folders using YAML configurations (`conn export @folder > backup.yaml` / `conn import backup.yaml`).
+Bulk-import nodes from a two-line file (`conn bulk -f nodes.txt`) or export and import connection folders via YAML (note that `conn export` takes the output file path as its first argument):
+```bash
+conn bulk -f nodes.txt
+conn export backup.yaml @folder
+conn import backup.yaml
+```
 
 ### 3e. Tags System
-Customize connection settings dynamically using tags. Configure per-node settings like custom OS types (`os`), prompt regex rules (`prompt`), and page length triggers (`screen_length_command`).
+Customize per-node behavior using `tags` (OS type, prompt regex, pagination disablement, and timeout tuning):
 ```yaml
-# Custom tags dictionary (YANG / VSR context)
+# Custom tags dictionary (YANG / VSR / IOS context)
 tags: { "os": "cisco_ios", "prompt": ".*#", "screen_length_command": "terminal length 0" }
 ```
 
 ### 3f. Credential Fallback Chain, `compose:` & Auth Budgets
-Configure automatic backup credentials (`fallback`) on nodes or `@profile` templates so both interactive (`conn <node>`) and unattended (`conn run` / MCP) sessions switch seamlessly when primary TACACS+/AAA authentication fails (opt-out via `tags.allow_fallback: false`).
-* **Fallback Formats**: Accepts `@profile`, explicit JSON list/dict entries (`[{"user": "backup", "password": "..."}]`), or `compose:` expressions. Nodes referencing multiple profiles inherit `fallback` with priority from `user`/`password` `@profile` references.
-* **Password Composition (`compose:`)**: Concatenate secrets and literals explicitly using `compose:@prof1+@prof2+"suffix"` (use `@@` to escape leading literal `@`).
+Configure backup credentials (`fallback`) on nodes or `@profile` templates so interactive and unattended sessions switch seamlessly when primary AAA authentication fails (opt out via `tags.allow_fallback: false`).
+* **Fallback Formats**: Accepts `@profile`, explicit list/dict entries (`[{"user": "backup", "password": "..."}]`), or `compose:` expressions.
+* **Password Composition (`compose:`)**: Concatenate profile secrets and literals explicitly using `compose:@prof1+@prof2+"suffix"` (use `@@` to escape leading literal `@`).
 * **Anti-Lockout Guardrails (`conn config`)**: Enforce strict attempt bounds via `--max-auth-prompts`, `--max-total-auth-attempts`, `--max-hop-host-attempts`, `--max-global-user-attempts`, and `--disable-fallback-on-insecure-hostkey`.
 
 
@@ -173,125 +231,214 @@ Configure automatic backup credentials (`fallback`) on nodes or `@profile` templ
 ## 4. 🔌 Protocols & Connection Features
 
 ### 4a. SSH / SFTP / Mosh / Telnet / kubectl / Docker / AWS SSM
-Connect to various architectures using native protocols:
-* **SSH / Telnet**: Standard CLI protocols.
-* **Mosh**: Mobile Shell with roaming and local echo support.
-* **SFTP**: Transfer files securely (`conn --sftp node`).
-* **Docker**: Connect directly to local container names (host set to container name/ID).
-* **Kubernetes (kubectl)**: Connect to pods (namespace customizable via options).
-* **AWS SSM**: Connect to EC2 instances using Instance IDs as hosts.
+* **SSH / Telnet**: Native interactive and automated CLI protocols.
+* **Mosh**: Mobile Shell with roaming support, UDP range tuning (`mosh_udp_port`), and automatic SSH backend fallback for jumphosts, packet capture, and SFTP.
+* **SFTP**: Transfer files over SSH or Mosh SSH fallback (`conn --sftp node`).
+* **Docker**: Connect directly to local container names or IDs.
+* **Kubernetes (`kubectl`)**: Exec into pods with configurable command and namespace options.
+* **AWS SSM**: Start SSM sessions directly by EC2/managed instance ID or ARN.
 
 ### 4b. Jumphosts
-Support for single or chained intermediate gateway nodes (SSH, Mosh, SSM, kubectl, or docker jumphosts) to tunnel traffic safely into target environments.
+Tunnel traffic through single or chained intermediate gateway nodes across SSH, Mosh, SSM, `kubectl`, and Docker jumphosts.
 
 ### 4c. Debug Mode, Keepalive, Logging
-Track connection steps (`conn --debug node`), set idle keepalive intervals (`conn config --keepalive <seconds>`), or define dynamic output log files using variables like `${unique}`, `${host}`, `${port}`, `${user}`, `${protocol}`, or `${date 'format'}`.
+Track connection handshakes (`conn --debug node`), set idle keepalive intervals (`conn config --keepalive 60`), and template session log filenames with `${id}`, `${unique}`, `${host}`, `${port}`, `${user}`, `${protocol}`, or `${date 'format'}`.
 
 ### 4d. Adaptive Multi-Hop Timeouts
-Differentiate `--connect-timeout` and `--auth-timeout` stages (`conn run` / `conn config`), automatically computing topological per-hop latency budgets for chained `SSM` and `Jumphost` tunnels with bounded progress extensions on slow handshakes.
+Configure per-stage `connect_timeout` and `auth_timeout` budgets via node `tags` (`tags: { "connect_timeout": 20, "auth_timeout": 30 }`), MCP `run_commands` / `test_commands` parameters, or the Python API (`node.run(..., connect_timeout=20, auth_timeout=30)`). Connpy computes topological per-hop budgets automatically across chained `SSM` and `Jumphost` tunnels with bounded progress extensions on slow handshakes.
 
 
 ---
 
-## 5. 🖥️ Remote Capture (conn capture - Core Plugin)
-Perform remote packet capture (`tcpdump`) on hosts over secure SSH or Mosh reverse tunnels and stream packets live into your local Wireshark GUI:
+## 5. 🖥️ Remote Capture (`conn capture` - Core Plugin)
+Perform remote packet capture (`tcpdump`) on SSH or Mosh hosts and pipe packets live into local Wireshark or `tshark`:
 ```bash
 conn capture router1 eth0 -w -f "port 80"
+conn capture router1 eth0 --ns mgmt-vrf -f "icmp"
+conn capture --set-wireshark-path /usr/bin/wireshark
 ```
-* **Requirements**: Local installation of Wireshark or `tshark` is required for live piping (`-w`).
-* **Advanced flags**: Specify network namespaces (`--ns <name>`), custom filters (`-f <filter>`), or configure the Wireshark local path (`--set-wireshark-path`).
 
 
 ---
 
-## 6. 🛡️ Context Filtering
-Prevent accidental command execution in production by setting active regex contexts. This hides non-matching inventory items and restricts execution scope:
+## 6. 🛡️ Context Filtering (`conn context`)
+Restrict active inventory visibility and execution scope by defining regex contexts (positional regexes follow `-a <name>` or `-e <name>`):
 ```bash
-conn context production -a --regex ".*-prod"
+conn context -a production ".*-prod" "@prod"
 conn context production --set
+conn context --ls
+conn context production -s
+conn context -e production ".*-prod" "core-.*"
+conn context production -r
+conn context all --set
 ```
-* **Manage Contexts**: List defined filters (`conn context --ls`), show context details (`conn context production -s`), or delete contexts (`conn context production -r`).
 
 
 ---
 
-## 7. 🔌 Plugin System
-Extend `connpy` features and hook into core execution events (pre/post hooks) by writing Python scripts. Add, update, delete, or list plugins locally, or execute them on remote instances:
+## 7. 🔌 Plugin System (`conn plugin`)
+Extend `connpy` and hook into execution events using Python plugins. Manage local plugins, `--remote` server plugins, or `--shared` server-wide plugins (`<server_root>/shared_plugins/`):
 ```bash
 conn plugin --add my_plugin script.py
 conn plugin --update my_plugin script.py
 conn plugin --remote --sync
+conn plugin --shared --list
 ```
 
 
 ---
 
-## 8. ⚙️ gRPC Client-Server Architecture
+## 8. ⚙️ Hardened gRPC Client-Server Architecture
 
-### 8a. Server (start/stop/restart/debug)
-Execute tasks on a centralized remote host. Start gRPC server (`conn api -s 50051`), stop (`conn api -x`), restart (`conn api -r`), or debug in the foreground (`conn api -d`).
+### `conn api` vs `conn server`
+| Aspect | `conn api` (gRPC Daemon Lifecycle) | `conn server` (Server Config, Vault & Hardening) |
+| --- | --- | --- |
+| **Primary Role** | Start, stop, restart, or debug the multi-user gRPC server process | Manage `<server_root>/server.yaml`, `server.keybag.json`, `shared_plugins/`, TLS/mTLS, SSO bindings, and server DR |
+| **Execution Scope** | Local daemon controller (`/run/connpy.pid` or `/tmp/connpy.pid`) | Strictly local server-side administrative CLI (`service_mode: local`) |
+| **Default Port / Transport** | TCP **`8048`** (`grpcs://` TLS >=1.2 / TLS 1.3 preferred; Auto-PKI or custom PEMs) | No listening socket; atomically mutates `server.yaml` and `server.keybag.json` consumed by `conn api` |
+| **Core Flags & Subcommands** | `-s` / `--start`, `-x` / `--stop`, `-r` / `--restart`, `-d` / `--debug` | `show`, `init-vault`, `migrate`, `restore-recover`, `bind-sso`, `rename-legacy-user`, `--require-auth`, `--tls-cert`, `--tls-key`, `--tls-client-ca-cert`, `--tls-require-client-cert`, `--allow-remote-admin-backup`, `--server-instance`, shared AI/MCP flags |
 
-### 8b. Client Config
-Shift the local CLI to communicate with a remote server instance:
+### 8a. Server Daemon Lifecycle (`conn api`)
 ```bash
-conn config --service-mode remote
-conn config --remote localhost:50051
+conn api -s 8048
+conn api -x
+conn api -r
+conn api -d 8048
 ```
 
-### 8c. User Management & API Tokens
-Manage server-side user credentials and Personal Access Tokens (PAT) for automated setups:
-```bash
-conn user --add username
-conn user --list
-conn user --regen-password username
+### 8b. Server Hardening, Vault, TLS/mTLS & Rate Limiting (`conn server`)
+* **Direct TLS & mTLS (`8048`)**: Remote gRPC servers run TLS (`>=1.2`, TLS 1.3 preferred) on default TCP port `8048` (`grpcs://`) with Auto-PKI (`<server_root>/pki/ca.crt`) or custom certificates (`conn server --tls-cert ... --tls-key ... --tls-client-ca-cert ... --tls-require-client-cert true`), mTLS (`mtls://`), and loopback-only `grpc://` (non-loopback plaintext requires explicit temporary `--allow-insecure-legacy`).
+* **Server Infrastructure & Migration**:
+  ```bash
+  conn server init-vault --enroll-keyring
+  conn server migrate --include-shared-ai --include-shared-plugins --enroll-keyring
+  conn server show --json
+  conn server restore-recover --resume
+  conn server rename-legacy-user <old_name> <new_name>
+  ```
+* **Pre-Bcrypt Login Rate Limiting**: `/connpy.AuthService/login` enforces pre-bcrypt multi-scope sliding-window limits and stepped exponential backoff (`login_rate_limit` in `server.yaml` and `CONNPY_LOGIN_RATE_LIMIT_*` env overrides), `/64` and `/48` IPv6 prefix attribution, trusted `(peer, user)` reserve anti-DoS, and `RESOURCE_EXHAUSTED` + `retry-after` responses.
 
-# Personal Access Tokens (PAT) for non-interactive API access
-conn user --create-token "CI/CD Token" --expires-in 30
-conn user --list-tokens
-conn user --revoke-token <token_id>
-```
-Use `--path` to specify custom configuration folders in server Mode B. Pass API tokens via `CONNPY_TOKEN` environment variable.
+### 8c. User Accounts, RBAC & SSO (`conn user` & `conn sso`)
+* **Users & RBAC (`conn user`)**: Local server-side CLI managing `users/registry.yaml` with explicit `user` and `admin` roles:
+  ```bash
+  conn user --add alice --admin
+  conn user --add bob --path /srv/connpy/users/bob
+  conn user --set-role bob admin
+  conn user --list
+  conn user --show bob
+  conn user --regen-password bob
+  conn user --del bob
+  ```
+* **Fail-Closed SSO / OIDC (`conn sso` & `conn server bind-sso`)**: Automatic SSO TOFU account binding requires boolean `email_verified` set to `True` and exact issuer (`iss`) match. IdPs omitting `email_verified` or returning string values require explicit local binding:
+  ```bash
+  conn sso --add keycloak
+  conn sso --list
+  conn sso --show keycloak
+  conn sso --del keycloak
+  conn server bind-sso alice --provider keycloak --sub <oidc_sub> --iss https://idp.example.com/realms/net
+  ```
 
-### 8d. SSO / OIDC
-Configure identity providers (e.g. Authelia, Keycloak) for SSO gRPC authentication using the interactive wizard:
-```bash
-conn sso --add provider_name
-```
-
-### 8e. Login / Logout
-Authenticate client sessions (`conn login [username]`), check connection status (`conn login --status`), or close sessions (`conn logout`).
+### 8d. Atomic One-Shot Onboarding, Keyring `TokenStore` & PAT Lifecycle (`conn login` / `conn logout`)
+* **Atomic One-Shot Remote Onboarding**: Validate CA PEM, TLS handshake, reachability, authenticate, store the token in the OS Keyring `TokenStore`, and switch to remote mode atomically:
+  ```bash
+  conn login alice --remote grpcs://connpy.example.com:8048 --ca-cert /etc/connpy/ca.crt --switch-remote --dry-run
+  conn login alice --remote grpcs://connpy.example.com:8048 --ca-cert /etc/connpy/ca.crt --switch-remote
+  ```
+  Manual client configuration equivalents:
+  ```bash
+  conn config --ca-cert /etc/connpy/ca.crt
+  conn config --remote grpcs://connpy.example.com:8048
+  conn config --service-mode remote
+  ```
+* **Personal Access Tokens (PAT) & Headless Auth (`conn login`)**: Issue, inspect, revoke, and authenticate with PATs via `conn login` or pass tokens statelessly through `CONNPY_TOKEN` (`--allow-file-store` opts into `0o600` `.token` file storage on headless systems without an OS keyring):
+  ```bash
+  conn login --create-token "CI/CD Runner" --expires-days 30
+  conn login --create-token "Local Workstation" --permanent --save
+  conn login --create-token "Automation" --expires-days 90 --save --print
+  conn login --list-tokens
+  conn login --revoke-token <token_id>
+  printf '%s\n' "$MY_PAT" | conn login --with-token
+  printf '%s\n' "$MY_PAT" | conn login --with-token --allow-file-store
+  conn login --status
+  conn logout
+  ```
 
 
 ---
 
-## 9. ⚡ Installation & Configuration
+## 9. ⚡ Installation, Shell Completion, `0ms fzf` & Configuration
 
-### 9a. pip install
+### 9a. `pip install`
 ```bash
 pip install connpy
+pip install "connpy[security]"   # Recommended: installs argon2-cffi (enc:v2) + keyring (TokenStore)
 ```
 
-### 9b. Shell Completion + FZF
-Install autocompletions and fuzzy-search wrappers into your shell profile:
+### 9b. Shell Completion & `0ms fzf` Wrappers (`connpy`, `conn`, `c`)
+Install context-aware tab completion and the `0ms fzf` wrapper (which unaliases legacy shell aliases and defines portable `connpy`, `conn`, and `c` functions):
 ```bash
 eval "$(conn config --completion bash)"
 eval "$(conn config --fzf-wrapper bash)"
+# Or for zsh:
+eval "$(conn config --completion zsh)"
+eval "$(conn config --fzf-wrapper zsh)"
 ```
 
-### 9c. conn config options
-View configuration details (`conn config`) or customize variables like case sensitivity (`--allow-uppercase`), FZF list picker (`--fzf true`), configurations directory (`--configfolder`), or persistent AI API keys and models (`--engineer-model`).
-
-### 9d. Theming
-Customize CLI panel styles and colors by pointing to built-in presets or external YAML styles:
+### 9c. `conn config` Options & Global Isolation
+Inspect configuration (`conn config`) or tune local settings:
 ```bash
-conn config --theme /path/to/theme.yaml
+conn config --allow-uppercase false
+conn config --fzf true
+conn config --configfolder ~/.config/conn
+conn config --unlock-ttl 24h
+conn config --auto-cache-unlock true
+conn config --sync-instance workstation-1
+conn config --sync-retention 20
+conn config --sync-remote true
+conn config --engineer-model openai/gpt-4o
+conn config --theme dark
+conn --config-dir /tmp/isolated-conn status
 ```
 
 
 ---
 
-## 10. 🔒 Privacy, Security & Synchronization (conn sync)
-Encrypts inventory and profiles locally via RSA/OAEP. Backup and sync configurations to Google Drive manually (`conn sync --once`, `--list`, `--restore`) or schedule auto-sync. Segregate restores (`--nodes` / `--config`) or sync remote nodes with `--sync-remote`.
+## 10. 🔒 Zero-Knowledge `enc:v2` Security Vault & Multi-Scope Drive Sync
+
+### 10a. Zero-Knowledge `enc:v2` Security Vault (`conn security`)
+`connpy` encrypts sensitive credentials at rest using **`enc:v2` envelope encryption** (`Argon2id` KDF + `AES-256-GCM` AEAD with `keybag.json` / `server.keybag.json`, per-node `unique_id` + field-type AAD binding, `.config.cache.json` SHA-256 fast-path, kernel `libkeyutils` timed session unlock caching, OS keyring and Kubernetes `--kek-dir` slots, and a 200-bit offline recovery key). All 12 `conn security` subcommands (`status`, `verify`, `repair-ids` with `--strip-secrets`/`--yes`, `migrate` with `--resume`/`--rollback`/`--reject-pending-proposals`, `unlock` with `--ttl`/`--no-cache`/`--recovery`, `lock`, `enroll-keyring`, `enroll-k8s`, `passwd`, `rotate-recovery`, `retire-legacy`, and `restore-recover` with `--resume`/`--rollback`/`--abandon`/`--yes`) support local personal vaults, while `--server` targets `<server_root>/server.keybag.json` for `status`, `verify`, `unlock`, `lock`, `enroll-keyring`, `enroll-k8s`, `passwd`, and `rotate-recovery`.
+```bash
+conn security status --json
+conn security verify --json
+conn security repair-ids
+conn security migrate
+conn security unlock --ttl 24h
+conn security lock
+conn security enroll-keyring
+conn security enroll-k8s --kek-dir /run/secrets/connpy
+conn security passwd
+conn security rotate-recovery
+conn security retire-legacy --yes
+conn security restore-recover --resume
+conn security --server status --json
+```
+
+### 10b. Multi-Instance Zero-Knowledge Google Drive Sync & Transfer (`conn sync`)
+Backup and restore encrypted 5-file Content-Addressed Storage (CAS) `enc:v2` snapshots across isolated `--scope` buckets (`local`, `remote-user`, `server-admin`), with named instances (`--sync-instance`, `--server-instance`), upload-before-prune retention (`--sync-retention`, `--prune`, `--keep`), Remote Auto-Sync (`--sync-remote true` with `.sync.pending`), cross-mode transfers (`--remote-to-local`, `--local-to-remote` with `--replace` or `--merge --profile-collision fail|keep-local|take-remote` and `--adopt-vault`), and selective or full restores (`--id`, `--nodes`, `--config`, `--ai`, `--mcp`, `--full`, `--include-host-tools`, `--force-rekey`, `--allow-high-kdf-cost`):
+```bash
+conn sync --login
+conn sync --status
+conn sync --once
+conn sync --once --scope remote-user --sync-instance laptop-1
+conn sync --list --scope local
+conn sync --prune --keep 20 --dry-run
+conn sync --restore --full
+conn sync --restore --config --nodes --ai --mcp --include-host-tools
+conn sync --restore --scope remote-user --from-user alice --from-host connpy.example.com --adopt-vault
+conn sync --remote-to-local --merge --profile-collision keep-local
+conn sync --local-to-remote --replace --adopt-vault
+conn sync --clear-pending
+```
 
 
 ---
@@ -302,9 +449,9 @@ Embed connection and automation routines programmatically in Python:
 ```python
 import connpy
 
-# 1. Direct single node interaction
+# 1. Direct single node interaction (including adaptive timeout overrides)
 router = connpy.node("router1", "1.1.1.1", user="admin")
-router.run(["show ip int brief"])
+router.run(["show ip int brief"], connect_timeout=15, auth_timeout=25)
 print(router.output)
 
 # 2. Parallel nodes execution with variables
@@ -374,4 +521,3 @@ __pdoc__ = {
     'printer': False,
     'tests': False
 }
-
