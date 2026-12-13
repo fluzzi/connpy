@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.grpc_layer.connpy_pb2_grpc API documentation</title>
 <meta name="description" content="Client and server classes corresponding to protobuf-defined services.">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -69,6 +69,11 @@ el.replaceWith(d);
                     servicer.ask_copilot,
                     request_deserializer=connpy__pb2.CopilotRequest.FromString,
                     response_serializer=connpy__pb2.CopilotResponse.SerializeToString,
+            ),
+            &#39;ask_copilot_stream&#39;: grpc.unary_stream_rpc_method_handler(
+                    servicer.ask_copilot_stream,
+                    request_deserializer=connpy__pb2.CopilotRequest.FromString,
+                    response_serializer=connpy__pb2.AIResponse.SerializeToString,
             ),
             &#39;list_sessions&#39;: grpc.unary_unary_rpc_method_handler(
                     servicer.list_sessions,
@@ -208,13 +213,28 @@ el.replaceWith(d);
             ),
             &#39;encrypt_password&#39;: grpc.unary_unary_rpc_method_handler(
                     servicer.encrypt_password,
-                    request_deserializer=connpy__pb2.StringRequest.FromString,
-                    response_serializer=connpy__pb2.StringResponse.SerializeToString,
+                    request_deserializer=connpy__pb2.EncryptPasswordRequest.FromString,
+                    response_serializer=connpy__pb2.EncryptPasswordResponse.SerializeToString,
             ),
             &#39;apply_theme_from_file&#39;: grpc.unary_unary_rpc_method_handler(
                     servicer.apply_theme_from_file,
                     request_deserializer=connpy__pb2.StringRequest.FromString,
                     response_serializer=connpy__pb2.StructResponse.SerializeToString,
+            ),
+            &#39;export_user_backup&#39;: grpc.unary_unary_rpc_method_handler(
+                    servicer.export_user_backup,
+                    request_deserializer=connpy__pb2.ExportUserBackupRequest.FromString,
+                    response_serializer=connpy__pb2.ExportUserBackupResponse.SerializeToString,
+            ),
+            &#39;import_user_backup&#39;: grpc.unary_unary_rpc_method_handler(
+                    servicer.import_user_backup,
+                    request_deserializer=connpy__pb2.ImportUserBackupRequest.FromString,
+                    response_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+            ),
+            &#39;export_server_backup&#39;: grpc.unary_unary_rpc_method_handler(
+                    servicer.export_server_backup,
+                    request_deserializer=connpy__pb2.ExportServerBackupRequest.FromString,
+                    response_serializer=connpy__pb2.ExportServerBackupResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -615,6 +635,33 @@ el.replaceWith(d);
             _registered_method=True)
 
     @staticmethod
+    def ask_copilot_stream(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_stream(
+            request,
+            target,
+            &#39;/connpy.AIService/ask_copilot_stream&#39;,
+            connpy__pb2.CopilotRequest.SerializeToString,
+            connpy__pb2.AIResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
     def list_sessions(request,
             target,
             options=(),
@@ -959,6 +1006,43 @@ def ask_copilot(request,
         &#39;/connpy.AIService/ask_copilot&#39;,
         connpy__pb2.CopilotRequest.SerializeToString,
         connpy__pb2.CopilotResponse.FromString,
+        options,
+        channel_credentials,
+        insecure,
+        call_credentials,
+        compression,
+        wait_for_ready,
+        timeout,
+        metadata,
+        _registered_method=True)</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.grpc_layer.connpy_pb2_grpc.AIService.ask_copilot_stream"><code class="name flex">
+<span>def <span class="ident">ask_copilot_stream</span></span>(<span>request,<br>target,<br>options=(),<br>channel_credentials=None,<br>call_credentials=None,<br>insecure=False,<br>compression=None,<br>wait_for_ready=None,<br>timeout=None,<br>metadata=None)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">@staticmethod
+def ask_copilot_stream(request,
+        target,
+        options=(),
+        channel_credentials=None,
+        call_credentials=None,
+        insecure=False,
+        compression=None,
+        wait_for_ready=None,
+        timeout=None,
+        metadata=None):
+    return grpc.experimental.unary_stream(
+        request,
+        target,
+        &#39;/connpy.AIService/ask_copilot_stream&#39;,
+        connpy__pb2.CopilotRequest.SerializeToString,
+        connpy__pb2.AIResponse.FromString,
         options,
         channel_credentials,
         insecure,
@@ -1335,6 +1419,12 @@ def predict_execution_results(request,
         context.set_details(&#39;Method not implemented!&#39;)
         raise NotImplementedError(&#39;Method not implemented!&#39;)
 
+    def ask_copilot_stream(self, request, context):
+        &#34;&#34;&#34;Missing associated documentation comment in .proto file.&#34;&#34;&#34;
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details(&#39;Method not implemented!&#39;)
+        raise NotImplementedError(&#39;Method not implemented!&#39;)
+
     def list_sessions(self, request, context):
         &#34;&#34;&#34;Missing associated documentation comment in .proto file.&#34;&#34;&#34;
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -1437,6 +1527,22 @@ def predict_execution_results(request,
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def ask_copilot(self, request, context):
+    &#34;&#34;&#34;Missing associated documentation comment in .proto file.&#34;&#34;&#34;
+    context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+    context.set_details(&#39;Method not implemented!&#39;)
+    raise NotImplementedError(&#39;Method not implemented!&#39;)</code></pre>
+</details>
+<div class="desc"><p>Missing associated documentation comment in .proto file.</p></div>
+</dd>
+<dt id="connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.ask_copilot_stream"><code class="name flex">
+<span>def <span class="ident">ask_copilot_stream</span></span>(<span>self, request, context)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def ask_copilot_stream(self, request, context):
     &#34;&#34;&#34;Missing associated documentation comment in .proto file.&#34;&#34;&#34;
     context.set_code(grpc.StatusCode.UNIMPLEMENTED)
     context.set_details(&#39;Method not implemented!&#39;)
@@ -1623,6 +1729,11 @@ def predict_execution_results(request,
                 request_serializer=connpy__pb2.CopilotRequest.SerializeToString,
                 response_deserializer=connpy__pb2.CopilotResponse.FromString,
                 _registered_method=True)
+        self.ask_copilot_stream = channel.unary_stream(
+                &#39;/connpy.AIService/ask_copilot_stream&#39;,
+                request_serializer=connpy__pb2.CopilotRequest.SerializeToString,
+                response_deserializer=connpy__pb2.AIResponse.FromString,
+                _registered_method=True)
         self.list_sessions = channel.unary_unary(
                 &#39;/connpy.AIService/list_sessions&#39;,
                 request_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
@@ -1671,8 +1782,9 @@ def predict_execution_results(request,
 </details>
 <div class="desc"><p>Missing associated documentation comment in .proto file.</p>
 <p>Constructor.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>channel</code></strong></dt>
 <dd>A grpc.Channel.</dd>
 </dl></div>
@@ -2371,8 +2483,9 @@ def revoke_api_token(request,
 </details>
 <div class="desc"><p>Missing associated documentation comment in .proto file.</p>
 <p>Constructor.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>channel</code></strong></dt>
 <dd>A grpc.Channel.</dd>
 </dl></div>
@@ -2511,8 +2624,8 @@ def revoke_api_token(request,
             request,
             target,
             &#39;/connpy.ConfigService/encrypt_password&#39;,
-            connpy__pb2.StringRequest.SerializeToString,
-            connpy__pb2.StringResponse.FromString,
+            connpy__pb2.EncryptPasswordRequest.SerializeToString,
+            connpy__pb2.EncryptPasswordResponse.FromString,
             options,
             channel_credentials,
             insecure,
@@ -2540,6 +2653,87 @@ def revoke_api_token(request,
             &#39;/connpy.ConfigService/apply_theme_from_file&#39;,
             connpy__pb2.StringRequest.SerializeToString,
             connpy__pb2.StructResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def export_user_backup(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            &#39;/connpy.ConfigService/export_user_backup&#39;,
+            connpy__pb2.ExportUserBackupRequest.SerializeToString,
+            connpy__pb2.ExportUserBackupResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def import_user_backup(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            &#39;/connpy.ConfigService/import_user_backup&#39;,
+            connpy__pb2.ImportUserBackupRequest.SerializeToString,
+            google_dot_protobuf_dot_empty__pb2.Empty.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def export_server_backup(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            &#39;/connpy.ConfigService/export_server_backup&#39;,
+            connpy__pb2.ExportServerBackupRequest.SerializeToString,
+            connpy__pb2.ExportServerBackupResponse.FromString,
             options,
             channel_credentials,
             insecure,
@@ -2613,8 +2807,82 @@ def encrypt_password(request,
         request,
         target,
         &#39;/connpy.ConfigService/encrypt_password&#39;,
-        connpy__pb2.StringRequest.SerializeToString,
-        connpy__pb2.StringResponse.FromString,
+        connpy__pb2.EncryptPasswordRequest.SerializeToString,
+        connpy__pb2.EncryptPasswordResponse.FromString,
+        options,
+        channel_credentials,
+        insecure,
+        call_credentials,
+        compression,
+        wait_for_ready,
+        timeout,
+        metadata,
+        _registered_method=True)</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.grpc_layer.connpy_pb2_grpc.ConfigService.export_server_backup"><code class="name flex">
+<span>def <span class="ident">export_server_backup</span></span>(<span>request,<br>target,<br>options=(),<br>channel_credentials=None,<br>call_credentials=None,<br>insecure=False,<br>compression=None,<br>wait_for_ready=None,<br>timeout=None,<br>metadata=None)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">@staticmethod
+def export_server_backup(request,
+        target,
+        options=(),
+        channel_credentials=None,
+        call_credentials=None,
+        insecure=False,
+        compression=None,
+        wait_for_ready=None,
+        timeout=None,
+        metadata=None):
+    return grpc.experimental.unary_unary(
+        request,
+        target,
+        &#39;/connpy.ConfigService/export_server_backup&#39;,
+        connpy__pb2.ExportServerBackupRequest.SerializeToString,
+        connpy__pb2.ExportServerBackupResponse.FromString,
+        options,
+        channel_credentials,
+        insecure,
+        call_credentials,
+        compression,
+        wait_for_ready,
+        timeout,
+        metadata,
+        _registered_method=True)</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.grpc_layer.connpy_pb2_grpc.ConfigService.export_user_backup"><code class="name flex">
+<span>def <span class="ident">export_user_backup</span></span>(<span>request,<br>target,<br>options=(),<br>channel_credentials=None,<br>call_credentials=None,<br>insecure=False,<br>compression=None,<br>wait_for_ready=None,<br>timeout=None,<br>metadata=None)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">@staticmethod
+def export_user_backup(request,
+        target,
+        options=(),
+        channel_credentials=None,
+        call_credentials=None,
+        insecure=False,
+        compression=None,
+        wait_for_ready=None,
+        timeout=None,
+        metadata=None):
+    return grpc.experimental.unary_unary(
+        request,
+        target,
+        &#39;/connpy.ConfigService/export_user_backup&#39;,
+        connpy__pb2.ExportUserBackupRequest.SerializeToString,
+        connpy__pb2.ExportUserBackupResponse.FromString,
         options,
         channel_credentials,
         insecure,
@@ -2689,6 +2957,43 @@ def get_settings(request,
         &#39;/connpy.ConfigService/get_settings&#39;,
         google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
         connpy__pb2.StructResponse.FromString,
+        options,
+        channel_credentials,
+        insecure,
+        call_credentials,
+        compression,
+        wait_for_ready,
+        timeout,
+        metadata,
+        _registered_method=True)</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.grpc_layer.connpy_pb2_grpc.ConfigService.import_user_backup"><code class="name flex">
+<span>def <span class="ident">import_user_backup</span></span>(<span>request,<br>target,<br>options=(),<br>channel_credentials=None,<br>call_credentials=None,<br>insecure=False,<br>compression=None,<br>wait_for_ready=None,<br>timeout=None,<br>metadata=None)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">@staticmethod
+def import_user_backup(request,
+        target,
+        options=(),
+        channel_credentials=None,
+        call_credentials=None,
+        insecure=False,
+        compression=None,
+        wait_for_ready=None,
+        timeout=None,
+        metadata=None):
+    return grpc.experimental.unary_unary(
+        request,
+        target,
+        &#39;/connpy.ConfigService/import_user_backup&#39;,
+        connpy__pb2.ImportUserBackupRequest.SerializeToString,
+        google_dot_protobuf_dot_empty__pb2.Empty.FromString,
         options,
         channel_credentials,
         insecure,
@@ -2822,6 +3127,24 @@ def update_setting(request,
         &#34;&#34;&#34;Missing associated documentation comment in .proto file.&#34;&#34;&#34;
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details(&#39;Method not implemented!&#39;)
+        raise NotImplementedError(&#39;Method not implemented!&#39;)
+
+    def export_user_backup(self, request, context):
+        &#34;&#34;&#34;Missing associated documentation comment in .proto file.&#34;&#34;&#34;
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details(&#39;Method not implemented!&#39;)
+        raise NotImplementedError(&#39;Method not implemented!&#39;)
+
+    def import_user_backup(self, request, context):
+        &#34;&#34;&#34;Missing associated documentation comment in .proto file.&#34;&#34;&#34;
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details(&#39;Method not implemented!&#39;)
+        raise NotImplementedError(&#39;Method not implemented!&#39;)
+
+    def export_server_backup(self, request, context):
+        &#34;&#34;&#34;Missing associated documentation comment in .proto file.&#34;&#34;&#34;
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details(&#39;Method not implemented!&#39;)
         raise NotImplementedError(&#39;Method not implemented!&#39;)</code></pre>
 </details>
 <div class="desc"><p>Missing associated documentation comment in .proto file.</p></div>
@@ -2863,6 +3186,38 @@ def update_setting(request,
 </details>
 <div class="desc"><p>Missing associated documentation comment in .proto file.</p></div>
 </dd>
+<dt id="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.export_server_backup"><code class="name flex">
+<span>def <span class="ident">export_server_backup</span></span>(<span>self, request, context)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def export_server_backup(self, request, context):
+    &#34;&#34;&#34;Missing associated documentation comment in .proto file.&#34;&#34;&#34;
+    context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+    context.set_details(&#39;Method not implemented!&#39;)
+    raise NotImplementedError(&#39;Method not implemented!&#39;)</code></pre>
+</details>
+<div class="desc"><p>Missing associated documentation comment in .proto file.</p></div>
+</dd>
+<dt id="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.export_user_backup"><code class="name flex">
+<span>def <span class="ident">export_user_backup</span></span>(<span>self, request, context)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def export_user_backup(self, request, context):
+    &#34;&#34;&#34;Missing associated documentation comment in .proto file.&#34;&#34;&#34;
+    context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+    context.set_details(&#39;Method not implemented!&#39;)
+    raise NotImplementedError(&#39;Method not implemented!&#39;)</code></pre>
+</details>
+<div class="desc"><p>Missing associated documentation comment in .proto file.</p></div>
+</dd>
 <dt id="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.get_default_dir"><code class="name flex">
 <span>def <span class="ident">get_default_dir</span></span>(<span>self, request, context)</span>
 </code></dt>
@@ -2888,6 +3243,22 @@ def update_setting(request,
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def get_settings(self, request, context):
+    &#34;&#34;&#34;Missing associated documentation comment in .proto file.&#34;&#34;&#34;
+    context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+    context.set_details(&#39;Method not implemented!&#39;)
+    raise NotImplementedError(&#39;Method not implemented!&#39;)</code></pre>
+</details>
+<div class="desc"><p>Missing associated documentation comment in .proto file.</p></div>
+</dd>
+<dt id="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.import_user_backup"><code class="name flex">
+<span>def <span class="ident">import_user_backup</span></span>(<span>self, request, context)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def import_user_backup(self, request, context):
     &#34;&#34;&#34;Missing associated documentation comment in .proto file.&#34;&#34;&#34;
     context.set_code(grpc.StatusCode.UNIMPLEMENTED)
     context.set_details(&#39;Method not implemented!&#39;)
@@ -2969,19 +3340,35 @@ def update_setting(request,
                 _registered_method=True)
         self.encrypt_password = channel.unary_unary(
                 &#39;/connpy.ConfigService/encrypt_password&#39;,
-                request_serializer=connpy__pb2.StringRequest.SerializeToString,
-                response_deserializer=connpy__pb2.StringResponse.FromString,
+                request_serializer=connpy__pb2.EncryptPasswordRequest.SerializeToString,
+                response_deserializer=connpy__pb2.EncryptPasswordResponse.FromString,
                 _registered_method=True)
         self.apply_theme_from_file = channel.unary_unary(
                 &#39;/connpy.ConfigService/apply_theme_from_file&#39;,
                 request_serializer=connpy__pb2.StringRequest.SerializeToString,
                 response_deserializer=connpy__pb2.StructResponse.FromString,
+                _registered_method=True)
+        self.export_user_backup = channel.unary_unary(
+                &#39;/connpy.ConfigService/export_user_backup&#39;,
+                request_serializer=connpy__pb2.ExportUserBackupRequest.SerializeToString,
+                response_deserializer=connpy__pb2.ExportUserBackupResponse.FromString,
+                _registered_method=True)
+        self.import_user_backup = channel.unary_unary(
+                &#39;/connpy.ConfigService/import_user_backup&#39;,
+                request_serializer=connpy__pb2.ImportUserBackupRequest.SerializeToString,
+                response_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
+                _registered_method=True)
+        self.export_server_backup = channel.unary_unary(
+                &#39;/connpy.ConfigService/export_server_backup&#39;,
+                request_serializer=connpy__pb2.ExportServerBackupRequest.SerializeToString,
+                response_deserializer=connpy__pb2.ExportServerBackupResponse.FromString,
                 _registered_method=True)</code></pre>
 </details>
 <div class="desc"><p>Missing associated documentation comment in .proto file.</p>
 <p>Constructor.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>channel</code></strong></dt>
 <dd>A grpc.Channel.</dd>
 </dl></div>
@@ -3316,8 +3703,9 @@ def test_commands(request,
 </details>
 <div class="desc"><p>Missing associated documentation comment in .proto file.</p>
 <p>Constructor.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>channel</code></strong></dt>
 <dd>A grpc.Channel.</dd>
 </dl></div>
@@ -3652,8 +4040,9 @@ def set_reserved_names(request,
 </details>
 <div class="desc"><p>Missing associated documentation comment in .proto file.</p>
 <p>Constructor.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>channel</code></strong></dt>
 <dd>A grpc.Channel.</dd>
 </dl></div>
@@ -5080,8 +5469,9 @@ def validate_parent_folder(request,
 </details>
 <div class="desc"><p>Missing associated documentation comment in .proto file.</p>
 <p>Constructor.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>channel</code></strong></dt>
 <dd>A grpc.Channel.</dd>
 </dl></div>
@@ -5598,8 +5988,9 @@ def list_plugins(request,
 </details>
 <div class="desc"><p>Missing associated documentation comment in .proto file.</p>
 <p>Constructor.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>channel</code></strong></dt>
 <dd>A grpc.Channel.</dd>
 </dl></div>
@@ -6207,8 +6598,9 @@ def update_profile(request,
 </details>
 <div class="desc"><p>Missing associated documentation comment in .proto file.</p>
 <p>Constructor.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>channel</code></strong></dt>
 <dd>A grpc.Channel.</dd>
 </dl></div>
@@ -6725,8 +7117,9 @@ def stop_api(request,
 </details>
 <div class="desc"><p>Missing associated documentation comment in .proto file.</p>
 <p>Constructor.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>channel</code></strong></dt>
 <dd>A grpc.Channel.</dd>
 </dl></div>
@@ -6765,6 +7158,7 @@ def stop_api(request,
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIService.analyze_execution_results" href="#connpy.grpc_layer.connpy_pb2_grpc.AIService.analyze_execution_results">analyze_execution_results</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIService.ask" href="#connpy.grpc_layer.connpy_pb2_grpc.AIService.ask">ask</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIService.ask_copilot" href="#connpy.grpc_layer.connpy_pb2_grpc.AIService.ask_copilot">ask_copilot</a></code></li>
+<li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIService.ask_copilot_stream" href="#connpy.grpc_layer.connpy_pb2_grpc.AIService.ask_copilot_stream">ask_copilot_stream</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIService.build_playbook_chat" href="#connpy.grpc_layer.connpy_pb2_grpc.AIService.build_playbook_chat">build_playbook_chat</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIService.configure_mcp" href="#connpy.grpc_layer.connpy_pb2_grpc.AIService.configure_mcp">configure_mcp</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIService.configure_provider" href="#connpy.grpc_layer.connpy_pb2_grpc.AIService.configure_provider">configure_provider</a></code></li>
@@ -6782,6 +7176,7 @@ def stop_api(request,
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.analyze_execution_results" href="#connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.analyze_execution_results">analyze_execution_results</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.ask" href="#connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.ask">ask</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.ask_copilot" href="#connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.ask_copilot">ask_copilot</a></code></li>
+<li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.ask_copilot_stream" href="#connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.ask_copilot_stream">ask_copilot_stream</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.build_playbook_chat" href="#connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.build_playbook_chat">build_playbook_chat</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.configure_mcp" href="#connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.configure_mcp">configure_mcp</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.configure_provider" href="#connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.configure_provider">configure_provider</a></code></li>
@@ -6828,8 +7223,11 @@ def stop_api(request,
 <ul class="">
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigService.apply_theme_from_file" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigService.apply_theme_from_file">apply_theme_from_file</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigService.encrypt_password" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigService.encrypt_password">encrypt_password</a></code></li>
+<li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigService.export_server_backup" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigService.export_server_backup">export_server_backup</a></code></li>
+<li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigService.export_user_backup" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigService.export_user_backup">export_user_backup</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigService.get_default_dir" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigService.get_default_dir">get_default_dir</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigService.get_settings" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigService.get_settings">get_settings</a></code></li>
+<li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigService.import_user_backup" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigService.import_user_backup">import_user_backup</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigService.set_config_folder" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigService.set_config_folder">set_config_folder</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigService.update_setting" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigService.update_setting">update_setting</a></code></li>
 </ul>
@@ -6839,8 +7237,11 @@ def stop_api(request,
 <ul class="">
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.apply_theme_from_file" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.apply_theme_from_file">apply_theme_from_file</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.encrypt_password" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.encrypt_password">encrypt_password</a></code></li>
+<li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.export_server_backup" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.export_server_backup">export_server_backup</a></code></li>
+<li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.export_user_backup" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.export_user_backup">export_user_backup</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.get_default_dir" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.get_default_dir">get_default_dir</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.get_settings" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.get_settings">get_settings</a></code></li>
+<li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.import_user_backup" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.import_user_backup">import_user_backup</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.set_config_folder" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.set_config_folder">set_config_folder</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.update_setting" href="#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.update_setting">update_setting</a></code></li>
 </ul>
@@ -7006,7 +7407,7 @@ def stop_api(request,
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.cli.forms API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -60,6 +60,60 @@ el.replaceWith(d);
         self.app = app
         self.validators = Validators(app)
 
+    def _is_v2_mode(self) -&gt; bool:
+        &#34;&#34;&#34;Check local/remote v2 activation, rejecting downgraded v1 servers against a local v2 floor.&#34;&#34;&#34;
+        cfg = getattr(self.app, &#34;config&#34;, None)
+        local_floor = 1
+        local_v2 = False
+        if cfg is not None and not _is_mock_obj(cfg):
+            raw_cfg = getattr(cfg, &#34;config&#34;, None)
+            if isinstance(raw_cfg, dict):
+                msv = raw_cfg.get(&#34;min_security_version&#34;, 1)
+                if (
+                    not isinstance(msv, bool)
+                    and isinstance(msv, (int, float))
+                    and math.isfinite(msv)
+                    and float(msv).is_integer()
+                    and int(msv) &gt;= 2
+                ):
+                    local_floor = int(msv)
+            v2_fn = getattr(cfg, &#34;_is_v2_security_active&#34;, None)
+            if callable(v2_fn) and not _is_mock_obj(v2_fn):
+                local_v2 = bool(v2_fn())
+
+        services = getattr(self.app, &#34;services&#34;, None)
+        mode = getattr(services, &#34;mode&#34;, &#34;local&#34;) if services is not None else &#34;local&#34;
+        cfg_svc = getattr(services, &#34;config_svc&#34;, None) if services is not None else None
+        if mode == &#34;remote&#34; and cfg_svc is not None and not _is_mock_obj(cfg_svc):
+            fn = getattr(cfg_svc, &#34;is_v2_security_active&#34;, None)
+            if callable(fn) and not _is_mock_obj(fn):
+                remote_v2 = bool(fn())
+                if local_floor &gt;= 2 and not remote_v2:
+                    raise SecretFormatSkewError(
+                        &#34;Client enforces enc:v2 (min_security_version &gt;= 2) but remote server returned legacy v1&#34;
+                    )
+                return remote_v2
+
+        if cfg_svc is not None and not _is_mock_obj(cfg_svc):
+            fn = getattr(cfg_svc, &#34;is_v2_security_active&#34;, None)
+            if callable(fn) and not _is_mock_obj(fn):
+                res = fn()
+                if isinstance(res, bool):
+                    return res
+        return local_v2
+
+    def _seal_password_value(self, plaintext: str, *, owner_scope: str, field_type: str) -&gt; str:
+        v2_mode = self._is_v2_mode()
+        cfg_svc = self.app.services.config_svc
+        if v2_mode:
+            enc = cfg_svc.encrypt_password(plaintext, owner_scope=owner_scope, field_type=field_type)
+            if not is_enc_v2_blob(enc):
+                raise SecretFormatSkewError(
+                    &#34;Expected enc:v2 envelope from config_svc.encrypt_password, received legacy format&#34;
+                )
+            return enc
+        return cfg_svc.encrypt_password(plaintext)
+
     def questions_edit(self):
         import inquirer
         questions = []
@@ -75,8 +129,9 @@ el.replaceWith(d);
         questions.append(inquirer.Confirm(&#34;fallback&#34;, message=&#34;Edit fallback credentials?&#34;))
         return inquirer.prompt(questions)
 
-    def questions_nodes(self, unique, uniques=None, edit=None):
+    def questions_nodes(self, unique, uniques=None, edit=None, *, defer_encryption: bool = False):
         import inquirer
+        uniques = uniques or {}
         try:
             defaults = self.app.services.nodes.get_node_details(unique)
             if &#34;tags&#34; not in defaults:
@@ -87,6 +142,10 @@ el.replaceWith(d);
                 defaults[&#34;fallback&#34;] = &#34;&#34;
         except Exception:  # noqa: BLE001
             defaults = {&#34;host&#34;: &#34;&#34;, &#34;protocol&#34;: &#34;&#34;, &#34;port&#34;: &#34;&#34;, &#34;user&#34;: &#34;&#34;, &#34;options&#34;: &#34;&#34;, &#34;logs&#34;: &#34;&#34;, &#34;tags&#34;: &#34;&#34;, &#34;password&#34;: &#34;&#34;, &#34;jumphost&#34;: &#34;&#34;, &#34;fallback&#34;: &#34;&#34;}
+        v2_mode = self._is_v2_mode()
+        pre_uid = str(defaults.get(&#34;unique_id&#34;) or uniques.get(&#34;unique_id&#34;) or &#34;&#34;)
+        if v2_mode and not pre_uid:
+            pre_uid = generate_node_unique_id()
         node = {}
         if edit is None:
             edit = {&#34;host&#34;: True, &#34;protocol&#34;: True, &#34;port&#34;: True, &#34;user&#34;: True, &#34;password&#34;: True, &#34;options&#34;: True, &#34;logs&#34;: True, &#34;tags&#34;: True, &#34;jumphost&#34;: True, &#34;fallback&#34;: True}
@@ -134,13 +193,24 @@ el.replaceWith(d);
         if answer is None:
             return False
 
+        deferred_pw = False
         if &#34;password&#34; in answer:
             if answer[&#34;password&#34;] == &#34;Local Password&#34;:
                 passq = [inquirer.Password(&#34;password&#34;, message=&#34;Set Password&#34;)]
                 passa = inquirer.prompt(passq)
                 if passa is None:
                     return False
-                answer[&#34;password&#34;] = self.app.services.config_svc.encrypt_password(passa[&#34;password&#34;])
+                if defer_encryption and v2_mode:
+                    answer[&#34;password&#34;] = passa[&#34;password&#34;]
+                    deferred_pw = True
+                elif v2_mode:
+                    answer[&#34;password&#34;] = self._seal_password_value(
+                        passa[&#34;password&#34;],
+                        owner_scope=f&#34;node:{pre_uid}&#34;,
+                        field_type=&#34;node.password&#34;,
+                    )
+                else:
+                    answer[&#34;password&#34;] = self.app.services.config_svc.encrypt_password(passa[&#34;password&#34;])
             elif answer[&#34;password&#34;] == &#34;Profiles&#34;:
                 passq = [(inquirer.Text(&#34;password&#34;, message=&#34;Set a @profile or a comma separated list of @profiles&#34;, validate=self.validators.pass_validation))]
                 passa = inquirer.prompt(passq)
@@ -171,6 +241,10 @@ el.replaceWith(d);
 
         result = {**uniques, **answer, **node}
         result[&#34;type&#34;] = &#34;connection&#34;
+        if pre_uid:
+            result[&#34;unique_id&#34;] = pre_uid
+        if deferred_pw:
+            result[&#34;_deferred_secrets&#34;] = True
         return result
 
     def questions_profiles(self, unique, edit=None):
@@ -237,7 +311,14 @@ el.replaceWith(d);
             return False
 
         if &#34;password&#34; in answer and answer[&#34;password&#34;] != &#34;&#34;:
-            answer[&#34;password&#34;] = self.app.services.config_svc.encrypt_password(answer[&#34;password&#34;])
+            if self._is_v2_mode():
+                answer[&#34;password&#34;] = self._seal_password_value(
+                    answer[&#34;password&#34;],
+                    owner_scope=f&#34;profile:{unique}&#34;,
+                    field_type=&#34;node.password&#34;,
+                )
+            else:
+                answer[&#34;password&#34;] = self.app.services.config_svc.encrypt_password(answer[&#34;password&#34;])
 
         if &#34;tags&#34; in answer and answer[&#34;tags&#34;]:
             answer[&#34;tags&#34;] = _parse_tags_input(answer[&#34;tags&#34;])
@@ -267,13 +348,19 @@ el.replaceWith(d);
         if answer is None:
             return False
 
+        v2_mode = self._is_v2_mode()
+        deferred_bulk = False
         if &#34;password&#34; in answer:
             if answer[&#34;password&#34;] == &#34;Local Password&#34;:
                 passq = [inquirer.Password(&#34;password&#34;, message=&#34;Set Password&#34;)]
                 passa = inquirer.prompt(passq)
                 if passa is None:
                     return False
-                answer[&#34;password&#34;] = self.app.services.config_svc.encrypt_password(passa[&#34;password&#34;])
+                if v2_mode:
+                    answer[&#34;password&#34;] = passa[&#34;password&#34;]
+                    deferred_bulk = True
+                else:
+                    answer[&#34;password&#34;] = self.app.services.config_svc.encrypt_password(passa[&#34;password&#34;])
             elif answer[&#34;password&#34;] == &#34;Profiles&#34;:
                 passq = [(inquirer.Text(&#34;password&#34;, message=&#34;Set a @profile or a comma separated list of @profiles&#34;, validate=self.validators.pass_validation))]
                 passa = inquirer.prompt(passq)
@@ -298,6 +385,8 @@ el.replaceWith(d);
         answer[&#34;type&#34;] = &#34;connection&#34;
         if &#34;tags&#34; in answer and answer[&#34;tags&#34;] and not str(answer[&#34;tags&#34;]).startswith(&#34;@&#34;):
             answer[&#34;tags&#34;] = _parse_tags_input(answer[&#34;tags&#34;])
+        if deferred_bulk:
+            answer[&#34;_deferred_secrets&#34;] = True
 
         return answer
 
@@ -505,13 +594,19 @@ el.replaceWith(d);
     if answer is None:
         return False
 
+    v2_mode = self._is_v2_mode()
+    deferred_bulk = False
     if &#34;password&#34; in answer:
         if answer[&#34;password&#34;] == &#34;Local Password&#34;:
             passq = [inquirer.Password(&#34;password&#34;, message=&#34;Set Password&#34;)]
             passa = inquirer.prompt(passq)
             if passa is None:
                 return False
-            answer[&#34;password&#34;] = self.app.services.config_svc.encrypt_password(passa[&#34;password&#34;])
+            if v2_mode:
+                answer[&#34;password&#34;] = passa[&#34;password&#34;]
+                deferred_bulk = True
+            else:
+                answer[&#34;password&#34;] = self.app.services.config_svc.encrypt_password(passa[&#34;password&#34;])
         elif answer[&#34;password&#34;] == &#34;Profiles&#34;:
             passq = [(inquirer.Text(&#34;password&#34;, message=&#34;Set a @profile or a comma separated list of @profiles&#34;, validate=self.validators.pass_validation))]
             passa = inquirer.prompt(passq)
@@ -536,6 +631,8 @@ el.replaceWith(d);
     answer[&#34;type&#34;] = &#34;connection&#34;
     if &#34;tags&#34; in answer and answer[&#34;tags&#34;] and not str(answer[&#34;tags&#34;]).startswith(&#34;@&#34;):
         answer[&#34;tags&#34;] = _parse_tags_input(answer[&#34;tags&#34;])
+    if deferred_bulk:
+        answer[&#34;_deferred_secrets&#34;] = True
 
     return answer</code></pre>
 </details>
@@ -567,15 +664,16 @@ el.replaceWith(d);
 <div class="desc"></div>
 </dd>
 <dt id="connpy.cli.forms.Forms.questions_nodes"><code class="name flex">
-<span>def <span class="ident">questions_nodes</span></span>(<span>self, unique, uniques=None, edit=None)</span>
+<span>def <span class="ident">questions_nodes</span></span>(<span>self, unique, uniques=None, edit=None, *, defer_encryption: bool = False)</span>
 </code></dt>
 <dd>
 <details class="source">
 <summary>
 <span>Expand source code</span>
 </summary>
-<pre><code class="python">def questions_nodes(self, unique, uniques=None, edit=None):
+<pre><code class="python">def questions_nodes(self, unique, uniques=None, edit=None, *, defer_encryption: bool = False):
     import inquirer
+    uniques = uniques or {}
     try:
         defaults = self.app.services.nodes.get_node_details(unique)
         if &#34;tags&#34; not in defaults:
@@ -586,6 +684,10 @@ el.replaceWith(d);
             defaults[&#34;fallback&#34;] = &#34;&#34;
     except Exception:  # noqa: BLE001
         defaults = {&#34;host&#34;: &#34;&#34;, &#34;protocol&#34;: &#34;&#34;, &#34;port&#34;: &#34;&#34;, &#34;user&#34;: &#34;&#34;, &#34;options&#34;: &#34;&#34;, &#34;logs&#34;: &#34;&#34;, &#34;tags&#34;: &#34;&#34;, &#34;password&#34;: &#34;&#34;, &#34;jumphost&#34;: &#34;&#34;, &#34;fallback&#34;: &#34;&#34;}
+    v2_mode = self._is_v2_mode()
+    pre_uid = str(defaults.get(&#34;unique_id&#34;) or uniques.get(&#34;unique_id&#34;) or &#34;&#34;)
+    if v2_mode and not pre_uid:
+        pre_uid = generate_node_unique_id()
     node = {}
     if edit is None:
         edit = {&#34;host&#34;: True, &#34;protocol&#34;: True, &#34;port&#34;: True, &#34;user&#34;: True, &#34;password&#34;: True, &#34;options&#34;: True, &#34;logs&#34;: True, &#34;tags&#34;: True, &#34;jumphost&#34;: True, &#34;fallback&#34;: True}
@@ -633,13 +735,24 @@ el.replaceWith(d);
     if answer is None:
         return False
 
+    deferred_pw = False
     if &#34;password&#34; in answer:
         if answer[&#34;password&#34;] == &#34;Local Password&#34;:
             passq = [inquirer.Password(&#34;password&#34;, message=&#34;Set Password&#34;)]
             passa = inquirer.prompt(passq)
             if passa is None:
                 return False
-            answer[&#34;password&#34;] = self.app.services.config_svc.encrypt_password(passa[&#34;password&#34;])
+            if defer_encryption and v2_mode:
+                answer[&#34;password&#34;] = passa[&#34;password&#34;]
+                deferred_pw = True
+            elif v2_mode:
+                answer[&#34;password&#34;] = self._seal_password_value(
+                    passa[&#34;password&#34;],
+                    owner_scope=f&#34;node:{pre_uid}&#34;,
+                    field_type=&#34;node.password&#34;,
+                )
+            else:
+                answer[&#34;password&#34;] = self.app.services.config_svc.encrypt_password(passa[&#34;password&#34;])
         elif answer[&#34;password&#34;] == &#34;Profiles&#34;:
             passq = [(inquirer.Text(&#34;password&#34;, message=&#34;Set a @profile or a comma separated list of @profiles&#34;, validate=self.validators.pass_validation))]
             passa = inquirer.prompt(passq)
@@ -670,6 +783,10 @@ el.replaceWith(d);
 
     result = {**uniques, **answer, **node}
     result[&#34;type&#34;] = &#34;connection&#34;
+    if pre_uid:
+        result[&#34;unique_id&#34;] = pre_uid
+    if deferred_pw:
+        result[&#34;_deferred_secrets&#34;] = True
     return result</code></pre>
 </details>
 <div class="desc"></div>
@@ -746,7 +863,14 @@ el.replaceWith(d);
         return False
 
     if &#34;password&#34; in answer and answer[&#34;password&#34;] != &#34;&#34;:
-        answer[&#34;password&#34;] = self.app.services.config_svc.encrypt_password(answer[&#34;password&#34;])
+        if self._is_v2_mode():
+            answer[&#34;password&#34;] = self._seal_password_value(
+                answer[&#34;password&#34;],
+                owner_scope=f&#34;profile:{unique}&#34;,
+                field_type=&#34;node.password&#34;,
+            )
+        else:
+            answer[&#34;password&#34;] = self.app.services.config_svc.encrypt_password(answer[&#34;password&#34;])
 
     if &#34;tags&#34; in answer and answer[&#34;tags&#34;]:
         answer[&#34;tags&#34;] = _parse_tags_input(answer[&#34;tags&#34;])
@@ -792,7 +916,7 @@ el.replaceWith(d);
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

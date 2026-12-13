@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.cli.user_handler API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -60,28 +60,48 @@ el.replaceWith(d);
         self.app = app
 
     def dispatch(self, args):
-        if self.app.services.mode == &#34;remote&#34;:
+        deferred_err = getattr(self.app, &#34;_deferred_remote_init_error&#34;, None)
+        if self.app.services.mode == &#34;remote&#34; or deferred_err is not None:
             printer.error(&#34;User management commands are only available in local/server-side mode.&#34;)
             sys.exit(1)
 
+        raw_add = getattr(args, &#34;add&#34;, None)
+        raw_del = getattr(args, &#34;delete&#34;, None)
+        raw_list = getattr(args, &#34;list&#34;, False) is True
+        raw_show = getattr(args, &#34;show&#34;, None)
+        raw_regen = getattr(args, &#34;regen_password&#34;, None)
+        raw_set_role = getattr(args, &#34;set_role&#34;, None)
+        is_add = isinstance(raw_add, (list, tuple)) and len(raw_add) &gt; 0
+        is_set_role = isinstance(raw_set_role, (list, tuple)) and len(raw_set_role) == 2
+
         # Parse actions from argparse mutually exclusive options
-        if getattr(args, &#34;add&#34;, None):
+        if is_add:
             args.action = &#34;add&#34;
-            args.username = args.add[0]
-        elif getattr(args, &#34;delete&#34;, None):
+            args.username = raw_add[0]
+        elif isinstance(raw_del, (list, tuple)) and len(raw_del) &gt; 0:
             args.action = &#34;del&#34;
-            args.username = args.delete[0]
-        elif getattr(args, &#34;list&#34;, False):
+            args.username = raw_del[0]
+        elif raw_list:
             args.action = &#34;list&#34;
-        elif getattr(args, &#34;show&#34;, None):
+        elif isinstance(raw_show, (list, tuple)) and len(raw_show) &gt; 0:
             args.action = &#34;show&#34;
-            args.username = args.show[0]
-        elif getattr(args, &#34;regen_password&#34;, None):
+            args.username = raw_show[0]
+        elif isinstance(raw_regen, (list, tuple)) and len(raw_regen) &gt; 0:
             args.action = &#34;regen_password&#34;
-            args.username = args.regen_password[0]
+            args.username = raw_regen[0]
+        elif is_set_role:
+            args.action = &#34;set_role&#34;
+            args.username = raw_set_role[0]
+            args.role = raw_set_role[1]
 
         action = getattr(args, &#34;action&#34;, None)
-        
+        has_admin_flag = getattr(args, &#34;admin&#34;, False) is True
+        raw_path = getattr(args, &#34;path&#34;, None)
+        has_path_flag = isinstance(raw_path, (list, tuple, str)) and bool(raw_path)
+        if action != &#34;add&#34; and (has_admin_flag or has_path_flag):
+            printer.error(&#34;--admin and --path may only be used together with --add.&#34;)
+            sys.exit(2)
+
         if action == &#34;add&#34;:
             return self.add_user(args)
         elif action == &#34;del&#34;:
@@ -92,6 +112,8 @@ el.replaceWith(d);
             return self.show_user(args)
         elif action == &#34;regen_password&#34;:
             return self.regen_password(args)
+        elif action == &#34;set_role&#34;:
+            return self.set_role(args)
         else:
             printer.error(f&#34;Unknown action: {action}&#34;)
             sys.exit(1)
@@ -101,10 +123,15 @@ el.replaceWith(d);
         if not username:
             printer.error(&#34;Username is required. Usage: connpy user --add &lt;username&gt;&#34;)
             sys.exit(1)
-            
+
         custom_path = getattr(args, &#34;path&#34;, None)
-        if custom_path:
-            custom_path = custom_path[0] if isinstance(custom_path, list) else custom_path
+        if isinstance(custom_path, (list, tuple)):
+            custom_path = custom_path[0] if custom_path else None
+        elif not isinstance(custom_path, str):
+            custom_path = None
+        from ..services.user_service import DEFAULT_USER_ROLE
+
+        role = &#34;admin&#34; if (getattr(args, &#34;admin&#34;, False) is True) else DEFAULT_USER_ROLE
 
         try:
             password = getpass.getpass(&#34;Enter password for new user: &#34;)
@@ -120,15 +147,20 @@ el.replaceWith(d);
             sys.exit(130)
 
         try:
-            self.app.services.users.create_user(username, password, config_path=custom_path)
-            printer.success(f&#34;User &#39;{username}&#39; created successfully.&#34;)
+            self.app.services.users.create_user(
+                username,
+                password,
+                config_path=custom_path,
+                role=role,
+            )
+            printer.success(f&#34;User &#39;{username}&#39; created successfully (role: {role}).&#34;)
         except ConnpyError as e:
             printer.error(str(e))
             sys.exit(1)
         except ValueError as e:
             printer.error(str(e))
             sys.exit(1)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             printer.error(f&#34;Failed to create user: {e}&#34;)
             sys.exit(1)
 
@@ -139,16 +171,52 @@ el.replaceWith(d);
             sys.exit(1)
 
         try:
+            was_last_admin = (
+                bool(self.app.services.users.is_admin(username))
+                and int(self.app.services.users.count_admins()) &lt;= 1
+            )
             self.app.services.users.delete_user(username)
             printer.success(f&#34;User &#39;{username}&#39; deleted successfully.&#34;)
+            if was_last_admin:
+                printer.warning(
+                    &#34;Deleted user was the last &#39;admin&#39; account; zero &#39;admin&#39; accounts remain.&#34;
+                )
         except ConnpyError as e:
             printer.error(str(e))
             sys.exit(1)
         except ValueError as e:
             printer.error(str(e))
             sys.exit(1)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             printer.error(f&#34;Failed to delete user: {e}&#34;)
+            sys.exit(1)
+
+    def set_role(self, args):
+        from ..services.user_service import VALID_USER_ROLES
+
+        username = getattr(args, &#34;username&#34;, None)
+        role = getattr(args, &#34;role&#34;, None)
+        if not username or not isinstance(role, str) or role not in VALID_USER_ROLES:
+            printer.error(
+                f&#34;Usage: connpy user --set-role &lt;username&gt; &lt;{&#39;|&#39;.join(sorted(VALID_USER_ROLES))}&gt;&#34;
+            )
+            sys.exit(2)
+        try:
+            prev_is_admin = bool(self.app.services.users.is_admin(username))
+            self.app.services.users.set_role(username, role)
+            printer.success(f&#34;Updated role for &#39;{username}&#39; to &#39;{role}&#39;.&#34;)
+            if prev_is_admin and role != &#34;admin&#34; and int(self.app.services.users.count_admins()) == 0:
+                printer.warning(
+                    &#34;Zero &#39;admin&#39; accounts remain in registry.yaml; grant admin locally before running remote admin operations.&#34;
+                )
+        except ConnpyError as e:
+            printer.error(str(e))
+            sys.exit(1)
+        except ValueError as e:
+            printer.error(str(e))
+            sys.exit(1)
+        except OSError as e:
+            printer.error(f&#34;Failed to update user role: {e}&#34;)
             sys.exit(1)
 
     def list_users(self, args):
@@ -168,7 +236,7 @@ el.replaceWith(d);
             
             yaml_str = yaml.dump(formatted_users, sort_keys=False, default_flow_style=False)
             printer.data(&#34;Registered Users&#34;, yaml_str)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             printer.error(f&#34;Failed to list users: {e}&#34;)
             sys.exit(1)
 
@@ -194,7 +262,7 @@ el.replaceWith(d);
         except ValueError as e:
             printer.error(str(e))
             sys.exit(1)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             printer.error(f&#34;Failed to retrieve user details: {e}&#34;)
             sys.exit(1)
 
@@ -212,7 +280,7 @@ el.replaceWith(d);
         except ValueError as e:
             printer.error(str(e))
             sys.exit(1)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             printer.error(f&#34;Failed to retrieve user details: {e}&#34;)
             sys.exit(1)
 
@@ -235,7 +303,7 @@ el.replaceWith(d);
         except ValueError as e:
             printer.error(str(e))
             sys.exit(1)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             printer.error(f&#34;Failed to regenerate password: {e}&#34;)
             sys.exit(1)</code></pre>
 </details>
@@ -255,10 +323,15 @@ el.replaceWith(d);
     if not username:
         printer.error(&#34;Username is required. Usage: connpy user --add &lt;username&gt;&#34;)
         sys.exit(1)
-        
+
     custom_path = getattr(args, &#34;path&#34;, None)
-    if custom_path:
-        custom_path = custom_path[0] if isinstance(custom_path, list) else custom_path
+    if isinstance(custom_path, (list, tuple)):
+        custom_path = custom_path[0] if custom_path else None
+    elif not isinstance(custom_path, str):
+        custom_path = None
+    from ..services.user_service import DEFAULT_USER_ROLE
+
+    role = &#34;admin&#34; if (getattr(args, &#34;admin&#34;, False) is True) else DEFAULT_USER_ROLE
 
     try:
         password = getpass.getpass(&#34;Enter password for new user: &#34;)
@@ -274,15 +347,20 @@ el.replaceWith(d);
         sys.exit(130)
 
     try:
-        self.app.services.users.create_user(username, password, config_path=custom_path)
-        printer.success(f&#34;User &#39;{username}&#39; created successfully.&#34;)
+        self.app.services.users.create_user(
+            username,
+            password,
+            config_path=custom_path,
+            role=role,
+        )
+        printer.success(f&#34;User &#39;{username}&#39; created successfully (role: {role}).&#34;)
     except ConnpyError as e:
         printer.error(str(e))
         sys.exit(1)
     except ValueError as e:
         printer.error(str(e))
         sys.exit(1)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         printer.error(f&#34;Failed to create user: {e}&#34;)
         sys.exit(1)</code></pre>
 </details>
@@ -303,15 +381,23 @@ el.replaceWith(d);
         sys.exit(1)
 
     try:
+        was_last_admin = (
+            bool(self.app.services.users.is_admin(username))
+            and int(self.app.services.users.count_admins()) &lt;= 1
+        )
         self.app.services.users.delete_user(username)
         printer.success(f&#34;User &#39;{username}&#39; deleted successfully.&#34;)
+        if was_last_admin:
+            printer.warning(
+                &#34;Deleted user was the last &#39;admin&#39; account; zero &#39;admin&#39; accounts remain.&#34;
+            )
     except ConnpyError as e:
         printer.error(str(e))
         sys.exit(1)
     except ValueError as e:
         printer.error(str(e))
         sys.exit(1)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         printer.error(f&#34;Failed to delete user: {e}&#34;)
         sys.exit(1)</code></pre>
 </details>
@@ -326,28 +412,48 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def dispatch(self, args):
-    if self.app.services.mode == &#34;remote&#34;:
+    deferred_err = getattr(self.app, &#34;_deferred_remote_init_error&#34;, None)
+    if self.app.services.mode == &#34;remote&#34; or deferred_err is not None:
         printer.error(&#34;User management commands are only available in local/server-side mode.&#34;)
         sys.exit(1)
 
+    raw_add = getattr(args, &#34;add&#34;, None)
+    raw_del = getattr(args, &#34;delete&#34;, None)
+    raw_list = getattr(args, &#34;list&#34;, False) is True
+    raw_show = getattr(args, &#34;show&#34;, None)
+    raw_regen = getattr(args, &#34;regen_password&#34;, None)
+    raw_set_role = getattr(args, &#34;set_role&#34;, None)
+    is_add = isinstance(raw_add, (list, tuple)) and len(raw_add) &gt; 0
+    is_set_role = isinstance(raw_set_role, (list, tuple)) and len(raw_set_role) == 2
+
     # Parse actions from argparse mutually exclusive options
-    if getattr(args, &#34;add&#34;, None):
+    if is_add:
         args.action = &#34;add&#34;
-        args.username = args.add[0]
-    elif getattr(args, &#34;delete&#34;, None):
+        args.username = raw_add[0]
+    elif isinstance(raw_del, (list, tuple)) and len(raw_del) &gt; 0:
         args.action = &#34;del&#34;
-        args.username = args.delete[0]
-    elif getattr(args, &#34;list&#34;, False):
+        args.username = raw_del[0]
+    elif raw_list:
         args.action = &#34;list&#34;
-    elif getattr(args, &#34;show&#34;, None):
+    elif isinstance(raw_show, (list, tuple)) and len(raw_show) &gt; 0:
         args.action = &#34;show&#34;
-        args.username = args.show[0]
-    elif getattr(args, &#34;regen_password&#34;, None):
+        args.username = raw_show[0]
+    elif isinstance(raw_regen, (list, tuple)) and len(raw_regen) &gt; 0:
         args.action = &#34;regen_password&#34;
-        args.username = args.regen_password[0]
+        args.username = raw_regen[0]
+    elif is_set_role:
+        args.action = &#34;set_role&#34;
+        args.username = raw_set_role[0]
+        args.role = raw_set_role[1]
 
     action = getattr(args, &#34;action&#34;, None)
-    
+    has_admin_flag = getattr(args, &#34;admin&#34;, False) is True
+    raw_path = getattr(args, &#34;path&#34;, None)
+    has_path_flag = isinstance(raw_path, (list, tuple, str)) and bool(raw_path)
+    if action != &#34;add&#34; and (has_admin_flag or has_path_flag):
+        printer.error(&#34;--admin and --path may only be used together with --add.&#34;)
+        sys.exit(2)
+
     if action == &#34;add&#34;:
         return self.add_user(args)
     elif action == &#34;del&#34;:
@@ -358,6 +464,8 @@ el.replaceWith(d);
         return self.show_user(args)
     elif action == &#34;regen_password&#34;:
         return self.regen_password(args)
+    elif action == &#34;set_role&#34;:
+        return self.set_role(args)
     else:
         printer.error(f&#34;Unknown action: {action}&#34;)
         sys.exit(1)</code></pre>
@@ -389,7 +497,7 @@ el.replaceWith(d);
         
         yaml_str = yaml.dump(formatted_users, sort_keys=False, default_flow_style=False)
         printer.data(&#34;Registered Users&#34;, yaml_str)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         printer.error(f&#34;Failed to list users: {e}&#34;)
         sys.exit(1)</code></pre>
 </details>
@@ -417,7 +525,7 @@ el.replaceWith(d);
     except ValueError as e:
         printer.error(str(e))
         sys.exit(1)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         printer.error(f&#34;Failed to retrieve user details: {e}&#34;)
         sys.exit(1)
 
@@ -440,8 +548,46 @@ el.replaceWith(d);
     except ValueError as e:
         printer.error(str(e))
         sys.exit(1)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         printer.error(f&#34;Failed to regenerate password: {e}&#34;)
+        sys.exit(1)</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.user_handler.UserHandler.set_role"><code class="name flex">
+<span>def <span class="ident">set_role</span></span>(<span>self, args)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def set_role(self, args):
+    from ..services.user_service import VALID_USER_ROLES
+
+    username = getattr(args, &#34;username&#34;, None)
+    role = getattr(args, &#34;role&#34;, None)
+    if not username or not isinstance(role, str) or role not in VALID_USER_ROLES:
+        printer.error(
+            f&#34;Usage: connpy user --set-role &lt;username&gt; &lt;{&#39;|&#39;.join(sorted(VALID_USER_ROLES))}&gt;&#34;
+        )
+        sys.exit(2)
+    try:
+        prev_is_admin = bool(self.app.services.users.is_admin(username))
+        self.app.services.users.set_role(username, role)
+        printer.success(f&#34;Updated role for &#39;{username}&#39; to &#39;{role}&#39;.&#34;)
+        if prev_is_admin and role != &#34;admin&#34; and int(self.app.services.users.count_admins()) == 0:
+            printer.warning(
+                &#34;Zero &#39;admin&#39; accounts remain in registry.yaml; grant admin locally before running remote admin operations.&#34;
+            )
+    except ConnpyError as e:
+        printer.error(str(e))
+        sys.exit(1)
+    except ValueError as e:
+        printer.error(str(e))
+        sys.exit(1)
+    except OSError as e:
+        printer.error(f&#34;Failed to update user role: {e}&#34;)
         sys.exit(1)</code></pre>
 </details>
 <div class="desc"></div>
@@ -476,7 +622,7 @@ el.replaceWith(d);
     except ValueError as e:
         printer.error(str(e))
         sys.exit(1)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         printer.error(f&#34;Failed to retrieve user details: {e}&#34;)
         sys.exit(1)</code></pre>
 </details>
@@ -507,6 +653,7 @@ el.replaceWith(d);
 <li><code><a title="connpy.cli.user_handler.UserHandler.dispatch" href="#connpy.cli.user_handler.UserHandler.dispatch">dispatch</a></code></li>
 <li><code><a title="connpy.cli.user_handler.UserHandler.list_users" href="#connpy.cli.user_handler.UserHandler.list_users">list_users</a></code></li>
 <li><code><a title="connpy.cli.user_handler.UserHandler.regen_password" href="#connpy.cli.user_handler.UserHandler.regen_password">regen_password</a></code></li>
+<li><code><a title="connpy.cli.user_handler.UserHandler.set_role" href="#connpy.cli.user_handler.UserHandler.set_role">set_role</a></code></li>
 <li><code><a title="connpy.cli.user_handler.UserHandler.show_user" href="#connpy.cli.user_handler.UserHandler.show_user">show_user</a></code></li>
 </ul>
 </li>
@@ -516,7 +663,7 @@ el.replaceWith(d);
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

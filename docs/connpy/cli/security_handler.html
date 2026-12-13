@@ -1,0 +1,3416 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
+<meta name="generator" content="pdoc3 0.11.6">
+<title>connpy.cli.security_handler API documentation</title>
+<meta name="description" content="CLI handler for enc:v2 vault migration, recovery, status, verification, and slot management.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/typography.min.css" integrity="sha512-Y1DYSb995BAfxobCkKepB1BqJJTPrOp3zPL74AWFugHHmmdcvO+C48WLrUOlhGMc0QG7AE3f7gmvvcrmX2fDoA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/default.min.css" crossorigin>
+<style>:root{--highlight-color:#fe9}.flex{display:flex !important}body{line-height:1.5em}#content{padding:20px}#sidebar{padding:1.5em;overflow:hidden}#sidebar > *:last-child{margin-bottom:2cm}.http-server-breadcrumbs{font-size:130%;margin:0 0 15px 0}#footer{font-size:.75em;padding:5px 30px;border-top:1px solid #ddd;text-align:right}#footer p{margin:0 0 0 1em;display:inline-block}#footer p:last-child{margin-right:30px}h1,h2,h3,h4,h5{font-weight:300}h1{font-size:2.5em;line-height:1.1em}h2{font-size:1.75em;margin:2em 0 .50em 0}h3{font-size:1.4em;margin:1.6em 0 .7em 0}h4{margin:0;font-size:105%}h1:target,h2:target,h3:target,h4:target,h5:target,h6:target{background:var(--highlight-color);padding:.2em 0}a{color:#058;text-decoration:none;transition:color .2s ease-in-out}a:visited{color:#503}a:hover{color:#b62}.title code{font-weight:bold}h2[id^="header-"]{margin-top:2em}.ident{color:#900;font-weight:bold}pre code{font-size:.8em;line-height:1.4em;padding:1em;display:block}code{background:#f3f3f3;font-family:"DejaVu Sans Mono",monospace;padding:1px 4px;overflow-wrap:break-word}h1 code{background:transparent}pre{border-top:1px solid #ccc;border-bottom:1px solid #ccc;margin:1em 0}#http-server-module-list{display:flex;flex-flow:column}#http-server-module-list div{display:flex}#http-server-module-list dt{min-width:10%}#http-server-module-list p{margin-top:0}.toc ul,#index{list-style-type:none;margin:0;padding:0}#index code{background:transparent}#index h3{border-bottom:1px solid #ddd}#index ul{padding:0}#index h4{margin-top:.6em;font-weight:bold}@media (min-width:200ex){#index .two-column{column-count:2}}@media (min-width:300ex){#index .two-column{column-count:3}}dl{margin-bottom:2em}dl dl:last-child{margin-bottom:4em}dd{margin:0 0 1em 3em}#header-classes + dl > dd{margin-bottom:3em}dd dd{margin-left:2em}dd p{margin:10px 0}.name{background:#eee;font-size:.85em;padding:5px 10px;display:inline-block;min-width:40%}.name:hover{background:#e0e0e0}dt:target .name{background:var(--highlight-color)}.name > span:first-child{white-space:nowrap}.name.class > span:nth-child(2){margin-left:.4em}.inherited{color:#999;border-left:5px solid #eee;padding-left:1em}.inheritance em{font-style:normal;font-weight:bold}.desc h2{font-weight:400;font-size:1.25em}.desc h3{font-size:1em}.desc dt code{background:inherit}.source > summary,.git-link-div{color:#666;text-align:right;font-weight:400;font-size:.8em;text-transform:uppercase}.source summary > *{white-space:nowrap;cursor:pointer}.git-link{color:inherit;margin-left:1em}.source pre{max-height:500px;overflow:auto;margin:0}.source pre code{font-size:12px;overflow:visible;min-width:max-content}.hlist{list-style:none}.hlist li{display:inline}.hlist li:after{content:',\2002'}.hlist li:last-child:after{content:none}.hlist .hlist{display:inline;padding-left:1em}img{max-width:100%}td{padding:0 .5em}.admonition{padding:.1em 1em;margin:1em 0}.admonition-title{font-weight:bold}.admonition.note,.admonition.info,.admonition.important{background:#aef}.admonition.todo,.admonition.versionadded,.admonition.tip,.admonition.hint{background:#dfd}.admonition.warning,.admonition.versionchanged,.admonition.deprecated{background:#fd4}.admonition.error,.admonition.danger,.admonition.caution{background:lightpink}</style>
+<style media="screen and (min-width: 700px)">@media screen and (min-width:700px){#sidebar{width:30%;height:100vh;overflow:auto;position:sticky;top:0}#content{width:70%;max-width:100ch;padding:3em 4em;border-left:1px solid #ddd}pre code{font-size:1em}.name{font-size:1em}main{display:flex;flex-direction:row-reverse;justify-content:flex-end}.toc ul ul,#index ul ul{padding-left:1em}.toc > ul > li{margin-top:.5em}}</style>
+<style media="print">@media print{#sidebar h1{page-break-before:always}.source{display:none}}@media print{*{background:transparent !important;color:#000 !important;box-shadow:none !important;text-shadow:none !important}a[href]:after{content:" (" attr(href) ")";font-size:90%}a[href][title]:after{content:none}abbr[title]:after{content:" (" attr(title) ")"}.ir a:after,a[href^="javascript:"]:after,a[href^="#"]:after{content:""}pre,blockquote{border:1px solid #999;page-break-inside:avoid}thead{display:table-header-group}tr,img{page-break-inside:avoid}img{max-width:100% !important}@page{margin:0.5cm}p,h2,h3{orphans:3;widows:3}h1,h2,h3,h4,h5,h6{page-break-after:avoid}}</style>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha512-D9gUyxqja7hBtkWpPWGt9wfbfaMGVt9gnyCvYa+jojwwPHLCzUm5i8rpk7vD7wNee9bA35eYIjobYPaQuKS1MQ==" crossorigin></script>
+<script>window.addEventListener('DOMContentLoaded', () => {
+hljs.configure({languages: ['bash', 'css', 'diff', 'graphql', 'ini', 'javascript', 'json', 'plaintext', 'python', 'python-repl', 'rust', 'shell', 'sql', 'typescript', 'xml', 'yaml']});
+hljs.highlightAll();
+/* Collapse source docstrings */
+setTimeout(() => {
+[...document.querySelectorAll('.hljs.language-python > .hljs-string')]
+.filter(el => el.innerHTML.length > 200 && ['"""', "'''"].includes(el.innerHTML.substring(0, 3)))
+.forEach(el => {
+let d = document.createElement('details');
+d.classList.add('hljs-string');
+d.innerHTML = '<summary>"""</summary>' + el.innerHTML.substring(3);
+el.replaceWith(d);
+});
+}, 100);
+})</script>
+</head>
+<body>
+<main>
+<article id="content">
+<header>
+<h1 class="title">Module <code>connpy.cli.security_handler</code></h1>
+</header>
+<section id="section-intro">
+<p>CLI handler for enc:v2 vault migration, recovery, status, verification, and slot management.</p>
+</section>
+<section>
+</section>
+<section>
+</section>
+<section>
+</section>
+<section>
+<h2 class="section-title" id="header-classes">Classes</h2>
+<dl>
+<dt id="connpy.cli.security_handler.SecurityHandler"><code class="flex name class">
+<span>class <span class="ident">SecurityHandler</span></span>
+<span>(</span><span>app: Any)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class SecurityHandler:
+    &#34;&#34;&#34;CLI handler for `connpy security` vault management commands.&#34;&#34;&#34;
+
+    def __init__(self, app: Any) -&gt; None:
+        self.app = app
+
+    def dispatch(self, args: Any) -&gt; Any:
+        cfg = self.app.config
+        is_server = getattr(args, &#34;server&#34;, False) is True
+        deferred_err = getattr(self.app, &#34;_deferred_remote_init_error&#34;, None)
+        if is_server and (
+            (getattr(self.app, &#34;services&#34;, None) and getattr(self.app.services, &#34;mode&#34;, &#34;local&#34;) == &#34;remote&#34;)
+            or deferred_err is not None
+        ):
+            printer.error(&#34;Server security commands (--server) are only available in local/server-side mode.&#34;)
+            sys.exit(1)
+        if (
+            getattr(self.app, &#34;services&#34;, None)
+            and getattr(self.app.services, &#34;mode&#34;, &#34;local&#34;) == &#34;remote&#34;
+            and not getattr(cfg, &#34;file&#34;, None)
+        ):
+            printer.error(&#34;Security commands operate on a local vault configuration.&#34;)
+            sys.exit(1)
+
+        if is_server:
+            return self._dispatch_server(args)
+
+        action = getattr(args, &#34;security_action&#34;, None)
+        try:
+            if action == &#34;migrate&#34;:
+                return self.migrate(
+                    resume=bool(getattr(args, &#34;resume&#34;, False)),
+                    rollback=bool(getattr(args, &#34;rollback&#34;, False)),
+                    reject_pending_proposals=bool(getattr(args, &#34;reject_pending_proposals&#34;, False)),
+                    json_output=bool(getattr(args, &#34;json_output&#34;, False)),
+                )
+            if action == &#34;restore-recover&#34;:
+                return self.restore_recover(
+                    resume=bool(getattr(args, &#34;resume&#34;, False)),
+                    rollback=bool(getattr(args, &#34;rollback&#34;, False)),
+                    abandon=bool(getattr(args, &#34;abandon&#34;, False)),
+                    yes=bool(getattr(args, &#34;yes&#34;, False)),
+                    json_output=bool(getattr(args, &#34;json_output&#34;, False)),
+                )
+            if action == &#34;repair-ids&#34;:
+                return self.repair_ids(
+                    strip_secrets=bool(getattr(args, &#34;strip_secrets&#34;, False)),
+                    yes=bool(getattr(args, &#34;yes&#34;, False)),
+                    json_output=bool(getattr(args, &#34;json_output&#34;, False)),
+                )
+            if action == &#34;status&#34;:
+                return self.status(json_output=bool(getattr(args, &#34;json_output&#34;, False)))
+            if action == &#34;verify&#34;:
+                return self.verify(
+                    interactive=sys.stdin.isatty(),
+                    json_output=bool(getattr(args, &#34;json_output&#34;, False)),
+                )
+            if action == &#34;unlock&#34;:
+                return self.unlock(
+                    ttl=getattr(args, &#34;ttl&#34;, None),
+                    no_cache=bool(getattr(args, &#34;no_cache&#34;, False)),
+                    use_recovery=bool(getattr(args, &#34;recovery&#34;, False)),
+                )
+            if action == &#34;lock&#34;:
+                return self.lock()
+            if action == &#34;enroll-keyring&#34;:
+                return self.enroll_keyring()
+            if action == &#34;enroll-k8s&#34;:
+                return self.enroll_k8s(kek_dir=getattr(args, &#34;kek_dir&#34;, None))
+            if action == &#34;passwd&#34;:
+                return self.passwd()
+            if action == &#34;rotate-recovery&#34;:
+                return self.rotate_recovery()
+            if action == &#34;retire-legacy&#34;:
+                return self.retire_legacy(yes=bool(getattr(args, &#34;yes&#34;, False)))
+            printer.error(f&#34;Unknown security subcommand: {action}&#34;)
+            sys.exit(1)
+        except Exception as exc:  # noqa: BLE001
+            printer.error(sanitize_log_message(str(exc)))
+            sys.exit(1)
+
+    def _dispatch_server(self, args: Any) -&gt; Any:
+        &#34;&#34;&#34;Route `connpy security --server ...` to ServerConfig / vault_domain=&#39;server&#39;.&#34;&#34;&#34;
+        action = getattr(args, &#34;security_action&#34;, None)
+        try:
+            if action == &#34;status&#34;:
+                return self.server_status(json_output=bool(getattr(args, &#34;json_output&#34;, False)))
+            if action == &#34;verify&#34;:
+                return self.server_verify(
+                    interactive=sys.stdin.isatty(),
+                    json_output=bool(getattr(args, &#34;json_output&#34;, False)),
+                )
+            if action == &#34;unlock&#34;:
+                return self.server_unlock(
+                    ttl=getattr(args, &#34;ttl&#34;, None),
+                    no_cache=bool(getattr(args, &#34;no_cache&#34;, False)),
+                    use_recovery=bool(getattr(args, &#34;recovery&#34;, False)),
+                )
+            if action == &#34;lock&#34;:
+                return self.server_lock()
+            if action == &#34;enroll-keyring&#34;:
+                return self.server_enroll_keyring()
+            if action == &#34;enroll-k8s&#34;:
+                return self.server_enroll_k8s(kek_dir=getattr(args, &#34;kek_dir&#34;, None))
+            if action == &#34;passwd&#34;:
+                return self.server_passwd()
+            if action == &#34;rotate-recovery&#34;:
+                return self.server_rotate_recovery()
+            if action == &#34;migrate&#34;:
+                printer.error(&#34;Use &#39;connpy server migrate&#39; for server.yaml migration.&#34;)
+                sys.exit(1)
+            printer.error(f&#34;Subcommand &#39;{action}&#39; is not supported with --server.&#34;)
+            sys.exit(1)
+        except Exception as exc:  # noqa: BLE001
+            printer.error(sanitize_log_message(str(exc)))
+            sys.exit(1)
+
+    def server_status(self, *, json_output: bool = False) -&gt; dict[str, Any]:
+        cfg = self.app.config
+        server_root = os.path.abspath(str(cfg.defaultdir))
+        store = SecretStore(server_root, vault_domain=&#34;server&#34;)
+        mig_j = os.path.join(server_root, SERVER_MIGRATE_JOURNAL_FILENAME)
+        has_mig = os.path.lexists(mig_j)
+        try:
+            st = store.get_status(repair_keyset=False)
+        except Exception as exc:  # noqa: BLE001
+            st = {
+                &#34;v2_active&#34;: os.path.lexists(store.keybag_path),
+                &#34;keybag_exists&#34;: os.path.lexists(store.keybag_path),
+                &#34;vault_domain&#34;: &#34;server&#34;,
+                &#34;migration_journal_present&#34;: has_mig,
+                &#34;unlocked&#34;: False,
+                &#34;vault_keyset_repaired&#34;: False,
+                &#34;keybag_error&#34;: sanitize_log_message(str(exc)),
+            }
+        st = dict(st)
+        st[&#34;vault_domain&#34;] = &#34;server&#34;
+        st[&#34;read_only_mode&#34;] = &#34;lockless&#34;
+        if json_output:
+            printer.write_json_stdout(st)
+        else:
+            printer.info(escape(json.dumps(st, indent=2)))
+        return st
+
+    def server_verify(
+        self,
+        *,
+        interactive: bool = False,
+        json_output: bool = False,
+    ) -&gt; dict[str, Any]:
+        cfg = self.app.config
+        server_root = os.path.abspath(str(cfg.defaultdir))
+        store = SecretStore(server_root, vault_domain=&#34;server&#34;)
+        mig_j = os.path.join(server_root, SERVER_MIGRATE_JOURNAL_FILENAME)
+        has_mig = os.path.lexists(mig_j)
+        if not os.path.lexists(store.keybag_path):
+            raise InvalidConfigurationError(&#34;Server vault is not using enc:v2 (server.keybag.json not found)&#34;)
+        st = store.get_status(repair_keyset=False)
+        try:
+            unlocked = store.ensure_unlocked(interactive=interactive, merge_sidecar=False)
+        except KeybagLockedError:
+            if has_mig:
+                res_locked = {
+                    &#34;status&#34;: &#34;verified_structural_locked&#34;,
+                    &#34;vault_domain&#34;: &#34;server&#34;,
+                    &#34;keyset_public_id&#34;: st.get(&#34;keyset_public_id&#34;),
+                    &#34;active_kid&#34;: st.get(&#34;active_kid&#34;),
+                    &#34;unlocked&#34;: False,
+                    &#34;migration_journal_present&#34;: True,
+                }
+                if json_output:
+                    printer.write_json_stdout(res_locked)
+                else:
+                    printer.info(&#34;Structural verification passed while server vault is locked.&#34;)
+                return res_locked
+            raise
+        if not unlocked:
+            raise KeybagLockedError(&#34;Unable to unlock server vault for AEAD verification&#34;)
+
+        srv_path = os.path.join(server_root, &#34;server.yaml&#34;)
+        parsed = yaml.safe_load(read_regular_0600_server_yaml_bytes(srv_path).decode(&#34;utf-8&#34;))
+        norm = validate_server_doc(parsed or {&#34;schema_version&#34;: 1}, server_root=server_root)
+        verified_tokens = 0
+        for pname, pcfg in norm.get(&#34;sso&#34;, {}).get(&#34;providers&#34;, {}).items():
+            if isinstance(pcfg, dict):
+                sv = pcfg.get(&#34;secret&#34;)
+                if isinstance(sv, str) and sv and not sv.startswith(&#34;$&#34;):
+                    store.verify_envelope(sv, owner_scope=f&#34;sso:{pname}&#34;, field_type=&#34;sso.secret&#34;)
+                    verified_tokens += 1
+        ai_cfg = norm.get(&#34;ai&#34;)
+        if isinstance(ai_cfg, dict):
+            for role_name, ft in _AI_SECRET_FIELD_BY_ROLE.items():
+                v = ai_cfg.get(f&#34;{role_name}_api_key&#34;)
+                if isinstance(v, str) and v and not v.startswith(&#34;$&#34;):
+                    store.verify_envelope(v, owner_scope=&#34;global:ai&#34;, field_type=ft)
+                    verified_tokens += 1
+                auth_d = ai_cfg.get(f&#34;{role_name}_auth&#34;)
+                if isinstance(auth_d, dict) and isinstance(auth_d.get(&#34;api_key&#34;), str):
+                    ak = auth_d[&#34;api_key&#34;]
+                    if ak and not ak.startswith(&#34;$&#34;):
+                        store.verify_envelope(ak, owner_scope=&#34;global:ai&#34;, field_type=ft)
+                        verified_tokens += 1
+            mcp_srvs = ai_cfg.get(&#34;mcp_servers&#34;)
+            if isinstance(mcp_srvs, dict):
+                for srv_cfg in mcp_srvs.values():
+                    if not isinstance(srv_cfg, dict):
+                        continue
+                    for fk in _MCP_CREDENTIAL_FIELDS:
+                        mv = srv_cfg.get(fk)
+                        if isinstance(mv, str) and mv and not mv.startswith(&#34;$&#34;):
+                            store.verify_envelope(mv, owner_scope=&#34;global:ai&#34;, field_type=&#34;ai.engineer.api_key&#34;)
+                            verified_tokens += 1
+                    if isinstance(srv_cfg.get(&#34;headers&#34;), dict):
+                        for hv in srv_cfg[&#34;headers&#34;].values():
+                            if isinstance(hv, str) and hv and not hv.startswith(&#34;$&#34;):
+                                store.verify_envelope(hv, owner_scope=&#34;global:ai&#34;, field_type=&#34;ai.engineer.api_key&#34;)
+                                verified_tokens += 1
+        res = {
+            &#34;status&#34;: &#34;verified&#34;,
+            &#34;vault_domain&#34;: &#34;server&#34;,
+            &#34;keyset_public_id&#34;: st.get(&#34;keyset_public_id&#34;),
+            &#34;active_kid&#34;: st.get(&#34;active_kid&#34;),
+            &#34;verified_envelopes&#34;: verified_tokens,
+            &#34;migration_journal_present&#34;: has_mig,
+        }
+        if json_output:
+            printer.write_json_stdout(res)
+        else:
+            printer.success(f&#34;Server vault verified cleanly ({verified_tokens} envelopes authenticated).&#34;)
+        return res
+
+    def server_unlock(
+        self,
+        *,
+        ttl: Any = None,
+        no_cache: bool = False,
+        use_recovery: bool = False,
+        passphrase_provider: Callable[[str], str] | None = None,
+    ) -&gt; dict[str, Any]:
+        cfg = self.app.config
+        server_root = os.path.abspath(str(cfg.defaultdir))
+        srv_cfg = ServerConfig(server_root, raise_on_error=True)
+        eff_ttl = parse_unlock_ttl(ttl) if ttl is not None else None
+        prompt_fn = passphrase_provider or getpass.getpass
+        if use_recovery:
+            rec = prompt_fn(&#34;Server recovery key: &#34;)
+            srv_cfg.secret_store.unlock_with_recovery(rec, ttl_seconds=eff_ttl, cache_session=not no_cache)
+        else:
+            pw = prompt_fn(&#34;Server vault passphrase: &#34;)
+            srv_cfg.secret_store.unlock_with_passphrase(pw, ttl_seconds=eff_ttl, cache_session=not no_cache)
+        printer.success(&#34;Server vault unlocked cleanly.&#34;)
+        return {&#34;status&#34;: &#34;unlocked&#34;, &#34;vault_domain&#34;: &#34;server&#34;, &#34;cached&#34;: not no_cache}
+
+    def server_lock(self) -&gt; dict[str, Any]:
+        cfg = self.app.config
+        server_root = os.path.abspath(str(cfg.defaultdir))
+        store = SecretStore(server_root, vault_domain=&#34;server&#34;)
+        store.lock(local_only=False, purge_all_dir=True)
+        printer.success(&#34;Server vault locked and server session caches purged.&#34;)
+        return {&#34;status&#34;: &#34;locked&#34;, &#34;vault_domain&#34;: &#34;server&#34;}
+
+    def server_enroll_keyring(
+        self,
+        *,
+        interactive: bool | None = None,
+        passphrase_provider: Callable[[str], str] | None = None,
+    ) -&gt; dict[str, Any]:
+        cfg = self.app.config
+        server_root = os.path.abspath(str(cfg.defaultdir))
+        srv_cfg = ServerConfig(server_root, raise_on_error=True)
+        srv_cfg.bootstrap_if_virgin()
+        eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+        res = srv_cfg.secret_store.enroll_keyring(
+            config_obj=srv_cfg,
+            interactive=eff_interactive,
+            passphrase_provider=passphrase_provider,
+        )
+        printer.success(f&#34;Server keyring slot enrolled (revision {res[&#39;revision&#39;]}).&#34;)
+        return res
+
+    def server_enroll_k8s(
+        self,
+        *,
+        kek_dir: str | None = None,
+        interactive: bool | None = None,
+        passphrase_provider: Callable[[str], str] | None = None,
+    ) -&gt; dict[str, Any]:
+        cfg = self.app.config
+        server_root = os.path.abspath(str(cfg.defaultdir))
+        srv_cfg = ServerConfig(server_root, raise_on_error=True)
+        srv_cfg.bootstrap_if_virgin()
+        eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+        res = srv_cfg.secret_store.enroll_k8s(
+            kek_dir=kek_dir,
+            config_obj=srv_cfg,
+            interactive=eff_interactive,
+            passphrase_provider=passphrase_provider,
+        )
+        printer.success(f&#34;Server K8s KEK slot enrolled (revision {res[&#39;revision&#39;]}).&#34;)
+        return res
+
+    def server_passwd(
+        self,
+        *,
+        new_passphrase: str | None = None,
+        interactive: bool | None = None,
+        passphrase_provider: Callable[[str], str] | None = None,
+        new_passphrase_provider: Callable[[], str] | None = None,
+        kdf_params: dict[str, int] | None = None,
+    ) -&gt; dict[str, Any]:
+        cfg = self.app.config
+        server_root = os.path.abspath(str(cfg.defaultdir))
+        srv_cfg = ServerConfig(server_root, raise_on_error=True)
+        srv_cfg.bootstrap_if_virgin()
+        eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+        res = srv_cfg.secret_store.change_passphrase(
+            new_passphrase=new_passphrase,
+            config_obj=srv_cfg,
+            interactive=eff_interactive,
+            passphrase_provider=passphrase_provider,
+            new_passphrase_provider=new_passphrase_provider,
+            kdf_params=kdf_params,
+        )
+        printer.success(f&#34;Server vault passphrase rotated (revision {res[&#39;revision&#39;]}).&#34;)
+        return res
+
+    def server_rotate_recovery(
+        self,
+        *,
+        interactive: bool | None = None,
+        passphrase_provider: Callable[[str], str] | None = None,
+        confirm_provider: Callable[[str], str] | None = None,
+        kdf_params: dict[str, int] | None = None,
+    ) -&gt; dict[str, Any]:
+        cfg = self.app.config
+        server_root = os.path.abspath(str(cfg.defaultdir))
+        srv_cfg = ServerConfig(server_root, raise_on_error=True)
+        srv_cfg.bootstrap_if_virgin()
+        eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+        res = srv_cfg.secret_store.rotate_recovery(
+            config_obj=srv_cfg,
+            interactive=eff_interactive,
+            passphrase_provider=passphrase_provider,
+            confirm_provider=confirm_provider,
+            kdf_params=kdf_params,
+        )
+        if confirm_provider is None:
+            printer.warning(f&#34;SAVE NEW SERVER RECOVERY KEY OFFLINE: {res[&#39;recovery_key&#39;]}&#34;)
+        printer.success(f&#34;Server recovery slot rotated (revision {res[&#39;revision&#39;]}).&#34;)
+        return res
+
+    @staticmethod
+    def _candidate_proposal_dirs(cfg: Any) -&gt; list[str]:
+        import tempfile
+
+        dirs: list[str] = []
+        raw_cfg = getattr(cfg, &#34;config&#34;, None)
+        if isinstance(raw_cfg, dict):
+            for sec in (&#34;mcp&#34;, &#34;policy&#34;):
+                sub = raw_cfg.get(sec)
+                if isinstance(sub, dict) and isinstance(sub.get(&#34;proposal_dir&#34;), str) and sub[&#34;proposal_dir&#34;].strip():
+                    dirs.append(os.path.abspath(sub[&#34;proposal_dir&#34;].strip()))
+        default_tmp = os.path.join(
+            os.path.realpath(tempfile.gettempdir()),
+            f&#34;connpy_mcp_proposals_{os.getuid()}&#34;,
+        )
+        dirs.append(default_tmp)
+        eff_dir = getattr(cfg, &#34;defaultdir&#34;, &#34;&#34;) or &#34;&#34;
+        if eff_dir:
+            dirs.append(os.path.join(eff_dir, &#34;mcp_proposals&#34;))
+            dirs.append(os.path.join(eff_dir, &#34;proposals&#34;))
+        unique_dirs: list[str] = []
+        seen: set[str] = set()
+        for d in dirs:
+            norm = os.path.abspath(d)
+            if norm not in seen:
+                seen.add(norm)
+                unique_dirs.append(norm)
+        return unique_dirs
+
+    def _check_or_reject_pending_proposals(
+        self,
+        cfg: Any,
+        *,
+        reject_pending: bool,
+    ) -&gt; int:
+        from ..mcp_core.proposals import ProposalStatus, ProposalStore
+
+        rejected_count = 0
+        for pdir in self._candidate_proposal_dirs(cfg):
+            hmac_key_path = os.path.join(pdir, &#34;.proposal_hmac.key&#34;)
+            if not (os.path.isdir(pdir) and os.path.exists(hmac_key_path)):
+                continue
+            ro_store = ProposalStore(pdir, create_key=False, read_only=True)
+            all_res = ro_store.list_proposals()
+            pending_items = [
+                p
+                for p in all_res.get(&#34;proposals&#34;, [])
+                if p.get(&#34;status&#34;)
+                in (ProposalStatus.PENDING.value, ProposalStatus.PENDING_UNLOCK.value)
+            ]
+            if not pending_items:
+                continue
+            if not reject_pending:
+                raise InvalidConfigurationError(
+                    f&#34;{len(pending_items)} pending MCP v1 proposal(s) exist in {pdir}; &#34;
+                    &#34;approve/reject them first or pass --reject-pending-proposals.&#34;
+                )
+            rw_store = ProposalStore(pdir, create_key=False, read_only=False)
+            for item in pending_items:
+                pid = item.get(&#34;proposal_id&#34;)
+                if pid:
+                    rw_store.reject_proposal(
+                        pid,
+                        decided_by=&#34;connpy security migrate&#34;,
+                        reason=&#34;Rejected prior to enc:v2 vault migration&#34;,
+                    )
+                    rejected_count += 1
+        return rejected_count
+
+    @staticmethod
+    def _seal_scalar_or_compose(
+        raw_val: str,
+        *,
+        rsa_decryptor: Any,
+        keyset_public_id: str,
+        kid: str,
+        dek: bytes,
+        owner_scope: str,
+        default_field_type: str,
+    ) -&gt; str:
+        if raw_val == &#34;&#34; or _is_profile_ref_token(raw_val):
+            return raw_val
+        if is_enc_v2_blob(raw_val):
+            raise InvalidConfigurationError(f&#34;Unexpected enc:v2 token during v1-&gt;v2 migration in {owner_scope}&#34;)
+
+        if is_compose_expression(raw_val):
+            body = raw_val[len(&#34;compose:&#34;):]
+            tokens = _tokenize_compose_body(body)
+            rebuilt: list[str] = []
+            for tok_type, tok_val in tokens:
+                if tok_type == &#34;rsa_blob&#34;:
+                    raw_bytes = decode_legacy_rsa_bytes_literal(tok_val)
+                    pt = rsa_decryptor.decrypt(raw_bytes).decode(&#34;utf-8&#34;)
+                    rebuilt.append(
+                        seal_value_with_raw_dek(
+                            keyset_public_id=keyset_public_id,
+                            kid=kid,
+                            dek=dek,
+                            plaintext=pt,
+                            owner_scope=owner_scope,
+                            field_type=&#34;compose&#34;,
+                        )
+                    )
+                elif tok_type in (&#34;escaped_lit&#34;, &#34;profile_ref&#34;):
+                    rebuilt.append(&#34;@&#34; + tok_val)
+                elif tok_type == &#34;quoted_lit&#34;:
+                    sealed_part = seal_value_with_raw_dek(
+                        keyset_public_id=keyset_public_id,
+                        kid=kid,
+                        dek=dek,
+                        plaintext=tok_val,
+                        owner_scope=owner_scope,
+                        field_type=&#34;compose&#34;,
+                    )
+                    rebuilt.append(sealed_part)
+                else:
+                    rebuilt.append(tok_val)
+            return &#34;compose:&#34; + &#34; + &#34;.join(rebuilt)
+
+        if is_rsa_blob(raw_val):
+            raw_bytes = decode_legacy_rsa_bytes_literal(raw_val)
+            pt = rsa_decryptor.decrypt(raw_bytes).decode(&#34;utf-8&#34;)
+        else:
+            pt = raw_val
+        return seal_value_with_raw_dek(
+            keyset_public_id=keyset_public_id,
+            kid=kid,
+            dek=dek,
+            plaintext=pt,
+            owner_scope=owner_scope,
+            field_type=default_field_type,
+        )
+
+    @staticmethod
+    def _seal_fallback_field(
+        raw_fb: Any,
+        *,
+        rsa_decryptor: Any,
+        keyset_public_id: str,
+        kid: str,
+        dek: bytes,
+        owner_scope: str,
+    ) -&gt; Any:
+        if raw_fb in (None, &#34;&#34;, []):
+            return raw_fb
+        if isinstance(raw_fb, str):
+            stripped = raw_fb.strip()
+            if not stripped:
+                return raw_fb
+            if _is_profile_ref_token(stripped):
+                return raw_fb
+            if (
+                stripped.startswith(&#34;@&#34;)
+                and not stripped.startswith(&#34;@@&#34;)
+                and &#34;,&#34; in stripped
+                and all(_is_profile_ref_token(p.strip()) for p in stripped.split(&#34;,&#34;))
+            ):
+                return raw_fb
+            if is_compose_expression(stripped) or not stripped.startswith((&#34;[&#34;, &#34;{&#34;)):
+                return SecurityHandler._seal_scalar_or_compose(
+                    stripped,
+                    rsa_decryptor=rsa_decryptor,
+                    keyset_public_id=keyset_public_id,
+                    kid=kid,
+                    dek=dek,
+                    owner_scope=owner_scope,
+                    default_field_type=&#34;node.fallback&#34;,
+                )
+
+        entries = validate_fallback_entries(raw_fb)
+        out_entries: list[Any] = []
+        for item in entries:
+            if isinstance(item, str):
+                out_entries.append(
+                    SecurityHandler._seal_scalar_or_compose(
+                        item,
+                        rsa_decryptor=rsa_decryptor,
+                        keyset_public_id=keyset_public_id,
+                        kid=kid,
+                        dek=dek,
+                        owner_scope=owner_scope,
+                        default_field_type=&#34;node.fallback&#34;,
+                    )
+                )
+            elif isinstance(item, dict):
+                copy_item = deepcopy(item)
+                pw = copy_item.get(&#34;password&#34;)
+                if isinstance(pw, list):
+                    copy_item[&#34;password&#34;] = [
+                        SecurityHandler._seal_scalar_or_compose(
+                            p_it,
+                            rsa_decryptor=rsa_decryptor,
+                            keyset_public_id=keyset_public_id,
+                            kid=kid,
+                            dek=dek,
+                            owner_scope=owner_scope,
+                            default_field_type=&#34;node.fallback&#34;,
+                        )
+                        for p_it in pw
+                    ]
+                elif isinstance(pw, str) and pw != &#34;&#34;:
+                    copy_item[&#34;password&#34;] = SecurityHandler._seal_scalar_or_compose(
+                        pw,
+                        rsa_decryptor=rsa_decryptor,
+                        keyset_public_id=keyset_public_id,
+                        kid=kid,
+                        dek=dek,
+                        owner_scope=owner_scope,
+                        default_field_type=&#34;node.fallback&#34;,
+                    )
+                out_entries.append(copy_item)
+        return out_entries
+
+    @staticmethod
+    def _verify_all_data_tokens_with_dek(
+        data: dict[str, Any],
+        *,
+        keyset_public_id: str,
+        deks: dict[str, bytes],
+    ) -&gt; int:
+        verified = 0
+
+        def _check_scalar(val: Any, owner_scope: str, default_ft: str) -&gt; int:
+            if not isinstance(val, str) or val == &#34;&#34;:
+                return 0
+            if _is_profile_ref_token(val):
+                return 0
+            if is_rsa_blob(val):
+                raise LegacyCiphertextRejectedError(
+                    f&#34;Legacy RSA blob present in {owner_scope} after v2 seal&#34;
+                )
+            if is_compose_expression(val):
+                cnt = 0
+                for tok_type, tok_val in _tokenize_compose_body(val[len(&#34;compose:&#34;):]):
+                    if tok_type == &#34;rsa_blob&#34;:
+                        raise LegacyCiphertextRejectedError(
+                            f&#34;Legacy RSA blob in compose for {owner_scope}&#34;
+                        )
+                    if tok_type in (&#34;bare_lit&#34;, &#34;quoted_lit&#34;) and is_enc_v2_blob(tok_val):
+                        verify_token_with_raw_dek(
+                            keyset_public_id=keyset_public_id,
+                            deks=deks,
+                            token=tok_val,
+                            owner_scope=owner_scope,
+                            field_type=&#34;compose&#34;,
+                        )
+                        cnt += 1
+                return cnt
+            if is_enc_v2_blob(val):
+                verify_token_with_raw_dek(
+                    keyset_public_id=keyset_public_id,
+                    deks=deks,
+                    token=val,
+                    owner_scope=owner_scope,
+                    field_type=default_ft,
+                )
+                return 1
+            return 0
+
+        for _coord, entry in _walk_connection_entries(data.get(&#34;connections&#34;, {})):
+            uid = entry.get(&#34;unique_id&#34;)
+            if not isinstance(uid, str) or not uid:
+                raise KeybagIntegrityError(&#34;Migrated node is missing unique_id&#34;)
+            scope = f&#34;node:{uid}&#34;
+            pw = entry.get(&#34;password&#34;)
+            if isinstance(pw, list):
+                for item in pw:
+                    verified += _check_scalar(item, scope, &#34;node.password&#34;)
+            else:
+                verified += _check_scalar(pw, scope, &#34;node.password&#34;)
+            for fb_src in (
+                entry.get(&#34;fallback&#34;),
+                entry.get(&#34;tags&#34;, {}).get(&#34;fallback&#34;) if isinstance(entry.get(&#34;tags&#34;), dict) else None,
+            ):
+                if fb_src in (None, &#34;&#34;, []):
+                    continue
+                for fb_item in validate_fallback_entries(fb_src):
+                    if isinstance(fb_item, str):
+                        verified += _check_scalar(fb_item, scope, &#34;node.fallback&#34;)
+                    elif isinstance(fb_item, dict):
+                        fb_pw = fb_item.get(&#34;password&#34;)
+                        if isinstance(fb_pw, list):
+                            for p in fb_pw:
+                                verified += _check_scalar(p, scope, &#34;node.fallback&#34;)
+                        else:
+                            verified += _check_scalar(fb_pw, scope, &#34;node.fallback&#34;)
+
+        for pname, prof in data.get(&#34;profiles&#34;, {}).items():
+            if not isinstance(prof, dict):
+                continue
+            scope = f&#34;profile:{pname}&#34;
+            pw = prof.get(&#34;password&#34;)
+            if isinstance(pw, list):
+                for item in pw:
+                    verified += _check_scalar(item, scope, &#34;node.password&#34;)
+            else:
+                verified += _check_scalar(pw, scope, &#34;node.password&#34;)
+            if prof.get(&#34;fallback&#34;) not in (None, &#34;&#34;, []):
+                for fb_item in validate_fallback_entries(prof[&#34;fallback&#34;]):
+                    if isinstance(fb_item, str):
+                        verified += _check_scalar(fb_item, scope, &#34;node.fallback&#34;)
+                    elif isinstance(fb_item, dict):
+                        fb_pw = fb_item.get(&#34;password&#34;)
+                        if isinstance(fb_pw, list):
+                            for p in fb_pw:
+                                verified += _check_scalar(p, scope, &#34;node.fallback&#34;)
+                        else:
+                            verified += _check_scalar(fb_pw, scope, &#34;node.fallback&#34;)
+
+        ai_cfg = data.get(&#34;config&#34;, {}).get(&#34;ai&#34;)
+        if isinstance(ai_cfg, dict):
+            for key, ft in ((&#34;engineer_api_key&#34;, &#34;ai.engineer.api_key&#34;), (&#34;architect_api_key&#34;, &#34;ai.architect.api_key&#34;)):
+                v = ai_cfg.get(key)
+                if is_enc_v2_blob(v):
+                    verify_token_with_raw_dek(
+                        keyset_public_id=keyset_public_id,
+                        deks=deks,
+                        token=v,
+                        owner_scope=&#34;global:ai&#34;,
+                        field_type=ft,
+                    )
+                    verified += 1
+            for auth_k, ft in ((&#34;engineer_auth&#34;, &#34;ai.engineer.api_key&#34;), (&#34;architect_auth&#34;, &#34;ai.architect.api_key&#34;)):
+                auth_dict = ai_cfg.get(auth_k)
+                if isinstance(auth_dict, dict) and is_enc_v2_blob(auth_dict.get(&#34;api_key&#34;)):
+                    verify_token_with_raw_dek(
+                        keyset_public_id=keyset_public_id,
+                        deks=deks,
+                        token=auth_dict[&#34;api_key&#34;],
+                        owner_scope=&#34;global:ai&#34;,
+                        field_type=ft,
+                    )
+                    verified += 1
+
+        sso_cfg = data.get(&#34;config&#34;, {}).get(&#34;sso&#34;)
+        if isinstance(sso_cfg, dict) and isinstance(sso_cfg.get(&#34;providers&#34;), dict):
+            for prov_name, prov_data in sso_cfg[&#34;providers&#34;].items():
+                if isinstance(prov_data, dict) and is_enc_v2_blob(prov_data.get(&#34;secret&#34;)):
+                    verify_token_with_raw_dek(
+                        keyset_public_id=keyset_public_id,
+                        deks=deks,
+                        token=prov_data[&#34;secret&#34;],
+                        owner_scope=f&#34;sso:{prov_name}&#34;,
+                        field_type=&#34;sso.secret&#34;,
+                    )
+                    verified += 1
+
+        return verified
+
+    def _migrate_resume(self, cfg: Any, journal_path: str) -&gt; dict[str, Any]:
+        journal = json.loads(read_regular_0600_text(journal_path, strict_mode=True))
+        state = journal.get(&#34;state&#34;)
+        if state not in (&#34;staging&#34;, &#34;committing&#34;):
+            raise KeybagIntegrityError(f&#34;Unsupported migration journal state: {state!r}&#34;)
+
+        config_dir = cfg.defaultdir
+        pub_id = str(journal[&#34;keyset_public_id&#34;])
+        target_kb_sha = str(journal[&#34;target_keybag_sha256&#34;])
+        target_cfg_sha = str(journal[&#34;target_config_sha256&#34;])
+        staged_kb = str(journal[&#34;staged_keybag_path&#34;])
+        staged_cfg = str(journal[&#34;staged_config_path&#34;])
+        keyring_acc = journal.get(&#34;keyring_account&#34;)
+
+        with cfg._mutation_lock, VaultFileLock(config_dir, non_blocking=True):
+            _assert_no_active_journals_locked(config_dir, allow_migrate_journal=True)
+            if state == &#34;staging&#34;:
+                if keyring_acc:
+                    kr = TokenStore._get_secure_keyring_backend()
+                    raw_kr = None
+                    if kr is not None:
+                        with suppress(Exception):
+                            raw_kr = TokenStore._call_keyring_with_timeout(
+                                kr.get_password, KEYRING_SERVICE_NAME, keyring_acc
+                            )
+                    if not raw_kr:
+                        raise InvalidConfigurationError(
+                            &#34;Migration interrupted in staging state before keyring commit; run &#39;connpy security migrate --rollback&#39;.&#34;
+                        )
+                journal[&#34;state&#34;] = &#34;committing&#34;
+                atomic_write_0600_bytes(journal_path, json.dumps(journal, indent=2).encode(&#34;utf-8&#34;))
+
+            # Idempotent committing phase (offline while vault is locked!)
+            if os.path.lexists(staged_kb):
+                kb_bytes = read_regular_0600_text(staged_kb, strict_mode=True, max_bytes=2 * 1048576).encode(&#34;utf-8&#34;)
+                if hashlib.sha256(kb_bytes).hexdigest() != target_kb_sha:
+                    raise KeybagIntegrityError(&#34;Staged keybag SHA-256 mismatch during --resume&#34;)
+                os.replace(staged_kb, cfg.keybag_path)
+            elif os.path.lexists(cfg.keybag_path):
+                kb_bytes = read_regular_0600_text(cfg.keybag_path, strict_mode=True, max_bytes=2 * 1048576).encode(&#34;utf-8&#34;)
+                if hashlib.sha256(kb_bytes).hexdigest() != target_kb_sha:
+                    raise KeybagIntegrityError(&#34;Committed keybag SHA-256 mismatch during --resume&#34;)
+            else:
+                raise KeybagIntegrityError(&#34;Neither staged nor live keybag.json found during --resume&#34;)
+
+            _sync_vault_keyset_locked(config_dir, pub_id, allow_migrate_journal=True)
+
+            if os.path.lexists(staged_cfg):
+                cfg_bytes = read_regular_0600_text(staged_cfg, strict_mode=True, max_bytes=16 * 1048576).encode(&#34;utf-8&#34;)
+                if hashlib.sha256(cfg_bytes).hexdigest() != target_cfg_sha:
+                    raise KeybagIntegrityError(&#34;Staged config.yaml SHA-256 mismatch during --resume&#34;)
+                os.replace(staged_cfg, cfg.file)
+            elif os.path.lexists(cfg.file):
+                cfg_bytes = read_regular_0600_text(cfg.file, strict_mode=True, max_bytes=16 * 1048576).encode(&#34;utf-8&#34;)
+                if hashlib.sha256(cfg_bytes).hexdigest() != target_cfg_sha:
+                    raise KeybagIntegrityError(&#34;Committed config.yaml SHA-256 mismatch during --resume&#34;)
+            else:
+                raise KeybagIntegrityError(&#34;Neither staged nor live config.yaml found during --resume&#34;)
+
+            _fsync_dir(config_dir)
+
+            with suppress(OSError):
+                if os.path.lexists(cfg.cachefile):
+                    os.unlink(cfg.cachefile)
+
+            # Reload live config in memory safely before removing journal last
+            live_data = yaml.safe_load(
+                read_regular_0600_text(cfg.file, strict_mode=True, max_bytes=16 * 1048576)
+            )
+            cfg.config.clear()
+            cfg.config.update(deepcopy(live_data[&#34;config&#34;]))
+            cfg.connections.clear()
+            cfg.connections.update(deepcopy(live_data[&#34;connections&#34;]))
+            cfg.profiles.clear()
+            cfg.profiles.update(deepcopy(live_data[&#34;profiles&#34;]))
+            cfg._loaded_config_sha256 = target_cfg_sha
+            cfg._recovery_readonly = False
+            cfg._invalidate_connections_index_unlocked()
+
+            with suppress(OSError):
+                if os.path.lexists(staged_kb):
+                    os.unlink(staged_kb)
+            with suppress(OSError):
+                if os.path.lexists(staged_cfg):
+                    os.unlink(staged_cfg)
+            os.unlink(journal_path)
+            _fsync_dir(config_dir)
+
+        printer.success(&#34;Migration resumed and finalized cleanly.&#34;)
+        printer.warning(_V1_DOWNGRADE_WARNING)
+        self._flush_pending_sync_after_security_op()
+        return {&#34;status&#34;: &#34;migrated&#34;, &#34;resumed&#34;: True, &#34;keyset_public_id&#34;: pub_id}
+
+    def _migrate_rollback(self, cfg: Any, journal_path: str) -&gt; dict[str, Any]:
+        journal = json.loads(read_regular_0600_text(journal_path, strict_mode=True))
+        config_dir = cfg.defaultdir
+        src_cfg_sha = str(journal[&#34;source_config_sha256&#34;])
+        src_osk_sha = str(journal[&#34;source_osk_sha256&#34;])
+        bak_cfg = str(journal[&#34;bak_config_path&#34;])
+        bak_osk = str(journal[&#34;bak_osk_path&#34;])
+        staged_kb = str(journal[&#34;staged_keybag_path&#34;])
+        staged_cfg = str(journal[&#34;staged_config_path&#34;])
+        keyring_acc = journal.get(&#34;keyring_account&#34;)
+
+        with cfg._mutation_lock, VaultFileLock(config_dir, non_blocking=True):
+            _assert_no_active_journals_locked(config_dir, allow_migrate_journal=True)
+            if os.path.lexists(bak_cfg):
+                bak_cfg_bytes = read_regular_0600_text(bak_cfg, strict_mode=True, max_bytes=16 * 1048576).encode(&#34;utf-8&#34;)
+                if hashlib.sha256(bak_cfg_bytes).hexdigest() != src_cfg_sha:
+                    raise KeybagIntegrityError(&#34;Backup config.yaml.v1.bak SHA-256 mismatch during --rollback&#34;)
+                atomic_write_0600_bytes(cfg.file, bak_cfg_bytes)
+            if os.path.lexists(bak_osk):
+                bak_osk_bytes = read_regular_0600_text(bak_osk, strict_mode=True, max_bytes=1048576).encode(&#34;utf-8&#34;)
+                if hashlib.sha256(bak_osk_bytes).hexdigest() != src_osk_sha:
+                    raise KeybagIntegrityError(&#34;Backup .osk.bak SHA-256 mismatch during --rollback&#34;)
+                atomic_write_0600_bytes(cfg.key, bak_osk_bytes)
+
+            for p in (
+                cfg.keybag_path,
+                os.path.join(config_dir, VAULT_KEYSET_FILENAME),
+                staged_kb,
+                staged_cfg,
+                cfg.cachefile,
+            ):
+                if p and os.path.lexists(p):
+                    with suppress(OSError):
+                        os.unlink(p)
+
+            if keyring_acc:
+                kr = TokenStore._get_secure_keyring_backend()
+                if kr is not None:
+                    with suppress(Exception):
+                        TokenStore._call_keyring_with_timeout(
+                            kr.delete_password,
+                            KEYRING_SERVICE_NAME,
+                            keyring_acc,
+                            write_scope_uri=keyring_acc,
+                        )
+
+            purge_session_caches(config_dir, None)
+            if cfg.secret_store is not None:
+                cfg.secret_store.lock(local_only=False, purge_all_dir=True)
+
+            if os.path.lexists(cfg.file):
+                restored = yaml.safe_load(
+                    read_regular_0600_text(cfg.file, strict_mode=True, max_bytes=16 * 1048576)
+                )
+                cfg.config.clear()
+                cfg.config.update(deepcopy(restored[&#34;config&#34;]))
+                cfg.connections.clear()
+                cfg.connections.update(deepcopy(restored[&#34;connections&#34;]))
+                cfg.profiles.clear()
+                cfg.profiles.update(deepcopy(restored[&#34;profiles&#34;]))
+                cfg._loaded_config_sha256 = src_cfg_sha
+            cfg._recovery_readonly = False
+            cfg._invalidate_connections_index_unlocked()
+
+            with suppress(OSError):
+                if os.path.lexists(bak_cfg):
+                    os.unlink(bak_cfg)
+            with suppress(OSError):
+                if os.path.lexists(bak_osk):
+                    os.unlink(bak_osk)
+
+            os.unlink(journal_path)
+            _fsync_dir(config_dir)
+
+        printer.success(&#34;Vault migration rolled back cleanly to v1 state.&#34;)
+        return {&#34;status&#34;: &#34;rolled_back&#34;}
+
+    def migrate(
+        self,
+        *,
+        resume: bool = False,
+        rollback: bool = False,
+        reject_pending_proposals: bool = False,
+        passphrase_provider: Callable[[str], str] | None = None,
+        confirm_passphrase_provider: Callable[[str], str] | None = None,
+        confirm_recovery_provider: Callable[[str], str] | None = None,
+        kdf_params: dict[str, int] | None = None,
+        _on_phase_c_stage: Callable[[str], None] | None = None,
+        json_output: bool = False,
+    ) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Execute crash-journaled three-phase v1 -&gt; enc:v2 vault migration.&#34;&#34;&#34;
+        cfg = self.app.config
+        config_dir = cfg.defaultdir
+        journal_path = os.path.join(config_dir, MIGRATE_JOURNAL_FILENAME)
+
+        if resume and rollback:
+            raise InvalidConfigurationError(&#34;Cannot specify both --resume and --rollback&#34;)
+        if resume:
+            if not os.path.lexists(journal_path):
+                raise InvalidConfigurationError(&#34;No interrupted migration journal found to resume&#34;)
+            return self._migrate_resume(cfg, journal_path)
+        if rollback:
+            if not os.path.lexists(journal_path):
+                raise InvalidConfigurationError(&#34;No interrupted migration journal found to roll back&#34;)
+            return self._migrate_rollback(cfg, journal_path)
+
+        if os.path.lexists(journal_path):
+            raise InvalidConfigurationError(
+                f&#34;Interrupted migration journal exists ({journal_path}); run --resume or --rollback first.&#34;
+            )
+        if not is_argon2_available():
+            raise SecretStoreDependencyError(
+                &#34;Argon2id support is required for enc:v2 migration; install connpy[security] (argon2-cffi) or libargon2.&#34;
+            )
+
+        # Phase A: brief lock to snapshot v1 files, validate profile names &amp; proposals, verify 100% RSA decrypt
+        with cfg._mutation_lock, VaultFileLock(config_dir, non_blocking=True):
+            _assert_no_active_journals_locked(config_dir, allow_migrate_journal=True)
+            if os.path.lexists(cfg.keybag_path) or cfg.config.get(&#34;min_security_version&#34;, 1) &gt;= 2:
+                raise InvalidConfigurationError(&#34;Vault is already upgraded to enc:v2&#34;)
+
+            src_cfg_bytes = read_regular_0600_text(cfg.file, strict_mode=True, max_bytes=16 * 1048576).encode(&#34;utf-8&#34;)
+            src_osk_bytes = read_regular_0600_text(cfg.key, strict_mode=True, max_bytes=1048576).encode(&#34;utf-8&#34;)
+            src_cfg_sha = hashlib.sha256(src_cfg_bytes).hexdigest()
+            src_osk_sha = hashlib.sha256(src_osk_bytes).hexdigest()
+
+            raw_data = yaml.safe_load(src_cfg_bytes.decode(&#34;utf-8&#34;))
+            cfg._validate_config_strict(raw_data, allow_dup_diag=False)
+
+            # Validate every legacy profile name before sealing
+            bad_profiles: list[str] = []
+            for pname in raw_data.get(&#34;profiles&#34;, {}):
+                try:
+                    validate_profile_name(pname)
+                except InvalidConfigurationError:
+                    bad_profiles.append(str(pname))
+            if bad_profiles:
+                raise InvalidConfigurationError(
+                    f&#34;Invalid legacy profile name(s) {bad_profiles}; rename or delete them with &#39;connpy profile&#39; before migrating.&#34;
+                )
+
+            self._check_or_reject_pending_proposals(cfg, reject_pending=reject_pending_proposals)
+
+            from Crypto.Cipher import PKCS1_OAEP
+            from Crypto.PublicKey import RSA
+
+            rsa_key = RSA.import_key(src_osk_bytes)
+            rsa_decryptor = PKCS1_OAEP.new(rsa_key)
+
+            # Verify 100% legacy RSA decryption succeeds before releasing lock
+            def _verify_v1_rsa(val: Any, ctx: str) -&gt; None:
+                if isinstance(val, str):
+                    if is_rsa_blob(val):
+                        try:
+                            rsa_decryptor.decrypt(decode_legacy_rsa_bytes_literal(val)).decode(&#34;utf-8&#34;)
+                        except Exception as exc:  # noqa: BLE001
+                            raise InvalidConfigurationError(
+                                f&#34;Failed to decrypt legacy RSA secret at {ctx}: {exc}&#34;
+                            ) from None
+                    elif is_compose_expression(val):
+                        for tok_type, tok_val in _tokenize_compose_body(val[len(&#34;compose:&#34;):]):
+                            if tok_type == &#34;rsa_blob&#34;:
+                                try:
+                                    rsa_decryptor.decrypt(decode_legacy_rsa_bytes_literal(tok_val)).decode(&#34;utf-8&#34;)
+                                except Exception as exc:  # noqa: BLE001
+                                    raise InvalidConfigurationError(
+                                        f&#34;Failed to decrypt legacy RSA secret in compose at {ctx}: {exc}&#34;
+                                    ) from None
+                elif isinstance(val, list):
+                    for it in val:
+                        _verify_v1_rsa(it, ctx)
+                elif isinstance(val, dict):
+                    for v_it in val.values():
+                        _verify_v1_rsa(v_it, ctx)
+
+            _verify_v1_rsa(raw_data[&#34;connections&#34;], &#34;connections&#34;)
+            _verify_v1_rsa(raw_data[&#34;profiles&#34;], &#34;profiles&#34;)
+            _verify_v1_rsa(raw_data[&#34;config&#34;].get(&#34;ai&#34;), &#34;config.ai&#34;)
+            _verify_v1_rsa(raw_data[&#34;config&#34;].get(&#34;sso&#34;), &#34;config.sso&#34;)
+            snapshot_data = deepcopy(raw_data)
+
+        # Phase B (strictly lock-free): interactive prompts, Argon2id KDF, and full enc:v2 sealing
+        pw_fn = passphrase_provider or getpass.getpass
+        passphrase = pw_fn(&#34;New vault passphrase (min 12 non-whitespace chars): &#34;)
+        if not isinstance(passphrase, str) or len(passphrase.strip()) &lt; MIN_PASSPHRASE_STRIPPED_LEN:
+            raise InvalidConfigurationError(
+                f&#34;Passphrase must contain at least {MIN_PASSPHRASE_STRIPPED_LEN} non-whitespace characters&#34;
+            )
+        conf_fn = confirm_passphrase_provider or pw_fn
+        confirm_pw = conf_fn(&#34;Confirm new vault passphrase: &#34;)
+        if confirm_pw != passphrase:
+            raise InvalidConfigurationError(&#34;Passphrase confirmation did not match&#34;)
+
+        kr_backend = TokenStore._get_secure_keyring_backend()
+        bundle = cfg.secret_store.build_initial_migration_bundle(
+            dir_hash16=cfg.secret_store.dir_hash16,
+            passphrase=passphrase,
+            kdf_params=kdf_params,
+            include_keyring_slot=(kr_backend is not None),
+        )
+        keybag_dict = bundle[&#34;keybag_dict&#34;]
+        dek = bundle[&#34;dek&#34;]
+        kid = bundle[&#34;active_kid&#34;]
+        pub_id = bundle[&#34;keyset_public_id&#34;]
+        recovery_key = bundle[&#34;recovery_key&#34;]
+        keyring_account = bundle[&#34;keyring_account&#34;]
+        keyring_secret = bundle[&#34;keyring_secret&#34;]
+
+        if confirm_recovery_provider is not None:
+            entered = confirm_recovery_provider(recovery_key)
+            if entered != recovery_key and entered.replace(&#34;-&#34;, &#34;&#34;).lower() != recovery_key.replace(&#34;-&#34;, &#34;&#34;).lower()[-8:]:
+                raise InvalidConfigurationError(&#34;Recovery key confirmation did not match&#34;)
+        elif passphrase_provider is None and confirm_passphrase_provider is None:
+            printer.warning(f&#34;SAVE YOUR RECOVERY KEY OFFLINE: {recovery_key}&#34;)
+
+        target_data = deepcopy(snapshot_data)
+        target_data[&#34;config&#34;][&#34;min_security_version&#34;] = 2
+
+        seen_uids: set[str] = set()
+        for coord, entry in _walk_connection_entries(target_data[&#34;connections&#34;]):
+            uid = entry.get(&#34;unique_id&#34;)
+            if not isinstance(uid, str) or not uid:
+                uid = generate_node_unique_id()
+                entry[&#34;unique_id&#34;] = uid
+            if uid in seen_uids:
+                raise InvalidConfigurationError(f&#34;Duplicate node unique_id {uid!r} at {coord}; run &#39;repair-ids&#39; first&#34;)
+            seen_uids.add(uid)
+            scope = f&#34;node:{uid}&#34;
+            pw = entry.get(&#34;password&#34;, &#34;&#34;)
+            if isinstance(pw, list):
+                entry[&#34;password&#34;] = [
+                    self._seal_scalar_or_compose(
+                        item,
+                        rsa_decryptor=rsa_decryptor,
+                        keyset_public_id=pub_id,
+                        kid=kid,
+                        dek=dek,
+                        owner_scope=scope,
+                        default_field_type=&#34;node.password&#34;,
+                    )
+                    for item in pw
+                ]
+            elif isinstance(pw, str) and pw != &#34;&#34;:
+                entry[&#34;password&#34;] = self._seal_scalar_or_compose(
+                    pw,
+                    rsa_decryptor=rsa_decryptor,
+                    keyset_public_id=pub_id,
+                    kid=kid,
+                    dek=dek,
+                    owner_scope=scope,
+                    default_field_type=&#34;node.password&#34;,
+                )
+            if &#34;fallback&#34; in entry and entry[&#34;fallback&#34;] not in (None, &#34;&#34;, []):
+                entry[&#34;fallback&#34;] = self._seal_fallback_field(
+                    entry[&#34;fallback&#34;],
+                    rsa_decryptor=rsa_decryptor,
+                    keyset_public_id=pub_id,
+                    kid=kid,
+                    dek=dek,
+                    owner_scope=scope,
+                )
+            if isinstance(entry.get(&#34;tags&#34;), dict) and entry[&#34;tags&#34;].get(&#34;fallback&#34;) not in (None, &#34;&#34;, []):
+                entry[&#34;tags&#34;][&#34;fallback&#34;] = self._seal_fallback_field(
+                    entry[&#34;tags&#34;][&#34;fallback&#34;],
+                    rsa_decryptor=rsa_decryptor,
+                    keyset_public_id=pub_id,
+                    kid=kid,
+                    dek=dek,
+                    owner_scope=scope,
+                )
+
+        for pname, prof in target_data[&#34;profiles&#34;].items():
+            if not isinstance(prof, dict):
+                continue
+            scope = f&#34;profile:{pname}&#34;
+            pw = prof.get(&#34;password&#34;, &#34;&#34;)
+            if isinstance(pw, list):
+                prof[&#34;password&#34;] = [
+                    self._seal_scalar_or_compose(
+                        item,
+                        rsa_decryptor=rsa_decryptor,
+                        keyset_public_id=pub_id,
+                        kid=kid,
+                        dek=dek,
+                        owner_scope=scope,
+                        default_field_type=&#34;node.password&#34;,
+                    )
+                    for item in pw
+                ]
+            elif isinstance(pw, str) and pw != &#34;&#34;:
+                prof[&#34;password&#34;] = self._seal_scalar_or_compose(
+                    pw,
+                    rsa_decryptor=rsa_decryptor,
+                    keyset_public_id=pub_id,
+                    kid=kid,
+                    dek=dek,
+                    owner_scope=scope,
+                    default_field_type=&#34;node.password&#34;,
+                )
+            if &#34;fallback&#34; in prof and prof[&#34;fallback&#34;] not in (None, &#34;&#34;, []):
+                prof[&#34;fallback&#34;] = self._seal_fallback_field(
+                    prof[&#34;fallback&#34;],
+                    rsa_decryptor=rsa_decryptor,
+                    keyset_public_id=pub_id,
+                    kid=kid,
+                    dek=dek,
+                    owner_scope=scope,
+                )
+
+        ai_cfg = target_data[&#34;config&#34;].get(&#34;ai&#34;)
+        if isinstance(ai_cfg, dict):
+            for key, ft in ((&#34;engineer_api_key&#34;, &#34;ai.engineer.api_key&#34;), (&#34;architect_api_key&#34;, &#34;ai.architect.api_key&#34;)):
+                val = ai_cfg.get(key)
+                if isinstance(val, str) and val != &#34;&#34; and not val.startswith((&#34;$&#34;, &#34;@&#34;)):
+                    if is_rsa_blob(val):
+                        val = rsa_decryptor.decrypt(decode_legacy_rsa_bytes_literal(val)).decode(&#34;utf-8&#34;)
+                    ai_cfg[key] = seal_value_with_raw_dek(
+                        keyset_public_id=pub_id,
+                        kid=kid,
+                        dek=dek,
+                        plaintext=val,
+                        owner_scope=&#34;global:ai&#34;,
+                        field_type=ft,
+                    )
+            for auth_k, ft in ((&#34;engineer_auth&#34;, &#34;ai.engineer.api_key&#34;), (&#34;architect_auth&#34;, &#34;ai.architect.api_key&#34;)):
+                ad = ai_cfg.get(auth_k)
+                if isinstance(ad, dict) and isinstance(ad.get(&#34;api_key&#34;), str) and ad[&#34;api_key&#34;] != &#34;&#34; and not ad[&#34;api_key&#34;].startswith((&#34;$&#34;, &#34;@&#34;)):
+                    ak = ad[&#34;api_key&#34;]
+                    if is_rsa_blob(ak):
+                        ak = rsa_decryptor.decrypt(decode_legacy_rsa_bytes_literal(ak)).decode(&#34;utf-8&#34;)
+                    ad[&#34;api_key&#34;] = seal_value_with_raw_dek(
+                        keyset_public_id=pub_id,
+                        kid=kid,
+                        dek=dek,
+                        plaintext=ak,
+                        owner_scope=&#34;global:ai&#34;,
+                        field_type=ft,
+                    )
+
+        sso_cfg = target_data[&#34;config&#34;].get(&#34;sso&#34;)
+        if isinstance(sso_cfg, dict) and isinstance(sso_cfg.get(&#34;providers&#34;), dict):
+            for prov_name, prov_data in sso_cfg[&#34;providers&#34;].items():
+                if not isinstance(prov_data, dict):
+                    continue
+                validate_sso_provider_name(prov_name)
+                sec_val = prov_data.get(&#34;secret&#34;)
+                if isinstance(sec_val, str) and sec_val != &#34;&#34; and not sec_val.startswith(&#34;$&#34;):
+                    if is_rsa_blob(sec_val):
+                        sec_val = rsa_decryptor.decrypt(decode_legacy_rsa_bytes_literal(sec_val)).decode(&#34;utf-8&#34;)
+                    prov_data[&#34;secret&#34;] = seal_value_with_raw_dek(
+                        keyset_public_id=pub_id,
+                        kid=kid,
+                        dek=dek,
+                        plaintext=sec_val,
+                        owner_scope=f&#34;sso:{prov_name}&#34;,
+                        field_type=&#34;sso.secret&#34;,
+                    )
+
+        # AEAD verify every sealed token in target_data BEFORE acquiring Phase C commit locks
+        self._verify_all_data_tokens_with_dek(
+            target_data,
+            keyset_public_id=pub_id,
+            deks={kid: dek},
+        )
+
+        from ..configfile import NoAliasDumper
+
+        staged_kb_bytes = json.dumps(keybag_dict, indent=2, sort_keys=False).encode(&#34;utf-8&#34;)
+        staged_cfg_bytes = yaml.dump(
+            target_data,
+            Dumper=NoAliasDumper,
+            default_flow_style=False,
+            sort_keys=False,
+        ).encode(&#34;utf-8&#34;)
+        target_kb_sha = hashlib.sha256(staged_kb_bytes).hexdigest()
+        target_cfg_sha = hashlib.sha256(staged_cfg_bytes).hexdigest()
+
+        bak_cfg_path = os.path.join(config_dir, &#34;config.yaml.v1.bak&#34;)
+        bak_osk_path = os.path.join(config_dir, &#34;.osk.bak&#34;)
+        staged_kb_path = os.path.join(config_dir, &#34;.keybag.json.staged&#34;)
+        staged_cfg_path = os.path.join(config_dir, &#34;.config.yaml.staged&#34;)
+
+        def _hook(stage: str) -&gt; None:
+            if _on_phase_c_stage is not None:
+                _on_phase_c_stage(stage)
+
+        # Phase C: CAS verification -&gt; crash journal -&gt; keyring -&gt; atomic commit
+        with cfg._mutation_lock, VaultFileLock(config_dir, non_blocking=True):
+            _assert_no_active_journals_locked(config_dir, allow_migrate_journal=True)
+            cur_cfg_bytes = read_regular_0600_text(cfg.file, strict_mode=True, max_bytes=16 * 1048576).encode(&#34;utf-8&#34;)
+            cur_osk_bytes = read_regular_0600_text(cfg.key, strict_mode=True, max_bytes=1048576).encode(&#34;utf-8&#34;)
+            if hashlib.sha256(cur_cfg_bytes).hexdigest() != src_cfg_sha:
+                raise InvalidConfigurationError(&#34;Concurrent modification detected on config.yaml during migration&#34;)
+            if hashlib.sha256(cur_osk_bytes).hexdigest() != src_osk_sha:
+                raise InvalidConfigurationError(&#34;Concurrent modification detected on .osk during migration&#34;)
+
+            self._check_or_reject_pending_proposals(cfg, reject_pending=reject_pending_proposals)
+
+            # Overwrite any stale pre-journal backup/staged remnants cleanly
+            atomic_write_0600_bytes(bak_cfg_path, src_cfg_bytes)
+            atomic_write_0600_bytes(bak_osk_path, src_osk_bytes)
+            atomic_write_0600_bytes(staged_kb_path, staged_kb_bytes)
+            atomic_write_0600_bytes(staged_cfg_path, staged_cfg_bytes)
+
+            journal_doc = {
+                &#34;version&#34;: 1,
+                &#34;state&#34;: &#34;staging&#34;,
+                &#34;created_at&#34;: datetime.datetime.now(_UTC).isoformat(),
+                &#34;source_config_sha256&#34;: src_cfg_sha,
+                &#34;source_osk_sha256&#34;: src_osk_sha,
+                &#34;keyset_public_id&#34;: pub_id,
+                &#34;keyring_account&#34;: keyring_account,
+                &#34;target_keybag_sha256&#34;: target_kb_sha,
+                &#34;target_config_sha256&#34;: target_cfg_sha,
+                &#34;bak_config_path&#34;: bak_cfg_path,
+                &#34;bak_osk_path&#34;: bak_osk_path,
+                &#34;staged_keybag_path&#34;: staged_kb_path,
+                &#34;staged_config_path&#34;: staged_cfg_path,
+            }
+            atomic_write_0600_bytes(journal_path, json.dumps(journal_doc, indent=2).encode(&#34;utf-8&#34;))
+            _hook(&#34;journal_staging&#34;)
+
+            if keyring_account and keyring_secret and kr_backend is not None:
+                TokenStore._call_keyring_with_timeout(
+                    kr_backend.set_password,
+                    KEYRING_SERVICE_NAME,
+                    keyring_account,
+                    keyring_secret,
+                    write_scope_uri=keyring_account,
+                )
+            _hook(&#34;keyring_written&#34;)
+
+            journal_doc[&#34;state&#34;] = &#34;committing&#34;
+            atomic_write_0600_bytes(journal_path, json.dumps(journal_doc, indent=2).encode(&#34;utf-8&#34;))
+            _hook(&#34;journal_committing&#34;)
+
+            os.replace(staged_kb_path, cfg.keybag_path)
+            _hook(&#34;keybag_replaced&#34;)
+
+            _sync_vault_keyset_locked(config_dir, pub_id, allow_migrate_journal=True)
+            _hook(&#34;vault_keyset_synced&#34;)
+
+            os.replace(staged_cfg_path, cfg.file)
+            _fsync_dir(config_dir)
+            _hook(&#34;config_replaced&#34;)
+
+            with suppress(OSError):
+                if os.path.lexists(cfg.cachefile):
+                    os.unlink(cfg.cachefile)
+
+            cfg.config.clear()
+            cfg.config.update(deepcopy(target_data[&#34;config&#34;]))
+            cfg.connections.clear()
+            cfg.connections.update(deepcopy(target_data[&#34;connections&#34;]))
+            cfg.profiles.clear()
+            cfg.profiles.update(deepcopy(target_data[&#34;profiles&#34;]))
+            cfg._loaded_config_sha256 = target_cfg_sha
+            cfg._recovery_readonly = False
+            cfg._invalidate_connections_index_unlocked()
+
+            os.unlink(journal_path)
+            _fsync_dir(config_dir)
+
+        printer.success(&#34;Vault successfully migrated to enc:v2!&#34;)
+        printer.warning(_V1_DOWNGRADE_WARNING)
+        self._flush_pending_sync_after_security_op()
+        out = {
+            &#34;status&#34;: &#34;migrated&#34;,
+            &#34;keyset_public_id&#34;: pub_id,
+            &#34;active_kid&#34;: kid,
+            &#34;recovery_key&#34;: recovery_key,
+            &#34;keyring_enrolled&#34;: bool(keyring_account),
+            &#34;node_count&#34;: len(seen_uids),
+        }
+        if json_output:
+            printer.write_json_stdout(out)
+        return out
+
+    def _flush_pending_sync_after_security_op(self) -&gt; None:
+        services = getattr(self.app, &#34;services&#34;, None)
+        sync_svc = getattr(services, &#34;sync&#34;, None) if services is not None else None
+        if sync_svc is None or _is_mock_obj(sync_svc):
+            return
+        fn = getattr(sync_svc, &#34;flush_pending_sync_best_effort&#34;, None)
+        if callable(fn):
+            with suppress(Exception):
+                fn(
+                    timeout_seconds=PENDING_SYNC_FLUSH_TIMEOUT_SECONDS,
+                    non_interactive=True,
+                )
+
+    def restore_recover(
+        self,
+        *,
+        resume: bool = False,
+        rollback: bool = False,
+        abandon: bool = False,
+        yes: bool = False,
+        json_output: bool = False,
+    ) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Recover from an interrupted Drive restore (.restore.journal.json).&#34;&#34;&#34;
+        selected = int(bool(resume)) + int(bool(rollback)) + int(bool(abandon))
+        if selected != 1:
+            raise InvalidConfigurationError(
+                &#34;Specify exactly one of --resume, --rollback, or --abandon.&#34;
+            )
+        cfg = self.app.config
+        from ..services.sync_service import (
+            abandon_restore_transaction,
+            resume_restore_transaction,
+            rollback_restore_transaction,
+        )
+
+        if resume:
+            res = resume_restore_transaction(cfg)
+            self._flush_pending_sync_after_security_op()
+            msg = &#34;Drive restore resumed and finalized cleanly.&#34;
+        elif rollback:
+            res = rollback_restore_transaction(cfg)
+            msg = &#34;Drive restore rolled back cleanly to pre-image state.&#34;
+        else:
+            res = abandon_restore_transaction(cfg, yes=yes)
+            msg = &#34;Corrupt restore journal abandoned cleanly after structural coherence check.&#34;
+
+        if json_output:
+            printer.write_json_stdout(res)
+        else:
+            printer.success(msg)
+        return res
+
+    def repair_ids(
+        self,
+        *,
+        strip_secrets: bool = False,
+        yes: bool = False,
+        json_output: bool = False,
+    ) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Assign missing node unique_ids and resolve duplicate unique_ids safely.&#34;&#34;&#34;
+        cfg = self.app.config
+        with cfg._mutation_lock, VaultFileLock(cfg.defaultdir):
+            _assert_no_active_journals_locked(cfg.defaultdir)
+            raw_text = read_regular_0600_text(cfg.file, strict_mode=True, max_bytes=16 * 1048576)
+            data = yaml.safe_load(raw_text)
+            cfg._validate_config_strict(data, allow_dup_diag=True)
+
+            v2_active = bool(os.path.lexists(cfg.keybag_path) or data[&#34;config&#34;].get(&#34;min_security_version&#34;, 1) &gt;= 2)
+            unlocked = False
+            if v2_active and cfg.secret_store is not None:
+                with suppress(KeybagLockedError):
+                    unlocked = cfg.secret_store.ensure_unlocked(interactive=False)
+
+            seen_uids: dict[str, tuple[str, str, str]] = {}
+            reassigned: list[dict[str, Any]] = []
+            assigned_missing = 0
+
+            for coord, entry in _walk_connection_entries(data[&#34;connections&#34;]):
+                uid = entry.get(&#34;unique_id&#34;)
+                if not isinstance(uid, str) or not uid:
+                    new_uid = generate_node_unique_id()
+                    while new_uid in seen_uids:
+                        new_uid = generate_node_unique_id()
+                    entry[&#34;unique_id&#34;] = new_uid
+                    seen_uids[new_uid] = coord
+                    assigned_missing += 1
+                    continue
+
+                if uid not in seen_uids:
+                    seen_uids[uid] = coord
+                    continue
+
+                # Duplicate UID found!
+                new_uid = generate_node_unique_id()
+                while new_uid in seen_uids:
+                    new_uid = generate_node_unique_id()
+
+                def _fb_needs_node_rekey(val: Any) -&gt; bool:
+                    if val in (None, &#34;&#34;, []):
+                        return False
+                    if isinstance(val, str):
+                        s = val.strip()
+                        if is_enc_v2_blob(s) or is_compose_expression(s):
+                            return True
+                        if _is_profile_ref_token(s):
+                            return False
+                        if s.startswith(&#34;@&#34;) and not s.startswith(&#34;@@&#34;) and &#34;,&#34; in s:
+                            parts = [p.strip() for p in s.split(&#34;,&#34;) if p.strip()]
+                            if parts and all(_is_profile_ref_token(p) for p in parts):
+                                return False
+                        return True
+                    return True
+
+                has_node_cipher = False
+                pw = entry.get(&#34;password&#34;)
+                if (
+                    isinstance(pw, str)
+                    and (is_enc_v2_blob(pw) or is_compose_expression(pw))
+                ) or (
+                    isinstance(pw, list)
+                    and any(
+                        isinstance(x, str)
+                        and (is_enc_v2_blob(x) or is_compose_expression(x))
+                        for x in pw
+                    )
+                ):
+                    has_node_cipher = True
+                if _fb_needs_node_rekey(entry.get(&#34;fallback&#34;)):
+                    has_node_cipher = True
+                elif isinstance(entry.get(&#34;tags&#34;), dict):
+                    tags_d = entry[&#34;tags&#34;]
+                    if _fb_needs_node_rekey(tags_d.get(&#34;fallback&#34;)) or _fb_needs_node_rekey(
+                        tags_d.get(&#34;_fallback&#34;)
+                    ):
+                        has_node_cipher = True
+
+                if has_node_cipher:
+                    if unlocked and cfg.secret_store is not None:
+                        from ..services.node_service import NodeService
+
+                        rekeyed = NodeService._rekey_cloned_entry_for_new_uid(
+                            cfg,
+                            entry,
+                            src_uid=uid,
+                            new_uid=new_uid,
+                        )
+                        entry.clear()
+                        entry.update(rekeyed)
+                    elif strip_secrets:
+                        if not yes:
+                            raise InvalidConfigurationError(
+                                f&#34;Duplicate unique_id at {coord} holds locked secrets; pass --yes with --strip-secrets to confirm.&#34;
+                            )
+                        _strip_node_bound_secrets(entry)
+                    else:
+                        raise KeybagLockedError(
+                            f&#34;Duplicate unique_id at {coord} has node-bound secrets; unlock vault first or pass --strip-secrets --yes.&#34;
+                        )
+
+                entry[&#34;unique_id&#34;] = new_uid
+                seen_uids[new_uid] = coord
+                reassigned.append({&#34;coord&#34;: coord, &#34;old_uid&#34;: uid, &#34;new_uid&#34;: new_uid})
+
+            cfg._allow_recovery_write = True
+            cfg._recovery_write_scope = &#34;repair-ids&#34;
+            try:
+                cfg.config.clear()
+                cfg.config.update(deepcopy(data[&#34;config&#34;]))
+                cfg.connections.clear()
+                cfg.connections.update(deepcopy(data[&#34;connections&#34;]))
+                cfg.profiles.clear()
+                cfg.profiles.update(deepcopy(data[&#34;profiles&#34;]))
+                cfg._saveconfig_unlocked(cfg.file, _raise_on_error=True)
+                cfg._diagnostic_duplicate_uids = []
+                cfg._recovery_readonly = False
+                cfg._rebuild_uid_index_unlocked(allow_dup_diag=False)
+            finally:
+                cfg._allow_recovery_write = False
+                cfg._recovery_write_scope = None
+
+        out = {
+            &#34;status&#34;: &#34;ok&#34;,
+            &#34;assigned_missing&#34;: assigned_missing,
+            &#34;reassigned_duplicates&#34;: len(reassigned),
+        }
+        if json_output:
+            printer.write_json_stdout(out)
+        else:
+            printer.success(f&#34;ID repair complete (missing assigned={assigned_missing}, duplicates fixed={len(reassigned)})&#34;)
+        return out
+
+    def status(self, *, json_output: bool = False) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Lockless read-only inspection of enc:v2 vault state (never invokes _loadconfig or journal gate).&#34;&#34;&#34;
+        cfg = self.app.config
+        if cfg.secret_store is None:
+            raise KeybagIntegrityError(&#34;SecretStore unavailable&#34;)
+        migrate_j = os.path.join(cfg.defaultdir, MIGRATE_JOURNAL_FILENAME)
+        restore_j = os.path.join(cfg.defaultdir, RESTORE_JOURNAL_FILENAME)
+        has_any_journal = os.path.lexists(migrate_j) or os.path.lexists(restore_j)
+        try:
+            st = cfg.secret_store.get_status(
+                repair_keyset=(not has_any_journal and not bool(getattr(cfg, &#34;_recovery_mode&#34;, False)))
+            )
+        except Exception as exc:  # noqa: BLE001
+            st = {
+                &#34;v2_active&#34;: os.path.lexists(cfg.keybag_path),
+                &#34;keybag_exists&#34;: os.path.lexists(cfg.keybag_path),
+                &#34;migration_journal_present&#34;: os.path.lexists(migrate_j),
+                &#34;restore_journal_present&#34;: os.path.lexists(restore_j),
+                &#34;unlocked&#34;: False,
+                &#34;vault_keyset_repaired&#34;: False,
+                &#34;keybag_error&#34;: sanitize_log_message(str(exc)),
+            }
+        st = dict(st)
+        st[&#34;read_only_mode&#34;] = &#34;repaired_under_vault_lock&#34; if st.get(&#34;vault_keyset_repaired&#34;) else &#34;lockless&#34;
+        st[&#34;lockless_warning&#34;] = (
+            &#34;Read-only lockless snapshot; may observe transient files during a concurrent restore or migration.&#34;
+        )
+        if json_output:
+            printer.write_json_stdout(st)
+        else:
+            printer.info(escape(json.dumps(st, indent=2)))
+            if not has_any_journal:
+                printer.info(
+                    &#34;Note: security status reads locklessly (transient snapshot if restore/migrate is active).&#34;
+                )
+        return st
+
+    def verify(
+        self,
+        *,
+        interactive: bool = False,
+        json_output: bool = False,
+    ) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Verify keybag, .vault.keyset, and enc:v2 envelopes (read-only when recovery_mode=True or journal present).&#34;&#34;&#34;
+        cfg = self.app.config
+        migrate_j = os.path.join(cfg.defaultdir, MIGRATE_JOURNAL_FILENAME)
+        restore_j = os.path.join(cfg.defaultdir, RESTORE_JOURNAL_FILENAME)
+        has_migrate_j = os.path.lexists(migrate_j)
+        has_restore_j = os.path.lexists(restore_j)
+        has_any_journal = has_migrate_j or has_restore_j
+        read_only_verify = has_any_journal or bool(getattr(cfg, &#34;_recovery_mode&#34;, False))
+
+        if not os.path.lexists(cfg.keybag_path):
+            raise InvalidConfigurationError(&#34;Vault is not using enc:v2 (keybag.json not found)&#34;)
+        if not has_any_journal and getattr(cfg, &#34;_diagnostic_duplicate_uids&#34;, []):
+            raise InvalidConfigurationError(
+                f&#34;Duplicate node unique_ids detected: {cfg._diagnostic_duplicate_uids}; run &#39;connpy security repair-ids&#39;.&#34;
+            )
+
+        store = cfg.secret_store
+        assert store is not None
+        st = store.get_status(repair_keyset=not read_only_verify)
+        try:
+            unlocked = store.ensure_unlocked(interactive=interactive, merge_sidecar=False)
+        except KeybagLockedError:
+            if has_any_journal:
+                coherence = verify_live_vault_structural_coherence(cfg.defaultdir)
+                res_locked = {
+                    &#34;status&#34;: &#34;verified_structural_locked&#34;,
+                    &#34;keyset_public_id&#34;: st.get(&#34;keyset_public_id&#34;),
+                    &#34;active_kid&#34;: st.get(&#34;active_kid&#34;),
+                    &#34;unlocked&#34;: False,
+                    &#34;vault_keyset_repaired&#34;: False,
+                    &#34;restore_journal_present&#34;: has_restore_j,
+                    &#34;migration_journal_present&#34;: has_migrate_j,
+                    &#34;coherence&#34;: coherence,
+                }
+                if json_output:
+                    printer.write_json_stdout(res_locked)
+                else:
+                    printer.info(
+                        &#34;Structural verification passed while vault is locked (journal present; no writes performed).&#34;
+                    )
+                return res_locked
+            raise
+        if not unlocked:
+            raise KeybagLockedError(&#34;Unable to unlock vault for full AEAD verification&#34;)
+
+        data = yaml.safe_load(read_regular_0600_text(cfg.file, strict_mode=True, max_bytes=16 * 1048576))
+        cfg._validate_config_strict(data, allow_dup_diag=False)
+
+        verified_tokens = 0
+
+        def _verify_scalar(val: Any, owner_scope: str, default_ft: str) -&gt; None:
+            nonlocal verified_tokens
+            if val in (None, &#34;&#34;) or _is_profile_ref_token(val):
+                return
+            if not isinstance(val, str):
+                raise InvalidConfigurationError(f&#34;Expected string secret in {owner_scope}&#34;)
+            if is_rsa_blob(val):
+                raise LegacyCiphertextRejectedError(f&#34;Legacy RSA blob in {owner_scope} ({default_ft})&#34;)
+            if is_compose_expression(val):
+                for tok_type, tok_val in _tokenize_compose_body(val[len(&#34;compose:&#34;):]):
+                    if tok_type == &#34;rsa_blob&#34;:
+                        raise LegacyCiphertextRejectedError(f&#34;Legacy RSA blob in compose ({owner_scope})&#34;)
+                    if tok_type in (&#34;bare_lit&#34;, &#34;quoted_lit&#34;) and is_enc_v2_blob(tok_val):
+                        store.verify_envelope(tok_val, owner_scope=owner_scope, field_type=&#34;compose&#34;)
+                        verified_tokens += 1
+                return
+            store.verify_envelope(val, owner_scope=owner_scope, field_type=default_ft)
+            verified_tokens += 1
+
+        for coord, entry in _walk_connection_entries(data[&#34;connections&#34;]):
+            uid = entry.get(&#34;unique_id&#34;)
+            if not isinstance(uid, str) or not uid:
+                raise InvalidConfigurationError(f&#34;Node {coord} is missing required unique_id&#34;)
+            scope = f&#34;node:{uid}&#34;
+            pw = entry.get(&#34;password&#34;)
+            if isinstance(pw, list):
+                for it in pw:
+                    _verify_scalar(it, scope, &#34;node.password&#34;)
+            else:
+                _verify_scalar(pw, scope, &#34;node.password&#34;)
+            for fk in (entry.get(&#34;fallback&#34;), entry.get(&#34;tags&#34;, {}).get(&#34;fallback&#34;) if isinstance(entry.get(&#34;tags&#34;), dict) else None):
+                if fk in (None, &#34;&#34;, []):
+                    continue
+                for fb_item in validate_fallback_entries(fk):
+                    if isinstance(fb_item, str):
+                        _verify_scalar(fb_item, scope, &#34;node.fallback&#34;)
+                    elif isinstance(fb_item, dict):
+                        fpw = fb_item.get(&#34;password&#34;)
+                        if isinstance(fpw, list):
+                            for pit in fpw:
+                                _verify_scalar(pit, scope, &#34;node.fallback&#34;)
+                        else:
+                            _verify_scalar(fpw, scope, &#34;node.fallback&#34;)
+
+        for pname, prof in data[&#34;profiles&#34;].items():
+            validate_profile_name(pname)
+            scope = f&#34;profile:{pname}&#34;
+            pw = prof.get(&#34;password&#34;)
+            if isinstance(pw, list):
+                for it in pw:
+                    _verify_scalar(it, scope, &#34;node.password&#34;)
+            else:
+                _verify_scalar(pw, scope, &#34;node.password&#34;)
+            if prof.get(&#34;fallback&#34;) not in (None, &#34;&#34;, []):
+                for fb_item in validate_fallback_entries(prof[&#34;fallback&#34;]):
+                    if isinstance(fb_item, str):
+                        _verify_scalar(fb_item, scope, &#34;node.fallback&#34;)
+                    elif isinstance(fb_item, dict):
+                        fpw = fb_item.get(&#34;password&#34;)
+                        if isinstance(fpw, list):
+                            for pit in fpw:
+                                _verify_scalar(pit, scope, &#34;node.fallback&#34;)
+                        else:
+                            _verify_scalar(fpw, scope, &#34;node.fallback&#34;)
+
+        ai_cfg = data[&#34;config&#34;].get(&#34;ai&#34;)
+        if isinstance(ai_cfg, dict):
+            for key, ft in ((&#34;engineer_api_key&#34;, &#34;ai.engineer.api_key&#34;), (&#34;architect_api_key&#34;, &#34;ai.architect.api_key&#34;)):
+                v = ai_cfg.get(key)
+                if isinstance(v, str) and v != &#34;&#34; and not v.startswith((&#34;$&#34;, &#34;@&#34;)):
+                    store.verify_envelope(v, owner_scope=&#34;global:ai&#34;, field_type=ft)
+                    verified_tokens += 1
+            for ak, ft in ((&#34;engineer_auth&#34;, &#34;ai.engineer.api_key&#34;), (&#34;architect_auth&#34;, &#34;ai.architect.api_key&#34;)):
+                ad = ai_cfg.get(ak)
+                if isinstance(ad, dict) and isinstance(ad.get(&#34;api_key&#34;), str) and ad[&#34;api_key&#34;] != &#34;&#34; and not ad[&#34;api_key&#34;].startswith((&#34;$&#34;, &#34;@&#34;)):
+                    store.verify_envelope(ad[&#34;api_key&#34;], owner_scope=&#34;global:ai&#34;, field_type=ft)
+                    verified_tokens += 1
+
+        sso_cfg = data[&#34;config&#34;].get(&#34;sso&#34;)
+        if isinstance(sso_cfg, dict) and isinstance(sso_cfg.get(&#34;providers&#34;), dict):
+            for prov_name, prov_data in sso_cfg[&#34;providers&#34;].items():
+                if isinstance(prov_data, dict):
+                    sv = prov_data.get(&#34;secret&#34;)
+                    if isinstance(sv, str) and sv != &#34;&#34; and not sv.startswith(&#34;$&#34;):
+                        store.verify_envelope(sv, owner_scope=f&#34;sso:{prov_name}&#34;, field_type=&#34;sso.secret&#34;)
+                        verified_tokens += 1
+
+        res = {
+            &#34;status&#34;: &#34;verified&#34;,
+            &#34;keyset_public_id&#34;: st.get(&#34;keyset_public_id&#34;),
+            &#34;active_kid&#34;: st.get(&#34;active_kid&#34;),
+            &#34;verified_envelopes&#34;: verified_tokens,
+            &#34;vault_keyset_repaired&#34;: st.get(&#34;vault_keyset_repaired&#34;, False),
+            &#34;restore_journal_present&#34;: has_restore_j,
+            &#34;migration_journal_present&#34;: has_migrate_j,
+        }
+        if json_output:
+            printer.write_json_stdout(res)
+        else:
+            printer.success(f&#34;Vault verified cleanly ({verified_tokens} envelopes authenticated).&#34;)
+        return res
+
+    def unlock(
+        self,
+        *,
+        ttl: Any = None,
+        no_cache: bool = False,
+        use_recovery: bool = False,
+        passphrase_provider: Callable[[str], str] | None = None,
+    ) -&gt; dict[str, Any]:
+        cfg = self.app.config
+        if cfg.secret_store is None:
+            raise KeybagIntegrityError(&#34;SecretStore unavailable&#34;)
+        eff_ttl = parse_unlock_ttl(ttl) if ttl is not None else None
+        prompt_fn = passphrase_provider or getpass.getpass
+        if use_recovery:
+            rec = prompt_fn(&#34;Recovery key: &#34;)
+            cfg.secret_store.unlock_with_recovery(rec, ttl_seconds=eff_ttl, cache_session=not no_cache)
+        else:
+            pw = prompt_fn(&#34;Vault passphrase: &#34;)
+            cfg.secret_store.unlock_with_passphrase(pw, ttl_seconds=eff_ttl, cache_session=not no_cache)
+        printer.success(&#34;Vault unlocked cleanly.&#34;)
+        self._flush_pending_sync_after_security_op()
+        return {&#34;status&#34;: &#34;unlocked&#34;, &#34;cached&#34;: not no_cache}
+
+    def lock(self) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Clear RAM key state and kernel session caches (recovery-safe even if keybag corrupt).&#34;&#34;&#34;
+        cfg = self.app.config
+        if cfg.secret_store is not None:
+            cfg.secret_store.lock(local_only=False, purge_all_dir=True)
+        else:
+            purge_session_caches(cfg.defaultdir, None)
+        printer.success(&#34;Vault locked and session caches purged.&#34;)
+        return {&#34;status&#34;: &#34;locked&#34;}
+
+    def enroll_keyring(
+        self,
+        *,
+        interactive: bool | None = None,
+        passphrase_provider: Callable[[str], str] | None = None,
+    ) -&gt; dict[str, Any]:
+        cfg = self.app.config
+        eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+        res = cfg.secret_store.enroll_keyring(
+            config_obj=cfg,
+            interactive=eff_interactive,
+            passphrase_provider=passphrase_provider,
+        )
+        printer.success(f&#34;Keyring slot enrolled (revision {res[&#39;revision&#39;]}).&#34;)
+        return res
+
+    def enroll_k8s(
+        self,
+        *,
+        kek_dir: str | None = None,
+        interactive: bool | None = None,
+        passphrase_provider: Callable[[str], str] | None = None,
+    ) -&gt; dict[str, Any]:
+        cfg = self.app.config
+        eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+        res = cfg.secret_store.enroll_k8s(
+            kek_dir=kek_dir,
+            config_obj=cfg,
+            interactive=eff_interactive,
+            passphrase_provider=passphrase_provider,
+        )
+        printer.success(f&#34;K8s KEK slot enrolled (revision {res[&#39;revision&#39;]}).&#34;)
+        return res
+
+    def passwd(
+        self,
+        *,
+        new_passphrase: str | None = None,
+        interactive: bool | None = None,
+        passphrase_provider: Callable[[str], str] | None = None,
+        new_passphrase_provider: Callable[[], str] | None = None,
+        kdf_params: dict[str, int] | None = None,
+    ) -&gt; dict[str, Any]:
+        cfg = self.app.config
+        eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+        res = cfg.secret_store.change_passphrase(
+            new_passphrase=new_passphrase,
+            config_obj=cfg,
+            interactive=eff_interactive,
+            passphrase_provider=passphrase_provider,
+            new_passphrase_provider=new_passphrase_provider,
+            kdf_params=kdf_params,
+        )
+        printer.success(f&#34;Vault passphrase rotated (revision {res[&#39;revision&#39;]}).&#34;)
+        return res
+
+    def rotate_recovery(
+        self,
+        *,
+        interactive: bool | None = None,
+        passphrase_provider: Callable[[str], str] | None = None,
+        confirm_provider: Callable[[str], str] | None = None,
+        kdf_params: dict[str, int] | None = None,
+    ) -&gt; dict[str, Any]:
+        cfg = self.app.config
+        eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+        res = cfg.secret_store.rotate_recovery(
+            config_obj=cfg,
+            interactive=eff_interactive,
+            passphrase_provider=passphrase_provider,
+            confirm_provider=confirm_provider,
+            kdf_params=kdf_params,
+        )
+        if confirm_provider is None:
+            printer.warning(f&#34;SAVE NEW RECOVERY KEY OFFLINE: {res[&#39;recovery_key&#39;]}&#34;)
+        printer.success(f&#34;Recovery slot rotated (revision {res[&#39;revision&#39;]}).&#34;)
+        return res
+
+    def retire_legacy(self, *, yes: bool = False) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Safely remove legacy .osk and .osk.bak after proving full enc:v2 readiness.&#34;&#34;&#34;
+        if not yes:
+            raise InvalidConfigurationError(
+                &#34;Refusing to delete legacy .osk without explicit &#39;--yes&#39; confirmation.&#34;
+            )
+        cfg = self.app.config
+        journal_path = os.path.join(cfg.defaultdir, MIGRATE_JOURNAL_FILENAME)
+        if os.path.lexists(journal_path):
+            raise InvalidConfigurationError(
+                &#34;Cannot retire legacy .osk while .migrate.journal.json exists.&#34;
+            )
+        if not cfg._is_v2_security_active():
+            raise InvalidConfigurationError(
+                &#34;Cannot retire legacy .osk: vault is not active on enc:v2.&#34;
+            )
+        if getattr(cfg, &#34;_diagnostic_duplicate_uids&#34;, []):
+            raise InvalidConfigurationError(
+                &#34;Cannot retire legacy .osk: duplicate node unique_ids exist.&#34;
+            )
+
+        with cfg._mutation_lock, VaultFileLock(cfg.defaultdir, non_blocking=True):
+            _assert_no_active_journals_locked(cfg.defaultdir)
+            raw_text = read_regular_0600_text(cfg.file, strict_mode=True, max_bytes=16 * 1048576)
+            data = yaml.safe_load(raw_text)
+            cfg._validate_config_strict(data, allow_dup_diag=False)
+
+            # Refuse if any legacy RSA ciphertext remains anywhere
+            def _scan_no_rsa(val: Any, ctx: str) -&gt; None:
+                if isinstance(val, str):
+                    if is_rsa_blob(val):
+                        raise LegacyCiphertextRejectedError(
+                            f&#34;Cannot retire legacy .osk: RSA ciphertext still present at {ctx}&#34;
+                        )
+                    if is_compose_expression(val):
+                        for tok_type, _tok_val in _tokenize_compose_body(val[len(&#34;compose:&#34;):]):
+                            if tok_type == &#34;rsa_blob&#34;:
+                                raise LegacyCiphertextRejectedError(
+                                    f&#34;Cannot retire legacy .osk: RSA ciphertext in compose at {ctx}&#34;
+                                )
+                elif isinstance(val, list):
+                    for item in val:
+                        _scan_no_rsa(item, ctx)
+                elif isinstance(val, dict):
+                    for k_it, v_it in val.items():
+                        _scan_no_rsa(v_it, f&#34;{ctx}.{k_it}&#34;)
+
+            _scan_no_rsa(data[&#34;connections&#34;], &#34;connections&#34;)
+            _scan_no_rsa(data[&#34;profiles&#34;], &#34;profiles&#34;)
+            _scan_no_rsa(data[&#34;config&#34;].get(&#34;ai&#34;), &#34;config.ai&#34;)
+            _scan_no_rsa(data[&#34;config&#34;].get(&#34;sso&#34;), &#34;config.sso&#34;)
+
+            read_keybag_public_header(cfg.keybag_path)
+            removed = []
+            for path in (cfg.key, os.path.join(cfg.defaultdir, &#34;.osk.bak&#34;)):
+                if path and os.path.lexists(path):
+                    os.unlink(path)
+                    removed.append(path)
+            cfg._privatekey_obj = None
+            cfg._publickey_obj = None
+            _fsync_dir(cfg.defaultdir)
+
+        printer.success(&#34;Legacy .osk retired cleanly.&#34;)
+        return {&#34;status&#34;: &#34;retired&#34;, &#34;removed&#34;: removed}</code></pre>
+</details>
+<div class="desc"><p>CLI handler for <code><a title="connpy" href="../index.html">connpy</a> security</code> vault management commands.</p></div>
+<h3>Methods</h3>
+<dl>
+<dt id="connpy.cli.security_handler.SecurityHandler.dispatch"><code class="name flex">
+<span>def <span class="ident">dispatch</span></span>(<span>self, args: Any) ‑> Any</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def dispatch(self, args: Any) -&gt; Any:
+    cfg = self.app.config
+    is_server = getattr(args, &#34;server&#34;, False) is True
+    deferred_err = getattr(self.app, &#34;_deferred_remote_init_error&#34;, None)
+    if is_server and (
+        (getattr(self.app, &#34;services&#34;, None) and getattr(self.app.services, &#34;mode&#34;, &#34;local&#34;) == &#34;remote&#34;)
+        or deferred_err is not None
+    ):
+        printer.error(&#34;Server security commands (--server) are only available in local/server-side mode.&#34;)
+        sys.exit(1)
+    if (
+        getattr(self.app, &#34;services&#34;, None)
+        and getattr(self.app.services, &#34;mode&#34;, &#34;local&#34;) == &#34;remote&#34;
+        and not getattr(cfg, &#34;file&#34;, None)
+    ):
+        printer.error(&#34;Security commands operate on a local vault configuration.&#34;)
+        sys.exit(1)
+
+    if is_server:
+        return self._dispatch_server(args)
+
+    action = getattr(args, &#34;security_action&#34;, None)
+    try:
+        if action == &#34;migrate&#34;:
+            return self.migrate(
+                resume=bool(getattr(args, &#34;resume&#34;, False)),
+                rollback=bool(getattr(args, &#34;rollback&#34;, False)),
+                reject_pending_proposals=bool(getattr(args, &#34;reject_pending_proposals&#34;, False)),
+                json_output=bool(getattr(args, &#34;json_output&#34;, False)),
+            )
+        if action == &#34;restore-recover&#34;:
+            return self.restore_recover(
+                resume=bool(getattr(args, &#34;resume&#34;, False)),
+                rollback=bool(getattr(args, &#34;rollback&#34;, False)),
+                abandon=bool(getattr(args, &#34;abandon&#34;, False)),
+                yes=bool(getattr(args, &#34;yes&#34;, False)),
+                json_output=bool(getattr(args, &#34;json_output&#34;, False)),
+            )
+        if action == &#34;repair-ids&#34;:
+            return self.repair_ids(
+                strip_secrets=bool(getattr(args, &#34;strip_secrets&#34;, False)),
+                yes=bool(getattr(args, &#34;yes&#34;, False)),
+                json_output=bool(getattr(args, &#34;json_output&#34;, False)),
+            )
+        if action == &#34;status&#34;:
+            return self.status(json_output=bool(getattr(args, &#34;json_output&#34;, False)))
+        if action == &#34;verify&#34;:
+            return self.verify(
+                interactive=sys.stdin.isatty(),
+                json_output=bool(getattr(args, &#34;json_output&#34;, False)),
+            )
+        if action == &#34;unlock&#34;:
+            return self.unlock(
+                ttl=getattr(args, &#34;ttl&#34;, None),
+                no_cache=bool(getattr(args, &#34;no_cache&#34;, False)),
+                use_recovery=bool(getattr(args, &#34;recovery&#34;, False)),
+            )
+        if action == &#34;lock&#34;:
+            return self.lock()
+        if action == &#34;enroll-keyring&#34;:
+            return self.enroll_keyring()
+        if action == &#34;enroll-k8s&#34;:
+            return self.enroll_k8s(kek_dir=getattr(args, &#34;kek_dir&#34;, None))
+        if action == &#34;passwd&#34;:
+            return self.passwd()
+        if action == &#34;rotate-recovery&#34;:
+            return self.rotate_recovery()
+        if action == &#34;retire-legacy&#34;:
+            return self.retire_legacy(yes=bool(getattr(args, &#34;yes&#34;, False)))
+        printer.error(f&#34;Unknown security subcommand: {action}&#34;)
+        sys.exit(1)
+    except Exception as exc:  # noqa: BLE001
+        printer.error(sanitize_log_message(str(exc)))
+        sys.exit(1)</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.enroll_k8s"><code class="name flex">
+<span>def <span class="ident">enroll_k8s</span></span>(<span>self,<br>*,<br>kek_dir: str | None = None,<br>interactive: bool | None = None,<br>passphrase_provider: Callable[[str], str] | None = None) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def enroll_k8s(
+    self,
+    *,
+    kek_dir: str | None = None,
+    interactive: bool | None = None,
+    passphrase_provider: Callable[[str], str] | None = None,
+) -&gt; dict[str, Any]:
+    cfg = self.app.config
+    eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+    res = cfg.secret_store.enroll_k8s(
+        kek_dir=kek_dir,
+        config_obj=cfg,
+        interactive=eff_interactive,
+        passphrase_provider=passphrase_provider,
+    )
+    printer.success(f&#34;K8s KEK slot enrolled (revision {res[&#39;revision&#39;]}).&#34;)
+    return res</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.enroll_keyring"><code class="name flex">
+<span>def <span class="ident">enroll_keyring</span></span>(<span>self,<br>*,<br>interactive: bool | None = None,<br>passphrase_provider: Callable[[str], str] | None = None) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def enroll_keyring(
+    self,
+    *,
+    interactive: bool | None = None,
+    passphrase_provider: Callable[[str], str] | None = None,
+) -&gt; dict[str, Any]:
+    cfg = self.app.config
+    eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+    res = cfg.secret_store.enroll_keyring(
+        config_obj=cfg,
+        interactive=eff_interactive,
+        passphrase_provider=passphrase_provider,
+    )
+    printer.success(f&#34;Keyring slot enrolled (revision {res[&#39;revision&#39;]}).&#34;)
+    return res</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.lock"><code class="name flex">
+<span>def <span class="ident">lock</span></span>(<span>self) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def lock(self) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Clear RAM key state and kernel session caches (recovery-safe even if keybag corrupt).&#34;&#34;&#34;
+    cfg = self.app.config
+    if cfg.secret_store is not None:
+        cfg.secret_store.lock(local_only=False, purge_all_dir=True)
+    else:
+        purge_session_caches(cfg.defaultdir, None)
+    printer.success(&#34;Vault locked and session caches purged.&#34;)
+    return {&#34;status&#34;: &#34;locked&#34;}</code></pre>
+</details>
+<div class="desc"><p>Clear RAM key state and kernel session caches (recovery-safe even if keybag corrupt).</p></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.migrate"><code class="name flex">
+<span>def <span class="ident">migrate</span></span>(<span>self,<br>*,<br>resume: bool = False,<br>rollback: bool = False,<br>reject_pending_proposals: bool = False,<br>passphrase_provider: Callable[[str], str] | None = None,<br>confirm_passphrase_provider: Callable[[str], str] | None = None,<br>confirm_recovery_provider: Callable[[str], str] | None = None,<br>kdf_params: dict[str, int] | None = None,<br>json_output: bool = False) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def migrate(
+    self,
+    *,
+    resume: bool = False,
+    rollback: bool = False,
+    reject_pending_proposals: bool = False,
+    passphrase_provider: Callable[[str], str] | None = None,
+    confirm_passphrase_provider: Callable[[str], str] | None = None,
+    confirm_recovery_provider: Callable[[str], str] | None = None,
+    kdf_params: dict[str, int] | None = None,
+    _on_phase_c_stage: Callable[[str], None] | None = None,
+    json_output: bool = False,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Execute crash-journaled three-phase v1 -&gt; enc:v2 vault migration.&#34;&#34;&#34;
+    cfg = self.app.config
+    config_dir = cfg.defaultdir
+    journal_path = os.path.join(config_dir, MIGRATE_JOURNAL_FILENAME)
+
+    if resume and rollback:
+        raise InvalidConfigurationError(&#34;Cannot specify both --resume and --rollback&#34;)
+    if resume:
+        if not os.path.lexists(journal_path):
+            raise InvalidConfigurationError(&#34;No interrupted migration journal found to resume&#34;)
+        return self._migrate_resume(cfg, journal_path)
+    if rollback:
+        if not os.path.lexists(journal_path):
+            raise InvalidConfigurationError(&#34;No interrupted migration journal found to roll back&#34;)
+        return self._migrate_rollback(cfg, journal_path)
+
+    if os.path.lexists(journal_path):
+        raise InvalidConfigurationError(
+            f&#34;Interrupted migration journal exists ({journal_path}); run --resume or --rollback first.&#34;
+        )
+    if not is_argon2_available():
+        raise SecretStoreDependencyError(
+            &#34;Argon2id support is required for enc:v2 migration; install connpy[security] (argon2-cffi) or libargon2.&#34;
+        )
+
+    # Phase A: brief lock to snapshot v1 files, validate profile names &amp; proposals, verify 100% RSA decrypt
+    with cfg._mutation_lock, VaultFileLock(config_dir, non_blocking=True):
+        _assert_no_active_journals_locked(config_dir, allow_migrate_journal=True)
+        if os.path.lexists(cfg.keybag_path) or cfg.config.get(&#34;min_security_version&#34;, 1) &gt;= 2:
+            raise InvalidConfigurationError(&#34;Vault is already upgraded to enc:v2&#34;)
+
+        src_cfg_bytes = read_regular_0600_text(cfg.file, strict_mode=True, max_bytes=16 * 1048576).encode(&#34;utf-8&#34;)
+        src_osk_bytes = read_regular_0600_text(cfg.key, strict_mode=True, max_bytes=1048576).encode(&#34;utf-8&#34;)
+        src_cfg_sha = hashlib.sha256(src_cfg_bytes).hexdigest()
+        src_osk_sha = hashlib.sha256(src_osk_bytes).hexdigest()
+
+        raw_data = yaml.safe_load(src_cfg_bytes.decode(&#34;utf-8&#34;))
+        cfg._validate_config_strict(raw_data, allow_dup_diag=False)
+
+        # Validate every legacy profile name before sealing
+        bad_profiles: list[str] = []
+        for pname in raw_data.get(&#34;profiles&#34;, {}):
+            try:
+                validate_profile_name(pname)
+            except InvalidConfigurationError:
+                bad_profiles.append(str(pname))
+        if bad_profiles:
+            raise InvalidConfigurationError(
+                f&#34;Invalid legacy profile name(s) {bad_profiles}; rename or delete them with &#39;connpy profile&#39; before migrating.&#34;
+            )
+
+        self._check_or_reject_pending_proposals(cfg, reject_pending=reject_pending_proposals)
+
+        from Crypto.Cipher import PKCS1_OAEP
+        from Crypto.PublicKey import RSA
+
+        rsa_key = RSA.import_key(src_osk_bytes)
+        rsa_decryptor = PKCS1_OAEP.new(rsa_key)
+
+        # Verify 100% legacy RSA decryption succeeds before releasing lock
+        def _verify_v1_rsa(val: Any, ctx: str) -&gt; None:
+            if isinstance(val, str):
+                if is_rsa_blob(val):
+                    try:
+                        rsa_decryptor.decrypt(decode_legacy_rsa_bytes_literal(val)).decode(&#34;utf-8&#34;)
+                    except Exception as exc:  # noqa: BLE001
+                        raise InvalidConfigurationError(
+                            f&#34;Failed to decrypt legacy RSA secret at {ctx}: {exc}&#34;
+                        ) from None
+                elif is_compose_expression(val):
+                    for tok_type, tok_val in _tokenize_compose_body(val[len(&#34;compose:&#34;):]):
+                        if tok_type == &#34;rsa_blob&#34;:
+                            try:
+                                rsa_decryptor.decrypt(decode_legacy_rsa_bytes_literal(tok_val)).decode(&#34;utf-8&#34;)
+                            except Exception as exc:  # noqa: BLE001
+                                raise InvalidConfigurationError(
+                                    f&#34;Failed to decrypt legacy RSA secret in compose at {ctx}: {exc}&#34;
+                                ) from None
+            elif isinstance(val, list):
+                for it in val:
+                    _verify_v1_rsa(it, ctx)
+            elif isinstance(val, dict):
+                for v_it in val.values():
+                    _verify_v1_rsa(v_it, ctx)
+
+        _verify_v1_rsa(raw_data[&#34;connections&#34;], &#34;connections&#34;)
+        _verify_v1_rsa(raw_data[&#34;profiles&#34;], &#34;profiles&#34;)
+        _verify_v1_rsa(raw_data[&#34;config&#34;].get(&#34;ai&#34;), &#34;config.ai&#34;)
+        _verify_v1_rsa(raw_data[&#34;config&#34;].get(&#34;sso&#34;), &#34;config.sso&#34;)
+        snapshot_data = deepcopy(raw_data)
+
+    # Phase B (strictly lock-free): interactive prompts, Argon2id KDF, and full enc:v2 sealing
+    pw_fn = passphrase_provider or getpass.getpass
+    passphrase = pw_fn(&#34;New vault passphrase (min 12 non-whitespace chars): &#34;)
+    if not isinstance(passphrase, str) or len(passphrase.strip()) &lt; MIN_PASSPHRASE_STRIPPED_LEN:
+        raise InvalidConfigurationError(
+            f&#34;Passphrase must contain at least {MIN_PASSPHRASE_STRIPPED_LEN} non-whitespace characters&#34;
+        )
+    conf_fn = confirm_passphrase_provider or pw_fn
+    confirm_pw = conf_fn(&#34;Confirm new vault passphrase: &#34;)
+    if confirm_pw != passphrase:
+        raise InvalidConfigurationError(&#34;Passphrase confirmation did not match&#34;)
+
+    kr_backend = TokenStore._get_secure_keyring_backend()
+    bundle = cfg.secret_store.build_initial_migration_bundle(
+        dir_hash16=cfg.secret_store.dir_hash16,
+        passphrase=passphrase,
+        kdf_params=kdf_params,
+        include_keyring_slot=(kr_backend is not None),
+    )
+    keybag_dict = bundle[&#34;keybag_dict&#34;]
+    dek = bundle[&#34;dek&#34;]
+    kid = bundle[&#34;active_kid&#34;]
+    pub_id = bundle[&#34;keyset_public_id&#34;]
+    recovery_key = bundle[&#34;recovery_key&#34;]
+    keyring_account = bundle[&#34;keyring_account&#34;]
+    keyring_secret = bundle[&#34;keyring_secret&#34;]
+
+    if confirm_recovery_provider is not None:
+        entered = confirm_recovery_provider(recovery_key)
+        if entered != recovery_key and entered.replace(&#34;-&#34;, &#34;&#34;).lower() != recovery_key.replace(&#34;-&#34;, &#34;&#34;).lower()[-8:]:
+            raise InvalidConfigurationError(&#34;Recovery key confirmation did not match&#34;)
+    elif passphrase_provider is None and confirm_passphrase_provider is None:
+        printer.warning(f&#34;SAVE YOUR RECOVERY KEY OFFLINE: {recovery_key}&#34;)
+
+    target_data = deepcopy(snapshot_data)
+    target_data[&#34;config&#34;][&#34;min_security_version&#34;] = 2
+
+    seen_uids: set[str] = set()
+    for coord, entry in _walk_connection_entries(target_data[&#34;connections&#34;]):
+        uid = entry.get(&#34;unique_id&#34;)
+        if not isinstance(uid, str) or not uid:
+            uid = generate_node_unique_id()
+            entry[&#34;unique_id&#34;] = uid
+        if uid in seen_uids:
+            raise InvalidConfigurationError(f&#34;Duplicate node unique_id {uid!r} at {coord}; run &#39;repair-ids&#39; first&#34;)
+        seen_uids.add(uid)
+        scope = f&#34;node:{uid}&#34;
+        pw = entry.get(&#34;password&#34;, &#34;&#34;)
+        if isinstance(pw, list):
+            entry[&#34;password&#34;] = [
+                self._seal_scalar_or_compose(
+                    item,
+                    rsa_decryptor=rsa_decryptor,
+                    keyset_public_id=pub_id,
+                    kid=kid,
+                    dek=dek,
+                    owner_scope=scope,
+                    default_field_type=&#34;node.password&#34;,
+                )
+                for item in pw
+            ]
+        elif isinstance(pw, str) and pw != &#34;&#34;:
+            entry[&#34;password&#34;] = self._seal_scalar_or_compose(
+                pw,
+                rsa_decryptor=rsa_decryptor,
+                keyset_public_id=pub_id,
+                kid=kid,
+                dek=dek,
+                owner_scope=scope,
+                default_field_type=&#34;node.password&#34;,
+            )
+        if &#34;fallback&#34; in entry and entry[&#34;fallback&#34;] not in (None, &#34;&#34;, []):
+            entry[&#34;fallback&#34;] = self._seal_fallback_field(
+                entry[&#34;fallback&#34;],
+                rsa_decryptor=rsa_decryptor,
+                keyset_public_id=pub_id,
+                kid=kid,
+                dek=dek,
+                owner_scope=scope,
+            )
+        if isinstance(entry.get(&#34;tags&#34;), dict) and entry[&#34;tags&#34;].get(&#34;fallback&#34;) not in (None, &#34;&#34;, []):
+            entry[&#34;tags&#34;][&#34;fallback&#34;] = self._seal_fallback_field(
+                entry[&#34;tags&#34;][&#34;fallback&#34;],
+                rsa_decryptor=rsa_decryptor,
+                keyset_public_id=pub_id,
+                kid=kid,
+                dek=dek,
+                owner_scope=scope,
+            )
+
+    for pname, prof in target_data[&#34;profiles&#34;].items():
+        if not isinstance(prof, dict):
+            continue
+        scope = f&#34;profile:{pname}&#34;
+        pw = prof.get(&#34;password&#34;, &#34;&#34;)
+        if isinstance(pw, list):
+            prof[&#34;password&#34;] = [
+                self._seal_scalar_or_compose(
+                    item,
+                    rsa_decryptor=rsa_decryptor,
+                    keyset_public_id=pub_id,
+                    kid=kid,
+                    dek=dek,
+                    owner_scope=scope,
+                    default_field_type=&#34;node.password&#34;,
+                )
+                for item in pw
+            ]
+        elif isinstance(pw, str) and pw != &#34;&#34;:
+            prof[&#34;password&#34;] = self._seal_scalar_or_compose(
+                pw,
+                rsa_decryptor=rsa_decryptor,
+                keyset_public_id=pub_id,
+                kid=kid,
+                dek=dek,
+                owner_scope=scope,
+                default_field_type=&#34;node.password&#34;,
+            )
+        if &#34;fallback&#34; in prof and prof[&#34;fallback&#34;] not in (None, &#34;&#34;, []):
+            prof[&#34;fallback&#34;] = self._seal_fallback_field(
+                prof[&#34;fallback&#34;],
+                rsa_decryptor=rsa_decryptor,
+                keyset_public_id=pub_id,
+                kid=kid,
+                dek=dek,
+                owner_scope=scope,
+            )
+
+    ai_cfg = target_data[&#34;config&#34;].get(&#34;ai&#34;)
+    if isinstance(ai_cfg, dict):
+        for key, ft in ((&#34;engineer_api_key&#34;, &#34;ai.engineer.api_key&#34;), (&#34;architect_api_key&#34;, &#34;ai.architect.api_key&#34;)):
+            val = ai_cfg.get(key)
+            if isinstance(val, str) and val != &#34;&#34; and not val.startswith((&#34;$&#34;, &#34;@&#34;)):
+                if is_rsa_blob(val):
+                    val = rsa_decryptor.decrypt(decode_legacy_rsa_bytes_literal(val)).decode(&#34;utf-8&#34;)
+                ai_cfg[key] = seal_value_with_raw_dek(
+                    keyset_public_id=pub_id,
+                    kid=kid,
+                    dek=dek,
+                    plaintext=val,
+                    owner_scope=&#34;global:ai&#34;,
+                    field_type=ft,
+                )
+        for auth_k, ft in ((&#34;engineer_auth&#34;, &#34;ai.engineer.api_key&#34;), (&#34;architect_auth&#34;, &#34;ai.architect.api_key&#34;)):
+            ad = ai_cfg.get(auth_k)
+            if isinstance(ad, dict) and isinstance(ad.get(&#34;api_key&#34;), str) and ad[&#34;api_key&#34;] != &#34;&#34; and not ad[&#34;api_key&#34;].startswith((&#34;$&#34;, &#34;@&#34;)):
+                ak = ad[&#34;api_key&#34;]
+                if is_rsa_blob(ak):
+                    ak = rsa_decryptor.decrypt(decode_legacy_rsa_bytes_literal(ak)).decode(&#34;utf-8&#34;)
+                ad[&#34;api_key&#34;] = seal_value_with_raw_dek(
+                    keyset_public_id=pub_id,
+                    kid=kid,
+                    dek=dek,
+                    plaintext=ak,
+                    owner_scope=&#34;global:ai&#34;,
+                    field_type=ft,
+                )
+
+    sso_cfg = target_data[&#34;config&#34;].get(&#34;sso&#34;)
+    if isinstance(sso_cfg, dict) and isinstance(sso_cfg.get(&#34;providers&#34;), dict):
+        for prov_name, prov_data in sso_cfg[&#34;providers&#34;].items():
+            if not isinstance(prov_data, dict):
+                continue
+            validate_sso_provider_name(prov_name)
+            sec_val = prov_data.get(&#34;secret&#34;)
+            if isinstance(sec_val, str) and sec_val != &#34;&#34; and not sec_val.startswith(&#34;$&#34;):
+                if is_rsa_blob(sec_val):
+                    sec_val = rsa_decryptor.decrypt(decode_legacy_rsa_bytes_literal(sec_val)).decode(&#34;utf-8&#34;)
+                prov_data[&#34;secret&#34;] = seal_value_with_raw_dek(
+                    keyset_public_id=pub_id,
+                    kid=kid,
+                    dek=dek,
+                    plaintext=sec_val,
+                    owner_scope=f&#34;sso:{prov_name}&#34;,
+                    field_type=&#34;sso.secret&#34;,
+                )
+
+    # AEAD verify every sealed token in target_data BEFORE acquiring Phase C commit locks
+    self._verify_all_data_tokens_with_dek(
+        target_data,
+        keyset_public_id=pub_id,
+        deks={kid: dek},
+    )
+
+    from ..configfile import NoAliasDumper
+
+    staged_kb_bytes = json.dumps(keybag_dict, indent=2, sort_keys=False).encode(&#34;utf-8&#34;)
+    staged_cfg_bytes = yaml.dump(
+        target_data,
+        Dumper=NoAliasDumper,
+        default_flow_style=False,
+        sort_keys=False,
+    ).encode(&#34;utf-8&#34;)
+    target_kb_sha = hashlib.sha256(staged_kb_bytes).hexdigest()
+    target_cfg_sha = hashlib.sha256(staged_cfg_bytes).hexdigest()
+
+    bak_cfg_path = os.path.join(config_dir, &#34;config.yaml.v1.bak&#34;)
+    bak_osk_path = os.path.join(config_dir, &#34;.osk.bak&#34;)
+    staged_kb_path = os.path.join(config_dir, &#34;.keybag.json.staged&#34;)
+    staged_cfg_path = os.path.join(config_dir, &#34;.config.yaml.staged&#34;)
+
+    def _hook(stage: str) -&gt; None:
+        if _on_phase_c_stage is not None:
+            _on_phase_c_stage(stage)
+
+    # Phase C: CAS verification -&gt; crash journal -&gt; keyring -&gt; atomic commit
+    with cfg._mutation_lock, VaultFileLock(config_dir, non_blocking=True):
+        _assert_no_active_journals_locked(config_dir, allow_migrate_journal=True)
+        cur_cfg_bytes = read_regular_0600_text(cfg.file, strict_mode=True, max_bytes=16 * 1048576).encode(&#34;utf-8&#34;)
+        cur_osk_bytes = read_regular_0600_text(cfg.key, strict_mode=True, max_bytes=1048576).encode(&#34;utf-8&#34;)
+        if hashlib.sha256(cur_cfg_bytes).hexdigest() != src_cfg_sha:
+            raise InvalidConfigurationError(&#34;Concurrent modification detected on config.yaml during migration&#34;)
+        if hashlib.sha256(cur_osk_bytes).hexdigest() != src_osk_sha:
+            raise InvalidConfigurationError(&#34;Concurrent modification detected on .osk during migration&#34;)
+
+        self._check_or_reject_pending_proposals(cfg, reject_pending=reject_pending_proposals)
+
+        # Overwrite any stale pre-journal backup/staged remnants cleanly
+        atomic_write_0600_bytes(bak_cfg_path, src_cfg_bytes)
+        atomic_write_0600_bytes(bak_osk_path, src_osk_bytes)
+        atomic_write_0600_bytes(staged_kb_path, staged_kb_bytes)
+        atomic_write_0600_bytes(staged_cfg_path, staged_cfg_bytes)
+
+        journal_doc = {
+            &#34;version&#34;: 1,
+            &#34;state&#34;: &#34;staging&#34;,
+            &#34;created_at&#34;: datetime.datetime.now(_UTC).isoformat(),
+            &#34;source_config_sha256&#34;: src_cfg_sha,
+            &#34;source_osk_sha256&#34;: src_osk_sha,
+            &#34;keyset_public_id&#34;: pub_id,
+            &#34;keyring_account&#34;: keyring_account,
+            &#34;target_keybag_sha256&#34;: target_kb_sha,
+            &#34;target_config_sha256&#34;: target_cfg_sha,
+            &#34;bak_config_path&#34;: bak_cfg_path,
+            &#34;bak_osk_path&#34;: bak_osk_path,
+            &#34;staged_keybag_path&#34;: staged_kb_path,
+            &#34;staged_config_path&#34;: staged_cfg_path,
+        }
+        atomic_write_0600_bytes(journal_path, json.dumps(journal_doc, indent=2).encode(&#34;utf-8&#34;))
+        _hook(&#34;journal_staging&#34;)
+
+        if keyring_account and keyring_secret and kr_backend is not None:
+            TokenStore._call_keyring_with_timeout(
+                kr_backend.set_password,
+                KEYRING_SERVICE_NAME,
+                keyring_account,
+                keyring_secret,
+                write_scope_uri=keyring_account,
+            )
+        _hook(&#34;keyring_written&#34;)
+
+        journal_doc[&#34;state&#34;] = &#34;committing&#34;
+        atomic_write_0600_bytes(journal_path, json.dumps(journal_doc, indent=2).encode(&#34;utf-8&#34;))
+        _hook(&#34;journal_committing&#34;)
+
+        os.replace(staged_kb_path, cfg.keybag_path)
+        _hook(&#34;keybag_replaced&#34;)
+
+        _sync_vault_keyset_locked(config_dir, pub_id, allow_migrate_journal=True)
+        _hook(&#34;vault_keyset_synced&#34;)
+
+        os.replace(staged_cfg_path, cfg.file)
+        _fsync_dir(config_dir)
+        _hook(&#34;config_replaced&#34;)
+
+        with suppress(OSError):
+            if os.path.lexists(cfg.cachefile):
+                os.unlink(cfg.cachefile)
+
+        cfg.config.clear()
+        cfg.config.update(deepcopy(target_data[&#34;config&#34;]))
+        cfg.connections.clear()
+        cfg.connections.update(deepcopy(target_data[&#34;connections&#34;]))
+        cfg.profiles.clear()
+        cfg.profiles.update(deepcopy(target_data[&#34;profiles&#34;]))
+        cfg._loaded_config_sha256 = target_cfg_sha
+        cfg._recovery_readonly = False
+        cfg._invalidate_connections_index_unlocked()
+
+        os.unlink(journal_path)
+        _fsync_dir(config_dir)
+
+    printer.success(&#34;Vault successfully migrated to enc:v2!&#34;)
+    printer.warning(_V1_DOWNGRADE_WARNING)
+    self._flush_pending_sync_after_security_op()
+    out = {
+        &#34;status&#34;: &#34;migrated&#34;,
+        &#34;keyset_public_id&#34;: pub_id,
+        &#34;active_kid&#34;: kid,
+        &#34;recovery_key&#34;: recovery_key,
+        &#34;keyring_enrolled&#34;: bool(keyring_account),
+        &#34;node_count&#34;: len(seen_uids),
+    }
+    if json_output:
+        printer.write_json_stdout(out)
+    return out</code></pre>
+</details>
+<div class="desc"><p>Execute crash-journaled three-phase v1 -&gt; enc:v2 vault migration.</p></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.passwd"><code class="name flex">
+<span>def <span class="ident">passwd</span></span>(<span>self,<br>*,<br>new_passphrase: str | None = None,<br>interactive: bool | None = None,<br>passphrase_provider: Callable[[str], str] | None = None,<br>new_passphrase_provider: Callable[[], str] | None = None,<br>kdf_params: dict[str, int] | None = None) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def passwd(
+    self,
+    *,
+    new_passphrase: str | None = None,
+    interactive: bool | None = None,
+    passphrase_provider: Callable[[str], str] | None = None,
+    new_passphrase_provider: Callable[[], str] | None = None,
+    kdf_params: dict[str, int] | None = None,
+) -&gt; dict[str, Any]:
+    cfg = self.app.config
+    eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+    res = cfg.secret_store.change_passphrase(
+        new_passphrase=new_passphrase,
+        config_obj=cfg,
+        interactive=eff_interactive,
+        passphrase_provider=passphrase_provider,
+        new_passphrase_provider=new_passphrase_provider,
+        kdf_params=kdf_params,
+    )
+    printer.success(f&#34;Vault passphrase rotated (revision {res[&#39;revision&#39;]}).&#34;)
+    return res</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.repair_ids"><code class="name flex">
+<span>def <span class="ident">repair_ids</span></span>(<span>self, *, strip_secrets: bool = False, yes: bool = False, json_output: bool = False) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def repair_ids(
+    self,
+    *,
+    strip_secrets: bool = False,
+    yes: bool = False,
+    json_output: bool = False,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Assign missing node unique_ids and resolve duplicate unique_ids safely.&#34;&#34;&#34;
+    cfg = self.app.config
+    with cfg._mutation_lock, VaultFileLock(cfg.defaultdir):
+        _assert_no_active_journals_locked(cfg.defaultdir)
+        raw_text = read_regular_0600_text(cfg.file, strict_mode=True, max_bytes=16 * 1048576)
+        data = yaml.safe_load(raw_text)
+        cfg._validate_config_strict(data, allow_dup_diag=True)
+
+        v2_active = bool(os.path.lexists(cfg.keybag_path) or data[&#34;config&#34;].get(&#34;min_security_version&#34;, 1) &gt;= 2)
+        unlocked = False
+        if v2_active and cfg.secret_store is not None:
+            with suppress(KeybagLockedError):
+                unlocked = cfg.secret_store.ensure_unlocked(interactive=False)
+
+        seen_uids: dict[str, tuple[str, str, str]] = {}
+        reassigned: list[dict[str, Any]] = []
+        assigned_missing = 0
+
+        for coord, entry in _walk_connection_entries(data[&#34;connections&#34;]):
+            uid = entry.get(&#34;unique_id&#34;)
+            if not isinstance(uid, str) or not uid:
+                new_uid = generate_node_unique_id()
+                while new_uid in seen_uids:
+                    new_uid = generate_node_unique_id()
+                entry[&#34;unique_id&#34;] = new_uid
+                seen_uids[new_uid] = coord
+                assigned_missing += 1
+                continue
+
+            if uid not in seen_uids:
+                seen_uids[uid] = coord
+                continue
+
+            # Duplicate UID found!
+            new_uid = generate_node_unique_id()
+            while new_uid in seen_uids:
+                new_uid = generate_node_unique_id()
+
+            def _fb_needs_node_rekey(val: Any) -&gt; bool:
+                if val in (None, &#34;&#34;, []):
+                    return False
+                if isinstance(val, str):
+                    s = val.strip()
+                    if is_enc_v2_blob(s) or is_compose_expression(s):
+                        return True
+                    if _is_profile_ref_token(s):
+                        return False
+                    if s.startswith(&#34;@&#34;) and not s.startswith(&#34;@@&#34;) and &#34;,&#34; in s:
+                        parts = [p.strip() for p in s.split(&#34;,&#34;) if p.strip()]
+                        if parts and all(_is_profile_ref_token(p) for p in parts):
+                            return False
+                    return True
+                return True
+
+            has_node_cipher = False
+            pw = entry.get(&#34;password&#34;)
+            if (
+                isinstance(pw, str)
+                and (is_enc_v2_blob(pw) or is_compose_expression(pw))
+            ) or (
+                isinstance(pw, list)
+                and any(
+                    isinstance(x, str)
+                    and (is_enc_v2_blob(x) or is_compose_expression(x))
+                    for x in pw
+                )
+            ):
+                has_node_cipher = True
+            if _fb_needs_node_rekey(entry.get(&#34;fallback&#34;)):
+                has_node_cipher = True
+            elif isinstance(entry.get(&#34;tags&#34;), dict):
+                tags_d = entry[&#34;tags&#34;]
+                if _fb_needs_node_rekey(tags_d.get(&#34;fallback&#34;)) or _fb_needs_node_rekey(
+                    tags_d.get(&#34;_fallback&#34;)
+                ):
+                    has_node_cipher = True
+
+            if has_node_cipher:
+                if unlocked and cfg.secret_store is not None:
+                    from ..services.node_service import NodeService
+
+                    rekeyed = NodeService._rekey_cloned_entry_for_new_uid(
+                        cfg,
+                        entry,
+                        src_uid=uid,
+                        new_uid=new_uid,
+                    )
+                    entry.clear()
+                    entry.update(rekeyed)
+                elif strip_secrets:
+                    if not yes:
+                        raise InvalidConfigurationError(
+                            f&#34;Duplicate unique_id at {coord} holds locked secrets; pass --yes with --strip-secrets to confirm.&#34;
+                        )
+                    _strip_node_bound_secrets(entry)
+                else:
+                    raise KeybagLockedError(
+                        f&#34;Duplicate unique_id at {coord} has node-bound secrets; unlock vault first or pass --strip-secrets --yes.&#34;
+                    )
+
+            entry[&#34;unique_id&#34;] = new_uid
+            seen_uids[new_uid] = coord
+            reassigned.append({&#34;coord&#34;: coord, &#34;old_uid&#34;: uid, &#34;new_uid&#34;: new_uid})
+
+        cfg._allow_recovery_write = True
+        cfg._recovery_write_scope = &#34;repair-ids&#34;
+        try:
+            cfg.config.clear()
+            cfg.config.update(deepcopy(data[&#34;config&#34;]))
+            cfg.connections.clear()
+            cfg.connections.update(deepcopy(data[&#34;connections&#34;]))
+            cfg.profiles.clear()
+            cfg.profiles.update(deepcopy(data[&#34;profiles&#34;]))
+            cfg._saveconfig_unlocked(cfg.file, _raise_on_error=True)
+            cfg._diagnostic_duplicate_uids = []
+            cfg._recovery_readonly = False
+            cfg._rebuild_uid_index_unlocked(allow_dup_diag=False)
+        finally:
+            cfg._allow_recovery_write = False
+            cfg._recovery_write_scope = None
+
+    out = {
+        &#34;status&#34;: &#34;ok&#34;,
+        &#34;assigned_missing&#34;: assigned_missing,
+        &#34;reassigned_duplicates&#34;: len(reassigned),
+    }
+    if json_output:
+        printer.write_json_stdout(out)
+    else:
+        printer.success(f&#34;ID repair complete (missing assigned={assigned_missing}, duplicates fixed={len(reassigned)})&#34;)
+    return out</code></pre>
+</details>
+<div class="desc"><p>Assign missing node unique_ids and resolve duplicate unique_ids safely.</p></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.restore_recover"><code class="name flex">
+<span>def <span class="ident">restore_recover</span></span>(<span>self,<br>*,<br>resume: bool = False,<br>rollback: bool = False,<br>abandon: bool = False,<br>yes: bool = False,<br>json_output: bool = False) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def restore_recover(
+    self,
+    *,
+    resume: bool = False,
+    rollback: bool = False,
+    abandon: bool = False,
+    yes: bool = False,
+    json_output: bool = False,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Recover from an interrupted Drive restore (.restore.journal.json).&#34;&#34;&#34;
+    selected = int(bool(resume)) + int(bool(rollback)) + int(bool(abandon))
+    if selected != 1:
+        raise InvalidConfigurationError(
+            &#34;Specify exactly one of --resume, --rollback, or --abandon.&#34;
+        )
+    cfg = self.app.config
+    from ..services.sync_service import (
+        abandon_restore_transaction,
+        resume_restore_transaction,
+        rollback_restore_transaction,
+    )
+
+    if resume:
+        res = resume_restore_transaction(cfg)
+        self._flush_pending_sync_after_security_op()
+        msg = &#34;Drive restore resumed and finalized cleanly.&#34;
+    elif rollback:
+        res = rollback_restore_transaction(cfg)
+        msg = &#34;Drive restore rolled back cleanly to pre-image state.&#34;
+    else:
+        res = abandon_restore_transaction(cfg, yes=yes)
+        msg = &#34;Corrupt restore journal abandoned cleanly after structural coherence check.&#34;
+
+    if json_output:
+        printer.write_json_stdout(res)
+    else:
+        printer.success(msg)
+    return res</code></pre>
+</details>
+<div class="desc"><p>Recover from an interrupted Drive restore (.restore.journal.json).</p></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.retire_legacy"><code class="name flex">
+<span>def <span class="ident">retire_legacy</span></span>(<span>self, *, yes: bool = False) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def retire_legacy(self, *, yes: bool = False) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Safely remove legacy .osk and .osk.bak after proving full enc:v2 readiness.&#34;&#34;&#34;
+    if not yes:
+        raise InvalidConfigurationError(
+            &#34;Refusing to delete legacy .osk without explicit &#39;--yes&#39; confirmation.&#34;
+        )
+    cfg = self.app.config
+    journal_path = os.path.join(cfg.defaultdir, MIGRATE_JOURNAL_FILENAME)
+    if os.path.lexists(journal_path):
+        raise InvalidConfigurationError(
+            &#34;Cannot retire legacy .osk while .migrate.journal.json exists.&#34;
+        )
+    if not cfg._is_v2_security_active():
+        raise InvalidConfigurationError(
+            &#34;Cannot retire legacy .osk: vault is not active on enc:v2.&#34;
+        )
+    if getattr(cfg, &#34;_diagnostic_duplicate_uids&#34;, []):
+        raise InvalidConfigurationError(
+            &#34;Cannot retire legacy .osk: duplicate node unique_ids exist.&#34;
+        )
+
+    with cfg._mutation_lock, VaultFileLock(cfg.defaultdir, non_blocking=True):
+        _assert_no_active_journals_locked(cfg.defaultdir)
+        raw_text = read_regular_0600_text(cfg.file, strict_mode=True, max_bytes=16 * 1048576)
+        data = yaml.safe_load(raw_text)
+        cfg._validate_config_strict(data, allow_dup_diag=False)
+
+        # Refuse if any legacy RSA ciphertext remains anywhere
+        def _scan_no_rsa(val: Any, ctx: str) -&gt; None:
+            if isinstance(val, str):
+                if is_rsa_blob(val):
+                    raise LegacyCiphertextRejectedError(
+                        f&#34;Cannot retire legacy .osk: RSA ciphertext still present at {ctx}&#34;
+                    )
+                if is_compose_expression(val):
+                    for tok_type, _tok_val in _tokenize_compose_body(val[len(&#34;compose:&#34;):]):
+                        if tok_type == &#34;rsa_blob&#34;:
+                            raise LegacyCiphertextRejectedError(
+                                f&#34;Cannot retire legacy .osk: RSA ciphertext in compose at {ctx}&#34;
+                            )
+            elif isinstance(val, list):
+                for item in val:
+                    _scan_no_rsa(item, ctx)
+            elif isinstance(val, dict):
+                for k_it, v_it in val.items():
+                    _scan_no_rsa(v_it, f&#34;{ctx}.{k_it}&#34;)
+
+        _scan_no_rsa(data[&#34;connections&#34;], &#34;connections&#34;)
+        _scan_no_rsa(data[&#34;profiles&#34;], &#34;profiles&#34;)
+        _scan_no_rsa(data[&#34;config&#34;].get(&#34;ai&#34;), &#34;config.ai&#34;)
+        _scan_no_rsa(data[&#34;config&#34;].get(&#34;sso&#34;), &#34;config.sso&#34;)
+
+        read_keybag_public_header(cfg.keybag_path)
+        removed = []
+        for path in (cfg.key, os.path.join(cfg.defaultdir, &#34;.osk.bak&#34;)):
+            if path and os.path.lexists(path):
+                os.unlink(path)
+                removed.append(path)
+        cfg._privatekey_obj = None
+        cfg._publickey_obj = None
+        _fsync_dir(cfg.defaultdir)
+
+    printer.success(&#34;Legacy .osk retired cleanly.&#34;)
+    return {&#34;status&#34;: &#34;retired&#34;, &#34;removed&#34;: removed}</code></pre>
+</details>
+<div class="desc"><p>Safely remove legacy .osk and .osk.bak after proving full enc:v2 readiness.</p></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.rotate_recovery"><code class="name flex">
+<span>def <span class="ident">rotate_recovery</span></span>(<span>self,<br>*,<br>interactive: bool | None = None,<br>passphrase_provider: Callable[[str], str] | None = None,<br>confirm_provider: Callable[[str], str] | None = None,<br>kdf_params: dict[str, int] | None = None) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def rotate_recovery(
+    self,
+    *,
+    interactive: bool | None = None,
+    passphrase_provider: Callable[[str], str] | None = None,
+    confirm_provider: Callable[[str], str] | None = None,
+    kdf_params: dict[str, int] | None = None,
+) -&gt; dict[str, Any]:
+    cfg = self.app.config
+    eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+    res = cfg.secret_store.rotate_recovery(
+        config_obj=cfg,
+        interactive=eff_interactive,
+        passphrase_provider=passphrase_provider,
+        confirm_provider=confirm_provider,
+        kdf_params=kdf_params,
+    )
+    if confirm_provider is None:
+        printer.warning(f&#34;SAVE NEW RECOVERY KEY OFFLINE: {res[&#39;recovery_key&#39;]}&#34;)
+    printer.success(f&#34;Recovery slot rotated (revision {res[&#39;revision&#39;]}).&#34;)
+    return res</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.server_enroll_k8s"><code class="name flex">
+<span>def <span class="ident">server_enroll_k8s</span></span>(<span>self,<br>*,<br>kek_dir: str | None = None,<br>interactive: bool | None = None,<br>passphrase_provider: Callable[[str], str] | None = None) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def server_enroll_k8s(
+    self,
+    *,
+    kek_dir: str | None = None,
+    interactive: bool | None = None,
+    passphrase_provider: Callable[[str], str] | None = None,
+) -&gt; dict[str, Any]:
+    cfg = self.app.config
+    server_root = os.path.abspath(str(cfg.defaultdir))
+    srv_cfg = ServerConfig(server_root, raise_on_error=True)
+    srv_cfg.bootstrap_if_virgin()
+    eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+    res = srv_cfg.secret_store.enroll_k8s(
+        kek_dir=kek_dir,
+        config_obj=srv_cfg,
+        interactive=eff_interactive,
+        passphrase_provider=passphrase_provider,
+    )
+    printer.success(f&#34;Server K8s KEK slot enrolled (revision {res[&#39;revision&#39;]}).&#34;)
+    return res</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.server_enroll_keyring"><code class="name flex">
+<span>def <span class="ident">server_enroll_keyring</span></span>(<span>self,<br>*,<br>interactive: bool | None = None,<br>passphrase_provider: Callable[[str], str] | None = None) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def server_enroll_keyring(
+    self,
+    *,
+    interactive: bool | None = None,
+    passphrase_provider: Callable[[str], str] | None = None,
+) -&gt; dict[str, Any]:
+    cfg = self.app.config
+    server_root = os.path.abspath(str(cfg.defaultdir))
+    srv_cfg = ServerConfig(server_root, raise_on_error=True)
+    srv_cfg.bootstrap_if_virgin()
+    eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+    res = srv_cfg.secret_store.enroll_keyring(
+        config_obj=srv_cfg,
+        interactive=eff_interactive,
+        passphrase_provider=passphrase_provider,
+    )
+    printer.success(f&#34;Server keyring slot enrolled (revision {res[&#39;revision&#39;]}).&#34;)
+    return res</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.server_lock"><code class="name flex">
+<span>def <span class="ident">server_lock</span></span>(<span>self) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def server_lock(self) -&gt; dict[str, Any]:
+    cfg = self.app.config
+    server_root = os.path.abspath(str(cfg.defaultdir))
+    store = SecretStore(server_root, vault_domain=&#34;server&#34;)
+    store.lock(local_only=False, purge_all_dir=True)
+    printer.success(&#34;Server vault locked and server session caches purged.&#34;)
+    return {&#34;status&#34;: &#34;locked&#34;, &#34;vault_domain&#34;: &#34;server&#34;}</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.server_passwd"><code class="name flex">
+<span>def <span class="ident">server_passwd</span></span>(<span>self,<br>*,<br>new_passphrase: str | None = None,<br>interactive: bool | None = None,<br>passphrase_provider: Callable[[str], str] | None = None,<br>new_passphrase_provider: Callable[[], str] | None = None,<br>kdf_params: dict[str, int] | None = None) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def server_passwd(
+    self,
+    *,
+    new_passphrase: str | None = None,
+    interactive: bool | None = None,
+    passphrase_provider: Callable[[str], str] | None = None,
+    new_passphrase_provider: Callable[[], str] | None = None,
+    kdf_params: dict[str, int] | None = None,
+) -&gt; dict[str, Any]:
+    cfg = self.app.config
+    server_root = os.path.abspath(str(cfg.defaultdir))
+    srv_cfg = ServerConfig(server_root, raise_on_error=True)
+    srv_cfg.bootstrap_if_virgin()
+    eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+    res = srv_cfg.secret_store.change_passphrase(
+        new_passphrase=new_passphrase,
+        config_obj=srv_cfg,
+        interactive=eff_interactive,
+        passphrase_provider=passphrase_provider,
+        new_passphrase_provider=new_passphrase_provider,
+        kdf_params=kdf_params,
+    )
+    printer.success(f&#34;Server vault passphrase rotated (revision {res[&#39;revision&#39;]}).&#34;)
+    return res</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.server_rotate_recovery"><code class="name flex">
+<span>def <span class="ident">server_rotate_recovery</span></span>(<span>self,<br>*,<br>interactive: bool | None = None,<br>passphrase_provider: Callable[[str], str] | None = None,<br>confirm_provider: Callable[[str], str] | None = None,<br>kdf_params: dict[str, int] | None = None) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def server_rotate_recovery(
+    self,
+    *,
+    interactive: bool | None = None,
+    passphrase_provider: Callable[[str], str] | None = None,
+    confirm_provider: Callable[[str], str] | None = None,
+    kdf_params: dict[str, int] | None = None,
+) -&gt; dict[str, Any]:
+    cfg = self.app.config
+    server_root = os.path.abspath(str(cfg.defaultdir))
+    srv_cfg = ServerConfig(server_root, raise_on_error=True)
+    srv_cfg.bootstrap_if_virgin()
+    eff_interactive = sys.stdin.isatty() if interactive is None else interactive
+    res = srv_cfg.secret_store.rotate_recovery(
+        config_obj=srv_cfg,
+        interactive=eff_interactive,
+        passphrase_provider=passphrase_provider,
+        confirm_provider=confirm_provider,
+        kdf_params=kdf_params,
+    )
+    if confirm_provider is None:
+        printer.warning(f&#34;SAVE NEW SERVER RECOVERY KEY OFFLINE: {res[&#39;recovery_key&#39;]}&#34;)
+    printer.success(f&#34;Server recovery slot rotated (revision {res[&#39;revision&#39;]}).&#34;)
+    return res</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.server_status"><code class="name flex">
+<span>def <span class="ident">server_status</span></span>(<span>self, *, json_output: bool = False) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def server_status(self, *, json_output: bool = False) -&gt; dict[str, Any]:
+    cfg = self.app.config
+    server_root = os.path.abspath(str(cfg.defaultdir))
+    store = SecretStore(server_root, vault_domain=&#34;server&#34;)
+    mig_j = os.path.join(server_root, SERVER_MIGRATE_JOURNAL_FILENAME)
+    has_mig = os.path.lexists(mig_j)
+    try:
+        st = store.get_status(repair_keyset=False)
+    except Exception as exc:  # noqa: BLE001
+        st = {
+            &#34;v2_active&#34;: os.path.lexists(store.keybag_path),
+            &#34;keybag_exists&#34;: os.path.lexists(store.keybag_path),
+            &#34;vault_domain&#34;: &#34;server&#34;,
+            &#34;migration_journal_present&#34;: has_mig,
+            &#34;unlocked&#34;: False,
+            &#34;vault_keyset_repaired&#34;: False,
+            &#34;keybag_error&#34;: sanitize_log_message(str(exc)),
+        }
+    st = dict(st)
+    st[&#34;vault_domain&#34;] = &#34;server&#34;
+    st[&#34;read_only_mode&#34;] = &#34;lockless&#34;
+    if json_output:
+        printer.write_json_stdout(st)
+    else:
+        printer.info(escape(json.dumps(st, indent=2)))
+    return st</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.server_unlock"><code class="name flex">
+<span>def <span class="ident">server_unlock</span></span>(<span>self,<br>*,<br>ttl: Any = None,<br>no_cache: bool = False,<br>use_recovery: bool = False,<br>passphrase_provider: Callable[[str], str] | None = None) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def server_unlock(
+    self,
+    *,
+    ttl: Any = None,
+    no_cache: bool = False,
+    use_recovery: bool = False,
+    passphrase_provider: Callable[[str], str] | None = None,
+) -&gt; dict[str, Any]:
+    cfg = self.app.config
+    server_root = os.path.abspath(str(cfg.defaultdir))
+    srv_cfg = ServerConfig(server_root, raise_on_error=True)
+    eff_ttl = parse_unlock_ttl(ttl) if ttl is not None else None
+    prompt_fn = passphrase_provider or getpass.getpass
+    if use_recovery:
+        rec = prompt_fn(&#34;Server recovery key: &#34;)
+        srv_cfg.secret_store.unlock_with_recovery(rec, ttl_seconds=eff_ttl, cache_session=not no_cache)
+    else:
+        pw = prompt_fn(&#34;Server vault passphrase: &#34;)
+        srv_cfg.secret_store.unlock_with_passphrase(pw, ttl_seconds=eff_ttl, cache_session=not no_cache)
+    printer.success(&#34;Server vault unlocked cleanly.&#34;)
+    return {&#34;status&#34;: &#34;unlocked&#34;, &#34;vault_domain&#34;: &#34;server&#34;, &#34;cached&#34;: not no_cache}</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.server_verify"><code class="name flex">
+<span>def <span class="ident">server_verify</span></span>(<span>self, *, interactive: bool = False, json_output: bool = False) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def server_verify(
+    self,
+    *,
+    interactive: bool = False,
+    json_output: bool = False,
+) -&gt; dict[str, Any]:
+    cfg = self.app.config
+    server_root = os.path.abspath(str(cfg.defaultdir))
+    store = SecretStore(server_root, vault_domain=&#34;server&#34;)
+    mig_j = os.path.join(server_root, SERVER_MIGRATE_JOURNAL_FILENAME)
+    has_mig = os.path.lexists(mig_j)
+    if not os.path.lexists(store.keybag_path):
+        raise InvalidConfigurationError(&#34;Server vault is not using enc:v2 (server.keybag.json not found)&#34;)
+    st = store.get_status(repair_keyset=False)
+    try:
+        unlocked = store.ensure_unlocked(interactive=interactive, merge_sidecar=False)
+    except KeybagLockedError:
+        if has_mig:
+            res_locked = {
+                &#34;status&#34;: &#34;verified_structural_locked&#34;,
+                &#34;vault_domain&#34;: &#34;server&#34;,
+                &#34;keyset_public_id&#34;: st.get(&#34;keyset_public_id&#34;),
+                &#34;active_kid&#34;: st.get(&#34;active_kid&#34;),
+                &#34;unlocked&#34;: False,
+                &#34;migration_journal_present&#34;: True,
+            }
+            if json_output:
+                printer.write_json_stdout(res_locked)
+            else:
+                printer.info(&#34;Structural verification passed while server vault is locked.&#34;)
+            return res_locked
+        raise
+    if not unlocked:
+        raise KeybagLockedError(&#34;Unable to unlock server vault for AEAD verification&#34;)
+
+    srv_path = os.path.join(server_root, &#34;server.yaml&#34;)
+    parsed = yaml.safe_load(read_regular_0600_server_yaml_bytes(srv_path).decode(&#34;utf-8&#34;))
+    norm = validate_server_doc(parsed or {&#34;schema_version&#34;: 1}, server_root=server_root)
+    verified_tokens = 0
+    for pname, pcfg in norm.get(&#34;sso&#34;, {}).get(&#34;providers&#34;, {}).items():
+        if isinstance(pcfg, dict):
+            sv = pcfg.get(&#34;secret&#34;)
+            if isinstance(sv, str) and sv and not sv.startswith(&#34;$&#34;):
+                store.verify_envelope(sv, owner_scope=f&#34;sso:{pname}&#34;, field_type=&#34;sso.secret&#34;)
+                verified_tokens += 1
+    ai_cfg = norm.get(&#34;ai&#34;)
+    if isinstance(ai_cfg, dict):
+        for role_name, ft in _AI_SECRET_FIELD_BY_ROLE.items():
+            v = ai_cfg.get(f&#34;{role_name}_api_key&#34;)
+            if isinstance(v, str) and v and not v.startswith(&#34;$&#34;):
+                store.verify_envelope(v, owner_scope=&#34;global:ai&#34;, field_type=ft)
+                verified_tokens += 1
+            auth_d = ai_cfg.get(f&#34;{role_name}_auth&#34;)
+            if isinstance(auth_d, dict) and isinstance(auth_d.get(&#34;api_key&#34;), str):
+                ak = auth_d[&#34;api_key&#34;]
+                if ak and not ak.startswith(&#34;$&#34;):
+                    store.verify_envelope(ak, owner_scope=&#34;global:ai&#34;, field_type=ft)
+                    verified_tokens += 1
+        mcp_srvs = ai_cfg.get(&#34;mcp_servers&#34;)
+        if isinstance(mcp_srvs, dict):
+            for srv_cfg in mcp_srvs.values():
+                if not isinstance(srv_cfg, dict):
+                    continue
+                for fk in _MCP_CREDENTIAL_FIELDS:
+                    mv = srv_cfg.get(fk)
+                    if isinstance(mv, str) and mv and not mv.startswith(&#34;$&#34;):
+                        store.verify_envelope(mv, owner_scope=&#34;global:ai&#34;, field_type=&#34;ai.engineer.api_key&#34;)
+                        verified_tokens += 1
+                if isinstance(srv_cfg.get(&#34;headers&#34;), dict):
+                    for hv in srv_cfg[&#34;headers&#34;].values():
+                        if isinstance(hv, str) and hv and not hv.startswith(&#34;$&#34;):
+                            store.verify_envelope(hv, owner_scope=&#34;global:ai&#34;, field_type=&#34;ai.engineer.api_key&#34;)
+                            verified_tokens += 1
+    res = {
+        &#34;status&#34;: &#34;verified&#34;,
+        &#34;vault_domain&#34;: &#34;server&#34;,
+        &#34;keyset_public_id&#34;: st.get(&#34;keyset_public_id&#34;),
+        &#34;active_kid&#34;: st.get(&#34;active_kid&#34;),
+        &#34;verified_envelopes&#34;: verified_tokens,
+        &#34;migration_journal_present&#34;: has_mig,
+    }
+    if json_output:
+        printer.write_json_stdout(res)
+    else:
+        printer.success(f&#34;Server vault verified cleanly ({verified_tokens} envelopes authenticated).&#34;)
+    return res</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.status"><code class="name flex">
+<span>def <span class="ident">status</span></span>(<span>self, *, json_output: bool = False) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def status(self, *, json_output: bool = False) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Lockless read-only inspection of enc:v2 vault state (never invokes _loadconfig or journal gate).&#34;&#34;&#34;
+    cfg = self.app.config
+    if cfg.secret_store is None:
+        raise KeybagIntegrityError(&#34;SecretStore unavailable&#34;)
+    migrate_j = os.path.join(cfg.defaultdir, MIGRATE_JOURNAL_FILENAME)
+    restore_j = os.path.join(cfg.defaultdir, RESTORE_JOURNAL_FILENAME)
+    has_any_journal = os.path.lexists(migrate_j) or os.path.lexists(restore_j)
+    try:
+        st = cfg.secret_store.get_status(
+            repair_keyset=(not has_any_journal and not bool(getattr(cfg, &#34;_recovery_mode&#34;, False)))
+        )
+    except Exception as exc:  # noqa: BLE001
+        st = {
+            &#34;v2_active&#34;: os.path.lexists(cfg.keybag_path),
+            &#34;keybag_exists&#34;: os.path.lexists(cfg.keybag_path),
+            &#34;migration_journal_present&#34;: os.path.lexists(migrate_j),
+            &#34;restore_journal_present&#34;: os.path.lexists(restore_j),
+            &#34;unlocked&#34;: False,
+            &#34;vault_keyset_repaired&#34;: False,
+            &#34;keybag_error&#34;: sanitize_log_message(str(exc)),
+        }
+    st = dict(st)
+    st[&#34;read_only_mode&#34;] = &#34;repaired_under_vault_lock&#34; if st.get(&#34;vault_keyset_repaired&#34;) else &#34;lockless&#34;
+    st[&#34;lockless_warning&#34;] = (
+        &#34;Read-only lockless snapshot; may observe transient files during a concurrent restore or migration.&#34;
+    )
+    if json_output:
+        printer.write_json_stdout(st)
+    else:
+        printer.info(escape(json.dumps(st, indent=2)))
+        if not has_any_journal:
+            printer.info(
+                &#34;Note: security status reads locklessly (transient snapshot if restore/migrate is active).&#34;
+            )
+    return st</code></pre>
+</details>
+<div class="desc"><p>Lockless read-only inspection of enc:v2 vault state (never invokes _loadconfig or journal gate).</p></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.unlock"><code class="name flex">
+<span>def <span class="ident">unlock</span></span>(<span>self,<br>*,<br>ttl: Any = None,<br>no_cache: bool = False,<br>use_recovery: bool = False,<br>passphrase_provider: Callable[[str], str] | None = None) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def unlock(
+    self,
+    *,
+    ttl: Any = None,
+    no_cache: bool = False,
+    use_recovery: bool = False,
+    passphrase_provider: Callable[[str], str] | None = None,
+) -&gt; dict[str, Any]:
+    cfg = self.app.config
+    if cfg.secret_store is None:
+        raise KeybagIntegrityError(&#34;SecretStore unavailable&#34;)
+    eff_ttl = parse_unlock_ttl(ttl) if ttl is not None else None
+    prompt_fn = passphrase_provider or getpass.getpass
+    if use_recovery:
+        rec = prompt_fn(&#34;Recovery key: &#34;)
+        cfg.secret_store.unlock_with_recovery(rec, ttl_seconds=eff_ttl, cache_session=not no_cache)
+    else:
+        pw = prompt_fn(&#34;Vault passphrase: &#34;)
+        cfg.secret_store.unlock_with_passphrase(pw, ttl_seconds=eff_ttl, cache_session=not no_cache)
+    printer.success(&#34;Vault unlocked cleanly.&#34;)
+    self._flush_pending_sync_after_security_op()
+    return {&#34;status&#34;: &#34;unlocked&#34;, &#34;cached&#34;: not no_cache}</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.security_handler.SecurityHandler.verify"><code class="name flex">
+<span>def <span class="ident">verify</span></span>(<span>self, *, interactive: bool = False, json_output: bool = False) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def verify(
+    self,
+    *,
+    interactive: bool = False,
+    json_output: bool = False,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Verify keybag, .vault.keyset, and enc:v2 envelopes (read-only when recovery_mode=True or journal present).&#34;&#34;&#34;
+    cfg = self.app.config
+    migrate_j = os.path.join(cfg.defaultdir, MIGRATE_JOURNAL_FILENAME)
+    restore_j = os.path.join(cfg.defaultdir, RESTORE_JOURNAL_FILENAME)
+    has_migrate_j = os.path.lexists(migrate_j)
+    has_restore_j = os.path.lexists(restore_j)
+    has_any_journal = has_migrate_j or has_restore_j
+    read_only_verify = has_any_journal or bool(getattr(cfg, &#34;_recovery_mode&#34;, False))
+
+    if not os.path.lexists(cfg.keybag_path):
+        raise InvalidConfigurationError(&#34;Vault is not using enc:v2 (keybag.json not found)&#34;)
+    if not has_any_journal and getattr(cfg, &#34;_diagnostic_duplicate_uids&#34;, []):
+        raise InvalidConfigurationError(
+            f&#34;Duplicate node unique_ids detected: {cfg._diagnostic_duplicate_uids}; run &#39;connpy security repair-ids&#39;.&#34;
+        )
+
+    store = cfg.secret_store
+    assert store is not None
+    st = store.get_status(repair_keyset=not read_only_verify)
+    try:
+        unlocked = store.ensure_unlocked(interactive=interactive, merge_sidecar=False)
+    except KeybagLockedError:
+        if has_any_journal:
+            coherence = verify_live_vault_structural_coherence(cfg.defaultdir)
+            res_locked = {
+                &#34;status&#34;: &#34;verified_structural_locked&#34;,
+                &#34;keyset_public_id&#34;: st.get(&#34;keyset_public_id&#34;),
+                &#34;active_kid&#34;: st.get(&#34;active_kid&#34;),
+                &#34;unlocked&#34;: False,
+                &#34;vault_keyset_repaired&#34;: False,
+                &#34;restore_journal_present&#34;: has_restore_j,
+                &#34;migration_journal_present&#34;: has_migrate_j,
+                &#34;coherence&#34;: coherence,
+            }
+            if json_output:
+                printer.write_json_stdout(res_locked)
+            else:
+                printer.info(
+                    &#34;Structural verification passed while vault is locked (journal present; no writes performed).&#34;
+                )
+            return res_locked
+        raise
+    if not unlocked:
+        raise KeybagLockedError(&#34;Unable to unlock vault for full AEAD verification&#34;)
+
+    data = yaml.safe_load(read_regular_0600_text(cfg.file, strict_mode=True, max_bytes=16 * 1048576))
+    cfg._validate_config_strict(data, allow_dup_diag=False)
+
+    verified_tokens = 0
+
+    def _verify_scalar(val: Any, owner_scope: str, default_ft: str) -&gt; None:
+        nonlocal verified_tokens
+        if val in (None, &#34;&#34;) or _is_profile_ref_token(val):
+            return
+        if not isinstance(val, str):
+            raise InvalidConfigurationError(f&#34;Expected string secret in {owner_scope}&#34;)
+        if is_rsa_blob(val):
+            raise LegacyCiphertextRejectedError(f&#34;Legacy RSA blob in {owner_scope} ({default_ft})&#34;)
+        if is_compose_expression(val):
+            for tok_type, tok_val in _tokenize_compose_body(val[len(&#34;compose:&#34;):]):
+                if tok_type == &#34;rsa_blob&#34;:
+                    raise LegacyCiphertextRejectedError(f&#34;Legacy RSA blob in compose ({owner_scope})&#34;)
+                if tok_type in (&#34;bare_lit&#34;, &#34;quoted_lit&#34;) and is_enc_v2_blob(tok_val):
+                    store.verify_envelope(tok_val, owner_scope=owner_scope, field_type=&#34;compose&#34;)
+                    verified_tokens += 1
+            return
+        store.verify_envelope(val, owner_scope=owner_scope, field_type=default_ft)
+        verified_tokens += 1
+
+    for coord, entry in _walk_connection_entries(data[&#34;connections&#34;]):
+        uid = entry.get(&#34;unique_id&#34;)
+        if not isinstance(uid, str) or not uid:
+            raise InvalidConfigurationError(f&#34;Node {coord} is missing required unique_id&#34;)
+        scope = f&#34;node:{uid}&#34;
+        pw = entry.get(&#34;password&#34;)
+        if isinstance(pw, list):
+            for it in pw:
+                _verify_scalar(it, scope, &#34;node.password&#34;)
+        else:
+            _verify_scalar(pw, scope, &#34;node.password&#34;)
+        for fk in (entry.get(&#34;fallback&#34;), entry.get(&#34;tags&#34;, {}).get(&#34;fallback&#34;) if isinstance(entry.get(&#34;tags&#34;), dict) else None):
+            if fk in (None, &#34;&#34;, []):
+                continue
+            for fb_item in validate_fallback_entries(fk):
+                if isinstance(fb_item, str):
+                    _verify_scalar(fb_item, scope, &#34;node.fallback&#34;)
+                elif isinstance(fb_item, dict):
+                    fpw = fb_item.get(&#34;password&#34;)
+                    if isinstance(fpw, list):
+                        for pit in fpw:
+                            _verify_scalar(pit, scope, &#34;node.fallback&#34;)
+                    else:
+                        _verify_scalar(fpw, scope, &#34;node.fallback&#34;)
+
+    for pname, prof in data[&#34;profiles&#34;].items():
+        validate_profile_name(pname)
+        scope = f&#34;profile:{pname}&#34;
+        pw = prof.get(&#34;password&#34;)
+        if isinstance(pw, list):
+            for it in pw:
+                _verify_scalar(it, scope, &#34;node.password&#34;)
+        else:
+            _verify_scalar(pw, scope, &#34;node.password&#34;)
+        if prof.get(&#34;fallback&#34;) not in (None, &#34;&#34;, []):
+            for fb_item in validate_fallback_entries(prof[&#34;fallback&#34;]):
+                if isinstance(fb_item, str):
+                    _verify_scalar(fb_item, scope, &#34;node.fallback&#34;)
+                elif isinstance(fb_item, dict):
+                    fpw = fb_item.get(&#34;password&#34;)
+                    if isinstance(fpw, list):
+                        for pit in fpw:
+                            _verify_scalar(pit, scope, &#34;node.fallback&#34;)
+                    else:
+                        _verify_scalar(fpw, scope, &#34;node.fallback&#34;)
+
+    ai_cfg = data[&#34;config&#34;].get(&#34;ai&#34;)
+    if isinstance(ai_cfg, dict):
+        for key, ft in ((&#34;engineer_api_key&#34;, &#34;ai.engineer.api_key&#34;), (&#34;architect_api_key&#34;, &#34;ai.architect.api_key&#34;)):
+            v = ai_cfg.get(key)
+            if isinstance(v, str) and v != &#34;&#34; and not v.startswith((&#34;$&#34;, &#34;@&#34;)):
+                store.verify_envelope(v, owner_scope=&#34;global:ai&#34;, field_type=ft)
+                verified_tokens += 1
+        for ak, ft in ((&#34;engineer_auth&#34;, &#34;ai.engineer.api_key&#34;), (&#34;architect_auth&#34;, &#34;ai.architect.api_key&#34;)):
+            ad = ai_cfg.get(ak)
+            if isinstance(ad, dict) and isinstance(ad.get(&#34;api_key&#34;), str) and ad[&#34;api_key&#34;] != &#34;&#34; and not ad[&#34;api_key&#34;].startswith((&#34;$&#34;, &#34;@&#34;)):
+                store.verify_envelope(ad[&#34;api_key&#34;], owner_scope=&#34;global:ai&#34;, field_type=ft)
+                verified_tokens += 1
+
+    sso_cfg = data[&#34;config&#34;].get(&#34;sso&#34;)
+    if isinstance(sso_cfg, dict) and isinstance(sso_cfg.get(&#34;providers&#34;), dict):
+        for prov_name, prov_data in sso_cfg[&#34;providers&#34;].items():
+            if isinstance(prov_data, dict):
+                sv = prov_data.get(&#34;secret&#34;)
+                if isinstance(sv, str) and sv != &#34;&#34; and not sv.startswith(&#34;$&#34;):
+                    store.verify_envelope(sv, owner_scope=f&#34;sso:{prov_name}&#34;, field_type=&#34;sso.secret&#34;)
+                    verified_tokens += 1
+
+    res = {
+        &#34;status&#34;: &#34;verified&#34;,
+        &#34;keyset_public_id&#34;: st.get(&#34;keyset_public_id&#34;),
+        &#34;active_kid&#34;: st.get(&#34;active_kid&#34;),
+        &#34;verified_envelopes&#34;: verified_tokens,
+        &#34;vault_keyset_repaired&#34;: st.get(&#34;vault_keyset_repaired&#34;, False),
+        &#34;restore_journal_present&#34;: has_restore_j,
+        &#34;migration_journal_present&#34;: has_migrate_j,
+    }
+    if json_output:
+        printer.write_json_stdout(res)
+    else:
+        printer.success(f&#34;Vault verified cleanly ({verified_tokens} envelopes authenticated).&#34;)
+    return res</code></pre>
+</details>
+<div class="desc"><p>Verify keybag, .vault.keyset, and enc:v2 envelopes (read-only when recovery_mode=True or journal present).</p></div>
+</dd>
+</dl>
+</dd>
+</dl>
+</section>
+</article>
+<nav id="sidebar">
+<div class="toc">
+<ul></ul>
+</div>
+<ul id="index">
+<li><h3>Super-module</h3>
+<ul>
+<li><code><a title="connpy.cli" href="index.html">connpy.cli</a></code></li>
+</ul>
+</li>
+<li><h3><a href="#header-classes">Classes</a></h3>
+<ul>
+<li>
+<h4><code><a title="connpy.cli.security_handler.SecurityHandler" href="#connpy.cli.security_handler.SecurityHandler">SecurityHandler</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.dispatch" href="#connpy.cli.security_handler.SecurityHandler.dispatch">dispatch</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.enroll_k8s" href="#connpy.cli.security_handler.SecurityHandler.enroll_k8s">enroll_k8s</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.enroll_keyring" href="#connpy.cli.security_handler.SecurityHandler.enroll_keyring">enroll_keyring</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.lock" href="#connpy.cli.security_handler.SecurityHandler.lock">lock</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.migrate" href="#connpy.cli.security_handler.SecurityHandler.migrate">migrate</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.passwd" href="#connpy.cli.security_handler.SecurityHandler.passwd">passwd</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.repair_ids" href="#connpy.cli.security_handler.SecurityHandler.repair_ids">repair_ids</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.restore_recover" href="#connpy.cli.security_handler.SecurityHandler.restore_recover">restore_recover</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.retire_legacy" href="#connpy.cli.security_handler.SecurityHandler.retire_legacy">retire_legacy</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.rotate_recovery" href="#connpy.cli.security_handler.SecurityHandler.rotate_recovery">rotate_recovery</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.server_enroll_k8s" href="#connpy.cli.security_handler.SecurityHandler.server_enroll_k8s">server_enroll_k8s</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.server_enroll_keyring" href="#connpy.cli.security_handler.SecurityHandler.server_enroll_keyring">server_enroll_keyring</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.server_lock" href="#connpy.cli.security_handler.SecurityHandler.server_lock">server_lock</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.server_passwd" href="#connpy.cli.security_handler.SecurityHandler.server_passwd">server_passwd</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.server_rotate_recovery" href="#connpy.cli.security_handler.SecurityHandler.server_rotate_recovery">server_rotate_recovery</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.server_status" href="#connpy.cli.security_handler.SecurityHandler.server_status">server_status</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.server_unlock" href="#connpy.cli.security_handler.SecurityHandler.server_unlock">server_unlock</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.server_verify" href="#connpy.cli.security_handler.SecurityHandler.server_verify">server_verify</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.status" href="#connpy.cli.security_handler.SecurityHandler.status">status</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.unlock" href="#connpy.cli.security_handler.SecurityHandler.unlock">unlock</a></code></li>
+<li><code><a title="connpy.cli.security_handler.SecurityHandler.verify" href="#connpy.cli.security_handler.SecurityHandler.verify">verify</a></code></li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</nav>
+</main>
+<footer id="footer">
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
+</footer>
+</body>
+</html>

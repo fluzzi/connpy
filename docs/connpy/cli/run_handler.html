@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.cli.run_handler API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -61,17 +61,61 @@ el.replaceWith(d);
         self.print_lock = threading.Lock()
 
     def dispatch(self, args):
-        if len(args.data) &gt; 1:
-            args.action = &#34;noderun&#34;
-        if getattr(args, &#34;json_output&#34;, False) is True and (
-            args.action in (&#34;generate&#34;, &#34;generate_ai&#34;)
-            or getattr(args, &#34;preflight_ai&#34;, False) is True
-            or getattr(args, &#34;analyze&#34;, None) is not None
+        orig_action = getattr(args, &#34;action&#34;, &#34;run&#34;)
+        resolve_only = getattr(args, &#34;resolve_only&#34;, False) is True
+        confirm_over = getattr(args, &#34;confirm_over&#34;, None)
+        yes = getattr(args, &#34;yes&#34;, False) is True
+        json_output = getattr(args, &#34;json_output&#34;, False) is True
+        preflight_ai = getattr(args, &#34;preflight_ai&#34;, False) is True
+        analyze = getattr(args, &#34;analyze&#34;, None)
+
+        if orig_action not in (&#34;generate&#34;, &#34;generate_ai&#34;):
+            if len(args.data) &gt; 1:
+                args.action = &#34;noderun&#34;
+            elif len(args.data) == 1:
+                first_arg = str(args.data[0])
+                if not (
+                    os.path.isfile(first_arg)
+                    or first_arg.lower().endswith((&#34;.yaml&#34;, &#34;.yml&#34;))
+                ) and resolve_only:
+                    args.action = &#34;noderun&#34;
+
+        if json_output and (
+            orig_action in (&#34;generate&#34;, &#34;generate_ai&#34;)
+            or preflight_ai
+            or analyze is not None
         ):
             printer.error(
                 &#34;--json cannot be combined with --generate, --generate-ai, --preflight-ai, or --analyze.&#34;
             )
             sys.exit(2)
+
+        if resolve_only and (
+            orig_action in (&#34;generate&#34;, &#34;generate_ai&#34;)
+            or preflight_ai
+            or analyze is not None
+        ):
+            printer.error(
+                &#34;--resolve cannot be combined with --generate, --generate-ai, --preflight-ai, or --analyze.&#34;
+            )
+            sys.exit(2)
+
+        if (confirm_over is not None or yes) and orig_action in (&#34;generate&#34;, &#34;generate_ai&#34;):
+            printer.error(
+                &#34;--confirm-over and -y/--yes cannot be combined with --generate or --generate-ai.&#34;
+            )
+            sys.exit(2)
+
+        if confirm_over is not None and (
+            isinstance(confirm_over, bool)
+            or not isinstance(confirm_over, int)
+            or confirm_over &lt; 0
+        ):
+            printer.error(
+                f&#34;Invalid --confirm-over value {confirm_over!r}: expected non-negative integer &gt;= 0.&#34;
+            )
+            sys.exit(2)
+
         actions = {
             &#34;noderun&#34;: self.node_run,
             &#34;generate&#34;: self.yaml_generate,
@@ -79,6 +123,543 @@ el.replaceWith(d);
             &#34;run&#34;: self.yaml_run,
         }
         return actions.get(args.action)(args)
+
+    @staticmethod
+    def _classify_target_kind(target: str) -&gt; str:
+        t = str(target or &#34;&#34;).strip()
+        if t.startswith(&#34;@&#34;):
+            return &#34;folder&#34;
+        if t.lower().startswith(&#34;tag:&#34;):
+            return &#34;tag&#34;
+        return &#34;node_or_regex&#34;
+
+    def _get_active_context_info(self) -&gt; tuple[str, list[str]]:
+        ctx_svc = getattr(getattr(self.app, &#34;services&#34;, None), &#34;context&#34;, None)
+        if ctx_svc is None:
+            return &#34;all&#34;, [&#34;.*&#34;]
+        try:
+            ctx_name = str(getattr(ctx_svc, &#34;current_context&#34;, &#34;all&#34;) or &#34;all&#34;)
+            pats_fn = getattr(ctx_svc, &#34;get_active_regexes&#34;, None)
+            if callable(pats_fn):
+                raw_pats = pats_fn()
+                patterns = [str(getattr(p, &#34;pattern&#34;, p)) for p in raw_pats]
+            else:
+                patterns = [&#34;.*&#34;]
+            return ctx_name, patterns or [&#34;.*&#34;]
+        except Exception:  # noqa: BLE001
+            return &#34;all&#34;, [&#34;.*&#34;]
+
+    def _resolve_nodelist_raw(self, nodelist: Any) -&gt; list[str]:
+        if isinstance(nodelist, str):
+            return list(self.app.services.nodes.list_nodes(nodelist))
+        if isinstance(nodelist, (list, tuple)):
+            resolved: list[str] = []
+            seen: set[str] = set()
+            for item in nodelist:
+                for match in self.app.services.nodes.list_nodes(item):
+                    if match not in seen:
+                        seen.add(match)
+                        resolved.append(match)
+            return resolved
+        return []
+
+    @staticmethod
+    def _should_pin_exact(raw_filter: Any, confirm_over: int | None) -&gt; bool:
+        if confirm_over is not None:
+            return True
+        if isinstance(raw_filter, str):
+            return raw_filter.strip().lower().startswith(&#34;tag:&#34;)
+        if isinstance(raw_filter, (list, tuple)):
+            return any(
+                isinstance(item, str) and item.strip().lower().startswith(&#34;tag:&#34;)
+                for item in raw_filter
+            )
+        return False
+
+    @staticmethod
+    def _pin_confirmed_targets(exec_targets: list[str]) -&gt; list[str]:
+        max_chars = _get_max_pinned_regex_chars()
+        pinned: list[str] = []
+        for nid in exec_targets:
+            pat = rf&#34;(?-i:\A{re.escape(str(nid))}\Z)&#34;
+            if len(pat.encode(&#34;utf-8&#34;)) &gt; max_chars:
+                raise InvalidConfigurationError(
+                    &#34;Pinned target filter exceeds maximum safe regex/gRPC bound&#34;
+                )
+            pinned.append(pat)
+        return pinned
+
+    def _resolve_public_nodes_info(
+        self, matched_nodes: list[str], raw_filter: Any = None
+    ) -&gt; list[dict[str, Any]]:
+        if not matched_nodes:
+            return []
+        nodes_svc = getattr(getattr(self.app, &#34;services&#34;, None), &#34;nodes&#34;, None)
+        if nodes_svc is not None and not _is_mock_obj(nodes_svc):
+            from ..services.node_service import (
+                _scrub_public_field,
+                format_host_port_display,
+            )
+
+            resolver = getattr(nodes_svc, &#34;resolve_public_node_metadata&#34;, None)
+            if callable(resolver) and not _is_mock_obj(resolver):
+                out: list[dict[str, Any]] = []
+                for idx, nid in enumerate(matched_nodes, start=1):
+                    meta: dict[str, Any] = {}
+                    try:
+                        cand = resolver(nid)
+                        if isinstance(cand, dict):
+                            meta = cand
+                    except (NodeNotFoundError, ConnpyError):
+                        meta = {}
+                    host_s = _scrub_public_field(meta.get(&#34;host&#34;, &#34;&#34;))
+                    port_s = _scrub_public_field(meta.get(&#34;port&#34;, &#34;&#34;))
+                    proto_s = _scrub_public_field(meta.get(&#34;protocol&#34;, &#34;ssh&#34;) or &#34;ssh&#34;) or &#34;ssh&#34;
+                    os_s = _scrub_public_field(meta.get(&#34;os&#34;, &#34;unknown&#34;) or &#34;unknown&#34;) or &#34;unknown&#34;
+                    jh_s = _scrub_public_field(meta.get(&#34;jumphost&#34;, &#34;&#34;))
+                    out.append({
+                        &#34;order&#34;: idx,
+                        &#34;node&#34;: nid,
+                        &#34;host&#34;: host_s,
+                        &#34;port&#34;: port_s,
+                        &#34;host_port&#34;: format_host_port_display(host_s, port_s),
+                        &#34;protocol&#34;: proto_s,
+                        &#34;os&#34;: os_s,
+                        &#34;jumphost&#34;: jh_s,
+                    })
+                return out
+
+            wide_rows: list[dict[str, Any]] | None = None
+            if (
+                &#34;list_nodes_wide&#34; in getattr(nodes_svc, &#34;__dict__&#34;, {})
+                and callable(nodes_svc.__dict__[&#34;list_nodes_wide&#34;])
+                and isinstance(raw_filter, str)
+            ):
+                wide_rows = nodes_svc.list_nodes_wide(raw_filter)
+            elif callable(getattr(nodes_svc, &#34;_fetch_wide_for_ids&#34;, None)):
+                wide_rows = nodes_svc._fetch_wide_for_ids(matched_nodes)
+            elif callable(getattr(nodes_svc, &#34;list_nodes_wide&#34;, None)) and isinstance(raw_filter, str):
+                wide_rows = nodes_svc.list_nodes_wide(raw_filter)
+
+            if isinstance(wide_rows, list):
+                cfg_dict = getattr(getattr(self.app, &#34;config&#34;, None), &#34;config&#34;, None)
+                case_sens = bool(cfg_dict.get(&#34;case&#34;, False)) if isinstance(cfg_dict, dict) else False
+                by_key: dict[str, dict[str, Any]] = {}
+                for row in wide_rows:
+                    if isinstance(row, dict) and row.get(&#34;node&#34;):
+                        rn = str(row[&#34;node&#34;])
+                        by_key[rn if case_sens else rn.lower()] = row
+                out_wide: list[dict[str, Any]] = []
+                for idx, nid in enumerate(matched_nodes, start=1):
+                    row = by_key.get(nid if case_sens else nid.lower(), {})
+                    host_s = _scrub_public_field(row.get(&#34;host&#34;, &#34;&#34;))
+                    port_s = _scrub_public_field(row.get(&#34;port&#34;, &#34;&#34;))
+                    proto_s = _scrub_public_field(row.get(&#34;protocol&#34;, &#34;ssh&#34;) or &#34;ssh&#34;) or &#34;ssh&#34;
+                    os_s = _scrub_public_field(row.get(&#34;os&#34;, &#34;unknown&#34;) or &#34;unknown&#34;) or &#34;unknown&#34;
+                    jh_s = _scrub_public_field(row.get(&#34;jumphost&#34;, &#34;&#34;))
+                    hp_s = str(row.get(&#34;host_port&#34;) or format_host_port_display(host_s, port_s))
+                    out_wide.append({
+                        &#34;order&#34;: idx,
+                        &#34;node&#34;: nid,
+                        &#34;host&#34;: host_s,
+                        &#34;port&#34;: port_s,
+                        &#34;host_port&#34;: hp_s,
+                        &#34;protocol&#34;: proto_s,
+                        &#34;os&#34;: os_s,
+                        &#34;jumphost&#34;: jh_s,
+                    })
+                return out_wide
+
+        return [
+            {
+                &#34;order&#34;: idx,
+                &#34;node&#34;: nid,
+                &#34;host&#34;: &#34;&#34;,
+                &#34;port&#34;: &#34;&#34;,
+                &#34;host_port&#34;: &#34;-&#34;,
+                &#34;protocol&#34;: &#34;ssh&#34;,
+                &#34;os&#34;: &#34;unknown&#34;,
+                &#34;jumphost&#34;: &#34;&#34;,
+            }
+            for idx, nid in enumerate(matched_nodes, start=1)
+        ]
+
+    def _handle_resolve_node(self, args) -&gt; None:
+        json_output = getattr(args, &#34;json_output&#34;, False) is True
+        target = str(args.data[0])
+        commands = [&#34; &#34;.join(args.data[1:])] if len(args.data) &gt; 1 else []
+        confirm_over = getattr(args, &#34;confirm_over&#34;, None)
+        target_kind = self._classify_target_kind(target)
+        active_context, context_patterns = self._get_active_context_info()
+
+        def _fail(msg: str) -&gt; None:
+            safe_msg = sanitize_log_message(msg)
+            if json_output:
+                printer.write_json_stdout({
+                    &#34;status&#34;: &#34;error&#34;,
+                    &#34;success&#34;: False,
+                    &#34;mode&#34;: &#34;resolve&#34;,
+                    &#34;dry_run&#34;: True,
+                    &#34;target&#34;: target,
+                    &#34;target_kind&#34;: target_kind,
+                    &#34;active_context&#34;: active_context,
+                    &#34;context_patterns&#34;: context_patterns,
+                    &#34;commands&#34;: commands,
+                    &#34;count&#34;: 0,
+                    &#34;matched_nodes&#34;: [],
+                    &#34;nodes&#34;: [],
+                    &#34;confirm_over&#34;: confirm_over,
+                    &#34;would_confirm&#34;: False,
+                    &#34;error&#34;: safe_msg,
+                })
+            else:
+                printer.error(_sanitize_cli_display(safe_msg, single_line=True))
+            sys.exit(2)
+
+        ctx_mgr = printer.redirect_stdout_to_stderr() if json_output else None
+        if ctx_mgr is not None:
+            ctx_mgr.__enter__()
+        try:
+            try:
+                matched_nodes = list(self.app.services.nodes.list_nodes(target))
+            except (InvalidConfigurationError, ConnpyError) as exc:
+                _fail(str(exc))
+                return
+
+            nodes_out = self._resolve_public_nodes_info(matched_nodes, raw_filter=target)
+            count = len(matched_nodes)
+            would_confirm = bool(confirm_over is not None and count &gt; confirm_over)
+
+            if json_output:
+                printer.write_json_stdout({
+                    &#34;status&#34;: &#34;success&#34;,
+                    &#34;success&#34;: True,
+                    &#34;mode&#34;: &#34;resolve&#34;,
+                    &#34;dry_run&#34;: True,
+                    &#34;target&#34;: target,
+                    &#34;target_kind&#34;: target_kind,
+                    &#34;active_context&#34;: active_context,
+                    &#34;context_patterns&#34;: context_patterns,
+                    &#34;commands&#34;: commands,
+                    &#34;count&#34;: count,
+                    &#34;matched_nodes&#34;: matched_nodes,
+                    &#34;nodes&#34;: nodes_out,
+                    &#34;confirm_over&#34;: confirm_over,
+                    &#34;would_confirm&#34;: would_confirm,
+                })
+                sys.exit(0)
+
+            cmd_disp = &#34;, &#34;.join(_sanitize_cli_display(c, single_line=True) for c in commands) or &#34;-&#34;
+            pats_disp = &#34;, &#34;.join(_sanitize_cli_display(p, single_line=True) for p in context_patterns)
+            lines = [
+                &#34;[bold]Mode:[/bold] dry-run (--resolve)&#34;,
+                f&#34;[bold]Target:[/bold] {_sanitize_cli_display(target, single_line=True)} ({_sanitize_cli_display(target_kind, single_line=True)})&#34;,
+                f&#34;[bold]Active Context:[/bold] {_sanitize_cli_display(active_context, single_line=True)} \\[{pats_disp}]&#34;,
+                f&#34;[bold]Commands:[/bold] {cmd_disp}&#34;,
+                f&#34;[bold]Matched Nodes:[/bold] {count}&#34;,
+            ]
+            if confirm_over is not None:
+                lines.append(
+                    f&#34;[bold]Confirm Over:[/bold] {confirm_over} (would_confirm={would_confirm})&#34;
+                )
+            printer.console.print(
+                Panel(&#34;\n&#34;.join(lines), title=&#34;[header]Target Resolution Preview[/header]&#34;, border_style=&#34;border&#34;, expand=False)
+            )
+            if nodes_out:
+                table_rows = [
+                    [
+                        str(r[&#34;order&#34;]),
+                        _sanitize_cli_display(r[&#34;node&#34;], single_line=True),
+                        _sanitize_cli_display(r[&#34;host_port&#34;], single_line=True),
+                        _sanitize_cli_display(r[&#34;protocol&#34;], single_line=True),
+                        _sanitize_cli_display(r[&#34;os&#34;], single_line=True),
+                        _sanitize_cli_display(r[&#34;jumphost&#34;] or &#34;-&#34;, single_line=True),
+                    ]
+                    for r in nodes_out
+                ]
+                printer.table(
+                    &#34;Resolved Targets&#34;,
+                    [&#34;#&#34;, &#34;Node&#34;, &#34;Host:Port&#34;, &#34;Proto&#34;, &#34;OS&#34;, &#34;Jumphost&#34;],
+                    table_rows,
+                )
+            else:
+                printer.warning(
+                    f&#34;No nodes matched target: {_sanitize_cli_display(target, single_line=True)}&#34;
+                )
+            sys.exit(0)
+        finally:
+            if ctx_mgr is not None:
+                ctx_mgr.__exit__(None, None, None)
+
+    def _handle_resolve_playbook(self, args) -&gt; None:
+        json_output = getattr(args, &#34;json_output&#34;, False) is True
+        path = str(args.data[0])
+        confirm_over = getattr(args, &#34;confirm_over&#34;, None)
+        active_context, context_patterns = self._get_active_context_info()
+
+        def _fail(msg: str) -&gt; None:
+            safe_msg = sanitize_log_message(msg)
+            if json_output:
+                printer.write_json_stdout({
+                    &#34;status&#34;: &#34;error&#34;,
+                    &#34;success&#34;: False,
+                    &#34;mode&#34;: &#34;resolve&#34;,
+                    &#34;dry_run&#34;: True,
+                    &#34;playbook&#34;: path,
+                    &#34;active_context&#34;: active_context,
+                    &#34;context_patterns&#34;: context_patterns,
+                    &#34;count&#34;: 0,
+                    &#34;matched_nodes&#34;: [],
+                    &#34;tasks&#34;: [],
+                    &#34;confirm_over&#34;: confirm_over,
+                    &#34;would_confirm&#34;: False,
+                    &#34;error&#34;: safe_msg,
+                })
+            else:
+                printer.error(_sanitize_cli_display(safe_msg, single_line=True))
+            sys.exit(2)
+
+        ctx_mgr = printer.redirect_stdout_to_stderr() if json_output else None
+        if ctx_mgr is not None:
+            ctx_mgr.__enter__()
+        try:
+            try:
+                with open(path, &#34;r&#34;, encoding=&#34;utf-8&#34;) as fp:
+                    playbook = yaml.safe_load(fp)
+                if not isinstance(playbook, dict) or not isinstance(playbook.get(&#34;tasks&#34;), list):
+                    raise TypeError(&#34;Invalid playbook format: expected a dictionary with &#39;tasks&#39;&#34;)
+            except Exception as exc:  # noqa: BLE001
+                _fail(f&#34;Failed to load playbook {path}: {exc}&#34;)
+                return
+
+            tasks_out: list[dict[str, Any]] = []
+            all_matched: list[str] = []
+            seen_all: set[str] = set()
+
+            for task in playbook.get(&#34;tasks&#34;, []):
+                if not isinstance(task, dict):
+                    _fail(&#34;Playbook task must be a dictionary&#34;)
+                    return
+                task_name = str(task.get(&#34;name&#34;, &#34;Task&#34;))
+                for req_key in (&#34;action&#34;, &#34;nodes&#34;, &#34;commands&#34;, &#34;output&#34;):
+                    if req_key not in task:
+                        _fail(f&#34;[{task_name}] &#39;{req_key}&#39; is mandatory in script&#34;)
+                        return
+                action = str(task[&#34;action&#34;])
+                nodelist = task[&#34;nodes&#34;]
+                raw_commands = task[&#34;commands&#34;]
+                commands = (
+                    [raw_commands]
+                    if isinstance(raw_commands, str)
+                    else list(raw_commands)
+                )
+                if not isinstance(nodelist, (str, list)):
+                    _fail(f&#34;[{task_name}] &#39;nodes&#39; must be a string or list of strings&#34;)
+                    return
+                try:
+                    resolved_nodes = self._resolve_nodelist_raw(nodelist)
+                except (InvalidConfigurationError, ConnpyError) as exc:
+                    _fail(f&#34;[{task_name}] {exc}&#34;)
+                    return
+                task_nodes_info = self._resolve_public_nodes_info(
+                    resolved_nodes,
+                    raw_filter=(nodelist if isinstance(nodelist, str) else None),
+                )
+                for n_id in resolved_nodes:
+                    if n_id not in seen_all:
+                        seen_all.add(n_id)
+                        all_matched.append(n_id)
+                tasks_out.append({
+                    &#34;name&#34;: task_name,
+                    &#34;action&#34;: action,
+                    &#34;nodes_filter&#34;: nodelist,
+                    &#34;commands&#34;: commands,
+                    &#34;count&#34;: len(resolved_nodes),
+                    &#34;matched_nodes&#34;: resolved_nodes,
+                    &#34;nodes&#34;: task_nodes_info,
+                })
+
+            count = len(all_matched)
+            would_confirm = bool(confirm_over is not None and count &gt; confirm_over)
+            if json_output:
+                printer.write_json_stdout({
+                    &#34;status&#34;: &#34;success&#34;,
+                    &#34;success&#34;: True,
+                    &#34;mode&#34;: &#34;resolve&#34;,
+                    &#34;dry_run&#34;: True,
+                    &#34;playbook&#34;: path,
+                    &#34;active_context&#34;: active_context,
+                    &#34;context_patterns&#34;: context_patterns,
+                    &#34;count&#34;: count,
+                    &#34;matched_nodes&#34;: all_matched,
+                    &#34;tasks&#34;: tasks_out,
+                    &#34;confirm_over&#34;: confirm_over,
+                    &#34;would_confirm&#34;: would_confirm,
+                })
+                sys.exit(0)
+
+            pats_disp = &#34;, &#34;.join(_sanitize_cli_display(p, single_line=True) for p in context_patterns)
+            lines = [
+                &#34;[bold]Mode:[/bold] dry-run (--resolve playbook)&#34;,
+                f&#34;[bold]Playbook:[/bold] {_sanitize_cli_display(path, single_line=True)}&#34;,
+                f&#34;[bold]Active Context:[/bold] {_sanitize_cli_display(active_context, single_line=True)} \\[{pats_disp}]&#34;,
+                f&#34;[bold]Tasks:[/bold] {len(tasks_out)} | [bold]Unique Matched Nodes:[/bold] {count}&#34;,
+            ]
+            if confirm_over is not None:
+                lines.append(
+                    f&#34;[bold]Confirm Over:[/bold] {confirm_over} (would_confirm={would_confirm})&#34;
+                )
+            printer.console.print(
+                Panel(&#34;\n&#34;.join(lines), title=&#34;[header]Playbook Resolution Preview[/header]&#34;, border_style=&#34;border&#34;, expand=False)
+            )
+            if tasks_out:
+                t_rows = [
+                    [
+                        _sanitize_cli_display(t[&#34;name&#34;], single_line=True),
+                        _sanitize_cli_display(t[&#34;action&#34;], single_line=True),
+                        str(t[&#34;count&#34;]),
+                        _sanitize_cli_display(&#34;, &#34;.join(t[&#34;matched_nodes&#34;]) or &#34;-&#34;, single_line=True),
+                    ]
+                    for t in tasks_out
+                ]
+                printer.table(&#34;Playbook Tasks&#34;, [&#34;Task&#34;, &#34;Action&#34;, &#34;Count&#34;, &#34;Matched Nodes&#34;], t_rows)
+            sys.exit(0)
+        finally:
+            if ctx_mgr is not None:
+                ctx_mgr.__exit__(None, None, None)
+
+    def _enforce_confirm_over(
+        self,
+        confirmed_nodes: list[str],
+        *,
+        confirm_over: int | None,
+        yes: bool,
+        json_output: bool,
+        tasks_out: list[dict[str, Any]] | None = None,
+    ) -&gt; None:
+        if confirm_over is None or len(confirmed_nodes) &lt;= confirm_over or yes:
+            return
+
+        try:
+            is_tty = bool(sys.stdin.isatty())
+        except (OSError, ValueError):
+            is_tty = False
+
+        def _abort(reason: str, msg: str, exit_code: int) -&gt; None:
+            safe_msg = sanitize_log_message(msg)
+            if json_output:
+                payload: dict[str, Any] = {
+                    &#34;status&#34;: &#34;aborted&#34;,
+                    &#34;success&#34;: False,
+                    &#34;aborted&#34;: True,
+                    &#34;reason&#34;: reason,
+                    &#34;matched_count&#34;: len(confirmed_nodes),
+                    &#34;confirm_over&#34;: confirm_over,
+                    &#34;matched_nodes&#34;: list(confirmed_nodes),
+                    &#34;error&#34;: safe_msg,
+                }
+                if tasks_out is not None:
+                    payload[&#34;tasks&#34;] = tasks_out
+                else:
+                    payload[&#34;results&#34;] = []
+                printer.write_json_stdout(payload)
+            else:
+                printer.error(_sanitize_cli_display(safe_msg, single_line=True))
+            sys.exit(exit_code)
+
+        if not is_tty:
+            _abort(
+                &#34;confirmation_required_non_tty&#34;,
+                (
+                    f&#34;Matched {len(confirmed_nodes)} nodes (exceeds --confirm-over {confirm_over}) &#34;
+                    &#34;in non-interactive mode; re-run with -y/--yes or --resolve.&#34;
+                ),
+                1,
+            )
+
+        preview_items = [
+            _sanitize_cli_display(n, single_line=True) for n in confirmed_nodes[:10]
+        ]
+        preview = &#34;, &#34;.join(preview_items)
+        if len(confirmed_nodes) &gt; 10:
+            preview += f&#34; (+{len(confirmed_nodes) - 10} more)&#34;
+        prompt_text = (
+            f&#34;About to execute on {len(confirmed_nodes)} nodes &#34;
+            f&#34;(exceeds --confirm-over {confirm_over}): {preview}\n&#34;
+            &#34;Proceed? [y/N]: &#34;
+        )
+        err_stream = printer.get_original_stderr()
+        err_stream.write(prompt_text)
+        err_stream.flush()
+
+        try:
+            raw_line = sys.stdin.readline()
+        except KeyboardInterrupt:
+            _abort(&#34;interrupted&#34;, &#34;Execution cancelled by user.&#34;, 130)
+            return
+        except EOFError:
+            _abort(&#34;confirmation_declined&#34;, &#34;Execution aborted by user (EOF).&#34;, 1)
+            return
+
+        if raw_line == &#34;&#34; or raw_line.strip().lower() not in (&#34;y&#34;, &#34;yes&#34;):
+            _abort(&#34;confirmation_declined&#34;, &#34;Execution aborted by user.&#34;, 1)
+
+    def _verify_and_pin_exec_targets(
+        self,
+        raw_filter: Any,
+        task_confirmed_snapshot: list[str],
+        confirmed_set: frozenset[str],
+        *,
+        confirm_over: int | None,
+        json_output: bool,
+        task_name: str | None = None,
+        tasks_out: list[dict[str, Any]] | None = None,
+    ) -&gt; list[str]:
+        if confirm_over is None:
+            if self._should_pin_exact(raw_filter, confirm_over):
+                return self._pin_confirmed_targets(task_confirmed_snapshot)
+            return list(task_confirmed_snapshot)
+
+        def _abort_toctou(reason: str, msg: str) -&gt; None:
+            safe_msg = sanitize_log_message(msg)
+            if json_output:
+                payload: dict[str, Any] = {
+                    &#34;status&#34;: &#34;error&#34;,
+                    &#34;success&#34;: False,
+                    &#34;aborted&#34;: True,
+                    &#34;reason&#34;: reason,
+                    &#34;returncode_semantics&#34;: &#34;transport&#34;,
+                    &#34;error&#34;: safe_msg,
+                }
+                if tasks_out is not None:
+                    payload[&#34;tasks&#34;] = tasks_out
+                else:
+                    payload[&#34;results&#34;] = []
+                printer.write_json_stdout(payload)
+            else:
+                printer.error(_sanitize_cli_display(safe_msg, single_line=True))
+            sys.exit(1)
+
+        try:
+            resolved_at_exec = self._resolve_nodelist_raw(raw_filter)
+        except Exception:  # noqa: BLE001
+            resolved_at_exec = []
+
+        live_set = set(resolved_at_exec)
+        if not (live_set &lt;= confirmed_set):
+            msg = &#34;Inventory changed after confirmation (unconfirmed targets detected); aborting.&#34;
+            if task_name:
+                msg = f&#34;[{task_name}] {msg}&#34;
+            _abort_toctou(&#34;inventory_changed_after_confirmation&#34;, msg)
+
+        exec_targets = [n for n in task_confirmed_snapshot if n in live_set]
+        if not exec_targets:
+            msg = &#34;No confirmed targets remain at execution time; aborting.&#34;
+            if task_name:
+                msg = f&#34;[{task_name}] {msg}&#34;
+            _abort_toctou(&#34;confirmed_targets_missing&#34;, msg)
+
+        return self._pin_confirmed_targets(exec_targets)
 
     def _resolve_cli_node_meta_and_secrets(
         self, node_name: str, *, redact_enabled: bool
@@ -93,11 +674,14 @@ el.replaceWith(d);
                     public_meta = candidate
             except Exception:  # noqa: BLE001
                 public_meta = {}
-        known_secrets = (
-            collect_node_known_secrets(node_name, getattr(self.app, &#34;config&#34;, None))
-            if redact_enabled
-            else set()
-        )
+        if redact_enabled:
+            from ..mcp_core.redactor import collect_node_known_secrets
+
+            known_secrets = collect_node_known_secrets(
+                node_name, getattr(self.app, &#34;config&#34;, None)
+            )
+        else:
+            known_secrets = set()
         return public_meta, known_secrets
 
     def _get_cli_durations_map(self) -&gt; dict[str, int]:
@@ -133,8 +717,9 @@ el.replaceWith(d);
         durations_map = self._get_cli_durations_map()
         default_dur_ms = self._get_cli_default_duration_ms()
         items: list[dict[str, Any]] = []
-        if not isinstance(raw_results, dict):
+        if not isinstance(raw_results, dict) or not raw_results:
             return items
+        from ..mcp_core.models import build_node_execution_result
 
         for node_name, val in raw_results.items():
             public_meta, known_secrets = self._resolve_cli_node_meta_and_secrets(
@@ -199,11 +784,25 @@ el.replaceWith(d);
         return &#34;error&#34;
 
     def _node_run_json(self, args) -&gt; None:
+        if getattr(args, &#34;resolve_only&#34;, False) is True:
+            return self._handle_resolve_node(args)
         nodes_filter = args.data[0]
         redact_enabled = getattr(args, &#34;no_redact&#34;, False) is not True
+        confirm_over = getattr(args, &#34;confirm_over&#34;, None)
+        yes = getattr(args, &#34;yes&#34;, False) is True
+
         with printer.redirect_stdout_to_stderr():
             try:
                 matched_nodes = self.app.services.nodes.list_nodes(nodes_filter)
+            except InvalidConfigurationError as exc:
+                printer.write_json_stdout({
+                    &#34;status&#34;: &#34;error&#34;,
+                    &#34;success&#34;: False,
+                    &#34;returncode_semantics&#34;: &#34;transport&#34;,
+                    &#34;error&#34;: sanitize_log_message(str(exc)),
+                    &#34;results&#34;: [],
+                })
+                sys.exit(2)
             except Exception:  # noqa: BLE001
                 matched_nodes = []
 
@@ -217,19 +816,34 @@ el.replaceWith(d);
                 })
                 sys.exit(2)
 
+            confirmed_snapshot = list(matched_nodes)
+            self._enforce_confirm_over(
+                confirmed_snapshot,
+                confirm_over=confirm_over,
+                yes=yes,
+                json_output=True,
+            )
+            exec_nodes = self._verify_and_pin_exec_targets(
+                nodes_filter,
+                confirmed_snapshot,
+                frozenset(confirmed_snapshot),
+                confirm_over=confirm_over,
+                json_output=True,
+            )
+
             commands = [&#34; &#34;.join(args.data[1:])]
             is_test = bool(getattr(args, &#34;test_expected&#34;, None))
             try:
                 if is_test:
                     raw_results = self._call_test_commands_detailed(
-                        nodes_filter=matched_nodes,
+                        nodes_filter=exec_nodes,
                         commands=commands,
                         expected=args.test_expected,
                         on_node_complete=None,
                     )
                 else:
                     raw_results = self.app.services.execution.run_commands(
-                        nodes_filter=matched_nodes,
+                        nodes_filter=exec_nodes,
                         commands=commands,
                         on_node_complete=None,
                     )
@@ -258,13 +872,20 @@ el.replaceWith(d);
                 sys.exit(1)
 
     def node_run(self, args):
+        if getattr(args, &#34;resolve_only&#34;, False) is True:
+            return self._handle_resolve_node(args)
         if getattr(args, &#34;json_output&#34;, False) is True:
             return self._node_run_json(args)
         nodes_filter = args.data[0]
+        confirm_over = getattr(args, &#34;confirm_over&#34;, None)
+        yes = getattr(args, &#34;yes&#34;, False) is True
         
         # Resolve and filter nodes through context-aware list_nodes
         try:
             matched_nodes = self.app.services.nodes.list_nodes(nodes_filter)
+        except InvalidConfigurationError as exc:
+            printer.error(sanitize_log_message(str(exc)))
+            sys.exit(2)
         except Exception:
             matched_nodes = []
             
@@ -309,6 +930,21 @@ el.replaceWith(d);
                 sys.exit(1)
             sys.exit(0)
 
+        confirmed_snapshot = list(matched_nodes)
+        self._enforce_confirm_over(
+            confirmed_snapshot,
+            confirm_over=confirm_over,
+            yes=yes,
+            json_output=False,
+        )
+        exec_nodes = self._verify_and_pin_exec_targets(
+            nodes_filter,
+            confirmed_snapshot,
+            frozenset(confirmed_snapshot),
+            confirm_over=confirm_over,
+            json_output=False,
+        )
+
         try:
             header_printed = False
 
@@ -323,7 +959,7 @@ el.replaceWith(d);
                     printer.test_panel(unique, node_output, node_status, node_result)
 
                 results = self.app.services.execution.test_commands(
-                    nodes_filter=matched_nodes,
+                    nodes_filter=exec_nodes,
                     commands=commands,
                     expected=args.test_expected,
                     on_node_complete=_on_node_complete
@@ -340,7 +976,7 @@ el.replaceWith(d);
                     printer.node_panel(unique, node_output, node_status)
 
                 results = self.app.services.execution.run_commands(
-                    nodes_filter=matched_nodes,
+                    nodes_filter=exec_nodes,
                     commands=commands,
                     on_node_complete=_on_node_complete
                 )
@@ -395,8 +1031,12 @@ el.replaceWith(d);
             sys.exit()
 
     def _yaml_run_json(self, args) -&gt; None:
+        if getattr(args, &#34;resolve_only&#34;, False) is True:
+            return self._handle_resolve_playbook(args)
         path = args.data[0]
         redact_enabled = getattr(args, &#34;no_redact&#34;, False) is not True
+        confirm_over = getattr(args, &#34;confirm_over&#34;, None)
+        yes = getattr(args, &#34;yes&#34;, False) is True
         with printer.redirect_stdout_to_stderr():
             try:
                 with open(path, &#34;r&#34;) as f:
@@ -414,8 +1054,78 @@ el.replaceWith(d);
                 sys.exit(2)
 
             tasks_out: list[dict[str, Any]] = []
+            raw_tasks = playbook.get(&#34;tasks&#34;, [])
+            confirmed_task_snapshots: list[list[str]] = []
+            confirmed_union: list[str] = []
+            confirmed_set: frozenset[str] = frozenset()
+
+            if confirm_over is not None:
+                seen_union: set[str] = set()
+                for task in raw_tasks:
+                    if not isinstance(task, dict):
+                        printer.write_json_stdout({
+                            &#34;status&#34;: &#34;error&#34;,
+                            &#34;success&#34;: False,
+                            &#34;returncode_semantics&#34;: &#34;transport&#34;,
+                            &#34;error&#34;: &#34;Playbook task must be a dictionary&#34;,
+                            &#34;tasks&#34;: [],
+                        })
+                        sys.exit(2)
+                    t_name = str(task.get(&#34;name&#34;, &#34;Task&#34;))
+                    for req_key in (&#34;action&#34;, &#34;nodes&#34;, &#34;commands&#34;, &#34;output&#34;):
+                        if req_key not in task:
+                            printer.write_json_stdout({
+                                &#34;status&#34;: &#34;error&#34;,
+                                &#34;success&#34;: False,
+                                &#34;returncode_semantics&#34;: &#34;transport&#34;,
+                                &#34;error&#34;: sanitize_log_message(
+                                    f&#34;[{t_name}] &#39;{req_key}&#39; is mandatory in script&#34;
+                                ),
+                                &#34;tasks&#34;: [],
+                            })
+                            sys.exit(2)
+                    nodelist = task[&#34;nodes&#34;]
+                    try:
+                        snap_nodes = self._resolve_nodelist_raw(nodelist)
+                    except InvalidConfigurationError as exc:
+                        printer.write_json_stdout({
+                            &#34;status&#34;: &#34;error&#34;,
+                            &#34;success&#34;: False,
+                            &#34;returncode_semantics&#34;: &#34;transport&#34;,
+                            &#34;error&#34;: sanitize_log_message(f&#34;[{t_name}] {exc}&#34;),
+                            &#34;tasks&#34;: [],
+                        })
+                        sys.exit(2)
+                    except Exception:  # noqa: BLE001
+                        snap_nodes = []
+                    if not snap_nodes:
+                        printer.write_json_stdout({
+                            &#34;status&#34;: &#34;error&#34;,
+                            &#34;success&#34;: False,
+                            &#34;returncode_semantics&#34;: &#34;transport&#34;,
+                            &#34;error&#34;: sanitize_log_message(
+                                f&#34;[{t_name}] No nodes found matching filter: {nodelist}&#34;
+                            ),
+                            &#34;tasks&#34;: [],
+                        })
+                        sys.exit(2)
+                    confirmed_task_snapshots.append(snap_nodes)
+                    for n_id in snap_nodes:
+                        if n_id not in seen_union:
+                            seen_union.add(n_id)
+                            confirmed_union.append(n_id)
+
+                self._enforce_confirm_over(
+                    confirmed_union,
+                    confirm_over=confirm_over,
+                    yes=yes,
+                    json_output=True,
+                    tasks_out=tasks_out,
+                )
+                confirmed_set = frozenset(confirmed_union)
+
             try:
-                for task in playbook.get(&#34;tasks&#34;, []):
+                for task_idx, task in enumerate(raw_tasks):
                     if not isinstance(task, dict):
                         raise TypeError(&#34;Playbook task must be a dictionary&#34;)
                     task_name = str(task.get(&#34;name&#34;, &#34;Task&#34;))
@@ -446,36 +1156,51 @@ el.replaceWith(d);
                     folder = output_cfg if output_cfg not in [None, &#34;stdout&#34;, &#34;null&#34;] else None
                     prompt = options.get(&#34;prompt&#34;)
 
-                    try:
-                        if isinstance(nodelist, str):
-                            resolved_nodes = self.app.services.nodes.list_nodes(nodelist)
-                        elif isinstance(nodelist, list):
+                    if confirm_over is not None:
+                        exec_nodes = self._verify_and_pin_exec_targets(
+                            nodelist,
+                            confirmed_task_snapshots[task_idx],
+                            confirmed_set,
+                            confirm_over=confirm_over,
+                            json_output=True,
+                            task_name=task_name,
+                            tasks_out=tasks_out,
+                        )
+                    else:
+                        try:
+                            resolved_nodes = self._resolve_nodelist_raw(nodelist)
+                        except InvalidConfigurationError as exc:
+                            printer.write_json_stdout({
+                                &#34;status&#34;: &#34;error&#34;,
+                                &#34;success&#34;: False,
+                                &#34;returncode_semantics&#34;: &#34;transport&#34;,
+                                &#34;error&#34;: sanitize_log_message(f&#34;[{task_name}] {exc}&#34;),
+                                &#34;tasks&#34;: tasks_out,
+                            })
+                            sys.exit(2)
+                        except Exception:  # noqa: BLE001
                             resolved_nodes = []
-                            for item in nodelist:
-                                matches = self.app.services.nodes.list_nodes(item)
-                                for m in matches:
-                                    if m not in resolved_nodes:
-                                        resolved_nodes.append(m)
-                        else:
-                            resolved_nodes = []
-                    except Exception:  # noqa: BLE001
-                        resolved_nodes = []
 
-                    if not resolved_nodes:
-                        printer.write_json_stdout({
-                            &#34;status&#34;: &#34;error&#34;,
-                            &#34;success&#34;: False,
-                            &#34;returncode_semantics&#34;: &#34;transport&#34;,
-                            &#34;error&#34;: sanitize_log_message(
-                                f&#34;[{task_name}] No nodes found matching filter: {nodelist}&#34;
-                            ),
-                            &#34;tasks&#34;: tasks_out,
-                        })
-                        sys.exit(2)
+                        if not resolved_nodes:
+                            printer.write_json_stdout({
+                                &#34;status&#34;: &#34;error&#34;,
+                                &#34;success&#34;: False,
+                                &#34;returncode_semantics&#34;: &#34;transport&#34;,
+                                &#34;error&#34;: sanitize_log_message(
+                                    f&#34;[{task_name}] No nodes found matching filter: {nodelist}&#34;
+                                ),
+                                &#34;tasks&#34;: tasks_out,
+                            })
+                            sys.exit(2)
+                        exec_nodes = (
+                            self._pin_confirmed_targets(resolved_nodes)
+                            if self._should_pin_exact(nodelist, None)
+                            else resolved_nodes
+                        )
 
-                    if action == &#34;run&#34;:
+                    if action in (&#34;run&#34;, &#34;configure&#34;):
                         raw_results = self.app.services.execution.run_commands(
-                            nodes_filter=resolved_nodes,
+                            nodes_filter=exec_nodes,
                             commands=commands,
                             variables=variables,
                             parallel=options.get(&#34;parallel&#34;, 10),
@@ -499,7 +1224,7 @@ el.replaceWith(d);
                             else list(raw_expected)
                         )
                         raw_results = self._call_test_commands_detailed(
-                            nodes_filter=resolved_nodes,
+                            nodes_filter=exec_nodes,
                             commands=commands,
                             expected=expected,
                             variables=variables,
@@ -551,9 +1276,13 @@ el.replaceWith(d);
                 sys.exit(1)
 
     def yaml_run(self, args):
+        if getattr(args, &#34;resolve_only&#34;, False) is True:
+            return self._handle_resolve_playbook(args)
         if getattr(args, &#34;json_output&#34;, False) is True:
             return self._yaml_run_json(args)
         path = args.data[0]
+        confirm_over = getattr(args, &#34;confirm_over&#34;, None)
+        yes = getattr(args, &#34;yes&#34;, False) is True
         try:
             with open(path, &#34;r&#34;) as f:
                 playbook = yaml.safe_load(f)
@@ -571,17 +1300,7 @@ el.replaceWith(d);
                     
                     # Resolve nodes to names
                     try:
-                        if isinstance(nodelist, str):
-                            resolved_nodes = self.app.services.nodes.list_nodes(nodelist)
-                        elif isinstance(nodelist, list):
-                            resolved_nodes = []
-                            for item in nodelist:
-                                matches = self.app.services.nodes.list_nodes(item)
-                                for m in matches:
-                                    if m not in resolved_nodes:
-                                        resolved_nodes.append(m)
-                        else:
-                            resolved_nodes = []
+                        resolved_nodes = self._resolve_nodelist_raw(nodelist)
                     except Exception:
                         resolved_nodes = []
                     
@@ -620,10 +1339,61 @@ el.replaceWith(d);
                     sys.exit(1)
                 sys.exit(0)
 
+            raw_tasks = playbook.get(&#34;tasks&#34;, [])
+            confirmed_task_snapshots: list[list[str]] = []
+            confirmed_set: frozenset[str] = frozenset()
+            if confirm_over is not None:
+                confirmed_union: list[str] = []
+                seen_union: set[str] = set()
+                for task in raw_tasks:
+                    if not isinstance(task, dict):
+                        raise TypeError(&#34;Playbook task must be a dictionary&#34;)
+                    t_name = task.get(&#34;name&#34;, &#34;Task&#34;)
+                    try:
+                        _ = task[&#34;action&#34;]
+                        nodelist = task[&#34;nodes&#34;]
+                        _ = task[&#34;commands&#34;]
+                        _ = task[&#34;output&#34;]
+                    except KeyError as e:
+                        printer.error(f&#34;[{t_name}] &#39;{e.args[0]}&#39; is mandatory in script&#34;)
+                        sys.exit(11)
+                    try:
+                        snap_nodes = self._resolve_nodelist_raw(nodelist)
+                    except InvalidConfigurationError as exc:
+                        printer.error(sanitize_log_message(f&#34;[{t_name}] {exc}&#34;))
+                        sys.exit(2)
+                    except Exception:  # noqa: BLE001
+                        snap_nodes = []
+                    if not snap_nodes:
+                        printer.error(f&#34;[{t_name}] No nodes found matching filter: {nodelist}&#34;)
+                        sys.exit(11)
+                    confirmed_task_snapshots.append(snap_nodes)
+                    for n_id in snap_nodes:
+                        if n_id not in seen_union:
+                            seen_union.add(n_id)
+                            confirmed_union.append(n_id)
+                self._enforce_confirm_over(
+                    confirmed_union,
+                    confirm_over=confirm_over,
+                    yes=yes,
+                    json_output=False,
+                )
+                confirmed_set = frozenset(confirmed_union)
+
             # Standard run
             results_all = {}
-            for task in playbook.get(&#34;tasks&#34;, []):
-                task_res = self.cli_run(task)
+            for task_idx, task in enumerate(raw_tasks):
+                pre_resolved = None
+                if confirm_over is not None:
+                    pre_resolved = self._verify_and_pin_exec_targets(
+                        task[&#34;nodes&#34;],
+                        confirmed_task_snapshots[task_idx],
+                        confirmed_set,
+                        confirm_over=confirm_over,
+                        json_output=False,
+                        task_name=str(task.get(&#34;name&#34;, &#34;Task&#34;)),
+                    )
+                task_res = self.cli_run(task, pre_resolved_nodes=pre_resolved)
                 if task_res:
                     results_all.update(task_res)
 
@@ -665,7 +1435,7 @@ el.replaceWith(d);
             printer.error(f&#34;Failed to run playbook {path}: {e}&#34;)
             sys.exit(10)
 
-    def cli_run(self, script):
+    def cli_run(self, script, *, pre_resolved_nodes: list[str] | None = None):
         name = script.get(&#34;name&#34;, &#34;Task&#34;)
         try:
             action = script[&#34;action&#34;]
@@ -682,32 +1452,30 @@ el.replaceWith(d);
         folder = output_cfg if output_cfg not in [None, &#34;stdout&#34;] else None
         prompt = options.get(&#34;prompt&#34;)
 
-        # Resolve and filter nodes through context-aware list_nodes
-        try:
-            if isinstance(nodelist, str):
-                resolved_nodes = self.app.services.nodes.list_nodes(nodelist)
-            elif isinstance(nodelist, list):
+        if pre_resolved_nodes is not None:
+            nodelist = list(pre_resolved_nodes)
+        else:
+            # Resolve and filter nodes through context-aware list_nodes
+            try:
+                resolved_nodes = self._resolve_nodelist_raw(nodelist)
+            except InvalidConfigurationError as exc:
+                printer.error(sanitize_log_message(f&#34;[{name}] {exc}&#34;))
+                sys.exit(2)
+            except Exception:  # noqa: BLE001
                 resolved_nodes = []
-                for item in nodelist:
-                    matches = self.app.services.nodes.list_nodes(item)
-                    for m in matches:
-                        if m not in resolved_nodes:
-                            resolved_nodes.append(m)
-            else:
-                resolved_nodes = []
-        except Exception:
-            resolved_nodes = []
 
-        if not resolved_nodes:
-            printer.error(f&#34;[{name}] No nodes found matching filter: {nodelist}&#34;)
-            sys.exit(11)
+            if not resolved_nodes:
+                printer.error(f&#34;[{name}] No nodes found matching filter: {nodelist}&#34;)
+                sys.exit(11)
 
-        nodelist = resolved_nodes
+            if self._should_pin_exact(nodelist, None):
+                resolved_nodes = self._pin_confirmed_targets(resolved_nodes)
+            nodelist = resolved_nodes
 
         results = {}
         try:
             header_printed = False
-            if action == &#34;run&#34;:
+            if action in (&#34;run&#34;, &#34;configure&#34;):
                 # If stdout is true, we stream results as they arrive
                 def _on_run_complete(unique, node_output, node_status):
                     nonlocal header_printed
@@ -1067,14 +1835,14 @@ el.replaceWith(d);
 <div class="desc"></div>
 </dd>
 <dt id="connpy.cli.run_handler.RunHandler.cli_run"><code class="name flex">
-<span>def <span class="ident">cli_run</span></span>(<span>self, script)</span>
+<span>def <span class="ident">cli_run</span></span>(<span>self, script, *, pre_resolved_nodes: list[str] | None = None)</span>
 </code></dt>
 <dd>
 <details class="source">
 <summary>
 <span>Expand source code</span>
 </summary>
-<pre><code class="python">def cli_run(self, script):
+<pre><code class="python">def cli_run(self, script, *, pre_resolved_nodes: list[str] | None = None):
     name = script.get(&#34;name&#34;, &#34;Task&#34;)
     try:
         action = script[&#34;action&#34;]
@@ -1091,32 +1859,30 @@ el.replaceWith(d);
     folder = output_cfg if output_cfg not in [None, &#34;stdout&#34;] else None
     prompt = options.get(&#34;prompt&#34;)
 
-    # Resolve and filter nodes through context-aware list_nodes
-    try:
-        if isinstance(nodelist, str):
-            resolved_nodes = self.app.services.nodes.list_nodes(nodelist)
-        elif isinstance(nodelist, list):
+    if pre_resolved_nodes is not None:
+        nodelist = list(pre_resolved_nodes)
+    else:
+        # Resolve and filter nodes through context-aware list_nodes
+        try:
+            resolved_nodes = self._resolve_nodelist_raw(nodelist)
+        except InvalidConfigurationError as exc:
+            printer.error(sanitize_log_message(f&#34;[{name}] {exc}&#34;))
+            sys.exit(2)
+        except Exception:  # noqa: BLE001
             resolved_nodes = []
-            for item in nodelist:
-                matches = self.app.services.nodes.list_nodes(item)
-                for m in matches:
-                    if m not in resolved_nodes:
-                        resolved_nodes.append(m)
-        else:
-            resolved_nodes = []
-    except Exception:
-        resolved_nodes = []
 
-    if not resolved_nodes:
-        printer.error(f&#34;[{name}] No nodes found matching filter: {nodelist}&#34;)
-        sys.exit(11)
+        if not resolved_nodes:
+            printer.error(f&#34;[{name}] No nodes found matching filter: {nodelist}&#34;)
+            sys.exit(11)
 
-    nodelist = resolved_nodes
+        if self._should_pin_exact(nodelist, None):
+            resolved_nodes = self._pin_confirmed_targets(resolved_nodes)
+        nodelist = resolved_nodes
 
     results = {}
     try:
         header_printed = False
-        if action == &#34;run&#34;:
+        if action in (&#34;run&#34;, &#34;configure&#34;):
             # If stdout is true, we stream results as they arrive
             def _on_run_complete(unique, node_output, node_status):
                 nonlocal header_printed
@@ -1191,17 +1957,61 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def dispatch(self, args):
-    if len(args.data) &gt; 1:
-        args.action = &#34;noderun&#34;
-    if getattr(args, &#34;json_output&#34;, False) is True and (
-        args.action in (&#34;generate&#34;, &#34;generate_ai&#34;)
-        or getattr(args, &#34;preflight_ai&#34;, False) is True
-        or getattr(args, &#34;analyze&#34;, None) is not None
+    orig_action = getattr(args, &#34;action&#34;, &#34;run&#34;)
+    resolve_only = getattr(args, &#34;resolve_only&#34;, False) is True
+    confirm_over = getattr(args, &#34;confirm_over&#34;, None)
+    yes = getattr(args, &#34;yes&#34;, False) is True
+    json_output = getattr(args, &#34;json_output&#34;, False) is True
+    preflight_ai = getattr(args, &#34;preflight_ai&#34;, False) is True
+    analyze = getattr(args, &#34;analyze&#34;, None)
+
+    if orig_action not in (&#34;generate&#34;, &#34;generate_ai&#34;):
+        if len(args.data) &gt; 1:
+            args.action = &#34;noderun&#34;
+        elif len(args.data) == 1:
+            first_arg = str(args.data[0])
+            if not (
+                os.path.isfile(first_arg)
+                or first_arg.lower().endswith((&#34;.yaml&#34;, &#34;.yml&#34;))
+            ) and resolve_only:
+                args.action = &#34;noderun&#34;
+
+    if json_output and (
+        orig_action in (&#34;generate&#34;, &#34;generate_ai&#34;)
+        or preflight_ai
+        or analyze is not None
     ):
         printer.error(
             &#34;--json cannot be combined with --generate, --generate-ai, --preflight-ai, or --analyze.&#34;
         )
         sys.exit(2)
+
+    if resolve_only and (
+        orig_action in (&#34;generate&#34;, &#34;generate_ai&#34;)
+        or preflight_ai
+        or analyze is not None
+    ):
+        printer.error(
+            &#34;--resolve cannot be combined with --generate, --generate-ai, --preflight-ai, or --analyze.&#34;
+        )
+        sys.exit(2)
+
+    if (confirm_over is not None or yes) and orig_action in (&#34;generate&#34;, &#34;generate_ai&#34;):
+        printer.error(
+            &#34;--confirm-over and -y/--yes cannot be combined with --generate or --generate-ai.&#34;
+        )
+        sys.exit(2)
+
+    if confirm_over is not None and (
+        isinstance(confirm_over, bool)
+        or not isinstance(confirm_over, int)
+        or confirm_over &lt; 0
+    ):
+        printer.error(
+            f&#34;Invalid --confirm-over value {confirm_over!r}: expected non-negative integer &gt;= 0.&#34;
+        )
+        sys.exit(2)
+
     actions = {
         &#34;noderun&#34;: self.node_run,
         &#34;generate&#34;: self.yaml_generate,
@@ -1221,13 +2031,20 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def node_run(self, args):
+    if getattr(args, &#34;resolve_only&#34;, False) is True:
+        return self._handle_resolve_node(args)
     if getattr(args, &#34;json_output&#34;, False) is True:
         return self._node_run_json(args)
     nodes_filter = args.data[0]
+    confirm_over = getattr(args, &#34;confirm_over&#34;, None)
+    yes = getattr(args, &#34;yes&#34;, False) is True
     
     # Resolve and filter nodes through context-aware list_nodes
     try:
         matched_nodes = self.app.services.nodes.list_nodes(nodes_filter)
+    except InvalidConfigurationError as exc:
+        printer.error(sanitize_log_message(str(exc)))
+        sys.exit(2)
     except Exception:
         matched_nodes = []
         
@@ -1272,6 +2089,21 @@ el.replaceWith(d);
             sys.exit(1)
         sys.exit(0)
 
+    confirmed_snapshot = list(matched_nodes)
+    self._enforce_confirm_over(
+        confirmed_snapshot,
+        confirm_over=confirm_over,
+        yes=yes,
+        json_output=False,
+    )
+    exec_nodes = self._verify_and_pin_exec_targets(
+        nodes_filter,
+        confirmed_snapshot,
+        frozenset(confirmed_snapshot),
+        confirm_over=confirm_over,
+        json_output=False,
+    )
+
     try:
         header_printed = False
 
@@ -1286,7 +2118,7 @@ el.replaceWith(d);
                 printer.test_panel(unique, node_output, node_status, node_result)
 
             results = self.app.services.execution.test_commands(
-                nodes_filter=matched_nodes,
+                nodes_filter=exec_nodes,
                 commands=commands,
                 expected=args.test_expected,
                 on_node_complete=_on_node_complete
@@ -1303,7 +2135,7 @@ el.replaceWith(d);
                 printer.node_panel(unique, node_output, node_status)
 
             results = self.app.services.execution.run_commands(
-                nodes_filter=matched_nodes,
+                nodes_filter=exec_nodes,
                 commands=commands,
                 on_node_complete=_on_node_complete
             )
@@ -1378,9 +2210,13 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def yaml_run(self, args):
+    if getattr(args, &#34;resolve_only&#34;, False) is True:
+        return self._handle_resolve_playbook(args)
     if getattr(args, &#34;json_output&#34;, False) is True:
         return self._yaml_run_json(args)
     path = args.data[0]
+    confirm_over = getattr(args, &#34;confirm_over&#34;, None)
+    yes = getattr(args, &#34;yes&#34;, False) is True
     try:
         with open(path, &#34;r&#34;) as f:
             playbook = yaml.safe_load(f)
@@ -1398,17 +2234,7 @@ el.replaceWith(d);
                 
                 # Resolve nodes to names
                 try:
-                    if isinstance(nodelist, str):
-                        resolved_nodes = self.app.services.nodes.list_nodes(nodelist)
-                    elif isinstance(nodelist, list):
-                        resolved_nodes = []
-                        for item in nodelist:
-                            matches = self.app.services.nodes.list_nodes(item)
-                            for m in matches:
-                                if m not in resolved_nodes:
-                                    resolved_nodes.append(m)
-                    else:
-                        resolved_nodes = []
+                    resolved_nodes = self._resolve_nodelist_raw(nodelist)
                 except Exception:
                     resolved_nodes = []
                 
@@ -1447,10 +2273,61 @@ el.replaceWith(d);
                 sys.exit(1)
             sys.exit(0)
 
+        raw_tasks = playbook.get(&#34;tasks&#34;, [])
+        confirmed_task_snapshots: list[list[str]] = []
+        confirmed_set: frozenset[str] = frozenset()
+        if confirm_over is not None:
+            confirmed_union: list[str] = []
+            seen_union: set[str] = set()
+            for task in raw_tasks:
+                if not isinstance(task, dict):
+                    raise TypeError(&#34;Playbook task must be a dictionary&#34;)
+                t_name = task.get(&#34;name&#34;, &#34;Task&#34;)
+                try:
+                    _ = task[&#34;action&#34;]
+                    nodelist = task[&#34;nodes&#34;]
+                    _ = task[&#34;commands&#34;]
+                    _ = task[&#34;output&#34;]
+                except KeyError as e:
+                    printer.error(f&#34;[{t_name}] &#39;{e.args[0]}&#39; is mandatory in script&#34;)
+                    sys.exit(11)
+                try:
+                    snap_nodes = self._resolve_nodelist_raw(nodelist)
+                except InvalidConfigurationError as exc:
+                    printer.error(sanitize_log_message(f&#34;[{t_name}] {exc}&#34;))
+                    sys.exit(2)
+                except Exception:  # noqa: BLE001
+                    snap_nodes = []
+                if not snap_nodes:
+                    printer.error(f&#34;[{t_name}] No nodes found matching filter: {nodelist}&#34;)
+                    sys.exit(11)
+                confirmed_task_snapshots.append(snap_nodes)
+                for n_id in snap_nodes:
+                    if n_id not in seen_union:
+                        seen_union.add(n_id)
+                        confirmed_union.append(n_id)
+            self._enforce_confirm_over(
+                confirmed_union,
+                confirm_over=confirm_over,
+                yes=yes,
+                json_output=False,
+            )
+            confirmed_set = frozenset(confirmed_union)
+
         # Standard run
         results_all = {}
-        for task in playbook.get(&#34;tasks&#34;, []):
-            task_res = self.cli_run(task)
+        for task_idx, task in enumerate(raw_tasks):
+            pre_resolved = None
+            if confirm_over is not None:
+                pre_resolved = self._verify_and_pin_exec_targets(
+                    task[&#34;nodes&#34;],
+                    confirmed_task_snapshots[task_idx],
+                    confirmed_set,
+                    confirm_over=confirm_over,
+                    json_output=False,
+                    task_name=str(task.get(&#34;name&#34;, &#34;Task&#34;)),
+                )
+            task_res = self.cli_run(task, pre_resolved_nodes=pre_resolved)
             if task_res:
                 results_all.update(task_res)
 
@@ -1528,7 +2405,7 @@ el.replaceWith(d);
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

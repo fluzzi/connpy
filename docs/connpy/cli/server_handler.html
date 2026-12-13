@@ -1,0 +1,967 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
+<meta name="generator" content="pdoc3 0.11.6">
+<title>connpy.cli.server_handler API documentation</title>
+<meta name="description" content="Local-only CLI handler for `connpy server` infrastructure &amp; shared configuration.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/typography.min.css" integrity="sha512-Y1DYSb995BAfxobCkKepB1BqJJTPrOp3zPL74AWFugHHmmdcvO+C48WLrUOlhGMc0QG7AE3f7gmvvcrmX2fDoA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/default.min.css" crossorigin>
+<style>:root{--highlight-color:#fe9}.flex{display:flex !important}body{line-height:1.5em}#content{padding:20px}#sidebar{padding:1.5em;overflow:hidden}#sidebar > *:last-child{margin-bottom:2cm}.http-server-breadcrumbs{font-size:130%;margin:0 0 15px 0}#footer{font-size:.75em;padding:5px 30px;border-top:1px solid #ddd;text-align:right}#footer p{margin:0 0 0 1em;display:inline-block}#footer p:last-child{margin-right:30px}h1,h2,h3,h4,h5{font-weight:300}h1{font-size:2.5em;line-height:1.1em}h2{font-size:1.75em;margin:2em 0 .50em 0}h3{font-size:1.4em;margin:1.6em 0 .7em 0}h4{margin:0;font-size:105%}h1:target,h2:target,h3:target,h4:target,h5:target,h6:target{background:var(--highlight-color);padding:.2em 0}a{color:#058;text-decoration:none;transition:color .2s ease-in-out}a:visited{color:#503}a:hover{color:#b62}.title code{font-weight:bold}h2[id^="header-"]{margin-top:2em}.ident{color:#900;font-weight:bold}pre code{font-size:.8em;line-height:1.4em;padding:1em;display:block}code{background:#f3f3f3;font-family:"DejaVu Sans Mono",monospace;padding:1px 4px;overflow-wrap:break-word}h1 code{background:transparent}pre{border-top:1px solid #ccc;border-bottom:1px solid #ccc;margin:1em 0}#http-server-module-list{display:flex;flex-flow:column}#http-server-module-list div{display:flex}#http-server-module-list dt{min-width:10%}#http-server-module-list p{margin-top:0}.toc ul,#index{list-style-type:none;margin:0;padding:0}#index code{background:transparent}#index h3{border-bottom:1px solid #ddd}#index ul{padding:0}#index h4{margin-top:.6em;font-weight:bold}@media (min-width:200ex){#index .two-column{column-count:2}}@media (min-width:300ex){#index .two-column{column-count:3}}dl{margin-bottom:2em}dl dl:last-child{margin-bottom:4em}dd{margin:0 0 1em 3em}#header-classes + dl > dd{margin-bottom:3em}dd dd{margin-left:2em}dd p{margin:10px 0}.name{background:#eee;font-size:.85em;padding:5px 10px;display:inline-block;min-width:40%}.name:hover{background:#e0e0e0}dt:target .name{background:var(--highlight-color)}.name > span:first-child{white-space:nowrap}.name.class > span:nth-child(2){margin-left:.4em}.inherited{color:#999;border-left:5px solid #eee;padding-left:1em}.inheritance em{font-style:normal;font-weight:bold}.desc h2{font-weight:400;font-size:1.25em}.desc h3{font-size:1em}.desc dt code{background:inherit}.source > summary,.git-link-div{color:#666;text-align:right;font-weight:400;font-size:.8em;text-transform:uppercase}.source summary > *{white-space:nowrap;cursor:pointer}.git-link{color:inherit;margin-left:1em}.source pre{max-height:500px;overflow:auto;margin:0}.source pre code{font-size:12px;overflow:visible;min-width:max-content}.hlist{list-style:none}.hlist li{display:inline}.hlist li:after{content:',\2002'}.hlist li:last-child:after{content:none}.hlist .hlist{display:inline;padding-left:1em}img{max-width:100%}td{padding:0 .5em}.admonition{padding:.1em 1em;margin:1em 0}.admonition-title{font-weight:bold}.admonition.note,.admonition.info,.admonition.important{background:#aef}.admonition.todo,.admonition.versionadded,.admonition.tip,.admonition.hint{background:#dfd}.admonition.warning,.admonition.versionchanged,.admonition.deprecated{background:#fd4}.admonition.error,.admonition.danger,.admonition.caution{background:lightpink}</style>
+<style media="screen and (min-width: 700px)">@media screen and (min-width:700px){#sidebar{width:30%;height:100vh;overflow:auto;position:sticky;top:0}#content{width:70%;max-width:100ch;padding:3em 4em;border-left:1px solid #ddd}pre code{font-size:1em}.name{font-size:1em}main{display:flex;flex-direction:row-reverse;justify-content:flex-end}.toc ul ul,#index ul ul{padding-left:1em}.toc > ul > li{margin-top:.5em}}</style>
+<style media="print">@media print{#sidebar h1{page-break-before:always}.source{display:none}}@media print{*{background:transparent !important;color:#000 !important;box-shadow:none !important;text-shadow:none !important}a[href]:after{content:" (" attr(href) ")";font-size:90%}a[href][title]:after{content:none}abbr[title]:after{content:" (" attr(title) ")"}.ir a:after,a[href^="javascript:"]:after,a[href^="#"]:after{content:""}pre,blockquote{border:1px solid #999;page-break-inside:avoid}thead{display:table-header-group}tr,img{page-break-inside:avoid}img{max-width:100% !important}@page{margin:0.5cm}p,h2,h3{orphans:3;widows:3}h1,h2,h3,h4,h5,h6{page-break-after:avoid}}</style>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha512-D9gUyxqja7hBtkWpPWGt9wfbfaMGVt9gnyCvYa+jojwwPHLCzUm5i8rpk7vD7wNee9bA35eYIjobYPaQuKS1MQ==" crossorigin></script>
+<script>window.addEventListener('DOMContentLoaded', () => {
+hljs.configure({languages: ['bash', 'css', 'diff', 'graphql', 'ini', 'javascript', 'json', 'plaintext', 'python', 'python-repl', 'rust', 'shell', 'sql', 'typescript', 'xml', 'yaml']});
+hljs.highlightAll();
+/* Collapse source docstrings */
+setTimeout(() => {
+[...document.querySelectorAll('.hljs.language-python > .hljs-string')]
+.filter(el => el.innerHTML.length > 200 && ['"""', "'''"].includes(el.innerHTML.substring(0, 3)))
+.forEach(el => {
+let d = document.createElement('details');
+d.classList.add('hljs-string');
+d.innerHTML = '<summary>"""</summary>' + el.innerHTML.substring(3);
+el.replaceWith(d);
+});
+}, 100);
+})</script>
+</head>
+<body>
+<main>
+<article id="content">
+<header>
+<h1 class="title">Module <code>connpy.cli.server_handler</code></h1>
+</header>
+<section id="section-intro">
+<p>Local-only CLI handler for <code><a title="connpy" href="../index.html">connpy</a> server</code> infrastructure &amp; shared configuration.</p>
+</section>
+<section>
+</section>
+<section>
+</section>
+<section>
+</section>
+<section>
+<h2 class="section-title" id="header-classes">Classes</h2>
+<dl>
+<dt id="connpy.cli.server_handler.ServerHandler"><code class="flex name class">
+<span>class <span class="ident">ServerHandler</span></span>
+<span>(</span><span>app: Any)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class ServerHandler:
+    &#34;&#34;&#34;CLI handler for `connpy server` commands (strictly local server-side only).&#34;&#34;&#34;
+
+    def __init__(self, app: Any) -&gt; None:
+        self.app = app
+
+    def _require_local_mode(self) -&gt; str:
+        services = getattr(self.app, &#34;services&#34;, None)
+        mode = getattr(services, &#34;mode&#34;, &#34;local&#34;) if services is not None else &#34;local&#34;
+        deferred_err = getattr(self.app, &#34;_deferred_remote_init_error&#34;, None)
+        if mode == &#34;remote&#34; or deferred_err is not None:
+            printer.error(
+                &#34;Server configuration commands are only available in local/server-side mode.&#34;
+            )
+            sys.exit(1)
+        cfg = getattr(self.app, &#34;config&#34;, None)
+        if cfg is None or not getattr(cfg, &#34;defaultdir&#34;, None):
+            printer.error(&#34;Server root directory could not be resolved.&#34;)
+            sys.exit(1)
+        return str(cfg.defaultdir)
+
+    def _load_mode_b_and_fp(self, server_root: str) -&gt; tuple[bool, tuple[int, int, int, int] | None]:
+        users_svc = getattr(getattr(self.app, &#34;services&#34;, None), &#34;users&#34;, None)
+        if (
+            users_svc is not None
+            and not _is_mock_obj(users_svc)
+            and callable(getattr(users_svc, &#34;get_mode_b_status_and_fp&#34;, None))
+        ):
+            return users_svc.get_mode_b_status_and_fp(server_root)
+        from ..services.user_service import UserService
+
+        return UserService(server_root).get_mode_b_status_and_fp(server_root)
+
+    def _open_server_config(self, server_root: str) -&gt; tuple[ServerConfig, bool, tuple[int, int, int, int] | None]:
+        has_mode_b, reg_fp = self._load_mode_b_and_fp(server_root)
+        srv_cfg = ServerConfig(
+            server_root,
+            has_mode_b_at_root=has_mode_b,
+            raise_on_error=True,
+        )
+        return srv_cfg, has_mode_b, reg_fp
+
+    def dispatch(self, args: Any) -&gt; Any:
+        try:
+            server_root = self._require_local_mode()
+            sub = getattr(args, &#34;server_action&#34;, None)
+
+            if sub == &#34;show&#34;:
+                return self.show(
+                    server_root,
+                    json_output=bool(getattr(args, &#34;json_output&#34;, False)),
+                )
+            if sub == &#34;init-vault&#34;:
+                return self.init_vault(
+                    server_root,
+                    enroll_keyring=bool(getattr(args, &#34;enroll_keyring&#34;, False)),
+                )
+            if sub == &#34;migrate&#34;:
+                return self.migrate(server_root, args)
+            if sub == &#34;restore-recover&#34;:
+                return self.restore_recover(server_root, args)
+            if sub == &#34;bind-sso&#34;:
+                return self.bind_sso(server_root, args)
+            if sub == &#34;rename-legacy-user&#34;:
+                return self.rename_legacy_user(server_root, args)
+
+            has_updates = any(
+                getattr(args, attr, None) not in (None, False, [])
+                for attr in (
+                    &#34;require_auth&#34;,
+                    &#34;allow_remote_admin_backup&#34;,
+                    &#34;server_instance&#34;,
+                    &#34;tls_cert&#34;,
+                    &#34;tls_key&#34;,
+                    &#34;tls_client_ca_cert&#34;,
+                    &#34;tls_require_client_cert&#34;,
+                    &#34;engineer_model&#34;,
+                    &#34;engineer_api_key&#34;,
+                    &#34;engineer_auth&#34;,
+                    &#34;architect_model&#34;,
+                    &#34;architect_api_key&#34;,
+                    &#34;architect_auth&#34;,
+                    &#34;trusted_commands&#34;,
+                    &#34;mcp_add&#34;,
+                    &#34;mcp_remove&#34;,
+                    &#34;clear_ai&#34;,
+                )
+            )
+            if has_updates:
+                return self.update_settings(server_root, args)
+
+            # Default to show if user ran bare `connpy server`
+            return self.show(
+                server_root,
+                json_output=bool(getattr(args, &#34;json_output&#34;, False)),
+            )
+        except ConnpyError as exc:
+            printer.error(str(exc))
+            sys.exit(1)
+        except Exception as exc:  # noqa: BLE001
+            printer.error(f&#34;Server command failed: {exc}&#34;)
+            sys.exit(1)
+
+    def show(self, server_root: str, *, json_output: bool = False) -&gt; dict[str, Any]:
+        srv_cfg, _, _ = self._open_server_config(server_root)
+        masked = mask_cli_display_data(deepcopy(srv_cfg.config))
+        quarantined_legacy: list[str] = []
+        unlinked_sso: list[str] = []
+        try:
+            from ..services.user_service import UserService
+
+            summary = UserService(server_root).get_sso_status_summary()
+            quarantined_legacy = list(summary.get(&#34;quarantined_legacy_users&#34;, []))
+            unlinked_sso = list(summary.get(&#34;unlinked_sso_users&#34;, []))
+        except Exception as exc:  # noqa: BLE001
+            printer.warning(f&#34;Unable to read SSO user status summary: {exc}&#34;)
+
+        sentinels = {
+            &#34;restore_journal&#34;: os.path.lexists(os.path.join(server_root, SERVER_RESTORE_JOURNAL_FILENAME)),
+            &#34;restart_required&#34;: os.path.lexists(os.path.join(server_root, SERVER_RESTART_REQUIRED_FILENAME)),
+            &#34;migrate_journal&#34;: os.path.lexists(os.path.join(server_root, SERVER_MIGRATE_JOURNAL_FILENAME)),
+            &#34;serve_lock&#34;: os.path.lexists(os.path.join(server_root, SERVER_SERVE_LOCK_FILENAME)),
+        }
+        sso_notes = [
+            (
+                &#34;Strict TOFU requires boolean email_verified is True and exact issuer match; &#34;
+                &#34;IdPs omitting email_verified or returning string &#39;true&#39; (e.g., certain Azure AD / Cognito tenants) &#34;
+                &#34;must bind accounts explicitly with: connpy server bind-sso &lt;username&gt; --provider &lt;p&gt; --sub &lt;sub&gt; [--iss &lt;iss&gt;].&#34;
+            ),
+            (
+                &#34;Multi-tenant deployments enabling allow_legacy_tofu_binding should set per-provider allowed_domains.&#34;
+            ),
+        ]
+        payload = {
+            &#34;state&#34;: srv_cfg.state,
+            &#34;server_yaml&#34;: srv_cfg.server_file,
+            &#34;shared_plugins_dir&#34;: srv_cfg.shared_plugins_dir,
+            &#34;effective_server_instance&#34;: srv_cfg.get_effective_server_instance(),
+            &#34;vault_v2_active&#34;: srv_cfg.is_v2_security_active(),
+            &#34;quarantined_legacy_users&#34;: quarantined_legacy,
+            &#34;unlinked_sso_users&#34;: unlinked_sso,
+            &#34;sentinels&#34;: sentinels,
+            &#34;sso_notes&#34;: sso_notes,
+            &#34;config&#34;: masked,
+        }
+        if json_output:
+            printer.write_json_stdout(payload)
+        else:
+            printer.data(&#34;Server Configuration&#34;, yaml.dump(payload, sort_keys=False, default_flow_style=False))
+            if quarantined_legacy:
+                printer.warning(
+                    &#34;Quarantined legacy reserved users detected: &#34;
+                    + &#34;, &#34;.join(quarantined_legacy)
+                    + &#34;. Migrate with: connpy server rename-legacy-user &lt;old_name&gt; &lt;new_name&gt;&#34;
+                )
+        return payload
+
+    def restore_recover(self, server_root: str, args: Any) -&gt; dict[str, Any]:
+        resume = getattr(args, &#34;resume&#34;, False) is True
+        rollback = getattr(args, &#34;rollback&#34;, False) is True
+        if resume == rollback:
+            raise InvalidConfigurationError(
+                &#34;Specify exactly one of &#39;--resume&#39; or &#39;--rollback&#39; for &#39;connpy server restore-recover&#39;.&#34;
+            )
+        try:
+            has_mode_b, _ = self._load_mode_b_and_fp(server_root)
+        except Exception as exc:  # noqa: BLE001
+            printer.warning(f&#34;Proceeding with server recovery under degraded registry check: {exc}&#34;)
+            has_mode_b = False
+        srv_cfg = ServerConfig(
+            server_root,
+            has_mode_b_at_root=has_mode_b,
+            raise_on_error=False,
+            recovery_mode=True,
+        )
+        res = srv_cfg.recover_server_restore(resume=resume, rollback=rollback)
+        printer.success(f&#34;Server restore recovery ({res.get(&#39;status&#39;)}) completed.&#34;)
+        return res
+
+    def bind_sso(self, server_root: str, args: Any) -&gt; dict[str, Any]:
+        username = getattr(args, &#34;username&#34;, None)
+        provider = getattr(args, &#34;provider&#34;, None)
+        sub = getattr(args, &#34;sub&#34;, None)
+        iss = getattr(args, &#34;iss&#34;, None)
+        if not username or not provider or not sub:
+            raise InvalidConfigurationError(
+                &#34;bind-sso requires &lt;username&gt;, --provider &lt;provider&gt;, and --sub &lt;sub&gt;.&#34;
+            )
+        from ..services.user_service import UserService
+
+        usvc = UserService(server_root)
+        entry = usvc.bind_sso(str(username), provider=str(provider), sub=str(sub), iss=iss)
+        printer.success(f&#34;Bound user &#39;{username}&#39; to SSO provider &#39;{provider}&#39; (sub=&#39;{sub}&#39;).&#34;)
+        return {&#34;username&#34;: username, &#34;sso_binding&#34;: entry.get(&#34;sso_binding&#34;)}
+
+    def rename_legacy_user(self, server_root: str, args: Any) -&gt; dict[str, Any]:
+        old_name = getattr(args, &#34;old_name&#34;, None)
+        new_name = getattr(args, &#34;new_name&#34;, None)
+        if not old_name or not new_name:
+            raise InvalidConfigurationError(
+                &#34;rename-legacy-user requires &lt;old_name&gt; and &lt;new_name&gt;.&#34;
+            )
+        from ..services.user_service import UserService
+
+        usvc = UserService(server_root)
+        entry = usvc.rename_legacy_user(str(old_name), str(new_name))
+        printer.success(f&#34;Renamed quarantined legacy user &#39;{old_name}&#39; to &#39;{new_name}&#39;.&#34;)
+        return {&#34;old_name&#34;: old_name, &#34;new_name&#34;: new_name, &#34;user&#34;: entry}
+
+    def init_vault(
+        self,
+        server_root: str,
+        *,
+        passphrase: str | None = None,
+        enroll_keyring: bool = False,
+        interactive: bool | None = None,
+        passphrase_provider: Any = None,
+    ) -&gt; dict[str, Any]:
+        srv_cfg, _, _ = self._open_server_config(server_root)
+        eff_interactive = sys.stdin.isatty() if interactive is None else bool(interactive)
+        res = srv_cfg.init_vault(
+            passphrase=passphrase,
+            interactive=eff_interactive,
+            passphrase_provider=passphrase_provider,
+            enroll_keyring=enroll_keyring,
+        )
+        if passphrase is None:
+            printer.warning(f&#34;SAVE SERVER RECOVERY KEY OFFLINE: {res[&#39;recovery_key&#39;]}&#34;)
+        printer.success(f&#34;Server vault initialized at &#39;{srv_cfg.keybag_path}&#39;.&#34;)
+        return res
+
+    def migrate(self, server_root: str, args: Any) -&gt; dict[str, Any]:
+        resume = getattr(args, &#34;resume&#34;, False) is True
+        rollback = getattr(args, &#34;rollback&#34;, False) is True
+        if resume and rollback:
+            raise InvalidConfigurationError(&#34;Cannot combine --resume and --rollback.&#34;)
+
+        has_mode_b, reg_fp = self._load_mode_b_and_fp(server_root)
+        # Instantiate without triggering State C error on active journal before recovery handlers
+        srv_cfg = ServerConfig(
+            server_root,
+            has_mode_b_at_root=has_mode_b,
+            raise_on_error=False,
+        )
+        if rollback:
+            res = srv_cfg.rollback_migration(source_configfile=self.app.config)
+            if res.get(&#34;status&#34;) == &#34;noop&#34;:
+                printer.info(res[&#34;message&#34;])
+            else:
+                printer.success(&#34;Server migration rolled back cleanly.&#34;)
+            return res
+
+        if resume:
+            res = srv_cfg.resume_migration(
+                registry_fp=reg_fp,
+                source_configfile=self.app.config,
+            )
+            if res.get(&#34;status&#34;) == &#34;noop&#34;:
+                printer.info(res[&#34;message&#34;])
+            else:
+                printer.success(f&#34;Server migration resumed and completed at &#39;{srv_cfg.server_file}&#39;.&#34;)
+            return res
+
+        yes = getattr(args, &#34;yes&#34;, False) is True
+        if sys.stdin.isatty() and not yes:
+            import inquirer
+
+            ans = inquirer.prompt(
+                [
+                    inquirer.Confirm(
+                        &#34;confirm&#34;,
+                        message=f&#34;Migrate server configuration in &#39;{server_root}&#39; to server.yaml?&#34;,
+                        default=True,
+                    )
+                ]
+            )
+            if not ans or not ans.get(&#34;confirm&#34;):
+                printer.info(&#34;Migration cancelled.&#34;)
+                return {&#34;status&#34;: &#34;cancelled&#34;}
+
+        res = srv_cfg.migrate(
+            has_mode_b_at_root=has_mode_b,
+            registry_fp=reg_fp,
+            include_shared_ai=getattr(args, &#34;include_shared_ai&#34;, False) is True,
+            include_shared_plugins=getattr(args, &#34;include_shared_plugins&#34;, False) is True,
+            enroll_keyring=getattr(args, &#34;enroll_keyring&#34;, False) is True,
+            interactive=sys.stdin.isatty() and not yes,
+            source_configfile=self.app.config,
+        )
+        if res.get(&#34;already_migrated&#34;):
+            printer.info(res[&#34;message&#34;])
+        else:
+            if res.get(&#34;recovery_key&#34;):
+                printer.warning(f&#34;SAVE SERVER RECOVERY KEY OFFLINE: {res[&#39;recovery_key&#39;]}&#34;)
+            printer.success(f&#34;Server configuration migrated cleanly to &#39;{srv_cfg.server_file}&#39;.&#34;)
+        return res
+
+    def update_settings(self, server_root: str, args: Any) -&gt; dict[str, Any]:
+        srv_cfg, _, _ = self._open_server_config(server_root)
+        raw_updates = {
+            &#34;require_auth&#34;: getattr(args, &#34;require_auth&#34;, None),
+            &#34;allow_remote_admin_backup&#34;: getattr(args, &#34;allow_remote_admin_backup&#34;, None),
+            &#34;server_instance&#34;: getattr(args, &#34;server_instance&#34;, None),
+            &#34;cert&#34;: getattr(args, &#34;tls_cert&#34;, None),
+            &#34;key&#34;: getattr(args, &#34;tls_key&#34;, None),
+            &#34;client_ca_cert&#34;: getattr(args, &#34;tls_client_ca_cert&#34;, None),
+            &#34;require_client_cert&#34;: getattr(args, &#34;tls_require_client_cert&#34;, None),
+        }
+
+        eng_model = getattr(args, &#34;engineer_model&#34;, None)
+        eng_key = getattr(args, &#34;engineer_api_key&#34;, None)
+        eng_auth = getattr(args, &#34;engineer_auth&#34;, None)
+        arch_model = getattr(args, &#34;architect_model&#34;, None)
+        arch_key = getattr(args, &#34;architect_api_key&#34;, None)
+        arch_auth = getattr(args, &#34;architect_auth&#34;, None)
+        trusted_cmds = getattr(args, &#34;trusted_commands&#34;, None)
+        mcp_add = getattr(args, &#34;mcp_add&#34;, None)
+        mcp_remove = getattr(args, &#34;mcp_remove&#34;, None)
+        clear_ai = getattr(args, &#34;clear_ai&#34;, False) is True
+
+        has_secrets = bool(eng_key or eng_auth or arch_key or arch_auth or mcp_add)
+
+        def _mutator(doc: dict[str, Any], _store: Any) -&gt; dict[str, Any]:
+            if raw_updates[&#34;require_auth&#34;] is not None:
+                doc[&#34;require_auth&#34;] = _parse_bool_flag(raw_updates[&#34;require_auth&#34;], name=&#34;require_auth&#34;)
+            if raw_updates[&#34;allow_remote_admin_backup&#34;] is not None:
+                doc[&#34;allow_remote_admin_backup&#34;] = _parse_bool_flag(
+                    raw_updates[&#34;allow_remote_admin_backup&#34;],
+                    name=&#34;allow_remote_admin_backup&#34;,
+                )
+            if raw_updates[&#34;server_instance&#34;] is not None:
+                doc[&#34;server_instance&#34;] = validate_sync_instance(raw_updates[&#34;server_instance&#34;])
+
+            tls_sec = doc.setdefault(&#34;tls&#34;, {})
+            if not isinstance(tls_sec, dict):
+                tls_sec = {}
+                doc[&#34;tls&#34;] = tls_sec
+            for tls_k in ALLOWED_SERVER_TLS_KEYS:
+                val = raw_updates.get(tls_k)
+                if val is None:
+                    continue
+                if tls_k == &#34;require_client_cert&#34;:
+                    tls_sec[tls_k] = _parse_bool_flag(val, name=&#34;tls.require_client_cert&#34;)
+                else:
+                    tls_sec[tls_k] = str(val)
+
+            if clear_ai:
+                doc.pop(&#34;ai&#34;, None)
+            elif any(
+                x is not None
+                for x in (
+                    eng_model,
+                    eng_key,
+                    eng_auth,
+                    arch_model,
+                    arch_key,
+                    arch_auth,
+                    trusted_cmds,
+                    mcp_add,
+                    mcp_remove,
+                )
+            ):
+                ai_sec = doc.setdefault(&#34;ai&#34;, {})
+                if not isinstance(ai_sec, dict):
+                    ai_sec = {}
+                    doc[&#34;ai&#34;] = ai_sec
+                if eng_model is not None:
+                    ai_sec[&#34;engineer_model&#34;] = str(eng_model)
+                if eng_key is not None:
+                    ai_sec[&#34;engineer_api_key&#34;] = str(eng_key)
+                if eng_auth is not None:
+                    ai_sec[&#34;engineer_auth&#34;] = _parse_kv_or_json_dict(eng_auth, flag_name=&#34;--engineer-auth&#34;)
+                if arch_model is not None:
+                    ai_sec[&#34;architect_model&#34;] = str(arch_model)
+                if arch_key is not None:
+                    ai_sec[&#34;architect_api_key&#34;] = str(arch_key)
+                if arch_auth is not None:
+                    ai_sec[&#34;architect_auth&#34;] = _parse_kv_or_json_dict(arch_auth, flag_name=&#34;--architect-auth&#34;)
+                if trusted_cmds is not None:
+                    if isinstance(trusted_cmds, (list, tuple)):
+                        ai_sec[&#34;trusted_commands&#34;] = [str(c).strip() for c in trusted_cmds if str(c).strip()]
+                    else:
+                        ai_sec[&#34;trusted_commands&#34;] = [
+                            c.strip() for c in str(trusted_cmds).split(&#34;,&#34;) if c.strip()
+                        ]
+                if mcp_remove is not None:
+                    mcp_servers = ai_sec.get(&#34;mcp_servers&#34;)
+                    if isinstance(mcp_servers, dict):
+                        mcp_servers.pop(str(mcp_remove), None)
+                if mcp_add is not None:
+                    if not isinstance(mcp_add, (list, tuple)) or len(mcp_add) &lt; 2:
+                        raise InvalidConfigurationError(
+                            &#34;--mcp-add requires NAME and URL_OR_JSON&#34;
+                        )
+                    srv_name = str(mcp_add[0]).strip()
+                    spec_raw = &#34; &#34;.join(str(x) for x in mcp_add[1:]).strip()
+                    if spec_raw.startswith(&#34;{&#34;):
+                        srv_entry = _parse_kv_or_json_dict(spec_raw, flag_name=&#34;--mcp-add&#34;)
+                    else:
+                        srv_entry = {&#34;url&#34;: spec_raw, &#34;enabled&#34;: True}
+                    validate_mcp_server_credentials(srv_name, srv_entry, require_v2=False)
+                    mcp_servers = ai_sec.setdefault(&#34;mcp_servers&#34;, {})
+                    if isinstance(mcp_servers, dict):
+                        mcp_servers[srv_name] = srv_entry
+            return doc
+
+        saved = srv_cfg.mutate(
+            _mutator,
+            unlock_vault=has_secrets,
+            interactive=sys.stdin.isatty(),
+        )
+        printer.success(f&#34;Server configuration saved to &#39;{srv_cfg.server_file}&#39;.&#34;)
+        return saved</code></pre>
+</details>
+<div class="desc"><p>CLI handler for <code><a title="connpy" href="../index.html">connpy</a> server</code> commands (strictly local server-side only).</p></div>
+<h3>Methods</h3>
+<dl>
+<dt id="connpy.cli.server_handler.ServerHandler.bind_sso"><code class="name flex">
+<span>def <span class="ident">bind_sso</span></span>(<span>self, server_root: str, args: Any) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def bind_sso(self, server_root: str, args: Any) -&gt; dict[str, Any]:
+    username = getattr(args, &#34;username&#34;, None)
+    provider = getattr(args, &#34;provider&#34;, None)
+    sub = getattr(args, &#34;sub&#34;, None)
+    iss = getattr(args, &#34;iss&#34;, None)
+    if not username or not provider or not sub:
+        raise InvalidConfigurationError(
+            &#34;bind-sso requires &lt;username&gt;, --provider &lt;provider&gt;, and --sub &lt;sub&gt;.&#34;
+        )
+    from ..services.user_service import UserService
+
+    usvc = UserService(server_root)
+    entry = usvc.bind_sso(str(username), provider=str(provider), sub=str(sub), iss=iss)
+    printer.success(f&#34;Bound user &#39;{username}&#39; to SSO provider &#39;{provider}&#39; (sub=&#39;{sub}&#39;).&#34;)
+    return {&#34;username&#34;: username, &#34;sso_binding&#34;: entry.get(&#34;sso_binding&#34;)}</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.server_handler.ServerHandler.dispatch"><code class="name flex">
+<span>def <span class="ident">dispatch</span></span>(<span>self, args: Any) ‑> Any</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def dispatch(self, args: Any) -&gt; Any:
+    try:
+        server_root = self._require_local_mode()
+        sub = getattr(args, &#34;server_action&#34;, None)
+
+        if sub == &#34;show&#34;:
+            return self.show(
+                server_root,
+                json_output=bool(getattr(args, &#34;json_output&#34;, False)),
+            )
+        if sub == &#34;init-vault&#34;:
+            return self.init_vault(
+                server_root,
+                enroll_keyring=bool(getattr(args, &#34;enroll_keyring&#34;, False)),
+            )
+        if sub == &#34;migrate&#34;:
+            return self.migrate(server_root, args)
+        if sub == &#34;restore-recover&#34;:
+            return self.restore_recover(server_root, args)
+        if sub == &#34;bind-sso&#34;:
+            return self.bind_sso(server_root, args)
+        if sub == &#34;rename-legacy-user&#34;:
+            return self.rename_legacy_user(server_root, args)
+
+        has_updates = any(
+            getattr(args, attr, None) not in (None, False, [])
+            for attr in (
+                &#34;require_auth&#34;,
+                &#34;allow_remote_admin_backup&#34;,
+                &#34;server_instance&#34;,
+                &#34;tls_cert&#34;,
+                &#34;tls_key&#34;,
+                &#34;tls_client_ca_cert&#34;,
+                &#34;tls_require_client_cert&#34;,
+                &#34;engineer_model&#34;,
+                &#34;engineer_api_key&#34;,
+                &#34;engineer_auth&#34;,
+                &#34;architect_model&#34;,
+                &#34;architect_api_key&#34;,
+                &#34;architect_auth&#34;,
+                &#34;trusted_commands&#34;,
+                &#34;mcp_add&#34;,
+                &#34;mcp_remove&#34;,
+                &#34;clear_ai&#34;,
+            )
+        )
+        if has_updates:
+            return self.update_settings(server_root, args)
+
+        # Default to show if user ran bare `connpy server`
+        return self.show(
+            server_root,
+            json_output=bool(getattr(args, &#34;json_output&#34;, False)),
+        )
+    except ConnpyError as exc:
+        printer.error(str(exc))
+        sys.exit(1)
+    except Exception as exc:  # noqa: BLE001
+        printer.error(f&#34;Server command failed: {exc}&#34;)
+        sys.exit(1)</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.server_handler.ServerHandler.init_vault"><code class="name flex">
+<span>def <span class="ident">init_vault</span></span>(<span>self,<br>server_root: str,<br>*,<br>passphrase: str | None = None,<br>enroll_keyring: bool = False,<br>interactive: bool | None = None,<br>passphrase_provider: Any = None) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def init_vault(
+    self,
+    server_root: str,
+    *,
+    passphrase: str | None = None,
+    enroll_keyring: bool = False,
+    interactive: bool | None = None,
+    passphrase_provider: Any = None,
+) -&gt; dict[str, Any]:
+    srv_cfg, _, _ = self._open_server_config(server_root)
+    eff_interactive = sys.stdin.isatty() if interactive is None else bool(interactive)
+    res = srv_cfg.init_vault(
+        passphrase=passphrase,
+        interactive=eff_interactive,
+        passphrase_provider=passphrase_provider,
+        enroll_keyring=enroll_keyring,
+    )
+    if passphrase is None:
+        printer.warning(f&#34;SAVE SERVER RECOVERY KEY OFFLINE: {res[&#39;recovery_key&#39;]}&#34;)
+    printer.success(f&#34;Server vault initialized at &#39;{srv_cfg.keybag_path}&#39;.&#34;)
+    return res</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.server_handler.ServerHandler.migrate"><code class="name flex">
+<span>def <span class="ident">migrate</span></span>(<span>self, server_root: str, args: Any) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def migrate(self, server_root: str, args: Any) -&gt; dict[str, Any]:
+    resume = getattr(args, &#34;resume&#34;, False) is True
+    rollback = getattr(args, &#34;rollback&#34;, False) is True
+    if resume and rollback:
+        raise InvalidConfigurationError(&#34;Cannot combine --resume and --rollback.&#34;)
+
+    has_mode_b, reg_fp = self._load_mode_b_and_fp(server_root)
+    # Instantiate without triggering State C error on active journal before recovery handlers
+    srv_cfg = ServerConfig(
+        server_root,
+        has_mode_b_at_root=has_mode_b,
+        raise_on_error=False,
+    )
+    if rollback:
+        res = srv_cfg.rollback_migration(source_configfile=self.app.config)
+        if res.get(&#34;status&#34;) == &#34;noop&#34;:
+            printer.info(res[&#34;message&#34;])
+        else:
+            printer.success(&#34;Server migration rolled back cleanly.&#34;)
+        return res
+
+    if resume:
+        res = srv_cfg.resume_migration(
+            registry_fp=reg_fp,
+            source_configfile=self.app.config,
+        )
+        if res.get(&#34;status&#34;) == &#34;noop&#34;:
+            printer.info(res[&#34;message&#34;])
+        else:
+            printer.success(f&#34;Server migration resumed and completed at &#39;{srv_cfg.server_file}&#39;.&#34;)
+        return res
+
+    yes = getattr(args, &#34;yes&#34;, False) is True
+    if sys.stdin.isatty() and not yes:
+        import inquirer
+
+        ans = inquirer.prompt(
+            [
+                inquirer.Confirm(
+                    &#34;confirm&#34;,
+                    message=f&#34;Migrate server configuration in &#39;{server_root}&#39; to server.yaml?&#34;,
+                    default=True,
+                )
+            ]
+        )
+        if not ans or not ans.get(&#34;confirm&#34;):
+            printer.info(&#34;Migration cancelled.&#34;)
+            return {&#34;status&#34;: &#34;cancelled&#34;}
+
+    res = srv_cfg.migrate(
+        has_mode_b_at_root=has_mode_b,
+        registry_fp=reg_fp,
+        include_shared_ai=getattr(args, &#34;include_shared_ai&#34;, False) is True,
+        include_shared_plugins=getattr(args, &#34;include_shared_plugins&#34;, False) is True,
+        enroll_keyring=getattr(args, &#34;enroll_keyring&#34;, False) is True,
+        interactive=sys.stdin.isatty() and not yes,
+        source_configfile=self.app.config,
+    )
+    if res.get(&#34;already_migrated&#34;):
+        printer.info(res[&#34;message&#34;])
+    else:
+        if res.get(&#34;recovery_key&#34;):
+            printer.warning(f&#34;SAVE SERVER RECOVERY KEY OFFLINE: {res[&#39;recovery_key&#39;]}&#34;)
+        printer.success(f&#34;Server configuration migrated cleanly to &#39;{srv_cfg.server_file}&#39;.&#34;)
+    return res</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.server_handler.ServerHandler.rename_legacy_user"><code class="name flex">
+<span>def <span class="ident">rename_legacy_user</span></span>(<span>self, server_root: str, args: Any) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def rename_legacy_user(self, server_root: str, args: Any) -&gt; dict[str, Any]:
+    old_name = getattr(args, &#34;old_name&#34;, None)
+    new_name = getattr(args, &#34;new_name&#34;, None)
+    if not old_name or not new_name:
+        raise InvalidConfigurationError(
+            &#34;rename-legacy-user requires &lt;old_name&gt; and &lt;new_name&gt;.&#34;
+        )
+    from ..services.user_service import UserService
+
+    usvc = UserService(server_root)
+    entry = usvc.rename_legacy_user(str(old_name), str(new_name))
+    printer.success(f&#34;Renamed quarantined legacy user &#39;{old_name}&#39; to &#39;{new_name}&#39;.&#34;)
+    return {&#34;old_name&#34;: old_name, &#34;new_name&#34;: new_name, &#34;user&#34;: entry}</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.server_handler.ServerHandler.restore_recover"><code class="name flex">
+<span>def <span class="ident">restore_recover</span></span>(<span>self, server_root: str, args: Any) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def restore_recover(self, server_root: str, args: Any) -&gt; dict[str, Any]:
+    resume = getattr(args, &#34;resume&#34;, False) is True
+    rollback = getattr(args, &#34;rollback&#34;, False) is True
+    if resume == rollback:
+        raise InvalidConfigurationError(
+            &#34;Specify exactly one of &#39;--resume&#39; or &#39;--rollback&#39; for &#39;connpy server restore-recover&#39;.&#34;
+        )
+    try:
+        has_mode_b, _ = self._load_mode_b_and_fp(server_root)
+    except Exception as exc:  # noqa: BLE001
+        printer.warning(f&#34;Proceeding with server recovery under degraded registry check: {exc}&#34;)
+        has_mode_b = False
+    srv_cfg = ServerConfig(
+        server_root,
+        has_mode_b_at_root=has_mode_b,
+        raise_on_error=False,
+        recovery_mode=True,
+    )
+    res = srv_cfg.recover_server_restore(resume=resume, rollback=rollback)
+    printer.success(f&#34;Server restore recovery ({res.get(&#39;status&#39;)}) completed.&#34;)
+    return res</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.server_handler.ServerHandler.show"><code class="name flex">
+<span>def <span class="ident">show</span></span>(<span>self, server_root: str, *, json_output: bool = False) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def show(self, server_root: str, *, json_output: bool = False) -&gt; dict[str, Any]:
+    srv_cfg, _, _ = self._open_server_config(server_root)
+    masked = mask_cli_display_data(deepcopy(srv_cfg.config))
+    quarantined_legacy: list[str] = []
+    unlinked_sso: list[str] = []
+    try:
+        from ..services.user_service import UserService
+
+        summary = UserService(server_root).get_sso_status_summary()
+        quarantined_legacy = list(summary.get(&#34;quarantined_legacy_users&#34;, []))
+        unlinked_sso = list(summary.get(&#34;unlinked_sso_users&#34;, []))
+    except Exception as exc:  # noqa: BLE001
+        printer.warning(f&#34;Unable to read SSO user status summary: {exc}&#34;)
+
+    sentinels = {
+        &#34;restore_journal&#34;: os.path.lexists(os.path.join(server_root, SERVER_RESTORE_JOURNAL_FILENAME)),
+        &#34;restart_required&#34;: os.path.lexists(os.path.join(server_root, SERVER_RESTART_REQUIRED_FILENAME)),
+        &#34;migrate_journal&#34;: os.path.lexists(os.path.join(server_root, SERVER_MIGRATE_JOURNAL_FILENAME)),
+        &#34;serve_lock&#34;: os.path.lexists(os.path.join(server_root, SERVER_SERVE_LOCK_FILENAME)),
+    }
+    sso_notes = [
+        (
+            &#34;Strict TOFU requires boolean email_verified is True and exact issuer match; &#34;
+            &#34;IdPs omitting email_verified or returning string &#39;true&#39; (e.g., certain Azure AD / Cognito tenants) &#34;
+            &#34;must bind accounts explicitly with: connpy server bind-sso &lt;username&gt; --provider &lt;p&gt; --sub &lt;sub&gt; [--iss &lt;iss&gt;].&#34;
+        ),
+        (
+            &#34;Multi-tenant deployments enabling allow_legacy_tofu_binding should set per-provider allowed_domains.&#34;
+        ),
+    ]
+    payload = {
+        &#34;state&#34;: srv_cfg.state,
+        &#34;server_yaml&#34;: srv_cfg.server_file,
+        &#34;shared_plugins_dir&#34;: srv_cfg.shared_plugins_dir,
+        &#34;effective_server_instance&#34;: srv_cfg.get_effective_server_instance(),
+        &#34;vault_v2_active&#34;: srv_cfg.is_v2_security_active(),
+        &#34;quarantined_legacy_users&#34;: quarantined_legacy,
+        &#34;unlinked_sso_users&#34;: unlinked_sso,
+        &#34;sentinels&#34;: sentinels,
+        &#34;sso_notes&#34;: sso_notes,
+        &#34;config&#34;: masked,
+    }
+    if json_output:
+        printer.write_json_stdout(payload)
+    else:
+        printer.data(&#34;Server Configuration&#34;, yaml.dump(payload, sort_keys=False, default_flow_style=False))
+        if quarantined_legacy:
+            printer.warning(
+                &#34;Quarantined legacy reserved users detected: &#34;
+                + &#34;, &#34;.join(quarantined_legacy)
+                + &#34;. Migrate with: connpy server rename-legacy-user &lt;old_name&gt; &lt;new_name&gt;&#34;
+            )
+    return payload</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.server_handler.ServerHandler.update_settings"><code class="name flex">
+<span>def <span class="ident">update_settings</span></span>(<span>self, server_root: str, args: Any) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def update_settings(self, server_root: str, args: Any) -&gt; dict[str, Any]:
+    srv_cfg, _, _ = self._open_server_config(server_root)
+    raw_updates = {
+        &#34;require_auth&#34;: getattr(args, &#34;require_auth&#34;, None),
+        &#34;allow_remote_admin_backup&#34;: getattr(args, &#34;allow_remote_admin_backup&#34;, None),
+        &#34;server_instance&#34;: getattr(args, &#34;server_instance&#34;, None),
+        &#34;cert&#34;: getattr(args, &#34;tls_cert&#34;, None),
+        &#34;key&#34;: getattr(args, &#34;tls_key&#34;, None),
+        &#34;client_ca_cert&#34;: getattr(args, &#34;tls_client_ca_cert&#34;, None),
+        &#34;require_client_cert&#34;: getattr(args, &#34;tls_require_client_cert&#34;, None),
+    }
+
+    eng_model = getattr(args, &#34;engineer_model&#34;, None)
+    eng_key = getattr(args, &#34;engineer_api_key&#34;, None)
+    eng_auth = getattr(args, &#34;engineer_auth&#34;, None)
+    arch_model = getattr(args, &#34;architect_model&#34;, None)
+    arch_key = getattr(args, &#34;architect_api_key&#34;, None)
+    arch_auth = getattr(args, &#34;architect_auth&#34;, None)
+    trusted_cmds = getattr(args, &#34;trusted_commands&#34;, None)
+    mcp_add = getattr(args, &#34;mcp_add&#34;, None)
+    mcp_remove = getattr(args, &#34;mcp_remove&#34;, None)
+    clear_ai = getattr(args, &#34;clear_ai&#34;, False) is True
+
+    has_secrets = bool(eng_key or eng_auth or arch_key or arch_auth or mcp_add)
+
+    def _mutator(doc: dict[str, Any], _store: Any) -&gt; dict[str, Any]:
+        if raw_updates[&#34;require_auth&#34;] is not None:
+            doc[&#34;require_auth&#34;] = _parse_bool_flag(raw_updates[&#34;require_auth&#34;], name=&#34;require_auth&#34;)
+        if raw_updates[&#34;allow_remote_admin_backup&#34;] is not None:
+            doc[&#34;allow_remote_admin_backup&#34;] = _parse_bool_flag(
+                raw_updates[&#34;allow_remote_admin_backup&#34;],
+                name=&#34;allow_remote_admin_backup&#34;,
+            )
+        if raw_updates[&#34;server_instance&#34;] is not None:
+            doc[&#34;server_instance&#34;] = validate_sync_instance(raw_updates[&#34;server_instance&#34;])
+
+        tls_sec = doc.setdefault(&#34;tls&#34;, {})
+        if not isinstance(tls_sec, dict):
+            tls_sec = {}
+            doc[&#34;tls&#34;] = tls_sec
+        for tls_k in ALLOWED_SERVER_TLS_KEYS:
+            val = raw_updates.get(tls_k)
+            if val is None:
+                continue
+            if tls_k == &#34;require_client_cert&#34;:
+                tls_sec[tls_k] = _parse_bool_flag(val, name=&#34;tls.require_client_cert&#34;)
+            else:
+                tls_sec[tls_k] = str(val)
+
+        if clear_ai:
+            doc.pop(&#34;ai&#34;, None)
+        elif any(
+            x is not None
+            for x in (
+                eng_model,
+                eng_key,
+                eng_auth,
+                arch_model,
+                arch_key,
+                arch_auth,
+                trusted_cmds,
+                mcp_add,
+                mcp_remove,
+            )
+        ):
+            ai_sec = doc.setdefault(&#34;ai&#34;, {})
+            if not isinstance(ai_sec, dict):
+                ai_sec = {}
+                doc[&#34;ai&#34;] = ai_sec
+            if eng_model is not None:
+                ai_sec[&#34;engineer_model&#34;] = str(eng_model)
+            if eng_key is not None:
+                ai_sec[&#34;engineer_api_key&#34;] = str(eng_key)
+            if eng_auth is not None:
+                ai_sec[&#34;engineer_auth&#34;] = _parse_kv_or_json_dict(eng_auth, flag_name=&#34;--engineer-auth&#34;)
+            if arch_model is not None:
+                ai_sec[&#34;architect_model&#34;] = str(arch_model)
+            if arch_key is not None:
+                ai_sec[&#34;architect_api_key&#34;] = str(arch_key)
+            if arch_auth is not None:
+                ai_sec[&#34;architect_auth&#34;] = _parse_kv_or_json_dict(arch_auth, flag_name=&#34;--architect-auth&#34;)
+            if trusted_cmds is not None:
+                if isinstance(trusted_cmds, (list, tuple)):
+                    ai_sec[&#34;trusted_commands&#34;] = [str(c).strip() for c in trusted_cmds if str(c).strip()]
+                else:
+                    ai_sec[&#34;trusted_commands&#34;] = [
+                        c.strip() for c in str(trusted_cmds).split(&#34;,&#34;) if c.strip()
+                    ]
+            if mcp_remove is not None:
+                mcp_servers = ai_sec.get(&#34;mcp_servers&#34;)
+                if isinstance(mcp_servers, dict):
+                    mcp_servers.pop(str(mcp_remove), None)
+            if mcp_add is not None:
+                if not isinstance(mcp_add, (list, tuple)) or len(mcp_add) &lt; 2:
+                    raise InvalidConfigurationError(
+                        &#34;--mcp-add requires NAME and URL_OR_JSON&#34;
+                    )
+                srv_name = str(mcp_add[0]).strip()
+                spec_raw = &#34; &#34;.join(str(x) for x in mcp_add[1:]).strip()
+                if spec_raw.startswith(&#34;{&#34;):
+                    srv_entry = _parse_kv_or_json_dict(spec_raw, flag_name=&#34;--mcp-add&#34;)
+                else:
+                    srv_entry = {&#34;url&#34;: spec_raw, &#34;enabled&#34;: True}
+                validate_mcp_server_credentials(srv_name, srv_entry, require_v2=False)
+                mcp_servers = ai_sec.setdefault(&#34;mcp_servers&#34;, {})
+                if isinstance(mcp_servers, dict):
+                    mcp_servers[srv_name] = srv_entry
+        return doc
+
+    saved = srv_cfg.mutate(
+        _mutator,
+        unlock_vault=has_secrets,
+        interactive=sys.stdin.isatty(),
+    )
+    printer.success(f&#34;Server configuration saved to &#39;{srv_cfg.server_file}&#39;.&#34;)
+    return saved</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+</dl>
+</section>
+</article>
+<nav id="sidebar">
+<div class="toc">
+<ul></ul>
+</div>
+<ul id="index">
+<li><h3>Super-module</h3>
+<ul>
+<li><code><a title="connpy.cli" href="index.html">connpy.cli</a></code></li>
+</ul>
+</li>
+<li><h3><a href="#header-classes">Classes</a></h3>
+<ul>
+<li>
+<h4><code><a title="connpy.cli.server_handler.ServerHandler" href="#connpy.cli.server_handler.ServerHandler">ServerHandler</a></code></h4>
+<ul class="two-column">
+<li><code><a title="connpy.cli.server_handler.ServerHandler.bind_sso" href="#connpy.cli.server_handler.ServerHandler.bind_sso">bind_sso</a></code></li>
+<li><code><a title="connpy.cli.server_handler.ServerHandler.dispatch" href="#connpy.cli.server_handler.ServerHandler.dispatch">dispatch</a></code></li>
+<li><code><a title="connpy.cli.server_handler.ServerHandler.init_vault" href="#connpy.cli.server_handler.ServerHandler.init_vault">init_vault</a></code></li>
+<li><code><a title="connpy.cli.server_handler.ServerHandler.migrate" href="#connpy.cli.server_handler.ServerHandler.migrate">migrate</a></code></li>
+<li><code><a title="connpy.cli.server_handler.ServerHandler.rename_legacy_user" href="#connpy.cli.server_handler.ServerHandler.rename_legacy_user">rename_legacy_user</a></code></li>
+<li><code><a title="connpy.cli.server_handler.ServerHandler.restore_recover" href="#connpy.cli.server_handler.ServerHandler.restore_recover">restore_recover</a></code></li>
+<li><code><a title="connpy.cli.server_handler.ServerHandler.show" href="#connpy.cli.server_handler.ServerHandler.show">show</a></code></li>
+<li><code><a title="connpy.cli.server_handler.ServerHandler.update_settings" href="#connpy.cli.server_handler.ServerHandler.update_settings">update_settings</a></code></li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</nav>
+</main>
+<footer id="footer">
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
+</footer>
+</body>
+</html>

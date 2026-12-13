@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.services.user_service API documentation</title>
-<meta name="description" content="">
+<meta name="description" content="User registry, JWT issuance/verification, and constant-time PAT management.">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/typography.min.css" integrity="sha512-Y1DYSb995BAfxobCkKepB1BqJJTPrOp3zPL74AWFugHHmmdcvO+C48WLrUOlhGMc0QG7AE3f7gmvvcrmX2fDoA==" crossorigin>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/default.min.css" crossorigin>
@@ -36,6 +36,7 @@ el.replaceWith(d);
 <h1 class="title">Module <code>connpy.services.user_service</code></h1>
 </header>
 <section id="section-intro">
+<p>User registry, JWT issuance/verification, and constant-time PAT management.</p>
 </section>
 <section>
 </section>
@@ -46,9 +47,49 @@ el.replaceWith(d);
 <section>
 <h2 class="section-title" id="header-classes">Classes</h2>
 <dl>
+<dt id="connpy.services.user_service.InvalidJwtSecretError"><code class="flex name class">
+<span>class <span class="ident">InvalidJwtSecretError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class InvalidJwtSecretError(ConnpyError):
+    &#34;&#34;&#34;Raised fail-closed when CONNPY_JWT_SECRET is empty or shorter than 32 UTF-8 bytes.&#34;&#34;&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised fail-closed when CONNPY_JWT_SECRET is empty or shorter than 32 UTF-8 bytes.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.ConnpyError" href="exceptions.html#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+</dd>
+<dt id="connpy.services.user_service.RegistryCorruptionError"><code class="flex name class">
+<span>class <span class="ident">RegistryCorruptionError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class RegistryCorruptionError(ConnpyError):
+    &#34;&#34;&#34;Raised fail-closed when the user registry is missing after init or corrupt.&#34;&#34;&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised fail-closed when the user registry is missing after init or corrupt.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.ConnpyError" href="exceptions.html#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+</dd>
 <dt id="connpy.services.user_service.UserService"><code class="flex name class">
 <span>class <span class="ident">UserService</span></span>
-<span>(</span><span>config_dir)</span>
+<span>(</span><span>config_dir: str, *, recovery_mode: bool = False)</span>
 </code></dt>
 <dd>
 <details class="source">
@@ -56,276 +97,1780 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">class UserService:
-    def __init__(self, config_dir):
+    &#34;&#34;&#34;Thread-safe multi-user registry and token service (designed for replicas: 1 RWO PVC).&#34;&#34;&#34;
+
+    def __init__(self, config_dir: str, *, recovery_mode: bool = False) -&gt; None:
         self.config_dir = os.path.abspath(config_dir)
         self.users_dir = os.path.join(self.config_dir, &#34;users&#34;)
         self.registry_file = os.path.join(self.users_dir, &#34;registry.yaml&#34;)
-        
-        # Ensure users directory exists
-        os.makedirs(self.users_dir, exist_ok=True)
-        
-        # Reverse index cache: token_hash -&gt; (username, token_id)
+        self.initialized_marker_file = os.path.join(self.users_dir, &#34;.registry_initialized&#34;)
+        self.lock_file = os.path.join(self.users_dir, &#34;.registry.lock&#34;)
+        self._recovery_mode: bool = bool(recovery_mode)
+
+        os.makedirs(self.users_dir, mode=0o700, exist_ok=True)
+        with suppress(OSError):
+            os.chmod(self.users_dir, 0o700)
+
+        self._lock = threading.RLock()
+        self._file_lock_depth: int = 0
+        self._registry_ever_seen: bool = (
+            os.path.lexists(self.registry_file) or os.path.lexists(self.initialized_marker_file)
+        )
+        self._cached_registry: dict[str, Any] | None = None
+        self._cached_stat: tuple[int, int, int, int] | None = None
         self._token_index: dict[str, tuple[str, str]] = {}
+        self._quarantined_legacy_users: set[str] = set()
+        self._dirty_last_used: dict[tuple[str, str], str] = {}
+        self._last_flush_monotonic: float = time.monotonic()
+        self._next_flush_retry_monotonic: float = 0.0
 
-    def _load_registry(self) -&gt; dict:
-        &#34;&#34;&#34;Loads registry from file. If it doesn&#39;t exist, initializes it with a new JWT secret.&#34;&#34;&#34;
-        if not os.path.exists(self.registry_file):
-            registry = {
-                &#34;jwt_secret&#34;: secrets.token_hex(32),
-                &#34;users&#34;: {}
-            }
-            self._save_registry(registry)
-            return registry
-        
-        try:
-            with open(self.registry_file, &#34;r&#34;) as f:
-                registry = yaml.safe_load(f) or {}
-        except Exception:
-            registry = {}
-            
+    def _check_restore_fence_locked(self) -&gt; None:
+        check_server_restore_fence_locked(self.config_dir, recovery_mode=self._recovery_mode)
+
+    @staticmethod
+    def _compute_quarantined_users(registry: dict[str, Any] | None) -&gt; set[str]:
+        &#34;&#34;&#34;Compute quarantined legacy/reserved/ambiguous usernames cleanly from registry doc.&#34;&#34;&#34;
         if not isinstance(registry, dict):
-            registry = {}
-            
-        if &#34;jwt_secret&#34; not in registry:
-            registry[&#34;jwt_secret&#34;] = secrets.token_hex(32)
-            
-        if &#34;users&#34; not in registry or not isinstance(registry[&#34;users&#34;], dict):
-            registry[&#34;users&#34;] = {}
-            
-        return registry
+            return set()
+        users = registry.get(&#34;users&#34;)
+        if not isinstance(users, dict):
+            return set()
+        folded_buckets: dict[str, list[str]] = {}
+        quarantined: set[str] = set()
+        for uname in users:
+            if not isinstance(uname, str):
+                continue
+            try:
+                validate_registry_username_safe(uname, allow_legacy_reserved=False)
+            except ValueError:
+                quarantined.add(uname)
+            try:
+                validate_registry_username_security(uname)
+                uf = _fold_username_nfc(uname)
+                folded_buckets.setdefault(uf, []).append(uname)
+            except ValueError:
+                quarantined.add(uname)
+        for names in folded_buckets.values():
+            if len(names) &gt; 1:
+                quarantined.update(names)
+        return quarantined
 
-    def _save_registry(self, data: dict):
-        &#34;&#34;&#34;Safely saves registry structure to registry.yaml.&#34;&#34;&#34;
-        tmp_file = self.registry_file + &#34;.tmp&#34;
-        try:
-            with open(tmp_file, &#34;w&#34;) as f:
-                yaml.dump(data, f, default_flow_style=False, sort_keys=False)
-            os.replace(tmp_file, self.registry_file)
-            os.chmod(self.registry_file, 0o600)
-        except Exception as e:
-            if os.path.exists(tmp_file):
+    def _sweep_orphan_rename_markers_locked(self, parsed: dict[str, Any]) -&gt; None:
+        &#34;&#34;&#34;Sweep orphan post-commit .rename_from.tmp markers under UserService&#39;s registry lock.&#34;&#34;&#34;
+        if not isinstance(parsed, dict):
+            return
+        users = parsed.get(&#34;users&#34;)
+        if not isinstance(users, dict):
+            return
+
+        def _collect_candidates() -&gt; list[tuple[str, str, str]]:
+            found: list[tuple[str, str, str]] = []
+            for uname, udata in users.items():
+                if not isinstance(uname, str) or not isinstance(udata, dict):
+                    continue
+                if udata.get(&#34;config_path&#34;):
+                    continue
                 try:
-                    os.remove(tmp_file)
+                    validate_registry_username_safe(uname, allow_legacy_reserved=False)
+                except ValueError:
+                    continue
+                udir = os.path.join(self.users_dir, uname)
+                if not os.path.lexists(udir) or os.path.islink(udir) or not os.path.isdir(udir):
+                    continue
+                marker = os.path.join(udir, &#34;.rename_from.tmp&#34;)
+                if not os.path.lexists(marker) or os.path.islink(marker):
+                    continue
+                found.append((uname, udir, marker))
+            return found
+
+        candidates = _collect_candidates()
+        if not candidates:
+            return
+
+        def _do_sweep(active_users: dict[str, Any]) -&gt; None:
+            for uname, udir, marker in candidates:
+                if not os.path.lexists(marker) or os.path.islink(marker):
+                    continue
+                try:
+                    st = os.lstat(marker)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size &gt; 4096:
+                        continue
+                    fd = os.open(marker, os.O_RDONLY | getattr(os, &#34;O_NOFOLLOW&#34;, 0))
+                    with os.fdopen(fd, &#34;r&#34;, encoding=&#34;utf-8&#34;) as fp:
+                        doc = json.loads(fp.read())
+                    if (
+                        isinstance(doc, dict)
+                        and doc.get(&#34;to&#34;) == uname
+                        and isinstance(doc.get(&#34;from&#34;), str)
+                        and doc[&#34;from&#34;] not in active_users
+                        and uname in active_users
+                    ):
+                        with suppress(FileNotFoundError):
+                            os.unlink(marker)
+                        _fsync_dir(udir)
+                except (OSError, UnicodeDecodeError, ValueError):
+                    continue
+
+        if self._file_lock_depth &gt; 0:
+            _do_sweep(users)
+            return
+
+        with (
+            suppress(BlockingIOError, RegistryCorruptionError, OSError),
+            self._registry_file_lock_locked(nonblocking=True),
+        ):
+            disk_reg, _ = self._read_registry_from_disk_locked()
+            disk_users = disk_reg.get(&#34;users&#34;)
+            if isinstance(disk_users, dict):
+                _do_sweep(disk_users)
+
+    def get_quarantined_users(self) -&gt; set[str]:
+        with self._lock:
+            self._ensure_loaded_locked()
+            return set(self._quarantined_legacy_users)
+
+    def is_quarantined(self, username: str) -&gt; bool:
+        with self._lock:
+            self._ensure_loaded_locked()
+            return username in self._quarantined_legacy_users
+
+    @staticmethod
+    def _stat_fp(st: os.stat_result) -&gt; tuple[int, int, int, int]:
+        return int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns)
+
+    def _registry_file_lock_locked(self, *, nonblocking: bool = False):
+        svc = self
+        lock_file = self.lock_file
+        users_dir = self.users_dir
+
+        class _RegistryLockCtx:
+            def __init__(self) -&gt; None:
+                self._fd: int | None = None
+                self._flocked: bool = False
+                self._reentrant: bool = False
+
+            def __enter__(self) -&gt; _RegistryLockCtx:  # noqa: PYI034
+                if svc._file_lock_depth &gt; 0:
+                    self._reentrant = True
+                    svc._file_lock_depth += 1
+                    return self
+                os.makedirs(users_dir, mode=0o700, exist_ok=True)
+                open_flags = os.O_WRONLY | os.O_CREAT | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+                try:
+                    fd = os.open(lock_file, open_flags, 0o600)
+                except OSError as exc:
+                    raise RegistryCorruptionError(
+                        f&#34;Failed to open registry lockfile &#39;{lock_file}&#39;: {exc}&#34;
+                    ) from exc
+
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise RegistryCorruptionError(
+                            f&#34;Registry lockfile &#39;{lock_file}&#39; is not a regular file&#34;
+                        )
+                    if st.st_uid != os.getuid():
+                        raise RegistryCorruptionError(
+                            f&#34;Registry lockfile &#39;{lock_file}&#39; is owned by UID {st.st_uid}, &#34;
+                            f&#34;expected service UID {os.getuid()}; fix with: &#34;
+                            f&#34;sudo chown {os.getuid()} &#39;{lock_file}&#39; (or sudo rm -f &#39;{lock_file}&#39;)&#34;
+                        )
+                    if (st.st_mode &amp; 0o077) != 0:
+                        os.fchmod(fd, 0o600)
+                    mode = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+                    fcntl.flock(fd, mode)
+                    self._flocked = True
+                    self._fd = fd
+                    svc._file_lock_depth += 1
+                    return self
+                except BaseException:
+                    with suppress(OSError):
+                        os.close(fd)
+                    raise
+
+            def __exit__(self, *_exc: object) -&gt; None:
+                if self._reentrant:
+                    svc._file_lock_depth = max(0, svc._file_lock_depth - 1)
+                    self._reentrant = False
+                    return
+                if self._fd is not None:
+                    svc._file_lock_depth = max(0, svc._file_lock_depth - 1)
+                    if self._flocked:
+                        with suppress(OSError):
+                            fcntl.flock(self._fd, fcntl.LOCK_UN)
+                    with suppress(OSError):
+                        os.close(self._fd)
+                    self._fd = None
+                    self._flocked = False
+
+        return _RegistryLockCtx()
+
+    def _ensure_initialized_marker_locked(self) -&gt; None:
+        if os.path.lexists(self.initialized_marker_file):
+            return
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+        tmp_path = (
+            f&#34;{self.initialized_marker_file}.tmp.{os.getpid()}.{secrets.token_hex(8)}&#34;
+        )
+        fd = os.open(tmp_path, open_flags, 0o600)
+        try:
+            with os.fdopen(fd, &#34;w&#34;, encoding=&#34;utf-8&#34;) as fp:
+                fp.write(&#34;initialized\n&#34;)
+                fp.flush()
+                os.fsync(fp.fileno())
+            os.replace(tmp_path, self.initialized_marker_file)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+            raise
+
+    def _read_registry_from_disk_locked(self) -&gt; tuple[dict[str, Any], tuple[int, int, int, int]]:
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+            | getattr(os, &#34;O_NONBLOCK&#34;, 0)
+        )
+        try:
+            fd = os.open(self.registry_file, open_flags)
+        except OSError as exc:
+            raise RegistryCorruptionError(
+                f&#34;Failed to open user registry {self.registry_file}: {exc}&#34;
+            ) from exc
+
+        fd_owned = True
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise RegistryCorruptionError(
+                    f&#34;User registry is not a regular file: {self.registry_file}&#34;
+                )
+            if st.st_uid != os.getuid():
+                raise RegistryCorruptionError(
+                    f&#34;User registry &#39;{self.registry_file}&#39; is owned by UID {st.st_uid}, &#34;
+                    f&#34;expected service UID {os.getuid()}; fix with: &#34;
+                    f&#34;sudo chown {os.getuid()} &#39;{self.registry_file}&#39;&#34;
+                )
+            read_fp = self._stat_fp(st)
+            with os.fdopen(fd, &#34;r&#34;, encoding=&#34;utf-8&#34;) as fp:
+                fd_owned = False
+                raw_text = fp.read()
+        except RegistryCorruptionError:
+            raise
+        except (OSError, UnicodeDecodeError) as exc:
+            raise RegistryCorruptionError(
+                f&#34;Failed to read user registry {self.registry_file}: {exc}&#34;
+            ) from exc
+        finally:
+            if fd_owned:
+                with suppress(OSError):
+                    os.close(fd)
+
+        if not raw_text.strip():
+            raise RegistryCorruptionError(f&#34;User registry is empty: {self.registry_file}&#34;)
+
+        try:
+            parsed = yaml.safe_load(raw_text)
+        except yaml.YAMLError as exc:
+            raise RegistryCorruptionError(
+                f&#34;Corrupt YAML in user registry {self.registry_file}: {exc}&#34;
+            ) from exc
+
+        if not isinstance(parsed, dict) or not isinstance(parsed.get(&#34;users&#34;), dict):
+            raise RegistryCorruptionError(
+                f&#34;Invalid structure in user registry {self.registry_file}&#34;
+            )
+        jwt_secret = parsed.get(&#34;jwt_secret&#34;)
+        if not isinstance(jwt_secret, str) or not jwt_secret:
+            raise RegistryCorruptionError(
+                f&#34;Missing jwt_secret in user registry {self.registry_file}&#34;
+            )
+
+        for uname, uentry in parsed[&#34;users&#34;].items():
+            try:
+                validate_registry_username_security(uname)
+            except ValueError as exc:
+                raise RegistryCorruptionError(
+                    f&#34;Unsafe username key {uname!r} in user registry {self.registry_file}: {exc}&#34;
+                ) from exc
+            if not isinstance(uentry, dict):
+                raise RegistryCorruptionError(
+                    f&#34;Invalid user entry for {uname!r} in user registry {self.registry_file}&#34;
+                )
+            if &#34;role&#34; in uentry:
+                raw_role = uentry[&#34;role&#34;]
+                if not isinstance(raw_role, str) or raw_role not in VALID_USER_ROLES:
+                    raise RegistryCorruptionError(
+                        f&#34;Invalid role {raw_role!r} for user {uname!r} in {self.registry_file}; &#34;
+                        f&#34;expected one of {sorted(VALID_USER_ROLES)}&#34;
+                    )
+            else:
+                uentry[&#34;role&#34;] = DEFAULT_USER_ROLE
+
+        return parsed, read_fp
+
+    def _save_registry_locked(
+        self,
+        data: dict[str, Any],
+        *,
+        commit_memory: bool = True,
+    ) -&gt; tuple[int, int, int, int]:
+        if os.path.islink(self.registry_file):
+            raise RegistryCorruptionError(
+                f&#34;Refusing to overwrite symlinked user registry: {self.registry_file}&#34;
+            )
+
+        on_disk_gen = 0
+        if os.path.lexists(self.registry_file):
+            with suppress(RegistryCorruptionError):
+                disk_reg, _ = self._read_registry_from_disk_locked()
+                raw_disk_gen = disk_reg.get(&#34;generation&#34;, 0)
+                if isinstance(raw_disk_gen, int) and not isinstance(raw_disk_gen, bool):
+                    on_disk_gen = raw_disk_gen
+
+        cached_gen = 0
+        if isinstance(self._cached_registry, dict):
+            raw_cached_gen = self._cached_registry.get(&#34;generation&#34;, 0)
+            if isinstance(raw_cached_gen, int) and not isinstance(raw_cached_gen, bool):
+                cached_gen = raw_cached_gen
+
+        raw_cand_gen = data.get(&#34;generation&#34;, 0)
+        cand_gen = (
+            raw_cand_gen
+            if isinstance(raw_cand_gen, int) and not isinstance(raw_cand_gen, bool)
+            else 0
+        )
+        data[&#34;generation&#34;] = max(on_disk_gen, cached_gen, cand_gen) + 1
+
+        tmp_file = f&#34;{self.registry_file}.tmp.{os.getpid()}.{secrets.token_hex(8)}&#34;
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+        fd = os.open(tmp_file, open_flags, 0o600)
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                os.close(fd)
+                raise
+            with os.fdopen(fd, &#34;w&#34;, encoding=&#34;utf-8&#34;) as f:
+                yaml.dump(data, f, default_flow_style=False, sort_keys=False)
+                f.flush()
+                os.fsync(f.fileno())
+                written_fp = self._stat_fp(os.fstat(f.fileno()))
+            os.replace(tmp_file, self.registry_file)
+            try:
+                dir_fd = os.open(self.users_dir, os.O_RDONLY | getattr(os, &#34;O_DIRECTORY&#34;, 0))
+            except OSError:
+                dir_fd = -1
+            if dir_fd &gt;= 0:
+                try:
+                    os.fsync(dir_fd)
                 except OSError:
                     pass
-            raise e
+                finally:
+                    with suppress(OSError):
+                        os.close(dir_fd)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp_file)
+            raise
 
-    def _build_token_index(self, registry: dict) -&gt; dict[str, tuple[str, str]]:
-        &#34;&#34;&#34;Builds a reverse index of token_hash -&gt; (username, token_id) for O(1) PAT lookup.&#34;&#34;&#34;
-        index = {}
+        if bool(data.get(&#34;users&#34;)):
+            self._ensure_initialized_marker_locked()
+
+        if commit_memory:
+            self._registry_ever_seen = True
+            self._cached_registry = deepcopy(data)
+            self._cached_stat = written_fp
+            self._token_index = self._build_token_index(self._cached_registry)
+            self._quarantined_legacy_users = self._compute_quarantined_users(self._cached_registry)
+        return written_fp
+
+    def _ensure_loaded_locked(
+        self,
+        *,
+        force_disk: bool = False,
+        sweep_orphans: bool = True,
+    ) -&gt; dict[str, Any]:
+        reg_exists = os.path.lexists(self.registry_file)
+        marker_exists = os.path.lexists(self.initialized_marker_file)
+        if reg_exists or marker_exists:
+            self._registry_ever_seen = True
+
+        if not reg_exists:
+            if self._registry_ever_seen or marker_exists or self._cached_registry is not None:
+                raise RegistryCorruptionError(
+                    f&#34;User registry missing after initialization: {self.registry_file}&#34;
+                )
+            with self._registry_file_lock_locked():
+                if os.path.lexists(self.registry_file):
+                    self._registry_ever_seen = True
+                    parsed, read_fp = self._read_registry_from_disk_locked()
+                    self._cached_registry = parsed
+                    self._cached_stat = read_fp
+                    self._token_index = self._build_token_index(parsed)
+                    self._quarantined_legacy_users = self._compute_quarantined_users(parsed)
+                    self._sweep_orphan_rename_markers_locked(self._cached_registry)
+                    return self._cached_registry
+                if os.path.lexists(self.initialized_marker_file):
+                    self._registry_ever_seen = True
+                    raise RegistryCorruptionError(
+                        f&#34;User registry missing after initialization: {self.registry_file}&#34;
+                    )
+                fresh = {&#34;generation&#34;: 0, &#34;jwt_secret&#34;: secrets.token_hex(32), &#34;users&#34;: {}}
+                self._save_registry_locked(fresh)
+                assert self._cached_registry is not None
+                return self._cached_registry
+
+        try:
+            st = os.lstat(self.registry_file)
+        except OSError as exc:
+            raise RegistryCorruptionError(
+                f&#34;Cannot stat user registry {self.registry_file}: {exc}&#34;
+            ) from exc
+
+        if st.st_uid != os.getuid():
+            raise RegistryCorruptionError(
+                f&#34;User registry &#39;{self.registry_file}&#39; is owned by UID {st.st_uid}, &#34;
+                f&#34;expected service UID {os.getuid()}; fix with: &#34;
+                f&#34;sudo chown {os.getuid()} &#39;{self.registry_file}&#39;&#34;
+            )
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise RegistryCorruptionError(
+                f&#34;Unsafe user registry file at {self.registry_file}&#34;
+            )
+
+        cur_fp = self._stat_fp(st)
+        if not force_disk and self._cached_registry is not None and cur_fp == self._cached_stat:
+            if not self._token_index:
+                self._token_index = self._build_token_index(self._cached_registry)
+            return self._cached_registry
+
+        parsed, read_fp = self._read_registry_from_disk_locked()
+        for (uname, tid), ts_iso in list(self._dirty_last_used.items()):
+            user_entry = parsed.get(&#34;users&#34;, {}).get(uname)
+            token_meta = (
+                user_entry.get(&#34;api_tokens&#34;, {}).get(tid)
+                if isinstance(user_entry, dict)
+                else None
+            )
+            if isinstance(token_meta, dict):
+                token_meta[&#34;last_used_at&#34;] = ts_iso
+            else:
+                self._dirty_last_used.pop((uname, tid), None)
+
+        if bool(parsed.get(&#34;users&#34;)) and not marker_exists:
+            self._ensure_initialized_marker_locked()
+
+        self._cached_registry = parsed
+        self._cached_stat = read_fp
+        self._token_index = self._build_token_index(self._cached_registry)
+        self._quarantined_legacy_users = self._compute_quarantined_users(self._cached_registry)
+        if sweep_orphans:
+            self._sweep_orphan_rename_markers_locked(self._cached_registry)
+        return self._cached_registry
+
+    def _mutate_registry_locked(
+        self,
+        mutator_fn,
+        *,
+        after_replace_fn=None,
+        on_error_fn=None,
+    ):
+        with self._lock, self._registry_file_lock_locked():
+            self._check_restore_fence_locked()
+            base_reg = self._ensure_loaded_locked(force_disk=True)
+            candidate = deepcopy(base_reg)
+            try:
+                result = mutator_fn(candidate)
+                written_fp = self._save_registry_locked(candidate, commit_memory=False)
+            except BaseException:
+                if on_error_fn is not None:
+                    with suppress(Exception):
+                        on_error_fn()
+                raise
+            if after_replace_fn is not None:
+                after_replace_fn(candidate)
+            self._registry_ever_seen = True
+            self._cached_registry = deepcopy(candidate)
+            self._cached_stat = written_fp
+            self._token_index = self._build_token_index(self._cached_registry)
+            self._quarantined_legacy_users = self._compute_quarantined_users(self._cached_registry)
+            return result
+
+    def _load_registry(self) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Load registry safely with lstat cache validation.&#34;&#34;&#34;
+        with self._lock:
+            return deepcopy(self._ensure_loaded_locked())
+
+    def _save_registry(self, data: dict[str, Any]) -&gt; None:
+        &#34;&#34;&#34;Safely save registry structure atomically with 0o600 permissions.&#34;&#34;&#34;
+        with self._lock, self._registry_file_lock_locked():
+            self._save_registry_locked(deepcopy(data))
+
+    def _build_token_index(self, registry: dict[str, Any]) -&gt; dict[str, tuple[str, str]]:
+        &#34;&#34;&#34;Build a reverse index of token_hash -&gt; (username, token_id) for O(1) PAT lookup.&#34;&#34;&#34;
+        index: dict[str, tuple[str, str]] = {}
         for username, user_data in registry.get(&#34;users&#34;, {}).items():
+            if not isinstance(user_data, dict):
+                continue
             for token_id, token_meta in user_data.get(&#34;api_tokens&#34;, {}).items():
+                if not isinstance(token_meta, dict):
+                    continue
                 token_hash = token_meta.get(&#34;token_hash&#34;)
                 if token_hash:
                     index[token_hash] = (username, token_id)
         return index
 
-    def create_user(self, username, password, config_path=None) -&gt; dict:
-        &#34;&#34;&#34;Creates a new user with bcrypt-hashed credentials.
-        
-        Mode A: config_path=None (fresh user) -&gt; Generates config.yaml and .osk key.
-        Mode B: config_path set -&gt; Reuses existing directory after validating its structure.
-        &#34;&#34;&#34;
-        if not username or not isinstance(username, str):
-            raise ValueError(&#34;Username cannot be empty&#34;)
-            
-        if not re.match(r&#34;^[a-zA-Z0-9_-]+$&#34;, username):
-            raise ValueError(&#34;Username must contain only alphanumeric characters, dashes, or underscores&#34;)
-            
+    @staticmethod
+    def _resolve_jwt_secret_locked(registry: dict[str, Any]) -&gt; str:
+        if &#34;CONNPY_JWT_SECRET&#34; in os.environ:
+            env_secret = os.environ.get(&#34;CONNPY_JWT_SECRET&#34;) or &#34;&#34;
+            if len(env_secret.encode(&#34;utf-8&#34;)) &lt; MIN_JWT_SECRET_BYTES:
+                raise InvalidJwtSecretError(
+                    f&#34;CONNPY_JWT_SECRET must be at least {MIN_JWT_SECRET_BYTES} UTF-8 bytes&#34;
+                )
+            return env_secret
+
+        reg_secret = registry.get(&#34;jwt_secret&#34;)
+        if (
+            not isinstance(reg_secret, str)
+            or len(reg_secret.encode(&#34;utf-8&#34;)) &lt; MIN_JWT_SECRET_BYTES
+        ):
+            raise RegistryCorruptionError(
+                f&#34;Registry jwt_secret must be at least {MIN_JWT_SECRET_BYTES} UTF-8 bytes&#34;
+            )
+        return reg_secret
+
+    def create_user(
+        self,
+        username: str,
+        password: str,
+        config_path: str | None = None,
+        *,
+        role: str = DEFAULT_USER_ROLE,
+        created_via: str = &#34;local&#34;,
+    ) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Create a new user with bcrypt-hashed credentials, created_via, and explicit RBAC role.&#34;&#34;&#34;
+        self._check_restore_fence_locked()
+        validate_registry_username_safe(username, allow_legacy_reserved=False)
         if not password or not isinstance(password, str):
             raise ValueError(&#34;Password cannot be empty&#34;)
-            
-        registry = self._load_registry()
-        if username in registry[&#34;users&#34;]:
-            raise ValueError(f&#34;User &#39;{username}&#39; already exists&#34;)
-            
-        # Resolve path and initialize configuration
-        if config_path is None:
-            user_dir = os.path.join(self.users_dir, username)
-            os.makedirs(user_dir, exist_ok=True)
-            
-            # Create subdirs for plugins and sessions
-            os.makedirs(os.path.join(user_dir, &#34;plugins&#34;), exist_ok=True)
-            os.makedirs(os.path.join(user_dir, &#34;ai_sessions&#34;), exist_ok=True)
-            
-            # Create default config.yaml &amp; .osk key via configfile
+        if not isinstance(role, str) or role not in VALID_USER_ROLES:
+            raise ValueError(
+                f&#34;Invalid role {role!r}; must be one of {sorted(VALID_USER_ROLES)}&#34;
+            )
+
+        password_hash = bcrypt.hashpw(
+            password.encode(&#34;utf-8&#34;), bcrypt.gensalt()
+        ).decode(&#34;utf-8&#34;)
+
+        created_user_dir: str | None = None
+
+        def _mutator(registry: dict[str, Any]) -&gt; dict[str, Any]:
+            nonlocal created_user_dir
+            if username in registry[&#34;users&#34;] or (
+                _fold_username_nfc(username)
+                in {_fold_username_nfc(u) for u in registry[&#34;users&#34;] if isinstance(u, str)}
+            ):
+                raise ValueError(f&#34;User &#39;{username}&#39; already exists&#34;)
+
+            if config_path is None:
+                user_dir = os.path.join(self.users_dir, username)
+                if os.path.lexists(user_dir):
+                    u_st = os.lstat(user_dir)
+                    if (
+                        stat.S_ISLNK(u_st.st_mode)
+                        or not stat.S_ISDIR(u_st.st_mode)
+                        or os.listdir(user_dir)
+                    ):
+                        raise ValueError(
+                            f&#34;Workspace directory &#39;{user_dir}&#39; for user &#39;{username}&#39; already exists &#34;
+                            f&#34;and is not empty (or is not a directory); inspect and remove &#39;{user_dir}&#39; &#34;
+                            &#34;manually before retrying&#34;
+                        )
+                    with suppress(OSError):
+                        os.chmod(user_dir, 0o700)
+                else:
+                    os.makedirs(user_dir, mode=0o700, exist_ok=True)
+                    with suppress(OSError):
+                        os.chmod(user_dir, 0o700)
+                    created_user_dir = user_dir
+                os.makedirs(os.path.join(user_dir, &#34;plugins&#34;), mode=0o700, exist_ok=True)
+                os.makedirs(os.path.join(user_dir, &#34;ai_sessions&#34;), mode=0o700, exist_ok=True)
+                conf_file = os.path.join(user_dir, &#34;config.yaml&#34;)
+                configfile(conf=conf_file)
+                stored_config_path = None
+            else:
+                abs_config_path = os.path.abspath(config_path)
+                os.makedirs(abs_config_path, mode=0o700, exist_ok=True)
+                os.makedirs(os.path.join(abs_config_path, &#34;plugins&#34;), mode=0o700, exist_ok=True)
+                os.makedirs(os.path.join(abs_config_path, &#34;ai_sessions&#34;), mode=0o700, exist_ok=True)
+                conf_file = os.path.join(abs_config_path, &#34;config.yaml&#34;)
+                if not os.path.exists(conf_file):
+                    configfile(conf=conf_file)
+                stored_config_path = abs_config_path
+
+            user_entry = {
+                &#34;password_hash&#34;: password_hash,
+                &#34;config_path&#34;: stored_config_path,
+                &#34;role&#34;: role,
+                &#34;created&#34;: datetime.datetime.now(_UTC).isoformat(),
+                &#34;created_via&#34;: str(created_via or &#34;local&#34;),
+            }
+            registry[&#34;users&#34;][username] = user_entry
+            return {
+                &#34;username&#34;: username,
+                &#34;config_path&#34;: stored_config_path,
+                &#34;role&#34;: role,
+                &#34;created&#34;: user_entry[&#34;created&#34;],
+                &#34;created_via&#34;: user_entry[&#34;created_via&#34;],
+            }
+
+        def _cleanup_on_error() -&gt; None:
+            if created_user_dir:
+                shutil.rmtree(created_user_dir, ignore_errors=True)
+
+        return self._mutate_registry_locked(_mutator, on_error_fn=_cleanup_on_error)
+
+    def delete_user(self, username: str) -&gt; None:
+        &#34;&#34;&#34;Remove user from registry and clean up server-managed directory via atomic tombstone.&#34;&#34;&#34;
+        self._check_restore_fence_locked()
+        tombstone_path: str | None = None
+        deleted_cfg_path: str | None = None
+
+        def _mutator(registry: dict[str, Any]) -&gt; None:
+            nonlocal deleted_cfg_path
+            if username not in registry[&#34;users&#34;]:
+                raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+            user_data = registry[&#34;users&#34;][username]
+            deleted_cfg_path = user_data.get(&#34;config_path&#34;)
+            del registry[&#34;users&#34;][username]
+
+        def _after_replace(_registry: dict[str, Any]) -&gt; None:
+            nonlocal tombstone_path
+            for key in [k for k in self._dirty_last_used if k[0] == username]:
+                self._dirty_last_used.pop(key, None)
+            if deleted_cfg_path is None:
+                user_dir = os.path.join(self.users_dir, username)
+                if os.path.lexists(user_dir):
+                    candidate_tomb = os.path.join(
+                        self.users_dir, f&#34;.deleted-{username}-{secrets.token_hex(8)}&#34;
+                    )
+                    try:
+                        os.rename(user_dir, candidate_tomb)
+                        tombstone_path = candidate_tomb
+                    except FileNotFoundError:
+                        tombstone_path = None
+
+        self._mutate_registry_locked(_mutator, after_replace_fn=_after_replace)
+
+        if tombstone_path is not None:
+            try:
+                shutil.rmtree(tombstone_path)
+            except OSError as exc:
+                printer.warning(f&#34;Failed to remove deleted workspace &#39;{tombstone_path}&#39;: {exc}&#34;)
+
+    def has_users(self) -&gt; bool:
+        &#34;&#34;&#34;Return whether the registry currently contains any users.&#34;&#34;&#34;
+        with self._lock:
+            registry = self._ensure_loaded_locked()
+            return bool(registry.get(&#34;users&#34;))
+
+    def list_users(self) -&gt; list[dict[str, Any]]:
+        &#34;&#34;&#34;List all registered users with metadata and RBAC role.&#34;&#34;&#34;
+        with self._lock:
+            registry = self._ensure_loaded_locked()
+            return [
+                {
+                    &#34;username&#34;: name,
+                    &#34;config_path&#34;: data.get(&#34;config_path&#34;),
+                    &#34;role&#34;: str(data.get(&#34;role&#34;) or DEFAULT_USER_ROLE),
+                    &#34;created&#34;: data.get(&#34;created&#34;),
+                    &#34;created_via&#34;: data.get(&#34;created_via&#34;),
+                    &#34;sso_binding&#34;: deepcopy(data.get(&#34;sso_binding&#34;)) if isinstance(data.get(&#34;sso_binding&#34;), dict) else None,
+                    &#34;quarantined&#34;: name in self._quarantined_legacy_users,
+                }
+                for name, data in registry.get(&#34;users&#34;, {}).items()
+                if isinstance(data, dict)
+            ]
+
+    def get_user(self, username: str) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Retrieve raw metadata and RBAC role for a specific user.&#34;&#34;&#34;
+        with self._lock:
+            registry = self._ensure_loaded_locked()
+            if username not in registry[&#34;users&#34;]:
+                raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+
+            data = registry[&#34;users&#34;][username]
+            return {
+                &#34;username&#34;: username,
+                &#34;config_path&#34;: data.get(&#34;config_path&#34;),
+                &#34;role&#34;: str(data.get(&#34;role&#34;) or DEFAULT_USER_ROLE),
+                &#34;created&#34;: data.get(&#34;created&#34;),
+                &#34;created_via&#34;: data.get(&#34;created_via&#34;),
+                &#34;sso_binding&#34;: deepcopy(data.get(&#34;sso_binding&#34;)) if isinstance(data.get(&#34;sso_binding&#34;), dict) else None,
+                &#34;quarantined&#34;: username in self._quarantined_legacy_users,
+                &#34;password_hash&#34;: data.get(&#34;password_hash&#34;),
+            }
+
+    def get_sso_status_summary(self) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Return non-secret summary of quarantined legacy accounts and SSO binding status.&#34;&#34;&#34;
+        with self._lock:
+            registry = self._ensure_loaded_locked()
+            quarantined = sorted(self._quarantined_legacy_users)
+            unlinked: list[str] = []
+            bound: list[dict[str, Any]] = []
+            for uname, udata in sorted(registry.get(&#34;users&#34;, {}).items()):
+                if not isinstance(udata, dict) or uname in self._quarantined_legacy_users:
+                    continue
+                binding = udata.get(&#34;sso_binding&#34;)
+                if isinstance(binding, dict) and binding.get(&#34;provider&#34;):
+                    bound.append(
+                        {
+                            &#34;username&#34;: uname,
+                            &#34;provider&#34;: binding.get(&#34;provider&#34;),
+                            &#34;sub&#34;: binding.get(&#34;sub&#34;),
+                            &#34;iss&#34;: binding.get(&#34;iss&#34;),
+                            &#34;role&#34;: str(udata.get(&#34;role&#34;) or DEFAULT_USER_ROLE),
+                        }
+                    )
+                else:
+                    unlinked.append(uname)
+            return {
+                &#34;quarantined_legacy_users&#34;: quarantined,
+                &#34;unlinked_sso_users&#34;: unlinked,
+                &#34;quarantined_users&#34;: list(quarantined),
+                &#34;unlinked_users&#34;: list(unlinked),
+                &#34;bound_users&#34;: bound,
+            }
+
+    def bind_sso(
+        self,
+        username: str,
+        *,
+        provider: str,
+        sub: str,
+        iss: str | None = None,
+    ) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Bind an existing non-quarantined user explicitly to an SSO (provider, sub, iss) identity.&#34;&#34;&#34;
+        self._check_restore_fence_locked()
+        validate_registry_username_safe(username, allow_legacy_reserved=False)
+        prov_clean = validate_sso_provider_name(provider)
+        if not isinstance(sub, str) or not sub.strip():
+            raise ValueError(&#34;SSO sub claim cannot be empty&#34;)
+        sub_clean = sub.strip()
+        iss_clean: str | None = None
+        if iss is not None:
+            if not isinstance(iss, str) or not iss.strip():
+                raise ValueError(&#34;SSO issuer cannot be empty when specified&#34;)
+            iss_clean = iss.strip()
+
+        def _mutator(candidate: dict[str, Any]) -&gt; dict[str, Any]:
+            if username not in candidate[&#34;users&#34;]:
+                raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+            if username in self._compute_quarantined_users(candidate):
+                raise ValueError(
+                    f&#34;User &#39;{username}&#39; is quarantined; run &#39;connpy server rename-legacy-user&#39; before bind-sso&#34;
+                )
+            binding: dict[str, str] = {&#34;provider&#34;: prov_clean, &#34;sub&#34;: sub_clean}
+            if iss_clean is not None:
+                binding[&#34;iss&#34;] = iss_clean
+            candidate[&#34;users&#34;][username][&#34;sso_binding&#34;] = binding
+            return {
+                &#34;username&#34;: username,
+                &#34;sso_binding&#34;: deepcopy(binding),
+            }
+
+        return self._mutate_registry_locked(_mutator)
+
+    def resolve_or_provision_sso_user(
+        self,
+        *,
+        normalized_username: str,
+        provider: str,
+        payload: dict[str, Any],
+        p_config: dict[str, Any],
+        allow_legacy_tofu_binding: bool = True,
+    ) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Resolve an SSO login with strict TOFU hardening or JIT-provision a new SSO user.&#34;&#34;&#34;
+        self._check_restore_fence_locked()
+        validate_registry_username_safe(normalized_username, allow_legacy_reserved=False)
+        prov_clean = validate_sso_provider_name(provider)
+        if not isinstance(payload, dict):
+            raise TypeError(&#34;SSO payload must be a dict&#34;)
+        p_cfg = p_config if isinstance(p_config, dict) else {}
+
+        def _verify_bound_entry(uentry: dict[str, Any]) -&gt; None:
+            binding = uentry.get(&#34;sso_binding&#34;)
+            if not isinstance(binding, dict):
+                raise PermissionError(&#34;Missing sso_binding&#34;)
+            if binding.get(&#34;provider&#34;) != prov_clean:
+                raise PermissionError(
+                    f&#34;User &#39;{normalized_username}&#39; is bound to SSO provider &#39;{binding.get(&#39;provider&#39;)}&#39;, not &#39;{prov_clean}&#39;&#34;
+                )
+            bound_sub = binding.get(&#34;sub&#34;)
+            tok_sub = payload.get(&#34;sub&#34;)
+            if bound_sub:
+                claim_key = str(p_cfg.get(&#34;username_claim&#34;) or &#34;sub&#34;)
+                eff_tok_sub = tok_sub if isinstance(tok_sub, str) and tok_sub else payload.get(claim_key)
+                if not isinstance(eff_tok_sub, str) or eff_tok_sub != bound_sub:
+                    raise PermissionError(
+                        f&#34;SSO sub mismatch for user &#39;{normalized_username}&#39;&#34;
+                    )
+            bound_iss = binding.get(&#34;iss&#34;)
+            if bound_iss:
+                tok_iss = payload.get(&#34;iss&#34;)
+                if not isinstance(tok_iss, str) or tok_iss != bound_iss:
+                    raise PermissionError(
+                        f&#34;SSO issuer mismatch for user &#39;{normalized_username}&#39;&#34;
+                    )
+
+        def _check_tofu_eligible(uentry: dict[str, Any]) -&gt; dict[str, str]:
+            if not allow_legacy_tofu_binding:
+                raise PermissionError(
+                    f&#34;Legacy TOFU SSO binding is disabled for &#39;{normalized_username}&#39;; run &#39;connpy server bind-sso&#39;&#34;
+                )
+            if uentry.get(&#34;created_via&#34;) == &#34;local&#34;:
+                raise PermissionError(
+                    f&#34;Account &#39;{normalized_username}&#39; was created locally (created_via=&#39;local&#39;) and cannot auto-bind via SSO TOFU; run &#39;connpy server bind-sso&#39;&#34;
+                )
+            if str(uentry.get(&#34;role&#34;) or DEFAULT_USER_ROLE) == &#34;admin&#34;:
+                raise PermissionError(
+                    f&#34;Admin account &#39;{normalized_username}&#39; cannot auto-bind via SSO TOFU; run &#39;connpy server bind-sso&#39;&#34;
+                )
+            if payload.get(&#34;email_verified&#34;) is not True:
+                raise PermissionError(
+                    &#34;SSO TOFU binding requires boolean claim email_verified=true &#34;
+                    &#34;(IdPs omitting it or emitting string &#39;true&#39; must bind explicitly via &#39;connpy server bind-sso&#39;)&#34;
+                )
+            cfg_iss = p_cfg.get(&#34;issuer&#34;)
+            tok_iss = payload.get(&#34;iss&#34;)
+            if not isinstance(cfg_iss, str) or not cfg_iss.strip() or not isinstance(tok_iss, str) or tok_iss != cfg_iss:
+                raise PermissionError(
+                    &#34;SSO TOFU binding requires configured provider issuer matching token iss claim&#34;
+                )
+            tok_sub = payload.get(&#34;sub&#34;)
+            if not isinstance(tok_sub, str) or not tok_sub.strip():
+                raise PermissionError(&#34;SSO TOFU binding requires non-empty token sub claim&#34;)
+            allowed_domains = p_cfg.get(&#34;allowed_domains&#34;, [])
+            if allowed_domains:
+                email = payload.get(&#34;email&#34;)
+                if not isinstance(email, str) or &#34;@&#34; not in email:
+                    raise PermissionError(&#34;SSO TOFU binding with allowed_domains requires verified email claim&#34;)
+                dom = email.split(&#34;@&#34;)[-1].strip().lower()
+                if dom not in [str(d).strip().lower() for d in allowed_domains if d]:
+                    raise PermissionError(f&#34;SSO user domain &#39;{dom}&#39; not allowed&#34;)
+            return {&#34;provider&#34;: prov_clean, &#34;sub&#34;: tok_sub.strip(), &#34;iss&#34;: tok_iss}
+
+        with self._lock:
+            reg = self._ensure_loaded_locked()
+            users = reg.get(&#34;users&#34;, {})
+            existing = users.get(normalized_username)
+            if existing is not None:
+                if normalized_username in self._quarantined_legacy_users:
+                    raise ValueError(
+                        f&#34;User &#39;{normalized_username}&#39; is quarantined; run &#39;connpy server rename-legacy-user&#39;&#34;
+                    )
+                if isinstance(existing.get(&#34;sso_binding&#34;), dict) and existing[&#34;sso_binding&#34;]:
+                    _verify_bound_entry(existing)
+                    return {&#34;username&#34;: normalized_username, &#34;action&#34;: &#34;existing_bound&#34;}
+            else:
+                folded_target = _fold_username_nfc(normalized_username)
+                if any(_fold_username_nfc(u) == folded_target for u in users if isinstance(u, str)):
+                    raise ValueError(
+                        f&#34;Username &#39;{normalized_username}&#39; collides case/NFC-insensitively with an existing user&#34;
+                    )
+
+        random_hash = bcrypt.hashpw(
+            secrets.token_hex(32).encode(&#34;utf-8&#34;), bcrypt.gensalt()
+        ).decode(&#34;utf-8&#34;)
+        created_user_dir: str | None = None
+
+        def _mutator(candidate: dict[str, Any]) -&gt; dict[str, Any]:
+            nonlocal created_user_dir
+            cur = candidate[&#34;users&#34;].get(normalized_username)
+            if cur is not None:
+                if normalized_username in self._compute_quarantined_users(candidate):
+                    raise ValueError(
+                        f&#34;User &#39;{normalized_username}&#39; is quarantined; run &#39;connpy server rename-legacy-user&#39;&#34;
+                    )
+                if isinstance(cur.get(&#34;sso_binding&#34;), dict) and cur[&#34;sso_binding&#34;]:
+                    _verify_bound_entry(cur)
+                    return {&#34;username&#34;: normalized_username, &#34;action&#34;: &#34;existing_bound&#34;}
+                new_binding = _check_tofu_eligible(cur)
+                cur[&#34;sso_binding&#34;] = new_binding
+                return {&#34;username&#34;: normalized_username, &#34;action&#34;: &#34;tofu_bound&#34;}
+
+            folded_target = _fold_username_nfc(normalized_username)
+            if any(_fold_username_nfc(u) == folded_target for u in candidate[&#34;users&#34;] if isinstance(u, str)):
+                raise ValueError(
+                    f&#34;Username &#39;{normalized_username}&#39; collides case/NFC-insensitively with an existing user&#34;
+                )
+
+            user_dir = os.path.join(self.users_dir, normalized_username)
+            if os.path.lexists(user_dir):
+                u_st = os.lstat(user_dir)
+                if stat.S_ISLNK(u_st.st_mode) or not stat.S_ISDIR(u_st.st_mode) or os.listdir(user_dir):
+                    raise ValueError(
+                        f&#34;Workspace directory &#39;{user_dir}&#39; for user &#39;{normalized_username}&#39; already exists &#34;
+                        &#34;and is not empty (or is not a directory); inspect and remove &#34;
+                        f&#34;&#39;{user_dir}&#39; manually before retrying&#34;
+                    )
+                with suppress(OSError):
+                    os.chmod(user_dir, 0o700)
+            else:
+                os.makedirs(user_dir, mode=0o700, exist_ok=True)
+                with suppress(OSError):
+                    os.chmod(user_dir, 0o700)
+                created_user_dir = user_dir
+            os.makedirs(os.path.join(user_dir, &#34;plugins&#34;), mode=0o700, exist_ok=True)
+            os.makedirs(os.path.join(user_dir, &#34;ai_sessions&#34;), mode=0o700, exist_ok=True)
             conf_file = os.path.join(user_dir, &#34;config.yaml&#34;)
             configfile(conf=conf_file)
-            
-            stored_config_path = None
-        else:
-            abs_config_path = os.path.abspath(config_path)
-            os.makedirs(abs_config_path, exist_ok=True)
-            
-            # Create subdirs for plugins and sessions in the custom path
-            os.makedirs(os.path.join(abs_config_path, &#34;plugins&#34;), exist_ok=True)
-            os.makedirs(os.path.join(abs_config_path, &#34;ai_sessions&#34;), exist_ok=True)
-            
-            # Create default config.yaml &amp; .osk key via configfile if config.yaml is not present
-            conf_file = os.path.join(abs_config_path, &#34;config.yaml&#34;)
-            if not os.path.exists(conf_file):
-                configfile(conf=conf_file)
-                
-            stored_config_path = abs_config_path
 
-        # Hash password securely
-        password_hash = bcrypt.hashpw(password.encode(&#34;utf-8&#34;), bcrypt.gensalt()).decode(&#34;utf-8&#34;)
-        
-        user_entry = {
-            &#34;password_hash&#34;: password_hash,
-            &#34;config_path&#34;: stored_config_path,
-            &#34;created&#34;: datetime.datetime.now(datetime.timezone.utc).isoformat()
-        }
-        
-        registry[&#34;users&#34;][username] = user_entry
-        self._save_registry(registry)
-        
-        return {
-            &#34;username&#34;: username,
-            &#34;config_path&#34;: stored_config_path,
-            &#34;created&#34;: user_entry[&#34;created&#34;]
-        }
-
-    def delete_user(self, username):
-        &#34;&#34;&#34;Removes user from the registry and cleans up config directory if server-managed.&#34;&#34;&#34;
-        registry = self._load_registry()
-        if username not in registry[&#34;users&#34;]:
-            raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
-            
-        user_data = registry[&#34;users&#34;][username]
-        config_path = user_data.get(&#34;config_path&#34;)
-        
-        if config_path is None:
-            user_dir = os.path.join(self.users_dir, username)
-            if os.path.exists(user_dir):
-                shutil.rmtree(user_dir, ignore_errors=True)
-                
-        del registry[&#34;users&#34;][username]
-        self._save_registry(registry)
-
-    def list_users(self) -&gt; list[dict]:
-        &#34;&#34;&#34;Lists all registered users with metadata.&#34;&#34;&#34;
-        registry = self._load_registry()
-        return [
-            {
-                &#34;username&#34;: name,
-                &#34;config_path&#34;: data.get(&#34;config_path&#34;),
-                &#34;created&#34;: data.get(&#34;created&#34;)
+            claim_key = str(p_cfg.get(&#34;username_claim&#34;) or &#34;sub&#34;)
+            sub_val = str(payload.get(&#34;sub&#34;) or payload.get(claim_key) or normalized_username)
+            binding_doc: dict[str, str] = {&#34;provider&#34;: prov_clean, &#34;sub&#34;: sub_val}
+            if isinstance(payload.get(&#34;iss&#34;), str) and payload[&#34;iss&#34;].strip():
+                binding_doc[&#34;iss&#34;] = payload[&#34;iss&#34;].strip()
+            candidate[&#34;users&#34;][normalized_username] = {
+                &#34;password_hash&#34;: random_hash,
+                &#34;config_path&#34;: None,
+                &#34;role&#34;: DEFAULT_USER_ROLE,
+                &#34;created&#34;: datetime.datetime.now(_UTC).isoformat(),
+                &#34;created_via&#34;: &#34;sso&#34;,
+                &#34;sso_binding&#34;: binding_doc,
             }
-            for name, data in registry.get(&#34;users&#34;, {}).items()
-        ]
+            return {&#34;username&#34;: normalized_username, &#34;action&#34;: &#34;provisioned&#34;}
 
-    def get_user(self, username) -&gt; dict:
-        &#34;&#34;&#34;Retrieves raw metadata for a specific user.&#34;&#34;&#34;
-        registry = self._load_registry()
-        if username not in registry[&#34;users&#34;]:
-            raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
-            
-        data = registry[&#34;users&#34;][username]
-        return {
-            &#34;username&#34;: username,
-            &#34;config_path&#34;: data.get(&#34;config_path&#34;),
-            &#34;created&#34;: data.get(&#34;created&#34;),
-            &#34;password_hash&#34;: data.get(&#34;password_hash&#34;)
-        }
+        def _cleanup_on_error() -&gt; None:
+            if created_user_dir:
+                shutil.rmtree(created_user_dir, ignore_errors=True)
 
-    def change_password(self, username, old_password, new_password):
-        &#34;&#34;&#34;Verifies old password and updates registry with new hashed password.&#34;&#34;&#34;
-        if not new_password or not isinstance(new_password, str):
-            raise ValueError(&#34;New password cannot be empty&#34;)
-            
-        registry = self._load_registry()
-        if username not in registry[&#34;users&#34;]:
-            raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
-            
-        user_data = registry[&#34;users&#34;][username]
-        if not bcrypt.checkpw(old_password.encode(&#34;utf-8&#34;), user_data[&#34;password_hash&#34;].encode(&#34;utf-8&#34;)):
-            raise ValueError(&#34;Invalid credentials&#34;)
-            
-        # Update hash
-        user_data[&#34;password_hash&#34;] = bcrypt.hashpw(new_password.encode(&#34;utf-8&#34;), bcrypt.gensalt()).decode(&#34;utf-8&#34;)
-        self._save_registry(registry)
+        return self._mutate_registry_locked(_mutator, on_error_fn=_cleanup_on_error)
 
-    def admin_change_password(self, username, new_password):
-        &#34;&#34;&#34;Administrative password override (does not require old password).&#34;&#34;&#34;
-        if not new_password or not isinstance(new_password, str):
-            raise ValueError(&#34;New password cannot be empty&#34;)
-            
-        registry = self._load_registry()
-        if username not in registry[&#34;users&#34;]:
-            raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
-            
-        user_data = registry[&#34;users&#34;][username]
-        user_data[&#34;password_hash&#34;] = bcrypt.hashpw(new_password.encode(&#34;utf-8&#34;), bcrypt.gensalt()).decode(&#34;utf-8&#34;)
-        self._save_registry(registry)
+    def rename_legacy_user(self, old_name: str, new_name: str) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Migrate a quarantined legacy/reserved username safely with durable roll-forward and Branch B crash resume.&#34;&#34;&#34;
+        self._check_restore_fence_locked()
+        validate_registry_username_security(old_name)
+        validate_registry_username_safe(new_name, allow_legacy_reserved=False)
+        if old_name == new_name:
+            raise ValueError(&#34;New username must differ from legacy username&#34;)
 
-    def authenticate(self, username, password) -&gt; bool:
-        &#34;&#34;&#34;Verifies if the credentials are valid using bcrypt.&#34;&#34;&#34;
-        registry = self._load_registry()
-        if username not in registry[&#34;users&#34;]:
-            return False
-            
-        user_data = registry[&#34;users&#34;][username]
-        return bcrypt.checkpw(password.encode(&#34;utf-8&#34;), user_data[&#34;password_hash&#34;].encode(&#34;utf-8&#34;))
+        old_dir = os.path.join(self.users_dir, old_name)
+        new_dir = os.path.join(self.users_dir, new_name)
 
-    def generate_jwt(self, username) -&gt; str:
-        &#34;&#34;&#34;Generates a secure JSON Web Token for the user expiring in 12 hours.&#34;&#34;&#34;
-        registry = self._load_registry()
-        if username not in registry[&#34;users&#34;]:
-            raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
-            
-        expiration = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=12)
-        payload = {
-            &#34;sub&#34;: username,
-            &#34;exp&#34;: expiration
-        }
-        
-        secret = os.environ.get(&#34;CONNPY_JWT_SECRET&#34;) or registry[&#34;jwt_secret&#34;]
-        token = jwt.encode(payload, secret, algorithm=&#34;HS256&#34;)
-        if isinstance(token, bytes):
-            token = token.decode(&#34;utf-8&#34;)
-            
-        return token
+        def _read_rename_marker(dirpath: str) -&gt; dict[str, Any] | None:
+            if os.path.islink(dirpath) or not os.path.isdir(dirpath):
+                return None
+            marker = os.path.join(dirpath, &#34;.rename_from.tmp&#34;)
+            if not os.path.lexists(marker) or os.path.islink(marker):
+                return None
+            st = os.lstat(marker)
+            if not stat.S_ISREG(st.st_mode) or st.st_size &gt; 4096:
+                return None
+            fd = os.open(marker, os.O_RDONLY | getattr(os, &#34;O_NOFOLLOW&#34;, 0))
+            with os.fdopen(fd, &#34;r&#34;, encoding=&#34;utf-8&#34;) as fp:
+                doc = json.loads(fp.read())
+            return doc if isinstance(doc, dict) else None
 
-    def verify_jwt(self, token) -&gt; str | None:
-        &#34;&#34;&#34;Decodes JWT and returns username if token is valid and unexpired.&#34;&#34;&#34;
-        registry = self._load_registry()
+        def _write_rename_marker(dirpath: str) -&gt; None:
+            marker = os.path.join(dirpath, &#34;.rename_from.tmp&#34;)
+            if os.path.islink(marker):
+                raise RegistryCorruptionError(f&#34;Refusing symlinked rename marker: {marker}&#34;)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+            fd = os.open(marker, flags, 0o600)
+            payload = json.dumps({&#34;from&#34;: old_name, &#34;to&#34;: new_name}, sort_keys=True).encode(&#34;utf-8&#34;)
+            with os.fdopen(fd, &#34;wb&#34;) as fp:
+                fp.write(payload)
+                fp.flush()
+                os.fsync(fp.fileno())
+            with suppress(OSError):
+                os.chmod(marker, 0o600)
+
+        # Step 0 (Rec #1): Idempotent post-commit orphan .rename_from.tmp cleanup without extra registry write
+        with self._lock, self._registry_file_lock_locked():
+            self._check_restore_fence_locked()
+            cur_reg = self._ensure_loaded_locked(force_disk=True, sweep_orphans=False)
+            cur_users = cur_reg.get(&#34;users&#34;, {})
+            if old_name not in cur_users and new_name in cur_users:
+                marker_doc = _read_rename_marker(new_dir)
+                if isinstance(marker_doc, dict) and marker_doc.get(&#34;from&#34;) == old_name and marker_doc.get(&#34;to&#34;) == new_name:
+                    with suppress(FileNotFoundError):
+                        os.unlink(os.path.join(new_dir, &#34;.rename_from.tmp&#34;))
+                    _fsync_dir(new_dir)
+                    _fsync_dir(self.users_dir)
+                    return {
+                        &#34;old_username&#34;: old_name,
+                        &#34;new_username&#34;: new_name,
+                        &#34;status&#34;: &#34;cleaned_orphan_marker&#34;,
+                    }
+
+        moved_by_us = False
+        created_by_us = False
+        mutator_done = False
+        rolled_forward = False
+
+        def _mutator(candidate: dict[str, Any]) -&gt; dict[str, Any]:
+            nonlocal moved_by_us, created_by_us, mutator_done
+            moved_by_us = False
+            created_by_us = False
+            mutator_done = False
+            if old_name not in candidate[&#34;users&#34;]:
+                raise ValueError(f&#34;Legacy user &#39;{old_name}&#39; not found&#34;)
+            quarantined = self._compute_quarantined_users(candidate)
+            if old_name not in quarantined:
+                raise ValueError(
+                    f&#34;Only quarantined legacy reserved usernames can be migrated with rename-legacy-user; &#34;
+                    f&#34;&#39;{old_name}&#39; is an active healthy account&#34;
+                )
+            new_folded = _fold_username_nfc(new_name)
+            other_folded = {
+                _fold_username_nfc(u)
+                for u in candidate[&#34;users&#34;]
+                if isinstance(u, str) and u != old_name
+            }
+            if new_folded in other_folded:
+                raise ValueError(f&#34;Target username &#39;{new_name}&#39; already exists (NFC/case collision)&#34;)
+
+            entry = candidate[&#34;users&#34;][old_name]
+            custom_cp = entry.get(&#34;config_path&#34;) if isinstance(entry, dict) else None
+            old_folded = _fold_username_nfc(old_name)
+
+            if not custom_cp:
+                if not os.path.lexists(new_dir):
+                    if (
+                        old_folded not in RESERVED_USERS_DIR_NAMES_FOLDED
+                        and os.path.lexists(old_dir)
+                        and not os.path.islink(old_dir)
+                        and os.path.isdir(old_dir)
+                    ):
+                        _write_rename_marker(old_dir)
+                        os.replace(old_dir, new_dir)
+                        _fsync_dir(self.users_dir)
+                        moved_by_us = True
+                    else:
+                        os.makedirs(new_dir, mode=0o700, exist_ok=True)
+                        with suppress(OSError):
+                            os.chmod(new_dir, 0o700)
+                        os.makedirs(os.path.join(new_dir, &#34;plugins&#34;), mode=0o700, exist_ok=True)
+                        os.makedirs(os.path.join(new_dir, &#34;ai_sessions&#34;), mode=0o700, exist_ok=True)
+                        conf_file = os.path.join(new_dir, &#34;config.yaml&#34;)
+                        if not os.path.exists(conf_file):
+                            configfile(conf=conf_file)
+                        _write_rename_marker(new_dir)
+                        _fsync_dir(self.users_dir)
+                        created_by_us = True
+                else:
+                    # Branch B crash-resume: strictly require real non-symlink new_dir with matching .rename_from.tmp
+                    marker_doc = _read_rename_marker(new_dir)
+                    if (
+                        os.path.islink(new_dir)
+                        or not os.path.isdir(new_dir)
+                        or not isinstance(marker_doc, dict)
+                        or marker_doc.get(&#34;from&#34;) != old_name
+                        or marker_doc.get(&#34;to&#34;) != new_name
+                    ):
+                        raise ValueError(
+                            f&#34;Target workspace directory &#39;{new_dir}&#39; already exists without matching .rename_from.tmp&#34;
+                        )
+                    if old_folded not in RESERVED_USERS_DIR_NAMES_FOLDED and os.path.lexists(old_dir):
+                        raise ValueError(
+                            f&#34;Cannot resume rename into &#39;{new_dir}&#39; while source directory &#39;{old_dir}&#39; also exists&#34;
+                        )
+                    if old_folded not in RESERVED_USERS_DIR_NAMES_FOLDED:
+                        moved_by_us = True
+                    else:
+                        created_by_us = True
+
+            candidate[&#34;users&#34;][new_name] = candidate[&#34;users&#34;].pop(old_name)
+            mutator_done = True
+            return {
+                &#34;old_username&#34;: old_name,
+                &#34;new_username&#34;: new_name,
+                &#34;status&#34;: &#34;renamed&#34;,
+            }
+
+        def _after_replace(_candidate: dict[str, Any]) -&gt; None:
+            marker = os.path.join(new_dir, &#34;.rename_from.tmp&#34;)
+            with suppress(FileNotFoundError):
+                os.unlink(marker)
+            with suppress(OSError):
+                if os.path.isdir(new_dir):
+                    _fsync_dir(new_dir)
+            with suppress(OSError):
+                _fsync_dir(self.users_dir)
+
+        def _on_error() -&gt; None:
+            nonlocal rolled_forward
+            # Crit 2: Check durable on-disk registry.yaml BEFORE rolling back physical directory,
+            # ONLY when _mutator finished and we entered _save_registry_locked.
+            if mutator_done:
+                try:
+                    disk_reg, disk_fp = self._read_registry_from_disk_locked()
+                except Exception:  # noqa: BLE001
+                    disk_reg, disk_fp = {}, None
+                disk_users = disk_reg.get(&#34;users&#34;, {}) if isinstance(disk_reg, dict) else {}
+                if new_name in disk_users and old_name not in disk_users and disk_fp is not None:
+                    # Commit already succeeded on disk -&gt; roll forward and sync RAM
+                    rolled_forward = True
+                    with suppress(FileNotFoundError, OSError):
+                        os.unlink(os.path.join(new_dir, &#34;.rename_from.tmp&#34;))
+                    with suppress(OSError):
+                        if os.path.isdir(new_dir):
+                            _fsync_dir(new_dir)
+                    with suppress(OSError):
+                        _fsync_dir(self.users_dir)
+                    self._registry_ever_seen = True
+                    self._cached_registry = deepcopy(disk_reg)
+                    self._cached_stat = disk_fp
+                    self._token_index = self._build_token_index(self._cached_registry)
+                    self._quarantined_legacy_users = self._compute_quarantined_users(self._cached_registry)
+                    printer.warning(
+                        f&#34;Post-commit error observed after renaming &#39;{old_name}&#39; -&gt; &#39;{new_name}&#39;; rolled forward cleanly.&#34;
+                    )
+                    return
+
+            # Case II (Rec #2): Pre-commit failure -&gt; revert directory inside try/except keeping marker until move succeeds
+            try:
+                if moved_by_us and os.path.lexists(new_dir) and not os.path.lexists(old_dir):
+                    os.replace(new_dir, old_dir)
+                    with suppress(FileNotFoundError, OSError):
+                        os.unlink(os.path.join(old_dir, &#34;.rename_from.tmp&#34;))
+                    _fsync_dir(self.users_dir)
+                elif created_by_us and os.path.lexists(new_dir):
+                    shutil.rmtree(new_dir, ignore_errors=True)
+                    _fsync_dir(self.users_dir)
+            except Exception as rb_exc:  # noqa: BLE001
+                printer.warning(
+                    f&#34;Rollback revert failed during rename_legacy_user(&#39;{old_name}&#39;, &#39;{new_name}&#39;): {rb_exc}&#34;
+                )
+
         try:
-            secret = os.environ.get(&#34;CONNPY_JWT_SECRET&#34;) or registry[&#34;jwt_secret&#34;]
-            payload = jwt.decode(token, secret, algorithms=[&#34;HS256&#34;])
-            return payload.get(&#34;sub&#34;)
-        except (jwt.ExpiredSignatureError, jwt.InvalidTokenError, KeyError):
-            return None
+            return self._mutate_registry_locked(
+                _mutator,
+                after_replace_fn=_after_replace,
+                on_error_fn=_on_error,
+            )
+        except Exception:
+            if rolled_forward:
+                return {
+                    &#34;old_username&#34;: old_name,
+                    &#34;new_username&#34;: new_name,
+                    &#34;status&#34;: &#34;rolled_forward&#34;,
+                }
+            raise
 
-    # --- Personal Access Token (PAT) Management ---
+    def set_role(self, username: str, role: str) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Explicitly update a registered user&#39;s RBAC role (&#39;user&#39; or &#39;admin&#39;).&#34;&#34;&#34;
+        self._check_restore_fence_locked()
+        if not isinstance(role, str) or role not in VALID_USER_ROLES:
+            raise ValueError(
+                f&#34;Invalid role {role!r}; must be one of {sorted(VALID_USER_ROLES)}&#34;
+            )
 
-    def create_api_token(self, username: str, name: str, expires_in_days: int | None = None) -&gt; dict:
-        &#34;&#34;&#34;Creates a Personal Access Token for the user.
-        
-        Returns the raw token ONCE. Only the SHA-256 hash is persisted.
-        &#34;&#34;&#34;
+        def _mutator(registry: dict[str, Any]) -&gt; dict[str, Any]:
+            if username not in registry[&#34;users&#34;]:
+                raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+            registry[&#34;users&#34;][username][&#34;role&#34;] = role
+            return {
+                &#34;username&#34;: username,
+                &#34;role&#34;: role,
+                &#34;config_path&#34;: registry[&#34;users&#34;][username].get(&#34;config_path&#34;),
+            }
+
+        return self._mutate_registry_locked(_mutator)
+
+    def is_admin(self, username: str) -&gt; bool:
+        &#34;&#34;&#34;Fail-closed check returning True iff username exists and holds role==&#39;admin&#39;.&#34;&#34;&#34;
+        if not username or not isinstance(username, str):
+            return False
+        with self._lock:
+            registry = self._ensure_loaded_locked()
+            entry = registry.get(&#34;users&#34;, {}).get(username)
+            return bool(
+                isinstance(entry, dict)
+                and entry.get(&#34;role&#34;) == &#34;admin&#34;
+                and entry.get(&#34;enabled&#34;, True) is not False
+            )
+
+    def count_admins(self) -&gt; int:
+        &#34;&#34;&#34;Return count of active users with role==&#39;admin&#39;.&#34;&#34;&#34;
+        with self._lock:
+            registry = self._ensure_loaded_locked()
+            return sum(
+                1
+                for entry in registry.get(&#34;users&#34;, {}).values()
+                if isinstance(entry, dict)
+                and entry.get(&#34;role&#34;) == &#34;admin&#34;
+                and entry.get(&#34;enabled&#34;, True) is not False
+            )
+
+    def get_mode_b_status_and_fp(
+        self,
+        target_dir: str,
+    ) -&gt; tuple[bool, tuple[int, int, int, int] | None]:
+        &#34;&#34;&#34;Return (has_mode_b_user_at_target_dir, registry_stat_fp) under leaf UserService._lock.&#34;&#34;&#34;
+        norm_target = os.path.realpath(os.path.abspath(target_dir))
+        with self._lock:
+            if not os.path.lexists(self.registry_file):
+                if (
+                    self._registry_ever_seen
+                    or os.path.lexists(self.initialized_marker_file)
+                    or self._cached_registry is not None
+                ):
+                    self._ensure_loaded_locked()
+                return False, None
+            registry = self._ensure_loaded_locked()
+            has_mode_b = any(
+                isinstance(entry, dict)
+                and entry.get(&#34;enabled&#34;, True) is not False
+                and bool(cp := entry.get(&#34;config_path&#34;))
+                and os.path.realpath(os.path.abspath(str(cp))) == norm_target
+                for entry in registry.get(&#34;users&#34;, {}).values()
+            )
+            return has_mode_b, self._cached_stat
+
+    def has_mode_b_user_at_path(self, target_dir: str) -&gt; bool:
+        &#34;&#34;&#34;Return True iff at least one enabled Mode B user points to target_dir.&#34;&#34;&#34;
+        return self.get_mode_b_status_and_fp(target_dir)[0]
+
+    def change_password(self, username: str, old_password: str, new_password: str) -&gt; None:
+        &#34;&#34;&#34;Verify old password and update registry with new hashed password.&#34;&#34;&#34;
+        self._check_restore_fence_locked()
+        if not new_password or not isinstance(new_password, str):
+            raise ValueError(&#34;New password cannot be empty&#34;)
+
+        with self._lock:
+            reg = self._ensure_loaded_locked()
+            if username in self._quarantined_legacy_users:
+                raise ValueError(
+                    f&#34;User &#39;{username}&#39; is quarantined; migrate with &#39;connpy server rename-legacy-user&#39;&#34;
+                )
+            if username not in reg[&#34;users&#34;]:
+                raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+            old_hash = reg[&#34;users&#34;][username].get(&#34;password_hash&#34;)
+
+        if not isinstance(old_hash, str) or not old_hash:
+            bcrypt.checkpw(old_password.encode(&#34;utf-8&#34;), _DUMMY_BCRYPT_HASH)
+            raise ValueError(&#34;Invalid credentials&#34;)
+        if not bcrypt.checkpw(old_password.encode(&#34;utf-8&#34;), old_hash.encode(&#34;utf-8&#34;)):
+            raise ValueError(&#34;Invalid credentials&#34;)
+
+        new_hash = bcrypt.hashpw(
+            new_password.encode(&#34;utf-8&#34;), bcrypt.gensalt()
+        ).decode(&#34;utf-8&#34;)
+
+        def _mutator(registry: dict[str, Any]) -&gt; None:
+            if username not in registry[&#34;users&#34;]:
+                raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+            current_hash = registry[&#34;users&#34;][username].get(&#34;password_hash&#34;)
+            if not isinstance(current_hash, str) or not hmac.compare_digest(current_hash, old_hash):
+                raise ValueError(&#34;Invalid credentials&#34;)
+            registry[&#34;users&#34;][username][&#34;password_hash&#34;] = new_hash
+
+        self._mutate_registry_locked(_mutator)
+
+    def admin_change_password(self, username: str, new_password: str) -&gt; None:
+        &#34;&#34;&#34;Administrative password override without requiring old password.&#34;&#34;&#34;
+        self._check_restore_fence_locked()
+        if not new_password or not isinstance(new_password, str):
+            raise ValueError(&#34;New password cannot be empty&#34;)
+
+        new_hash = bcrypt.hashpw(
+            new_password.encode(&#34;utf-8&#34;), bcrypt.gensalt()
+        ).decode(&#34;utf-8&#34;)
+
+        def _mutator(registry: dict[str, Any]) -&gt; None:
+            if username not in registry[&#34;users&#34;]:
+                raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+            registry[&#34;users&#34;][username][&#34;password_hash&#34;] = new_hash
+
+        self._mutate_registry_locked(_mutator)
+
+    def authenticate(self, username: str, password: str) -&gt; bool:
+        &#34;&#34;&#34;Verify credentials using out-of-lock bcrypt and post-bcrypt revocation re-check.&#34;&#34;&#34;
+        self._check_restore_fence_locked()
+        with self._lock:
+            registry = self._ensure_loaded_locked()
+            if username in self._quarantined_legacy_users:
+                bcrypt.checkpw(password.encode(&#34;utf-8&#34;), _DUMMY_BCRYPT_HASH)
+                return False
+            user_data = registry.get(&#34;users&#34;, {}).get(username)
+            checked_hash = (
+                user_data.get(&#34;password_hash&#34;) if isinstance(user_data, dict) else None
+            )
+
+        if not isinstance(checked_hash, str) or not checked_hash:
+            bcrypt.checkpw(password.encode(&#34;utf-8&#34;), _DUMMY_BCRYPT_HASH)
+            return False
+
+        if not bcrypt.checkpw(password.encode(&#34;utf-8&#34;), checked_hash.encode(&#34;utf-8&#34;)):
+            return False
+
+        with self._lock:
+            cur_reg = self._ensure_loaded_locked()
+            cur_user = cur_reg.get(&#34;users&#34;, {}).get(username)
+            current_hash = cur_user.get(&#34;password_hash&#34;) if isinstance(cur_user, dict) else None
+            return isinstance(current_hash, str) and hmac.compare_digest(current_hash, checked_hash)
+
+    def generate_jwt(self, username: str, *, amr: str = &#34;pwd&#34;) -&gt; str:
+        &#34;&#34;&#34;Generate a 12-hour HS256 JWT for username bound to authentication method reference amr.&#34;&#34;&#34;
+        self._check_restore_fence_locked()
+        if not isinstance(amr, str) or amr not in VALID_JWT_AMR:
+            raise ValueError(
+                f&#34;Unsupported JWT amr {amr!r}; must be one of {sorted(VALID_JWT_AMR)}&#34;
+            )
+        with self._lock:
+            registry = self._ensure_loaded_locked()
+            if username in self._quarantined_legacy_users:
+                raise ValueError(
+                    f&#34;User &#39;{username}&#39; is quarantined; migrate with &#39;connpy server rename-legacy-user&#39;&#34;
+                )
+            if username not in registry[&#34;users&#34;]:
+                raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+
+            expiration = datetime.datetime.now(_UTC) + datetime.timedelta(hours=12)
+            payload = {&#34;sub&#34;: username, &#34;exp&#34;: expiration, &#34;amr&#34;: amr}
+            secret = self._resolve_jwt_secret_locked(registry)
+            token = jwt.encode(payload, secret, algorithm=&#34;HS256&#34;)
+            if isinstance(token, bytes):
+                token = token.decode(&#34;utf-8&#34;)
+            return token
+
+    def verify_jwt_with_claims(self, token: str) -&gt; tuple[str, str] | None:
+        &#34;&#34;&#34;Decode HS256 JWT and return (username, amr) or None if invalid/expired.&#34;&#34;&#34;
+        with self._lock:
+            registry = self._ensure_loaded_locked()
+            secret = self._resolve_jwt_secret_locked(registry)
+            try:
+                payload = jwt.decode(token, secret, algorithms=[&#34;HS256&#34;])
+                sub = payload.get(&#34;sub&#34;)
+                if (
+                    not isinstance(sub, str)
+                    or sub not in registry.get(&#34;users&#34;, {})
+                    or sub in self._quarantined_legacy_users
+                ):
+                    return None
+                if &#34;amr&#34; not in payload or payload[&#34;amr&#34;] is None:
+                    return (sub, &#34;unknown&#34;)
+                raw_amr = payload[&#34;amr&#34;]
+                if not isinstance(raw_amr, str) or raw_amr not in VALID_JWT_AMR:
+                    return None
+                return (sub, raw_amr)
+            except (jwt.ExpiredSignatureError, jwt.InvalidTokenError, KeyError, TypeError, ValueError):
+                return None
+
+    def verify_jwt(self, token: str) -&gt; str | None:
+        &#34;&#34;&#34;Decode HS256 JWT and verify sub exists in registered users.&#34;&#34;&#34;
+        verified = self.verify_jwt_with_claims(token)
+        return verified[0] if verified is not None else None
+
+    def create_api_token(
+        self,
+        username: str,
+        name: str,
+        expires_in_days: int | None = None,
+    ) -&gt; dict[str, str]:
+        &#34;&#34;&#34;Create a PAT atomically on disk (0ms availability), returning raw_token once.&#34;&#34;&#34;
+        self._check_restore_fence_locked()
         if not name or not isinstance(name, str):
             raise ValueError(&#34;Token name cannot be empty&#34;)
-        
-        registry = self._load_registry()
+
+        def _mutator(registry: dict[str, Any]) -&gt; dict[str, str]:
+            if username not in registry[&#34;users&#34;]:
+                raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+            if username in self._compute_quarantined_users(registry):
+                raise ValueError(
+                    f&#34;User &#39;{username}&#39; is quarantined; migrate with &#39;connpy server rename-legacy-user&#39;&#34;
+                )
+
+            user_data = registry[&#34;users&#34;][username]
+            if &#34;api_tokens&#34; not in user_data or not isinstance(user_data[&#34;api_tokens&#34;], dict):
+                user_data[&#34;api_tokens&#34;] = {}
+
+            raw_secret = secrets.token_hex(32)
+            raw_token = f&#34;cnp_pat_{raw_secret}&#34;
+            token_hash = hashlib.sha256(raw_token.encode(&#34;utf-8&#34;)).hexdigest()
+            token_id = f&#34;tok_{secrets.token_hex(4)}&#34;
+
+            now = datetime.datetime.now(_UTC)
+            expires_at = None
+            if expires_in_days and expires_in_days &gt; 0:
+                expires_at = (now + datetime.timedelta(days=expires_in_days)).isoformat()
+
+            user_data[&#34;api_tokens&#34;][token_id] = {
+                &#34;name&#34;: name,
+                &#34;token_hash&#34;: token_hash,
+                &#34;token_prefix&#34;: raw_token[:16],
+                &#34;created_at&#34;: now.isoformat(),
+                &#34;last_used_at&#34;: None,
+                &#34;expires_at&#34;: expires_at,
+            }
+            return {
+                &#34;token_id&#34;: token_id,
+                &#34;raw_token&#34;: raw_token,
+                &#34;name&#34;: name,
+            }
+
+        return self._mutate_registry_locked(_mutator)
+
+    def list_api_tokens(self, username: str) -&gt; list[dict[str, Any]]:
+        &#34;&#34;&#34;List all active API tokens for a user without sensitive data.&#34;&#34;&#34;
+        with self._lock:
+            registry = self._ensure_loaded_locked()
+            if username not in registry[&#34;users&#34;]:
+                raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+
+            tokens = registry[&#34;users&#34;][username].get(&#34;api_tokens&#34;, {})
+            return [
+                {
+                    &#34;token_id&#34;: tid,
+                    &#34;name&#34;: meta.get(&#34;name&#34;),
+                    &#34;token_prefix&#34;: meta.get(&#34;token_prefix&#34;),
+                    &#34;created_at&#34;: meta.get(&#34;created_at&#34;),
+                    &#34;last_used_at&#34;: meta.get(&#34;last_used_at&#34;),
+                    &#34;expires_at&#34;: meta.get(&#34;expires_at&#34;),
+                }
+                for tid, meta in tokens.items()
+                if isinstance(meta, dict)
+            ]
+
+    def revoke_api_token(self, username: str, token_id: str) -&gt; bool:
+        &#34;&#34;&#34;Revoke a specific API token synchronously on disk (0ms window).&#34;&#34;&#34;
+        def _mutator(registry: dict[str, Any]) -&gt; bool:
+            if username not in registry[&#34;users&#34;]:
+                raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+
+            tokens = registry[&#34;users&#34;][username].get(&#34;api_tokens&#34;, {})
+            if token_id not in tokens:
+                return False
+
+            del tokens[token_id]
+            return True
+
+        def _after_replace(_registry: dict[str, Any]) -&gt; None:
+            self._dirty_last_used.pop((username, token_id), None)
+
+        return self._mutate_registry_locked(_mutator, after_replace_fn=_after_replace)
+
+    def _maybe_flush_last_used_locked(self) -&gt; None:
+        if not self._dirty_last_used:
+            return
+        mono_now = time.monotonic()
+        if (mono_now - self._last_flush_monotonic) &lt; LAST_USED_FLUSH_INTERVAL_SECONDS:
+            return
+        if mono_now &lt; self._next_flush_retry_monotonic:
+            return
+
+        try:
+            with self._registry_file_lock_locked(nonblocking=True):
+                disk_reg, disk_fp = self._read_registry_from_disk_locked()
+                candidate = deepcopy(disk_reg)
+                changed = False
+                for (uname, tid), ts_iso in list(self._dirty_last_used.items()):
+                    user_dict = candidate.get(&#34;users&#34;, {}).get(uname)
+                    if not isinstance(user_dict, dict):
+                        continue
+                    token_meta = user_dict.get(&#34;api_tokens&#34;, {}).get(tid)
+                    if not isinstance(token_meta, dict):
+                        continue
+                    token_meta[&#34;last_used_at&#34;] = ts_iso
+                    changed = True
+
+                if changed:
+                    self._save_registry_locked(candidate)
+                else:
+                    self._cached_registry = candidate
+                    self._cached_stat = disk_fp
+                    self._token_index = self._build_token_index(candidate)
+
+                self._dirty_last_used.clear()
+                self._last_flush_monotonic = mono_now
+                self._next_flush_retry_monotonic = 0.0
+        except BlockingIOError:
+            self._next_flush_retry_monotonic = mono_now + LAST_USED_ERROR_BACKOFF_SECONDS
+        except (OSError, RegistryCorruptionError) as exc:
+            self._next_flush_retry_monotonic = mono_now + LAST_USED_ERROR_BACKOFF_SECONDS
+            if getattr(exc, &#34;errno&#34;, None) not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                printer.warning(
+                    f&#34;Failed to flush API token last_used_at (backing off {int(LAST_USED_ERROR_BACKOFF_SECONDS)}s): {exc}&#34;
+                )
+
+    def verify_api_token(self, raw_token: str) -&gt; str | None:
+        &#34;&#34;&#34;Validate PAT with constant-time digest check, RAM last_used_at update, and throttled flush.&#34;&#34;&#34;
+        if not isinstance(raw_token, str) or not raw_token:
+            return None
+        token_hash = hashlib.sha256(raw_token.encode(&#34;utf-8&#34;)).hexdigest()
+
+        with self._lock:
+            registry = self._ensure_loaded_locked()
+            if not self._token_index:
+                self._token_index = self._build_token_index(registry)
+
+            match = self._token_index.get(token_hash)
+            if not match:
+                hmac.compare_digest(token_hash, &#34;0&#34; * 64)
+                return None
+
+            username, token_id = match
+            user_data = registry.get(&#34;users&#34;, {}).get(username)
+            if not isinstance(user_data, dict):
+                hmac.compare_digest(token_hash, &#34;0&#34; * 64)
+                self._token_index = self._build_token_index(registry)
+                return None
+
+            token_meta = user_data.get(&#34;api_tokens&#34;, {}).get(token_id)
+            if not isinstance(token_meta, dict):
+                hmac.compare_digest(token_hash, &#34;0&#34; * 64)
+                self._token_index = self._build_token_index(registry)
+                return None
+
+            stored_hash = str(token_meta.get(&#34;token_hash&#34;) or &#34;&#34;)
+            if not hmac.compare_digest(token_hash, stored_hash):
+                return None
+
+            now_dt = datetime.datetime.now(_UTC)
+            expires_at = token_meta.get(&#34;expires_at&#34;)
+            if expires_at:
+                exp_str = str(expires_at).strip()
+                if exp_str.endswith((&#34;Z&#34;, &#34;z&#34;)):
+                    exp_str = exp_str[:-1] + &#34;+00:00&#34;
+                exp_dt = datetime.datetime.fromisoformat(exp_str)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=_UTC)
+                if now_dt &gt; exp_dt:
+                    return None
+
+            ts_iso = now_dt.isoformat()
+            token_meta[&#34;last_used_at&#34;] = ts_iso
+            self._dirty_last_used[(username, token_id)] = ts_iso
+            self._maybe_flush_last_used_locked()
+            return username</code></pre>
+</details>
+<div class="desc"><p>Thread-safe multi-user registry and token service (designed for replicas: 1 RWO PVC).</p></div>
+<h3>Methods</h3>
+<dl>
+<dt id="connpy.services.user_service.UserService.admin_change_password"><code class="name flex">
+<span>def <span class="ident">admin_change_password</span></span>(<span>self, username: str, new_password: str) ‑> None</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def admin_change_password(self, username: str, new_password: str) -&gt; None:
+    &#34;&#34;&#34;Administrative password override without requiring old password.&#34;&#34;&#34;
+    self._check_restore_fence_locked()
+    if not new_password or not isinstance(new_password, str):
+        raise ValueError(&#34;New password cannot be empty&#34;)
+
+    new_hash = bcrypt.hashpw(
+        new_password.encode(&#34;utf-8&#34;), bcrypt.gensalt()
+    ).decode(&#34;utf-8&#34;)
+
+    def _mutator(registry: dict[str, Any]) -&gt; None:
         if username not in registry[&#34;users&#34;]:
             raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
-        
+        registry[&#34;users&#34;][username][&#34;password_hash&#34;] = new_hash
+
+    self._mutate_registry_locked(_mutator)</code></pre>
+</details>
+<div class="desc"><p>Administrative password override without requiring old password.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.authenticate"><code class="name flex">
+<span>def <span class="ident">authenticate</span></span>(<span>self, username: str, password: str) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def authenticate(self, username: str, password: str) -&gt; bool:
+    &#34;&#34;&#34;Verify credentials using out-of-lock bcrypt and post-bcrypt revocation re-check.&#34;&#34;&#34;
+    self._check_restore_fence_locked()
+    with self._lock:
+        registry = self._ensure_loaded_locked()
+        if username in self._quarantined_legacy_users:
+            bcrypt.checkpw(password.encode(&#34;utf-8&#34;), _DUMMY_BCRYPT_HASH)
+            return False
+        user_data = registry.get(&#34;users&#34;, {}).get(username)
+        checked_hash = (
+            user_data.get(&#34;password_hash&#34;) if isinstance(user_data, dict) else None
+        )
+
+    if not isinstance(checked_hash, str) or not checked_hash:
+        bcrypt.checkpw(password.encode(&#34;utf-8&#34;), _DUMMY_BCRYPT_HASH)
+        return False
+
+    if not bcrypt.checkpw(password.encode(&#34;utf-8&#34;), checked_hash.encode(&#34;utf-8&#34;)):
+        return False
+
+    with self._lock:
+        cur_reg = self._ensure_loaded_locked()
+        cur_user = cur_reg.get(&#34;users&#34;, {}).get(username)
+        current_hash = cur_user.get(&#34;password_hash&#34;) if isinstance(cur_user, dict) else None
+        return isinstance(current_hash, str) and hmac.compare_digest(current_hash, checked_hash)</code></pre>
+</details>
+<div class="desc"><p>Verify credentials using out-of-lock bcrypt and post-bcrypt revocation re-check.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.bind_sso"><code class="name flex">
+<span>def <span class="ident">bind_sso</span></span>(<span>self, username: str, *, provider: str, sub: str, iss: str | None = None) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def bind_sso(
+    self,
+    username: str,
+    *,
+    provider: str,
+    sub: str,
+    iss: str | None = None,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Bind an existing non-quarantined user explicitly to an SSO (provider, sub, iss) identity.&#34;&#34;&#34;
+    self._check_restore_fence_locked()
+    validate_registry_username_safe(username, allow_legacy_reserved=False)
+    prov_clean = validate_sso_provider_name(provider)
+    if not isinstance(sub, str) or not sub.strip():
+        raise ValueError(&#34;SSO sub claim cannot be empty&#34;)
+    sub_clean = sub.strip()
+    iss_clean: str | None = None
+    if iss is not None:
+        if not isinstance(iss, str) or not iss.strip():
+            raise ValueError(&#34;SSO issuer cannot be empty when specified&#34;)
+        iss_clean = iss.strip()
+
+    def _mutator(candidate: dict[str, Any]) -&gt; dict[str, Any]:
+        if username not in candidate[&#34;users&#34;]:
+            raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+        if username in self._compute_quarantined_users(candidate):
+            raise ValueError(
+                f&#34;User &#39;{username}&#39; is quarantined; run &#39;connpy server rename-legacy-user&#39; before bind-sso&#34;
+            )
+        binding: dict[str, str] = {&#34;provider&#34;: prov_clean, &#34;sub&#34;: sub_clean}
+        if iss_clean is not None:
+            binding[&#34;iss&#34;] = iss_clean
+        candidate[&#34;users&#34;][username][&#34;sso_binding&#34;] = binding
+        return {
+            &#34;username&#34;: username,
+            &#34;sso_binding&#34;: deepcopy(binding),
+        }
+
+    return self._mutate_registry_locked(_mutator)</code></pre>
+</details>
+<div class="desc"><p>Bind an existing non-quarantined user explicitly to an SSO (provider, sub, iss) identity.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.change_password"><code class="name flex">
+<span>def <span class="ident">change_password</span></span>(<span>self, username: str, old_password: str, new_password: str) ‑> None</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def change_password(self, username: str, old_password: str, new_password: str) -&gt; None:
+    &#34;&#34;&#34;Verify old password and update registry with new hashed password.&#34;&#34;&#34;
+    self._check_restore_fence_locked()
+    if not new_password or not isinstance(new_password, str):
+        raise ValueError(&#34;New password cannot be empty&#34;)
+
+    with self._lock:
+        reg = self._ensure_loaded_locked()
+        if username in self._quarantined_legacy_users:
+            raise ValueError(
+                f&#34;User &#39;{username}&#39; is quarantined; migrate with &#39;connpy server rename-legacy-user&#39;&#34;
+            )
+        if username not in reg[&#34;users&#34;]:
+            raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+        old_hash = reg[&#34;users&#34;][username].get(&#34;password_hash&#34;)
+
+    if not isinstance(old_hash, str) or not old_hash:
+        bcrypt.checkpw(old_password.encode(&#34;utf-8&#34;), _DUMMY_BCRYPT_HASH)
+        raise ValueError(&#34;Invalid credentials&#34;)
+    if not bcrypt.checkpw(old_password.encode(&#34;utf-8&#34;), old_hash.encode(&#34;utf-8&#34;)):
+        raise ValueError(&#34;Invalid credentials&#34;)
+
+    new_hash = bcrypt.hashpw(
+        new_password.encode(&#34;utf-8&#34;), bcrypt.gensalt()
+    ).decode(&#34;utf-8&#34;)
+
+    def _mutator(registry: dict[str, Any]) -&gt; None:
+        if username not in registry[&#34;users&#34;]:
+            raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+        current_hash = registry[&#34;users&#34;][username].get(&#34;password_hash&#34;)
+        if not isinstance(current_hash, str) or not hmac.compare_digest(current_hash, old_hash):
+            raise ValueError(&#34;Invalid credentials&#34;)
+        registry[&#34;users&#34;][username][&#34;password_hash&#34;] = new_hash
+
+    self._mutate_registry_locked(_mutator)</code></pre>
+</details>
+<div class="desc"><p>Verify old password and update registry with new hashed password.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.count_admins"><code class="name flex">
+<span>def <span class="ident">count_admins</span></span>(<span>self) ‑> int</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def count_admins(self) -&gt; int:
+    &#34;&#34;&#34;Return count of active users with role==&#39;admin&#39;.&#34;&#34;&#34;
+    with self._lock:
+        registry = self._ensure_loaded_locked()
+        return sum(
+            1
+            for entry in registry.get(&#34;users&#34;, {}).values()
+            if isinstance(entry, dict)
+            and entry.get(&#34;role&#34;) == &#34;admin&#34;
+            and entry.get(&#34;enabled&#34;, True) is not False
+        )</code></pre>
+</details>
+<div class="desc"><p>Return count of active users with role=='admin'.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.create_api_token"><code class="name flex">
+<span>def <span class="ident">create_api_token</span></span>(<span>self, username: str, name: str, expires_in_days: int | None = None) ‑> dict[str, str]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def create_api_token(
+    self,
+    username: str,
+    name: str,
+    expires_in_days: int | None = None,
+) -&gt; dict[str, str]:
+    &#34;&#34;&#34;Create a PAT atomically on disk (0ms availability), returning raw_token once.&#34;&#34;&#34;
+    self._check_restore_fence_locked()
+    if not name or not isinstance(name, str):
+        raise ValueError(&#34;Token name cannot be empty&#34;)
+
+    def _mutator(registry: dict[str, Any]) -&gt; dict[str, str]:
+        if username not in registry[&#34;users&#34;]:
+            raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+        if username in self._compute_quarantined_users(registry):
+            raise ValueError(
+                f&#34;User &#39;{username}&#39; is quarantined; migrate with &#39;connpy server rename-legacy-user&#39;&#34;
+            )
+
         user_data = registry[&#34;users&#34;][username]
-        if &#34;api_tokens&#34; not in user_data:
+        if &#34;api_tokens&#34; not in user_data or not isinstance(user_data[&#34;api_tokens&#34;], dict):
             user_data[&#34;api_tokens&#34;] = {}
-        
-        # Generate cryptographically secure token with recognizable prefix
+
         raw_secret = secrets.token_hex(32)
         raw_token = f&#34;cnp_pat_{raw_secret}&#34;
         token_hash = hashlib.sha256(raw_token.encode(&#34;utf-8&#34;)).hexdigest()
         token_id = f&#34;tok_{secrets.token_hex(4)}&#34;
-        
-        now = datetime.datetime.now(datetime.timezone.utc)
+
+        now = datetime.datetime.now(_UTC)
         expires_at = None
         if expires_in_days and expires_in_days &gt; 0:
             expires_at = (now + datetime.timedelta(days=expires_in_days)).isoformat()
-        
+
         user_data[&#34;api_tokens&#34;][token_id] = {
             &#34;name&#34;: name,
             &#34;token_hash&#34;: token_hash,
@@ -334,22 +1879,402 @@ el.replaceWith(d);
             &#34;last_used_at&#34;: None,
             &#34;expires_at&#34;: expires_at,
         }
-        
-        self._save_registry(registry)
-        self._token_index = self._build_token_index(registry)
-        
         return {
             &#34;token_id&#34;: token_id,
             &#34;raw_token&#34;: raw_token,
             &#34;name&#34;: name,
         }
 
-    def list_api_tokens(self, username: str) -&gt; list[dict]:
-        &#34;&#34;&#34;Lists all active API tokens for a user (without sensitive data).&#34;&#34;&#34;
-        registry = self._load_registry()
+    return self._mutate_registry_locked(_mutator)</code></pre>
+</details>
+<div class="desc"><p>Create a PAT atomically on disk (0ms availability), returning raw_token once.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.create_user"><code class="name flex">
+<span>def <span class="ident">create_user</span></span>(<span>self,<br>username: str,<br>password: str,<br>config_path: str | None = None,<br>*,<br>role: str = 'user',<br>created_via: str = 'local') ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def create_user(
+    self,
+    username: str,
+    password: str,
+    config_path: str | None = None,
+    *,
+    role: str = DEFAULT_USER_ROLE,
+    created_via: str = &#34;local&#34;,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Create a new user with bcrypt-hashed credentials, created_via, and explicit RBAC role.&#34;&#34;&#34;
+    self._check_restore_fence_locked()
+    validate_registry_username_safe(username, allow_legacy_reserved=False)
+    if not password or not isinstance(password, str):
+        raise ValueError(&#34;Password cannot be empty&#34;)
+    if not isinstance(role, str) or role not in VALID_USER_ROLES:
+        raise ValueError(
+            f&#34;Invalid role {role!r}; must be one of {sorted(VALID_USER_ROLES)}&#34;
+        )
+
+    password_hash = bcrypt.hashpw(
+        password.encode(&#34;utf-8&#34;), bcrypt.gensalt()
+    ).decode(&#34;utf-8&#34;)
+
+    created_user_dir: str | None = None
+
+    def _mutator(registry: dict[str, Any]) -&gt; dict[str, Any]:
+        nonlocal created_user_dir
+        if username in registry[&#34;users&#34;] or (
+            _fold_username_nfc(username)
+            in {_fold_username_nfc(u) for u in registry[&#34;users&#34;] if isinstance(u, str)}
+        ):
+            raise ValueError(f&#34;User &#39;{username}&#39; already exists&#34;)
+
+        if config_path is None:
+            user_dir = os.path.join(self.users_dir, username)
+            if os.path.lexists(user_dir):
+                u_st = os.lstat(user_dir)
+                if (
+                    stat.S_ISLNK(u_st.st_mode)
+                    or not stat.S_ISDIR(u_st.st_mode)
+                    or os.listdir(user_dir)
+                ):
+                    raise ValueError(
+                        f&#34;Workspace directory &#39;{user_dir}&#39; for user &#39;{username}&#39; already exists &#34;
+                        f&#34;and is not empty (or is not a directory); inspect and remove &#39;{user_dir}&#39; &#34;
+                        &#34;manually before retrying&#34;
+                    )
+                with suppress(OSError):
+                    os.chmod(user_dir, 0o700)
+            else:
+                os.makedirs(user_dir, mode=0o700, exist_ok=True)
+                with suppress(OSError):
+                    os.chmod(user_dir, 0o700)
+                created_user_dir = user_dir
+            os.makedirs(os.path.join(user_dir, &#34;plugins&#34;), mode=0o700, exist_ok=True)
+            os.makedirs(os.path.join(user_dir, &#34;ai_sessions&#34;), mode=0o700, exist_ok=True)
+            conf_file = os.path.join(user_dir, &#34;config.yaml&#34;)
+            configfile(conf=conf_file)
+            stored_config_path = None
+        else:
+            abs_config_path = os.path.abspath(config_path)
+            os.makedirs(abs_config_path, mode=0o700, exist_ok=True)
+            os.makedirs(os.path.join(abs_config_path, &#34;plugins&#34;), mode=0o700, exist_ok=True)
+            os.makedirs(os.path.join(abs_config_path, &#34;ai_sessions&#34;), mode=0o700, exist_ok=True)
+            conf_file = os.path.join(abs_config_path, &#34;config.yaml&#34;)
+            if not os.path.exists(conf_file):
+                configfile(conf=conf_file)
+            stored_config_path = abs_config_path
+
+        user_entry = {
+            &#34;password_hash&#34;: password_hash,
+            &#34;config_path&#34;: stored_config_path,
+            &#34;role&#34;: role,
+            &#34;created&#34;: datetime.datetime.now(_UTC).isoformat(),
+            &#34;created_via&#34;: str(created_via or &#34;local&#34;),
+        }
+        registry[&#34;users&#34;][username] = user_entry
+        return {
+            &#34;username&#34;: username,
+            &#34;config_path&#34;: stored_config_path,
+            &#34;role&#34;: role,
+            &#34;created&#34;: user_entry[&#34;created&#34;],
+            &#34;created_via&#34;: user_entry[&#34;created_via&#34;],
+        }
+
+    def _cleanup_on_error() -&gt; None:
+        if created_user_dir:
+            shutil.rmtree(created_user_dir, ignore_errors=True)
+
+    return self._mutate_registry_locked(_mutator, on_error_fn=_cleanup_on_error)</code></pre>
+</details>
+<div class="desc"><p>Create a new user with bcrypt-hashed credentials, created_via, and explicit RBAC role.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.delete_user"><code class="name flex">
+<span>def <span class="ident">delete_user</span></span>(<span>self, username: str) ‑> None</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def delete_user(self, username: str) -&gt; None:
+    &#34;&#34;&#34;Remove user from registry and clean up server-managed directory via atomic tombstone.&#34;&#34;&#34;
+    self._check_restore_fence_locked()
+    tombstone_path: str | None = None
+    deleted_cfg_path: str | None = None
+
+    def _mutator(registry: dict[str, Any]) -&gt; None:
+        nonlocal deleted_cfg_path
         if username not in registry[&#34;users&#34;]:
             raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
-        
+        user_data = registry[&#34;users&#34;][username]
+        deleted_cfg_path = user_data.get(&#34;config_path&#34;)
+        del registry[&#34;users&#34;][username]
+
+    def _after_replace(_registry: dict[str, Any]) -&gt; None:
+        nonlocal tombstone_path
+        for key in [k for k in self._dirty_last_used if k[0] == username]:
+            self._dirty_last_used.pop(key, None)
+        if deleted_cfg_path is None:
+            user_dir = os.path.join(self.users_dir, username)
+            if os.path.lexists(user_dir):
+                candidate_tomb = os.path.join(
+                    self.users_dir, f&#34;.deleted-{username}-{secrets.token_hex(8)}&#34;
+                )
+                try:
+                    os.rename(user_dir, candidate_tomb)
+                    tombstone_path = candidate_tomb
+                except FileNotFoundError:
+                    tombstone_path = None
+
+    self._mutate_registry_locked(_mutator, after_replace_fn=_after_replace)
+
+    if tombstone_path is not None:
+        try:
+            shutil.rmtree(tombstone_path)
+        except OSError as exc:
+            printer.warning(f&#34;Failed to remove deleted workspace &#39;{tombstone_path}&#39;: {exc}&#34;)</code></pre>
+</details>
+<div class="desc"><p>Remove user from registry and clean up server-managed directory via atomic tombstone.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.generate_jwt"><code class="name flex">
+<span>def <span class="ident">generate_jwt</span></span>(<span>self, username: str, *, amr: str = 'pwd') ‑> str</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def generate_jwt(self, username: str, *, amr: str = &#34;pwd&#34;) -&gt; str:
+    &#34;&#34;&#34;Generate a 12-hour HS256 JWT for username bound to authentication method reference amr.&#34;&#34;&#34;
+    self._check_restore_fence_locked()
+    if not isinstance(amr, str) or amr not in VALID_JWT_AMR:
+        raise ValueError(
+            f&#34;Unsupported JWT amr {amr!r}; must be one of {sorted(VALID_JWT_AMR)}&#34;
+        )
+    with self._lock:
+        registry = self._ensure_loaded_locked()
+        if username in self._quarantined_legacy_users:
+            raise ValueError(
+                f&#34;User &#39;{username}&#39; is quarantined; migrate with &#39;connpy server rename-legacy-user&#39;&#34;
+            )
+        if username not in registry[&#34;users&#34;]:
+            raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+
+        expiration = datetime.datetime.now(_UTC) + datetime.timedelta(hours=12)
+        payload = {&#34;sub&#34;: username, &#34;exp&#34;: expiration, &#34;amr&#34;: amr}
+        secret = self._resolve_jwt_secret_locked(registry)
+        token = jwt.encode(payload, secret, algorithm=&#34;HS256&#34;)
+        if isinstance(token, bytes):
+            token = token.decode(&#34;utf-8&#34;)
+        return token</code></pre>
+</details>
+<div class="desc"><p>Generate a 12-hour HS256 JWT for username bound to authentication method reference amr.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.get_mode_b_status_and_fp"><code class="name flex">
+<span>def <span class="ident">get_mode_b_status_and_fp</span></span>(<span>self, target_dir: str) ‑> tuple[bool, tuple[int, int, int, int] | None]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def get_mode_b_status_and_fp(
+    self,
+    target_dir: str,
+) -&gt; tuple[bool, tuple[int, int, int, int] | None]:
+    &#34;&#34;&#34;Return (has_mode_b_user_at_target_dir, registry_stat_fp) under leaf UserService._lock.&#34;&#34;&#34;
+    norm_target = os.path.realpath(os.path.abspath(target_dir))
+    with self._lock:
+        if not os.path.lexists(self.registry_file):
+            if (
+                self._registry_ever_seen
+                or os.path.lexists(self.initialized_marker_file)
+                or self._cached_registry is not None
+            ):
+                self._ensure_loaded_locked()
+            return False, None
+        registry = self._ensure_loaded_locked()
+        has_mode_b = any(
+            isinstance(entry, dict)
+            and entry.get(&#34;enabled&#34;, True) is not False
+            and bool(cp := entry.get(&#34;config_path&#34;))
+            and os.path.realpath(os.path.abspath(str(cp))) == norm_target
+            for entry in registry.get(&#34;users&#34;, {}).values()
+        )
+        return has_mode_b, self._cached_stat</code></pre>
+</details>
+<div class="desc"><p>Return (has_mode_b_user_at_target_dir, registry_stat_fp) under leaf UserService._lock.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.get_quarantined_users"><code class="name flex">
+<span>def <span class="ident">get_quarantined_users</span></span>(<span>self) ‑> set[str]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def get_quarantined_users(self) -&gt; set[str]:
+    with self._lock:
+        self._ensure_loaded_locked()
+        return set(self._quarantined_legacy_users)</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.get_sso_status_summary"><code class="name flex">
+<span>def <span class="ident">get_sso_status_summary</span></span>(<span>self) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def get_sso_status_summary(self) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Return non-secret summary of quarantined legacy accounts and SSO binding status.&#34;&#34;&#34;
+    with self._lock:
+        registry = self._ensure_loaded_locked()
+        quarantined = sorted(self._quarantined_legacy_users)
+        unlinked: list[str] = []
+        bound: list[dict[str, Any]] = []
+        for uname, udata in sorted(registry.get(&#34;users&#34;, {}).items()):
+            if not isinstance(udata, dict) or uname in self._quarantined_legacy_users:
+                continue
+            binding = udata.get(&#34;sso_binding&#34;)
+            if isinstance(binding, dict) and binding.get(&#34;provider&#34;):
+                bound.append(
+                    {
+                        &#34;username&#34;: uname,
+                        &#34;provider&#34;: binding.get(&#34;provider&#34;),
+                        &#34;sub&#34;: binding.get(&#34;sub&#34;),
+                        &#34;iss&#34;: binding.get(&#34;iss&#34;),
+                        &#34;role&#34;: str(udata.get(&#34;role&#34;) or DEFAULT_USER_ROLE),
+                    }
+                )
+            else:
+                unlinked.append(uname)
+        return {
+            &#34;quarantined_legacy_users&#34;: quarantined,
+            &#34;unlinked_sso_users&#34;: unlinked,
+            &#34;quarantined_users&#34;: list(quarantined),
+            &#34;unlinked_users&#34;: list(unlinked),
+            &#34;bound_users&#34;: bound,
+        }</code></pre>
+</details>
+<div class="desc"><p>Return non-secret summary of quarantined legacy accounts and SSO binding status.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.get_user"><code class="name flex">
+<span>def <span class="ident">get_user</span></span>(<span>self, username: str) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def get_user(self, username: str) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Retrieve raw metadata and RBAC role for a specific user.&#34;&#34;&#34;
+    with self._lock:
+        registry = self._ensure_loaded_locked()
+        if username not in registry[&#34;users&#34;]:
+            raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+
+        data = registry[&#34;users&#34;][username]
+        return {
+            &#34;username&#34;: username,
+            &#34;config_path&#34;: data.get(&#34;config_path&#34;),
+            &#34;role&#34;: str(data.get(&#34;role&#34;) or DEFAULT_USER_ROLE),
+            &#34;created&#34;: data.get(&#34;created&#34;),
+            &#34;created_via&#34;: data.get(&#34;created_via&#34;),
+            &#34;sso_binding&#34;: deepcopy(data.get(&#34;sso_binding&#34;)) if isinstance(data.get(&#34;sso_binding&#34;), dict) else None,
+            &#34;quarantined&#34;: username in self._quarantined_legacy_users,
+            &#34;password_hash&#34;: data.get(&#34;password_hash&#34;),
+        }</code></pre>
+</details>
+<div class="desc"><p>Retrieve raw metadata and RBAC role for a specific user.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.has_mode_b_user_at_path"><code class="name flex">
+<span>def <span class="ident">has_mode_b_user_at_path</span></span>(<span>self, target_dir: str) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def has_mode_b_user_at_path(self, target_dir: str) -&gt; bool:
+    &#34;&#34;&#34;Return True iff at least one enabled Mode B user points to target_dir.&#34;&#34;&#34;
+    return self.get_mode_b_status_and_fp(target_dir)[0]</code></pre>
+</details>
+<div class="desc"><p>Return True iff at least one enabled Mode B user points to target_dir.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.has_users"><code class="name flex">
+<span>def <span class="ident">has_users</span></span>(<span>self) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def has_users(self) -&gt; bool:
+    &#34;&#34;&#34;Return whether the registry currently contains any users.&#34;&#34;&#34;
+    with self._lock:
+        registry = self._ensure_loaded_locked()
+        return bool(registry.get(&#34;users&#34;))</code></pre>
+</details>
+<div class="desc"><p>Return whether the registry currently contains any users.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.is_admin"><code class="name flex">
+<span>def <span class="ident">is_admin</span></span>(<span>self, username: str) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def is_admin(self, username: str) -&gt; bool:
+    &#34;&#34;&#34;Fail-closed check returning True iff username exists and holds role==&#39;admin&#39;.&#34;&#34;&#34;
+    if not username or not isinstance(username, str):
+        return False
+    with self._lock:
+        registry = self._ensure_loaded_locked()
+        entry = registry.get(&#34;users&#34;, {}).get(username)
+        return bool(
+            isinstance(entry, dict)
+            and entry.get(&#34;role&#34;) == &#34;admin&#34;
+            and entry.get(&#34;enabled&#34;, True) is not False
+        )</code></pre>
+</details>
+<div class="desc"><p>Fail-closed check returning True iff username exists and holds role=='admin'.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.is_quarantined"><code class="name flex">
+<span>def <span class="ident">is_quarantined</span></span>(<span>self, username: str) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def is_quarantined(self, username: str) -&gt; bool:
+    with self._lock:
+        self._ensure_loaded_locked()
+        return username in self._quarantined_legacy_users</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.list_api_tokens"><code class="name flex">
+<span>def <span class="ident">list_api_tokens</span></span>(<span>self, username: str) ‑> list[dict[str, typing.Any]]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def list_api_tokens(self, username: str) -&gt; list[dict[str, Any]]:
+    &#34;&#34;&#34;List all active API tokens for a user without sensitive data.&#34;&#34;&#34;
+    with self._lock:
+        registry = self._ensure_loaded_locked()
+        if username not in registry[&#34;users&#34;]:
+            raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+
         tokens = registry[&#34;users&#34;][username].get(&#34;api_tokens&#34;, {})
         return [
             {
@@ -361,400 +2286,436 @@ el.replaceWith(d);
                 &#34;expires_at&#34;: meta.get(&#34;expires_at&#34;),
             }
             for tid, meta in tokens.items()
-        ]
-
-    def revoke_api_token(self, username: str, token_id: str) -&gt; bool:
-        &#34;&#34;&#34;Revokes (deletes) a specific API token. Returns True if found and removed.&#34;&#34;&#34;
-        registry = self._load_registry()
-        if username not in registry[&#34;users&#34;]:
-            raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
-        
-        tokens = registry[&#34;users&#34;][username].get(&#34;api_tokens&#34;, {})
-        if token_id not in tokens:
-            return False
-        
-        del tokens[token_id]
-        self._save_registry(registry)
-        self._token_index = self._build_token_index(registry)
-        return True
-
-    def verify_api_token(self, raw_token: str) -&gt; str | None:
-        &#34;&#34;&#34;Validates a PAT by hashing it and looking up the reverse index.
-        
-        Returns username if valid and not expired, None otherwise.
-        &#34;&#34;&#34;
-        token_hash = hashlib.sha256(raw_token.encode(&#34;utf-8&#34;)).hexdigest()
-        
-        # Rebuild index if empty (cold start or after process restart)
-        if not self._token_index:
-            registry = self._load_registry()
-            self._token_index = self._build_token_index(registry)
-        
-        match = self._token_index.get(token_hash)
-        if not match:
-            return None
-        
-        username, token_id = match
-        
-        # Validate token still exists and check expiration
-        registry = self._load_registry()
-        user_data = registry.get(&#34;users&#34;, {}).get(username, {})
-        token_meta = user_data.get(&#34;api_tokens&#34;, {}).get(token_id)
-        
-        if not token_meta:
-            # Token was revoked between index build and now
-            self._token_index = self._build_token_index(registry)
-            return None
-        
-        # Check expiration
-        expires_at = token_meta.get(&#34;expires_at&#34;)
-        if expires_at:
-            exp_dt = datetime.datetime.fromisoformat(expires_at)
-            if datetime.datetime.now(datetime.timezone.utc) &gt; exp_dt:
-                return None
-        
-        # Update last_used_at
-        token_meta[&#34;last_used_at&#34;] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        self._save_registry(registry)
-        
-        return username</code></pre>
+            if isinstance(meta, dict)
+        ]</code></pre>
 </details>
-<div class="desc"></div>
-<h3>Methods</h3>
-<dl>
-<dt id="connpy.services.user_service.UserService.admin_change_password"><code class="name flex">
-<span>def <span class="ident">admin_change_password</span></span>(<span>self, username, new_password)</span>
-</code></dt>
-<dd>
-<details class="source">
-<summary>
-<span>Expand source code</span>
-</summary>
-<pre><code class="python">def admin_change_password(self, username, new_password):
-    &#34;&#34;&#34;Administrative password override (does not require old password).&#34;&#34;&#34;
-    if not new_password or not isinstance(new_password, str):
-        raise ValueError(&#34;New password cannot be empty&#34;)
-        
-    registry = self._load_registry()
-    if username not in registry[&#34;users&#34;]:
-        raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
-        
-    user_data = registry[&#34;users&#34;][username]
-    user_data[&#34;password_hash&#34;] = bcrypt.hashpw(new_password.encode(&#34;utf-8&#34;), bcrypt.gensalt()).decode(&#34;utf-8&#34;)
-    self._save_registry(registry)</code></pre>
-</details>
-<div class="desc"><p>Administrative password override (does not require old password).</p></div>
-</dd>
-<dt id="connpy.services.user_service.UserService.authenticate"><code class="name flex">
-<span>def <span class="ident">authenticate</span></span>(<span>self, username, password) ‑> bool</span>
-</code></dt>
-<dd>
-<details class="source">
-<summary>
-<span>Expand source code</span>
-</summary>
-<pre><code class="python">def authenticate(self, username, password) -&gt; bool:
-    &#34;&#34;&#34;Verifies if the credentials are valid using bcrypt.&#34;&#34;&#34;
-    registry = self._load_registry()
-    if username not in registry[&#34;users&#34;]:
-        return False
-        
-    user_data = registry[&#34;users&#34;][username]
-    return bcrypt.checkpw(password.encode(&#34;utf-8&#34;), user_data[&#34;password_hash&#34;].encode(&#34;utf-8&#34;))</code></pre>
-</details>
-<div class="desc"><p>Verifies if the credentials are valid using bcrypt.</p></div>
-</dd>
-<dt id="connpy.services.user_service.UserService.change_password"><code class="name flex">
-<span>def <span class="ident">change_password</span></span>(<span>self, username, old_password, new_password)</span>
-</code></dt>
-<dd>
-<details class="source">
-<summary>
-<span>Expand source code</span>
-</summary>
-<pre><code class="python">def change_password(self, username, old_password, new_password):
-    &#34;&#34;&#34;Verifies old password and updates registry with new hashed password.&#34;&#34;&#34;
-    if not new_password or not isinstance(new_password, str):
-        raise ValueError(&#34;New password cannot be empty&#34;)
-        
-    registry = self._load_registry()
-    if username not in registry[&#34;users&#34;]:
-        raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
-        
-    user_data = registry[&#34;users&#34;][username]
-    if not bcrypt.checkpw(old_password.encode(&#34;utf-8&#34;), user_data[&#34;password_hash&#34;].encode(&#34;utf-8&#34;)):
-        raise ValueError(&#34;Invalid credentials&#34;)
-        
-    # Update hash
-    user_data[&#34;password_hash&#34;] = bcrypt.hashpw(new_password.encode(&#34;utf-8&#34;), bcrypt.gensalt()).decode(&#34;utf-8&#34;)
-    self._save_registry(registry)</code></pre>
-</details>
-<div class="desc"><p>Verifies old password and updates registry with new hashed password.</p></div>
-</dd>
-<dt id="connpy.services.user_service.UserService.create_api_token"><code class="name flex">
-<span>def <span class="ident">create_api_token</span></span>(<span>self, username: str, name: str, expires_in_days: int | None = None) ‑> dict</span>
-</code></dt>
-<dd>
-<details class="source">
-<summary>
-<span>Expand source code</span>
-</summary>
-<pre><code class="python">def create_api_token(self, username: str, name: str, expires_in_days: int | None = None) -&gt; dict:
-    &#34;&#34;&#34;Creates a Personal Access Token for the user.
-    
-    Returns the raw token ONCE. Only the SHA-256 hash is persisted.
-    &#34;&#34;&#34;
-    if not name or not isinstance(name, str):
-        raise ValueError(&#34;Token name cannot be empty&#34;)
-    
-    registry = self._load_registry()
-    if username not in registry[&#34;users&#34;]:
-        raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
-    
-    user_data = registry[&#34;users&#34;][username]
-    if &#34;api_tokens&#34; not in user_data:
-        user_data[&#34;api_tokens&#34;] = {}
-    
-    # Generate cryptographically secure token with recognizable prefix
-    raw_secret = secrets.token_hex(32)
-    raw_token = f&#34;cnp_pat_{raw_secret}&#34;
-    token_hash = hashlib.sha256(raw_token.encode(&#34;utf-8&#34;)).hexdigest()
-    token_id = f&#34;tok_{secrets.token_hex(4)}&#34;
-    
-    now = datetime.datetime.now(datetime.timezone.utc)
-    expires_at = None
-    if expires_in_days and expires_in_days &gt; 0:
-        expires_at = (now + datetime.timedelta(days=expires_in_days)).isoformat()
-    
-    user_data[&#34;api_tokens&#34;][token_id] = {
-        &#34;name&#34;: name,
-        &#34;token_hash&#34;: token_hash,
-        &#34;token_prefix&#34;: raw_token[:16],
-        &#34;created_at&#34;: now.isoformat(),
-        &#34;last_used_at&#34;: None,
-        &#34;expires_at&#34;: expires_at,
-    }
-    
-    self._save_registry(registry)
-    self._token_index = self._build_token_index(registry)
-    
-    return {
-        &#34;token_id&#34;: token_id,
-        &#34;raw_token&#34;: raw_token,
-        &#34;name&#34;: name,
-    }</code></pre>
-</details>
-<div class="desc"><p>Creates a Personal Access Token for the user.</p>
-<p>Returns the raw token ONCE. Only the SHA-256 hash is persisted.</p></div>
-</dd>
-<dt id="connpy.services.user_service.UserService.create_user"><code class="name flex">
-<span>def <span class="ident">create_user</span></span>(<span>self, username, password, config_path=None) ‑> dict</span>
-</code></dt>
-<dd>
-<details class="source">
-<summary>
-<span>Expand source code</span>
-</summary>
-<pre><code class="python">def create_user(self, username, password, config_path=None) -&gt; dict:
-    &#34;&#34;&#34;Creates a new user with bcrypt-hashed credentials.
-    
-    Mode A: config_path=None (fresh user) -&gt; Generates config.yaml and .osk key.
-    Mode B: config_path set -&gt; Reuses existing directory after validating its structure.
-    &#34;&#34;&#34;
-    if not username or not isinstance(username, str):
-        raise ValueError(&#34;Username cannot be empty&#34;)
-        
-    if not re.match(r&#34;^[a-zA-Z0-9_-]+$&#34;, username):
-        raise ValueError(&#34;Username must contain only alphanumeric characters, dashes, or underscores&#34;)
-        
-    if not password or not isinstance(password, str):
-        raise ValueError(&#34;Password cannot be empty&#34;)
-        
-    registry = self._load_registry()
-    if username in registry[&#34;users&#34;]:
-        raise ValueError(f&#34;User &#39;{username}&#39; already exists&#34;)
-        
-    # Resolve path and initialize configuration
-    if config_path is None:
-        user_dir = os.path.join(self.users_dir, username)
-        os.makedirs(user_dir, exist_ok=True)
-        
-        # Create subdirs for plugins and sessions
-        os.makedirs(os.path.join(user_dir, &#34;plugins&#34;), exist_ok=True)
-        os.makedirs(os.path.join(user_dir, &#34;ai_sessions&#34;), exist_ok=True)
-        
-        # Create default config.yaml &amp; .osk key via configfile
-        conf_file = os.path.join(user_dir, &#34;config.yaml&#34;)
-        configfile(conf=conf_file)
-        
-        stored_config_path = None
-    else:
-        abs_config_path = os.path.abspath(config_path)
-        os.makedirs(abs_config_path, exist_ok=True)
-        
-        # Create subdirs for plugins and sessions in the custom path
-        os.makedirs(os.path.join(abs_config_path, &#34;plugins&#34;), exist_ok=True)
-        os.makedirs(os.path.join(abs_config_path, &#34;ai_sessions&#34;), exist_ok=True)
-        
-        # Create default config.yaml &amp; .osk key via configfile if config.yaml is not present
-        conf_file = os.path.join(abs_config_path, &#34;config.yaml&#34;)
-        if not os.path.exists(conf_file):
-            configfile(conf=conf_file)
-            
-        stored_config_path = abs_config_path
-
-    # Hash password securely
-    password_hash = bcrypt.hashpw(password.encode(&#34;utf-8&#34;), bcrypt.gensalt()).decode(&#34;utf-8&#34;)
-    
-    user_entry = {
-        &#34;password_hash&#34;: password_hash,
-        &#34;config_path&#34;: stored_config_path,
-        &#34;created&#34;: datetime.datetime.now(datetime.timezone.utc).isoformat()
-    }
-    
-    registry[&#34;users&#34;][username] = user_entry
-    self._save_registry(registry)
-    
-    return {
-        &#34;username&#34;: username,
-        &#34;config_path&#34;: stored_config_path,
-        &#34;created&#34;: user_entry[&#34;created&#34;]
-    }</code></pre>
-</details>
-<div class="desc"><p>Creates a new user with bcrypt-hashed credentials.</p>
-<p>Mode A: config_path=None (fresh user) -&gt; Generates config.yaml and .osk key.
-Mode B: config_path set -&gt; Reuses existing directory after validating its structure.</p></div>
-</dd>
-<dt id="connpy.services.user_service.UserService.delete_user"><code class="name flex">
-<span>def <span class="ident">delete_user</span></span>(<span>self, username)</span>
-</code></dt>
-<dd>
-<details class="source">
-<summary>
-<span>Expand source code</span>
-</summary>
-<pre><code class="python">def delete_user(self, username):
-    &#34;&#34;&#34;Removes user from the registry and cleans up config directory if server-managed.&#34;&#34;&#34;
-    registry = self._load_registry()
-    if username not in registry[&#34;users&#34;]:
-        raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
-        
-    user_data = registry[&#34;users&#34;][username]
-    config_path = user_data.get(&#34;config_path&#34;)
-    
-    if config_path is None:
-        user_dir = os.path.join(self.users_dir, username)
-        if os.path.exists(user_dir):
-            shutil.rmtree(user_dir, ignore_errors=True)
-            
-    del registry[&#34;users&#34;][username]
-    self._save_registry(registry)</code></pre>
-</details>
-<div class="desc"><p>Removes user from the registry and cleans up config directory if server-managed.</p></div>
-</dd>
-<dt id="connpy.services.user_service.UserService.generate_jwt"><code class="name flex">
-<span>def <span class="ident">generate_jwt</span></span>(<span>self, username) ‑> str</span>
-</code></dt>
-<dd>
-<details class="source">
-<summary>
-<span>Expand source code</span>
-</summary>
-<pre><code class="python">def generate_jwt(self, username) -&gt; str:
-    &#34;&#34;&#34;Generates a secure JSON Web Token for the user expiring in 12 hours.&#34;&#34;&#34;
-    registry = self._load_registry()
-    if username not in registry[&#34;users&#34;]:
-        raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
-        
-    expiration = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=12)
-    payload = {
-        &#34;sub&#34;: username,
-        &#34;exp&#34;: expiration
-    }
-    
-    secret = os.environ.get(&#34;CONNPY_JWT_SECRET&#34;) or registry[&#34;jwt_secret&#34;]
-    token = jwt.encode(payload, secret, algorithm=&#34;HS256&#34;)
-    if isinstance(token, bytes):
-        token = token.decode(&#34;utf-8&#34;)
-        
-    return token</code></pre>
-</details>
-<div class="desc"><p>Generates a secure JSON Web Token for the user expiring in 12 hours.</p></div>
-</dd>
-<dt id="connpy.services.user_service.UserService.get_user"><code class="name flex">
-<span>def <span class="ident">get_user</span></span>(<span>self, username) ‑> dict</span>
-</code></dt>
-<dd>
-<details class="source">
-<summary>
-<span>Expand source code</span>
-</summary>
-<pre><code class="python">def get_user(self, username) -&gt; dict:
-    &#34;&#34;&#34;Retrieves raw metadata for a specific user.&#34;&#34;&#34;
-    registry = self._load_registry()
-    if username not in registry[&#34;users&#34;]:
-        raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
-        
-    data = registry[&#34;users&#34;][username]
-    return {
-        &#34;username&#34;: username,
-        &#34;config_path&#34;: data.get(&#34;config_path&#34;),
-        &#34;created&#34;: data.get(&#34;created&#34;),
-        &#34;password_hash&#34;: data.get(&#34;password_hash&#34;)
-    }</code></pre>
-</details>
-<div class="desc"><p>Retrieves raw metadata for a specific user.</p></div>
-</dd>
-<dt id="connpy.services.user_service.UserService.list_api_tokens"><code class="name flex">
-<span>def <span class="ident">list_api_tokens</span></span>(<span>self, username: str) ‑> list[dict]</span>
-</code></dt>
-<dd>
-<details class="source">
-<summary>
-<span>Expand source code</span>
-</summary>
-<pre><code class="python">def list_api_tokens(self, username: str) -&gt; list[dict]:
-    &#34;&#34;&#34;Lists all active API tokens for a user (without sensitive data).&#34;&#34;&#34;
-    registry = self._load_registry()
-    if username not in registry[&#34;users&#34;]:
-        raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
-    
-    tokens = registry[&#34;users&#34;][username].get(&#34;api_tokens&#34;, {})
-    return [
-        {
-            &#34;token_id&#34;: tid,
-            &#34;name&#34;: meta.get(&#34;name&#34;),
-            &#34;token_prefix&#34;: meta.get(&#34;token_prefix&#34;),
-            &#34;created_at&#34;: meta.get(&#34;created_at&#34;),
-            &#34;last_used_at&#34;: meta.get(&#34;last_used_at&#34;),
-            &#34;expires_at&#34;: meta.get(&#34;expires_at&#34;),
-        }
-        for tid, meta in tokens.items()
-    ]</code></pre>
-</details>
-<div class="desc"><p>Lists all active API tokens for a user (without sensitive data).</p></div>
+<div class="desc"><p>List all active API tokens for a user without sensitive data.</p></div>
 </dd>
 <dt id="connpy.services.user_service.UserService.list_users"><code class="name flex">
-<span>def <span class="ident">list_users</span></span>(<span>self) ‑> list[dict]</span>
+<span>def <span class="ident">list_users</span></span>(<span>self) ‑> list[dict[str, typing.Any]]</span>
 </code></dt>
 <dd>
 <details class="source">
 <summary>
 <span>Expand source code</span>
 </summary>
-<pre><code class="python">def list_users(self) -&gt; list[dict]:
-    &#34;&#34;&#34;Lists all registered users with metadata.&#34;&#34;&#34;
-    registry = self._load_registry()
-    return [
-        {
-            &#34;username&#34;: name,
-            &#34;config_path&#34;: data.get(&#34;config_path&#34;),
-            &#34;created&#34;: data.get(&#34;created&#34;)
-        }
-        for name, data in registry.get(&#34;users&#34;, {}).items()
-    ]</code></pre>
+<pre><code class="python">def list_users(self) -&gt; list[dict[str, Any]]:
+    &#34;&#34;&#34;List all registered users with metadata and RBAC role.&#34;&#34;&#34;
+    with self._lock:
+        registry = self._ensure_loaded_locked()
+        return [
+            {
+                &#34;username&#34;: name,
+                &#34;config_path&#34;: data.get(&#34;config_path&#34;),
+                &#34;role&#34;: str(data.get(&#34;role&#34;) or DEFAULT_USER_ROLE),
+                &#34;created&#34;: data.get(&#34;created&#34;),
+                &#34;created_via&#34;: data.get(&#34;created_via&#34;),
+                &#34;sso_binding&#34;: deepcopy(data.get(&#34;sso_binding&#34;)) if isinstance(data.get(&#34;sso_binding&#34;), dict) else None,
+                &#34;quarantined&#34;: name in self._quarantined_legacy_users,
+            }
+            for name, data in registry.get(&#34;users&#34;, {}).items()
+            if isinstance(data, dict)
+        ]</code></pre>
 </details>
-<div class="desc"><p>Lists all registered users with metadata.</p></div>
+<div class="desc"><p>List all registered users with metadata and RBAC role.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.rename_legacy_user"><code class="name flex">
+<span>def <span class="ident">rename_legacy_user</span></span>(<span>self, old_name: str, new_name: str) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def rename_legacy_user(self, old_name: str, new_name: str) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Migrate a quarantined legacy/reserved username safely with durable roll-forward and Branch B crash resume.&#34;&#34;&#34;
+    self._check_restore_fence_locked()
+    validate_registry_username_security(old_name)
+    validate_registry_username_safe(new_name, allow_legacy_reserved=False)
+    if old_name == new_name:
+        raise ValueError(&#34;New username must differ from legacy username&#34;)
+
+    old_dir = os.path.join(self.users_dir, old_name)
+    new_dir = os.path.join(self.users_dir, new_name)
+
+    def _read_rename_marker(dirpath: str) -&gt; dict[str, Any] | None:
+        if os.path.islink(dirpath) or not os.path.isdir(dirpath):
+            return None
+        marker = os.path.join(dirpath, &#34;.rename_from.tmp&#34;)
+        if not os.path.lexists(marker) or os.path.islink(marker):
+            return None
+        st = os.lstat(marker)
+        if not stat.S_ISREG(st.st_mode) or st.st_size &gt; 4096:
+            return None
+        fd = os.open(marker, os.O_RDONLY | getattr(os, &#34;O_NOFOLLOW&#34;, 0))
+        with os.fdopen(fd, &#34;r&#34;, encoding=&#34;utf-8&#34;) as fp:
+            doc = json.loads(fp.read())
+        return doc if isinstance(doc, dict) else None
+
+    def _write_rename_marker(dirpath: str) -&gt; None:
+        marker = os.path.join(dirpath, &#34;.rename_from.tmp&#34;)
+        if os.path.islink(marker):
+            raise RegistryCorruptionError(f&#34;Refusing symlinked rename marker: {marker}&#34;)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+        fd = os.open(marker, flags, 0o600)
+        payload = json.dumps({&#34;from&#34;: old_name, &#34;to&#34;: new_name}, sort_keys=True).encode(&#34;utf-8&#34;)
+        with os.fdopen(fd, &#34;wb&#34;) as fp:
+            fp.write(payload)
+            fp.flush()
+            os.fsync(fp.fileno())
+        with suppress(OSError):
+            os.chmod(marker, 0o600)
+
+    # Step 0 (Rec #1): Idempotent post-commit orphan .rename_from.tmp cleanup without extra registry write
+    with self._lock, self._registry_file_lock_locked():
+        self._check_restore_fence_locked()
+        cur_reg = self._ensure_loaded_locked(force_disk=True, sweep_orphans=False)
+        cur_users = cur_reg.get(&#34;users&#34;, {})
+        if old_name not in cur_users and new_name in cur_users:
+            marker_doc = _read_rename_marker(new_dir)
+            if isinstance(marker_doc, dict) and marker_doc.get(&#34;from&#34;) == old_name and marker_doc.get(&#34;to&#34;) == new_name:
+                with suppress(FileNotFoundError):
+                    os.unlink(os.path.join(new_dir, &#34;.rename_from.tmp&#34;))
+                _fsync_dir(new_dir)
+                _fsync_dir(self.users_dir)
+                return {
+                    &#34;old_username&#34;: old_name,
+                    &#34;new_username&#34;: new_name,
+                    &#34;status&#34;: &#34;cleaned_orphan_marker&#34;,
+                }
+
+    moved_by_us = False
+    created_by_us = False
+    mutator_done = False
+    rolled_forward = False
+
+    def _mutator(candidate: dict[str, Any]) -&gt; dict[str, Any]:
+        nonlocal moved_by_us, created_by_us, mutator_done
+        moved_by_us = False
+        created_by_us = False
+        mutator_done = False
+        if old_name not in candidate[&#34;users&#34;]:
+            raise ValueError(f&#34;Legacy user &#39;{old_name}&#39; not found&#34;)
+        quarantined = self._compute_quarantined_users(candidate)
+        if old_name not in quarantined:
+            raise ValueError(
+                f&#34;Only quarantined legacy reserved usernames can be migrated with rename-legacy-user; &#34;
+                f&#34;&#39;{old_name}&#39; is an active healthy account&#34;
+            )
+        new_folded = _fold_username_nfc(new_name)
+        other_folded = {
+            _fold_username_nfc(u)
+            for u in candidate[&#34;users&#34;]
+            if isinstance(u, str) and u != old_name
+        }
+        if new_folded in other_folded:
+            raise ValueError(f&#34;Target username &#39;{new_name}&#39; already exists (NFC/case collision)&#34;)
+
+        entry = candidate[&#34;users&#34;][old_name]
+        custom_cp = entry.get(&#34;config_path&#34;) if isinstance(entry, dict) else None
+        old_folded = _fold_username_nfc(old_name)
+
+        if not custom_cp:
+            if not os.path.lexists(new_dir):
+                if (
+                    old_folded not in RESERVED_USERS_DIR_NAMES_FOLDED
+                    and os.path.lexists(old_dir)
+                    and not os.path.islink(old_dir)
+                    and os.path.isdir(old_dir)
+                ):
+                    _write_rename_marker(old_dir)
+                    os.replace(old_dir, new_dir)
+                    _fsync_dir(self.users_dir)
+                    moved_by_us = True
+                else:
+                    os.makedirs(new_dir, mode=0o700, exist_ok=True)
+                    with suppress(OSError):
+                        os.chmod(new_dir, 0o700)
+                    os.makedirs(os.path.join(new_dir, &#34;plugins&#34;), mode=0o700, exist_ok=True)
+                    os.makedirs(os.path.join(new_dir, &#34;ai_sessions&#34;), mode=0o700, exist_ok=True)
+                    conf_file = os.path.join(new_dir, &#34;config.yaml&#34;)
+                    if not os.path.exists(conf_file):
+                        configfile(conf=conf_file)
+                    _write_rename_marker(new_dir)
+                    _fsync_dir(self.users_dir)
+                    created_by_us = True
+            else:
+                # Branch B crash-resume: strictly require real non-symlink new_dir with matching .rename_from.tmp
+                marker_doc = _read_rename_marker(new_dir)
+                if (
+                    os.path.islink(new_dir)
+                    or not os.path.isdir(new_dir)
+                    or not isinstance(marker_doc, dict)
+                    or marker_doc.get(&#34;from&#34;) != old_name
+                    or marker_doc.get(&#34;to&#34;) != new_name
+                ):
+                    raise ValueError(
+                        f&#34;Target workspace directory &#39;{new_dir}&#39; already exists without matching .rename_from.tmp&#34;
+                    )
+                if old_folded not in RESERVED_USERS_DIR_NAMES_FOLDED and os.path.lexists(old_dir):
+                    raise ValueError(
+                        f&#34;Cannot resume rename into &#39;{new_dir}&#39; while source directory &#39;{old_dir}&#39; also exists&#34;
+                    )
+                if old_folded not in RESERVED_USERS_DIR_NAMES_FOLDED:
+                    moved_by_us = True
+                else:
+                    created_by_us = True
+
+        candidate[&#34;users&#34;][new_name] = candidate[&#34;users&#34;].pop(old_name)
+        mutator_done = True
+        return {
+            &#34;old_username&#34;: old_name,
+            &#34;new_username&#34;: new_name,
+            &#34;status&#34;: &#34;renamed&#34;,
+        }
+
+    def _after_replace(_candidate: dict[str, Any]) -&gt; None:
+        marker = os.path.join(new_dir, &#34;.rename_from.tmp&#34;)
+        with suppress(FileNotFoundError):
+            os.unlink(marker)
+        with suppress(OSError):
+            if os.path.isdir(new_dir):
+                _fsync_dir(new_dir)
+        with suppress(OSError):
+            _fsync_dir(self.users_dir)
+
+    def _on_error() -&gt; None:
+        nonlocal rolled_forward
+        # Crit 2: Check durable on-disk registry.yaml BEFORE rolling back physical directory,
+        # ONLY when _mutator finished and we entered _save_registry_locked.
+        if mutator_done:
+            try:
+                disk_reg, disk_fp = self._read_registry_from_disk_locked()
+            except Exception:  # noqa: BLE001
+                disk_reg, disk_fp = {}, None
+            disk_users = disk_reg.get(&#34;users&#34;, {}) if isinstance(disk_reg, dict) else {}
+            if new_name in disk_users and old_name not in disk_users and disk_fp is not None:
+                # Commit already succeeded on disk -&gt; roll forward and sync RAM
+                rolled_forward = True
+                with suppress(FileNotFoundError, OSError):
+                    os.unlink(os.path.join(new_dir, &#34;.rename_from.tmp&#34;))
+                with suppress(OSError):
+                    if os.path.isdir(new_dir):
+                        _fsync_dir(new_dir)
+                with suppress(OSError):
+                    _fsync_dir(self.users_dir)
+                self._registry_ever_seen = True
+                self._cached_registry = deepcopy(disk_reg)
+                self._cached_stat = disk_fp
+                self._token_index = self._build_token_index(self._cached_registry)
+                self._quarantined_legacy_users = self._compute_quarantined_users(self._cached_registry)
+                printer.warning(
+                    f&#34;Post-commit error observed after renaming &#39;{old_name}&#39; -&gt; &#39;{new_name}&#39;; rolled forward cleanly.&#34;
+                )
+                return
+
+        # Case II (Rec #2): Pre-commit failure -&gt; revert directory inside try/except keeping marker until move succeeds
+        try:
+            if moved_by_us and os.path.lexists(new_dir) and not os.path.lexists(old_dir):
+                os.replace(new_dir, old_dir)
+                with suppress(FileNotFoundError, OSError):
+                    os.unlink(os.path.join(old_dir, &#34;.rename_from.tmp&#34;))
+                _fsync_dir(self.users_dir)
+            elif created_by_us and os.path.lexists(new_dir):
+                shutil.rmtree(new_dir, ignore_errors=True)
+                _fsync_dir(self.users_dir)
+        except Exception as rb_exc:  # noqa: BLE001
+            printer.warning(
+                f&#34;Rollback revert failed during rename_legacy_user(&#39;{old_name}&#39;, &#39;{new_name}&#39;): {rb_exc}&#34;
+            )
+
+    try:
+        return self._mutate_registry_locked(
+            _mutator,
+            after_replace_fn=_after_replace,
+            on_error_fn=_on_error,
+        )
+    except Exception:
+        if rolled_forward:
+            return {
+                &#34;old_username&#34;: old_name,
+                &#34;new_username&#34;: new_name,
+                &#34;status&#34;: &#34;rolled_forward&#34;,
+            }
+        raise</code></pre>
+</details>
+<div class="desc"><p>Migrate a quarantined legacy/reserved username safely with durable roll-forward and Branch B crash resume.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.resolve_or_provision_sso_user"><code class="name flex">
+<span>def <span class="ident">resolve_or_provision_sso_user</span></span>(<span>self,<br>*,<br>normalized_username: str,<br>provider: str,<br>payload: dict[str, Any],<br>p_config: dict[str, Any],<br>allow_legacy_tofu_binding: bool = True) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def resolve_or_provision_sso_user(
+    self,
+    *,
+    normalized_username: str,
+    provider: str,
+    payload: dict[str, Any],
+    p_config: dict[str, Any],
+    allow_legacy_tofu_binding: bool = True,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Resolve an SSO login with strict TOFU hardening or JIT-provision a new SSO user.&#34;&#34;&#34;
+    self._check_restore_fence_locked()
+    validate_registry_username_safe(normalized_username, allow_legacy_reserved=False)
+    prov_clean = validate_sso_provider_name(provider)
+    if not isinstance(payload, dict):
+        raise TypeError(&#34;SSO payload must be a dict&#34;)
+    p_cfg = p_config if isinstance(p_config, dict) else {}
+
+    def _verify_bound_entry(uentry: dict[str, Any]) -&gt; None:
+        binding = uentry.get(&#34;sso_binding&#34;)
+        if not isinstance(binding, dict):
+            raise PermissionError(&#34;Missing sso_binding&#34;)
+        if binding.get(&#34;provider&#34;) != prov_clean:
+            raise PermissionError(
+                f&#34;User &#39;{normalized_username}&#39; is bound to SSO provider &#39;{binding.get(&#39;provider&#39;)}&#39;, not &#39;{prov_clean}&#39;&#34;
+            )
+        bound_sub = binding.get(&#34;sub&#34;)
+        tok_sub = payload.get(&#34;sub&#34;)
+        if bound_sub:
+            claim_key = str(p_cfg.get(&#34;username_claim&#34;) or &#34;sub&#34;)
+            eff_tok_sub = tok_sub if isinstance(tok_sub, str) and tok_sub else payload.get(claim_key)
+            if not isinstance(eff_tok_sub, str) or eff_tok_sub != bound_sub:
+                raise PermissionError(
+                    f&#34;SSO sub mismatch for user &#39;{normalized_username}&#39;&#34;
+                )
+        bound_iss = binding.get(&#34;iss&#34;)
+        if bound_iss:
+            tok_iss = payload.get(&#34;iss&#34;)
+            if not isinstance(tok_iss, str) or tok_iss != bound_iss:
+                raise PermissionError(
+                    f&#34;SSO issuer mismatch for user &#39;{normalized_username}&#39;&#34;
+                )
+
+    def _check_tofu_eligible(uentry: dict[str, Any]) -&gt; dict[str, str]:
+        if not allow_legacy_tofu_binding:
+            raise PermissionError(
+                f&#34;Legacy TOFU SSO binding is disabled for &#39;{normalized_username}&#39;; run &#39;connpy server bind-sso&#39;&#34;
+            )
+        if uentry.get(&#34;created_via&#34;) == &#34;local&#34;:
+            raise PermissionError(
+                f&#34;Account &#39;{normalized_username}&#39; was created locally (created_via=&#39;local&#39;) and cannot auto-bind via SSO TOFU; run &#39;connpy server bind-sso&#39;&#34;
+            )
+        if str(uentry.get(&#34;role&#34;) or DEFAULT_USER_ROLE) == &#34;admin&#34;:
+            raise PermissionError(
+                f&#34;Admin account &#39;{normalized_username}&#39; cannot auto-bind via SSO TOFU; run &#39;connpy server bind-sso&#39;&#34;
+            )
+        if payload.get(&#34;email_verified&#34;) is not True:
+            raise PermissionError(
+                &#34;SSO TOFU binding requires boolean claim email_verified=true &#34;
+                &#34;(IdPs omitting it or emitting string &#39;true&#39; must bind explicitly via &#39;connpy server bind-sso&#39;)&#34;
+            )
+        cfg_iss = p_cfg.get(&#34;issuer&#34;)
+        tok_iss = payload.get(&#34;iss&#34;)
+        if not isinstance(cfg_iss, str) or not cfg_iss.strip() or not isinstance(tok_iss, str) or tok_iss != cfg_iss:
+            raise PermissionError(
+                &#34;SSO TOFU binding requires configured provider issuer matching token iss claim&#34;
+            )
+        tok_sub = payload.get(&#34;sub&#34;)
+        if not isinstance(tok_sub, str) or not tok_sub.strip():
+            raise PermissionError(&#34;SSO TOFU binding requires non-empty token sub claim&#34;)
+        allowed_domains = p_cfg.get(&#34;allowed_domains&#34;, [])
+        if allowed_domains:
+            email = payload.get(&#34;email&#34;)
+            if not isinstance(email, str) or &#34;@&#34; not in email:
+                raise PermissionError(&#34;SSO TOFU binding with allowed_domains requires verified email claim&#34;)
+            dom = email.split(&#34;@&#34;)[-1].strip().lower()
+            if dom not in [str(d).strip().lower() for d in allowed_domains if d]:
+                raise PermissionError(f&#34;SSO user domain &#39;{dom}&#39; not allowed&#34;)
+        return {&#34;provider&#34;: prov_clean, &#34;sub&#34;: tok_sub.strip(), &#34;iss&#34;: tok_iss}
+
+    with self._lock:
+        reg = self._ensure_loaded_locked()
+        users = reg.get(&#34;users&#34;, {})
+        existing = users.get(normalized_username)
+        if existing is not None:
+            if normalized_username in self._quarantined_legacy_users:
+                raise ValueError(
+                    f&#34;User &#39;{normalized_username}&#39; is quarantined; run &#39;connpy server rename-legacy-user&#39;&#34;
+                )
+            if isinstance(existing.get(&#34;sso_binding&#34;), dict) and existing[&#34;sso_binding&#34;]:
+                _verify_bound_entry(existing)
+                return {&#34;username&#34;: normalized_username, &#34;action&#34;: &#34;existing_bound&#34;}
+        else:
+            folded_target = _fold_username_nfc(normalized_username)
+            if any(_fold_username_nfc(u) == folded_target for u in users if isinstance(u, str)):
+                raise ValueError(
+                    f&#34;Username &#39;{normalized_username}&#39; collides case/NFC-insensitively with an existing user&#34;
+                )
+
+    random_hash = bcrypt.hashpw(
+        secrets.token_hex(32).encode(&#34;utf-8&#34;), bcrypt.gensalt()
+    ).decode(&#34;utf-8&#34;)
+    created_user_dir: str | None = None
+
+    def _mutator(candidate: dict[str, Any]) -&gt; dict[str, Any]:
+        nonlocal created_user_dir
+        cur = candidate[&#34;users&#34;].get(normalized_username)
+        if cur is not None:
+            if normalized_username in self._compute_quarantined_users(candidate):
+                raise ValueError(
+                    f&#34;User &#39;{normalized_username}&#39; is quarantined; run &#39;connpy server rename-legacy-user&#39;&#34;
+                )
+            if isinstance(cur.get(&#34;sso_binding&#34;), dict) and cur[&#34;sso_binding&#34;]:
+                _verify_bound_entry(cur)
+                return {&#34;username&#34;: normalized_username, &#34;action&#34;: &#34;existing_bound&#34;}
+            new_binding = _check_tofu_eligible(cur)
+            cur[&#34;sso_binding&#34;] = new_binding
+            return {&#34;username&#34;: normalized_username, &#34;action&#34;: &#34;tofu_bound&#34;}
+
+        folded_target = _fold_username_nfc(normalized_username)
+        if any(_fold_username_nfc(u) == folded_target for u in candidate[&#34;users&#34;] if isinstance(u, str)):
+            raise ValueError(
+                f&#34;Username &#39;{normalized_username}&#39; collides case/NFC-insensitively with an existing user&#34;
+            )
+
+        user_dir = os.path.join(self.users_dir, normalized_username)
+        if os.path.lexists(user_dir):
+            u_st = os.lstat(user_dir)
+            if stat.S_ISLNK(u_st.st_mode) or not stat.S_ISDIR(u_st.st_mode) or os.listdir(user_dir):
+                raise ValueError(
+                    f&#34;Workspace directory &#39;{user_dir}&#39; for user &#39;{normalized_username}&#39; already exists &#34;
+                    &#34;and is not empty (or is not a directory); inspect and remove &#34;
+                    f&#34;&#39;{user_dir}&#39; manually before retrying&#34;
+                )
+            with suppress(OSError):
+                os.chmod(user_dir, 0o700)
+        else:
+            os.makedirs(user_dir, mode=0o700, exist_ok=True)
+            with suppress(OSError):
+                os.chmod(user_dir, 0o700)
+            created_user_dir = user_dir
+        os.makedirs(os.path.join(user_dir, &#34;plugins&#34;), mode=0o700, exist_ok=True)
+        os.makedirs(os.path.join(user_dir, &#34;ai_sessions&#34;), mode=0o700, exist_ok=True)
+        conf_file = os.path.join(user_dir, &#34;config.yaml&#34;)
+        configfile(conf=conf_file)
+
+        claim_key = str(p_cfg.get(&#34;username_claim&#34;) or &#34;sub&#34;)
+        sub_val = str(payload.get(&#34;sub&#34;) or payload.get(claim_key) or normalized_username)
+        binding_doc: dict[str, str] = {&#34;provider&#34;: prov_clean, &#34;sub&#34;: sub_val}
+        if isinstance(payload.get(&#34;iss&#34;), str) and payload[&#34;iss&#34;].strip():
+            binding_doc[&#34;iss&#34;] = payload[&#34;iss&#34;].strip()
+        candidate[&#34;users&#34;][normalized_username] = {
+            &#34;password_hash&#34;: random_hash,
+            &#34;config_path&#34;: None,
+            &#34;role&#34;: DEFAULT_USER_ROLE,
+            &#34;created&#34;: datetime.datetime.now(_UTC).isoformat(),
+            &#34;created_via&#34;: &#34;sso&#34;,
+            &#34;sso_binding&#34;: binding_doc,
+        }
+        return {&#34;username&#34;: normalized_username, &#34;action&#34;: &#34;provisioned&#34;}
+
+    def _cleanup_on_error() -&gt; None:
+        if created_user_dir:
+            shutil.rmtree(created_user_dir, ignore_errors=True)
+
+    return self._mutate_registry_locked(_mutator, on_error_fn=_cleanup_on_error)</code></pre>
+</details>
+<div class="desc"><p>Resolve an SSO login with strict TOFU hardening or JIT-provision a new SSO user.</p></div>
 </dd>
 <dt id="connpy.services.user_service.UserService.revoke_api_token"><code class="name flex">
 <span>def <span class="ident">revoke_api_token</span></span>(<span>self, username: str, token_id: str) ‑> bool</span>
@@ -765,21 +2726,54 @@ Mode B: config_path set -&gt; Reuses existing directory after validating its str
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def revoke_api_token(self, username: str, token_id: str) -&gt; bool:
-    &#34;&#34;&#34;Revokes (deletes) a specific API token. Returns True if found and removed.&#34;&#34;&#34;
-    registry = self._load_registry()
-    if username not in registry[&#34;users&#34;]:
-        raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
-    
-    tokens = registry[&#34;users&#34;][username].get(&#34;api_tokens&#34;, {})
-    if token_id not in tokens:
-        return False
-    
-    del tokens[token_id]
-    self._save_registry(registry)
-    self._token_index = self._build_token_index(registry)
-    return True</code></pre>
+    &#34;&#34;&#34;Revoke a specific API token synchronously on disk (0ms window).&#34;&#34;&#34;
+    def _mutator(registry: dict[str, Any]) -&gt; bool:
+        if username not in registry[&#34;users&#34;]:
+            raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+
+        tokens = registry[&#34;users&#34;][username].get(&#34;api_tokens&#34;, {})
+        if token_id not in tokens:
+            return False
+
+        del tokens[token_id]
+        return True
+
+    def _after_replace(_registry: dict[str, Any]) -&gt; None:
+        self._dirty_last_used.pop((username, token_id), None)
+
+    return self._mutate_registry_locked(_mutator, after_replace_fn=_after_replace)</code></pre>
 </details>
-<div class="desc"><p>Revokes (deletes) a specific API token. Returns True if found and removed.</p></div>
+<div class="desc"><p>Revoke a specific API token synchronously on disk (0ms window).</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.set_role"><code class="name flex">
+<span>def <span class="ident">set_role</span></span>(<span>self, username: str, role: str) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def set_role(self, username: str, role: str) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Explicitly update a registered user&#39;s RBAC role (&#39;user&#39; or &#39;admin&#39;).&#34;&#34;&#34;
+    self._check_restore_fence_locked()
+    if not isinstance(role, str) or role not in VALID_USER_ROLES:
+        raise ValueError(
+            f&#34;Invalid role {role!r}; must be one of {sorted(VALID_USER_ROLES)}&#34;
+        )
+
+    def _mutator(registry: dict[str, Any]) -&gt; dict[str, Any]:
+        if username not in registry[&#34;users&#34;]:
+            raise ValueError(f&#34;User &#39;{username}&#39; not found&#34;)
+        registry[&#34;users&#34;][username][&#34;role&#34;] = role
+        return {
+            &#34;username&#34;: username,
+            &#34;role&#34;: role,
+            &#34;config_path&#34;: registry[&#34;users&#34;][username].get(&#34;config_path&#34;),
+        }
+
+    return self._mutate_registry_locked(_mutator)</code></pre>
+</details>
+<div class="desc"><p>Explicitly update a registered user's RBAC role ('user' or 'admin').</p></div>
 </dd>
 <dt id="connpy.services.user_service.UserService.verify_api_token"><code class="name flex">
 <span>def <span class="ident">verify_api_token</span></span>(<span>self, raw_token: str) ‑> str | None</span>
@@ -790,68 +2784,105 @@ Mode B: config_path set -&gt; Reuses existing directory after validating its str
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def verify_api_token(self, raw_token: str) -&gt; str | None:
-    &#34;&#34;&#34;Validates a PAT by hashing it and looking up the reverse index.
-    
-    Returns username if valid and not expired, None otherwise.
-    &#34;&#34;&#34;
+    &#34;&#34;&#34;Validate PAT with constant-time digest check, RAM last_used_at update, and throttled flush.&#34;&#34;&#34;
+    if not isinstance(raw_token, str) or not raw_token:
+        return None
     token_hash = hashlib.sha256(raw_token.encode(&#34;utf-8&#34;)).hexdigest()
-    
-    # Rebuild index if empty (cold start or after process restart)
-    if not self._token_index:
-        registry = self._load_registry()
-        self._token_index = self._build_token_index(registry)
-    
-    match = self._token_index.get(token_hash)
-    if not match:
-        return None
-    
-    username, token_id = match
-    
-    # Validate token still exists and check expiration
-    registry = self._load_registry()
-    user_data = registry.get(&#34;users&#34;, {}).get(username, {})
-    token_meta = user_data.get(&#34;api_tokens&#34;, {}).get(token_id)
-    
-    if not token_meta:
-        # Token was revoked between index build and now
-        self._token_index = self._build_token_index(registry)
-        return None
-    
-    # Check expiration
-    expires_at = token_meta.get(&#34;expires_at&#34;)
-    if expires_at:
-        exp_dt = datetime.datetime.fromisoformat(expires_at)
-        if datetime.datetime.now(datetime.timezone.utc) &gt; exp_dt:
+
+    with self._lock:
+        registry = self._ensure_loaded_locked()
+        if not self._token_index:
+            self._token_index = self._build_token_index(registry)
+
+        match = self._token_index.get(token_hash)
+        if not match:
+            hmac.compare_digest(token_hash, &#34;0&#34; * 64)
             return None
-    
-    # Update last_used_at
-    token_meta[&#34;last_used_at&#34;] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    self._save_registry(registry)
-    
-    return username</code></pre>
+
+        username, token_id = match
+        user_data = registry.get(&#34;users&#34;, {}).get(username)
+        if not isinstance(user_data, dict):
+            hmac.compare_digest(token_hash, &#34;0&#34; * 64)
+            self._token_index = self._build_token_index(registry)
+            return None
+
+        token_meta = user_data.get(&#34;api_tokens&#34;, {}).get(token_id)
+        if not isinstance(token_meta, dict):
+            hmac.compare_digest(token_hash, &#34;0&#34; * 64)
+            self._token_index = self._build_token_index(registry)
+            return None
+
+        stored_hash = str(token_meta.get(&#34;token_hash&#34;) or &#34;&#34;)
+        if not hmac.compare_digest(token_hash, stored_hash):
+            return None
+
+        now_dt = datetime.datetime.now(_UTC)
+        expires_at = token_meta.get(&#34;expires_at&#34;)
+        if expires_at:
+            exp_str = str(expires_at).strip()
+            if exp_str.endswith((&#34;Z&#34;, &#34;z&#34;)):
+                exp_str = exp_str[:-1] + &#34;+00:00&#34;
+            exp_dt = datetime.datetime.fromisoformat(exp_str)
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=_UTC)
+            if now_dt &gt; exp_dt:
+                return None
+
+        ts_iso = now_dt.isoformat()
+        token_meta[&#34;last_used_at&#34;] = ts_iso
+        self._dirty_last_used[(username, token_id)] = ts_iso
+        self._maybe_flush_last_used_locked()
+        return username</code></pre>
 </details>
-<div class="desc"><p>Validates a PAT by hashing it and looking up the reverse index.</p>
-<p>Returns username if valid and not expired, None otherwise.</p></div>
+<div class="desc"><p>Validate PAT with constant-time digest check, RAM last_used_at update, and throttled flush.</p></div>
 </dd>
 <dt id="connpy.services.user_service.UserService.verify_jwt"><code class="name flex">
-<span>def <span class="ident">verify_jwt</span></span>(<span>self, token) ‑> str | None</span>
+<span>def <span class="ident">verify_jwt</span></span>(<span>self, token: str) ‑> str | None</span>
 </code></dt>
 <dd>
 <details class="source">
 <summary>
 <span>Expand source code</span>
 </summary>
-<pre><code class="python">def verify_jwt(self, token) -&gt; str | None:
-    &#34;&#34;&#34;Decodes JWT and returns username if token is valid and unexpired.&#34;&#34;&#34;
-    registry = self._load_registry()
-    try:
-        secret = os.environ.get(&#34;CONNPY_JWT_SECRET&#34;) or registry[&#34;jwt_secret&#34;]
-        payload = jwt.decode(token, secret, algorithms=[&#34;HS256&#34;])
-        return payload.get(&#34;sub&#34;)
-    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError, KeyError):
-        return None</code></pre>
+<pre><code class="python">def verify_jwt(self, token: str) -&gt; str | None:
+    &#34;&#34;&#34;Decode HS256 JWT and verify sub exists in registered users.&#34;&#34;&#34;
+    verified = self.verify_jwt_with_claims(token)
+    return verified[0] if verified is not None else None</code></pre>
 </details>
-<div class="desc"><p>Decodes JWT and returns username if token is valid and unexpired.</p></div>
+<div class="desc"><p>Decode HS256 JWT and verify sub exists in registered users.</p></div>
+</dd>
+<dt id="connpy.services.user_service.UserService.verify_jwt_with_claims"><code class="name flex">
+<span>def <span class="ident">verify_jwt_with_claims</span></span>(<span>self, token: str) ‑> tuple[str, str] | None</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def verify_jwt_with_claims(self, token: str) -&gt; tuple[str, str] | None:
+    &#34;&#34;&#34;Decode HS256 JWT and return (username, amr) or None if invalid/expired.&#34;&#34;&#34;
+    with self._lock:
+        registry = self._ensure_loaded_locked()
+        secret = self._resolve_jwt_secret_locked(registry)
+        try:
+            payload = jwt.decode(token, secret, algorithms=[&#34;HS256&#34;])
+            sub = payload.get(&#34;sub&#34;)
+            if (
+                not isinstance(sub, str)
+                or sub not in registry.get(&#34;users&#34;, {})
+                or sub in self._quarantined_legacy_users
+            ):
+                return None
+            if &#34;amr&#34; not in payload or payload[&#34;amr&#34;] is None:
+                return (sub, &#34;unknown&#34;)
+            raw_amr = payload[&#34;amr&#34;]
+            if not isinstance(raw_amr, str) or raw_amr not in VALID_JWT_AMR:
+                return None
+            return (sub, raw_amr)
+        except (jwt.ExpiredSignatureError, jwt.InvalidTokenError, KeyError, TypeError, ValueError):
+            return None</code></pre>
+</details>
+<div class="desc"><p>Decode HS256 JWT and return (username, amr) or None if invalid/expired.</p></div>
 </dd>
 </dl>
 </dd>
@@ -871,21 +2902,40 @@ Mode B: config_path set -&gt; Reuses existing directory after validating its str
 <li><h3><a href="#header-classes">Classes</a></h3>
 <ul>
 <li>
+<h4><code><a title="connpy.services.user_service.InvalidJwtSecretError" href="#connpy.services.user_service.InvalidJwtSecretError">InvalidJwtSecretError</a></code></h4>
+</li>
+<li>
+<h4><code><a title="connpy.services.user_service.RegistryCorruptionError" href="#connpy.services.user_service.RegistryCorruptionError">RegistryCorruptionError</a></code></h4>
+</li>
+<li>
 <h4><code><a title="connpy.services.user_service.UserService" href="#connpy.services.user_service.UserService">UserService</a></code></h4>
 <ul class="">
 <li><code><a title="connpy.services.user_service.UserService.admin_change_password" href="#connpy.services.user_service.UserService.admin_change_password">admin_change_password</a></code></li>
 <li><code><a title="connpy.services.user_service.UserService.authenticate" href="#connpy.services.user_service.UserService.authenticate">authenticate</a></code></li>
+<li><code><a title="connpy.services.user_service.UserService.bind_sso" href="#connpy.services.user_service.UserService.bind_sso">bind_sso</a></code></li>
 <li><code><a title="connpy.services.user_service.UserService.change_password" href="#connpy.services.user_service.UserService.change_password">change_password</a></code></li>
+<li><code><a title="connpy.services.user_service.UserService.count_admins" href="#connpy.services.user_service.UserService.count_admins">count_admins</a></code></li>
 <li><code><a title="connpy.services.user_service.UserService.create_api_token" href="#connpy.services.user_service.UserService.create_api_token">create_api_token</a></code></li>
 <li><code><a title="connpy.services.user_service.UserService.create_user" href="#connpy.services.user_service.UserService.create_user">create_user</a></code></li>
 <li><code><a title="connpy.services.user_service.UserService.delete_user" href="#connpy.services.user_service.UserService.delete_user">delete_user</a></code></li>
 <li><code><a title="connpy.services.user_service.UserService.generate_jwt" href="#connpy.services.user_service.UserService.generate_jwt">generate_jwt</a></code></li>
+<li><code><a title="connpy.services.user_service.UserService.get_mode_b_status_and_fp" href="#connpy.services.user_service.UserService.get_mode_b_status_and_fp">get_mode_b_status_and_fp</a></code></li>
+<li><code><a title="connpy.services.user_service.UserService.get_quarantined_users" href="#connpy.services.user_service.UserService.get_quarantined_users">get_quarantined_users</a></code></li>
+<li><code><a title="connpy.services.user_service.UserService.get_sso_status_summary" href="#connpy.services.user_service.UserService.get_sso_status_summary">get_sso_status_summary</a></code></li>
 <li><code><a title="connpy.services.user_service.UserService.get_user" href="#connpy.services.user_service.UserService.get_user">get_user</a></code></li>
+<li><code><a title="connpy.services.user_service.UserService.has_mode_b_user_at_path" href="#connpy.services.user_service.UserService.has_mode_b_user_at_path">has_mode_b_user_at_path</a></code></li>
+<li><code><a title="connpy.services.user_service.UserService.has_users" href="#connpy.services.user_service.UserService.has_users">has_users</a></code></li>
+<li><code><a title="connpy.services.user_service.UserService.is_admin" href="#connpy.services.user_service.UserService.is_admin">is_admin</a></code></li>
+<li><code><a title="connpy.services.user_service.UserService.is_quarantined" href="#connpy.services.user_service.UserService.is_quarantined">is_quarantined</a></code></li>
 <li><code><a title="connpy.services.user_service.UserService.list_api_tokens" href="#connpy.services.user_service.UserService.list_api_tokens">list_api_tokens</a></code></li>
 <li><code><a title="connpy.services.user_service.UserService.list_users" href="#connpy.services.user_service.UserService.list_users">list_users</a></code></li>
+<li><code><a title="connpy.services.user_service.UserService.rename_legacy_user" href="#connpy.services.user_service.UserService.rename_legacy_user">rename_legacy_user</a></code></li>
+<li><code><a title="connpy.services.user_service.UserService.resolve_or_provision_sso_user" href="#connpy.services.user_service.UserService.resolve_or_provision_sso_user">resolve_or_provision_sso_user</a></code></li>
 <li><code><a title="connpy.services.user_service.UserService.revoke_api_token" href="#connpy.services.user_service.UserService.revoke_api_token">revoke_api_token</a></code></li>
+<li><code><a title="connpy.services.user_service.UserService.set_role" href="#connpy.services.user_service.UserService.set_role">set_role</a></code></li>
 <li><code><a title="connpy.services.user_service.UserService.verify_api_token" href="#connpy.services.user_service.UserService.verify_api_token">verify_api_token</a></code></li>
 <li><code><a title="connpy.services.user_service.UserService.verify_jwt" href="#connpy.services.user_service.UserService.verify_jwt">verify_jwt</a></code></li>
+<li><code><a title="connpy.services.user_service.UserService.verify_jwt_with_claims" href="#connpy.services.user_service.UserService.verify_jwt_with_claims">verify_jwt_with_claims</a></code></li>
 </ul>
 </li>
 </ul>
@@ -894,7 +2944,7 @@ Mode B: config_path set -&gt; Reuses existing directory after validating its str
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

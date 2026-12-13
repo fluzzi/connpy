@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.services.ai_service API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -304,11 +304,17 @@ el.replaceWith(d);
 
     async def aask_copilot(self, terminal_buffer, user_question, node_info=None, chunk_callback=None):
         &#34;&#34;&#34;Ask the AI copilot for terminal assistance asynchronously.&#34;&#34;&#34;
-        from connpy.ai import ai, run_ai_async
         import asyncio
+
+        from connpy.ai import ai, run_ai_async
+
         agent = ai(self.config)
         future = run_ai_async(agent.aask_copilot(terminal_buffer, user_question, node_info, chunk_callback=chunk_callback))
-        return await asyncio.wrap_future(future)
+        try:
+            return await asyncio.wrap_future(future)
+        except asyncio.CancelledError:
+            future.cancel()
+            raise
 
 
     def list_sessions(self, limit=None):
@@ -331,16 +337,66 @@ el.replaceWith(d);
             raise InvalidConfigurationError(f&#34;Session &#39;{session_id}&#39; not found.&#34;)
 
     def configure_provider(self, provider, model=None, api_key=None, auth=None):
-        &#34;&#34;&#34;Update AI provider settings in the configuration.&#34;&#34;&#34;
-        settings = self.config.config.get(&#34;ai&#34;, {})
-        if model:
-            settings[f&#34;{provider}_model&#34;] = model
-        if api_key:
-            settings[f&#34;{provider}_api_key&#34;] = api_key
-        if auth is not None:
-            settings[f&#34;{provider}_auth&#34;] = auth
-            
-        self.config.config[&#34;ai&#34;] = settings
+        &#34;&#34;&#34;Update AI provider settings in the configuration, sealing keys under enc:v2 if active.&#34;&#34;&#34;
+        from copy import deepcopy
+
+        from ..auth_token_store import _is_mock_obj
+        from ..secret_store import is_enc_v2_blob
+
+        def _apply_ai(cfg):
+            settings = deepcopy(cfg.config.get(&#34;ai&#34;, {})) if isinstance(cfg.config.get(&#34;ai&#34;), dict) else {}
+            v2_fn = getattr(cfg, &#34;_is_v2_security_active&#34;, None)
+            v2_active = (
+                bool(v2_fn())
+                if (not _is_mock_obj(cfg) and callable(v2_fn) and not _is_mock_obj(v2_fn))
+                else False
+            )
+            field_type = f&#34;ai.{provider}.api_key&#34;
+
+            if model:
+                settings[f&#34;{provider}_model&#34;] = model
+            if api_key:
+                eff_key = api_key
+                if (
+                    v2_active
+                    and isinstance(eff_key, str)
+                    and not eff_key.startswith((&#34;$&#34;, &#34;@&#34;))
+                    and not is_enc_v2_blob(eff_key)
+                ):
+                    eff_key = cfg.secret_store.encrypt(
+                        eff_key,
+                        owner_scope=&#34;global:ai&#34;,
+                        field_type=field_type,
+                    )
+                settings[f&#34;{provider}_api_key&#34;] = eff_key
+            if auth is not None:
+                eff_auth = deepcopy(auth)
+                if (
+                    v2_active
+                    and isinstance(eff_auth, dict)
+                    and isinstance(eff_auth.get(&#34;api_key&#34;), str)
+                    and eff_auth[&#34;api_key&#34;] != &#34;&#34;
+                    and not eff_auth[&#34;api_key&#34;].startswith((&#34;$&#34;, &#34;@&#34;))
+                    and not is_enc_v2_blob(eff_auth[&#34;api_key&#34;])
+                ):
+                    eff_auth[&#34;api_key&#34;] = cfg.secret_store.encrypt(
+                        eff_auth[&#34;api_key&#34;],
+                        owner_scope=&#34;global:ai&#34;,
+                        field_type=field_type,
+                    )
+                settings[f&#34;{provider}_auth&#34;] = eff_auth
+
+            cfg.config[&#34;ai&#34;] = settings
+
+        if (
+            self.config is not None
+            and not _is_mock_obj(self.config)
+            and callable(getattr(self.config, &#34;transactional_update&#34;, None))
+        ):
+            self.config.transactional_update(_apply_ai)
+            return
+
+        _apply_ai(self.config)
         self.config._saveconfig(self.config.file)
 
     def configure_mcp(self, name, url=None, enabled=None, auto_load_on_os=None, remove=False):
@@ -427,8 +483,9 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Business logic for interacting with AI agents and LLM configurations.</p>
 <p>Initialize the service.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>config</code></strong></dt>
 <dd>An instance of configfile (or None to instantiate a new one/use global context).</dd>
 </dl></div>
@@ -448,11 +505,17 @@ el.replaceWith(d);
 </summary>
 <pre><code class="python">async def aask_copilot(self, terminal_buffer, user_question, node_info=None, chunk_callback=None):
     &#34;&#34;&#34;Ask the AI copilot for terminal assistance asynchronously.&#34;&#34;&#34;
-    from connpy.ai import ai, run_ai_async
     import asyncio
+
+    from connpy.ai import ai, run_ai_async
+
     agent = ai(self.config)
     future = run_ai_async(agent.aask_copilot(terminal_buffer, user_question, node_info, chunk_callback=chunk_callback))
-    return await asyncio.wrap_future(future)</code></pre>
+    try:
+        return await asyncio.wrap_future(future)
+    except asyncio.CancelledError:
+        future.cancel()
+        raise</code></pre>
 </details>
 <div class="desc"><p>Ask the AI copilot for terminal assistance asynchronously.</p></div>
 </dd>
@@ -707,19 +770,69 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def configure_provider(self, provider, model=None, api_key=None, auth=None):
-    &#34;&#34;&#34;Update AI provider settings in the configuration.&#34;&#34;&#34;
-    settings = self.config.config.get(&#34;ai&#34;, {})
-    if model:
-        settings[f&#34;{provider}_model&#34;] = model
-    if api_key:
-        settings[f&#34;{provider}_api_key&#34;] = api_key
-    if auth is not None:
-        settings[f&#34;{provider}_auth&#34;] = auth
-        
-    self.config.config[&#34;ai&#34;] = settings
+    &#34;&#34;&#34;Update AI provider settings in the configuration, sealing keys under enc:v2 if active.&#34;&#34;&#34;
+    from copy import deepcopy
+
+    from ..auth_token_store import _is_mock_obj
+    from ..secret_store import is_enc_v2_blob
+
+    def _apply_ai(cfg):
+        settings = deepcopy(cfg.config.get(&#34;ai&#34;, {})) if isinstance(cfg.config.get(&#34;ai&#34;), dict) else {}
+        v2_fn = getattr(cfg, &#34;_is_v2_security_active&#34;, None)
+        v2_active = (
+            bool(v2_fn())
+            if (not _is_mock_obj(cfg) and callable(v2_fn) and not _is_mock_obj(v2_fn))
+            else False
+        )
+        field_type = f&#34;ai.{provider}.api_key&#34;
+
+        if model:
+            settings[f&#34;{provider}_model&#34;] = model
+        if api_key:
+            eff_key = api_key
+            if (
+                v2_active
+                and isinstance(eff_key, str)
+                and not eff_key.startswith((&#34;$&#34;, &#34;@&#34;))
+                and not is_enc_v2_blob(eff_key)
+            ):
+                eff_key = cfg.secret_store.encrypt(
+                    eff_key,
+                    owner_scope=&#34;global:ai&#34;,
+                    field_type=field_type,
+                )
+            settings[f&#34;{provider}_api_key&#34;] = eff_key
+        if auth is not None:
+            eff_auth = deepcopy(auth)
+            if (
+                v2_active
+                and isinstance(eff_auth, dict)
+                and isinstance(eff_auth.get(&#34;api_key&#34;), str)
+                and eff_auth[&#34;api_key&#34;] != &#34;&#34;
+                and not eff_auth[&#34;api_key&#34;].startswith((&#34;$&#34;, &#34;@&#34;))
+                and not is_enc_v2_blob(eff_auth[&#34;api_key&#34;])
+            ):
+                eff_auth[&#34;api_key&#34;] = cfg.secret_store.encrypt(
+                    eff_auth[&#34;api_key&#34;],
+                    owner_scope=&#34;global:ai&#34;,
+                    field_type=field_type,
+                )
+            settings[f&#34;{provider}_auth&#34;] = eff_auth
+
+        cfg.config[&#34;ai&#34;] = settings
+
+    if (
+        self.config is not None
+        and not _is_mock_obj(self.config)
+        and callable(getattr(self.config, &#34;transactional_update&#34;, None))
+    ):
+        self.config.transactional_update(_apply_ai)
+        return
+
+    _apply_ai(self.config)
     self.config._saveconfig(self.config.file)</code></pre>
 </details>
-<div class="desc"><p>Update AI provider settings in the configuration.</p></div>
+<div class="desc"><p>Update AI provider settings in the configuration, sealing keys under enc:v2 if active.</p></div>
 </dd>
 <dt id="connpy.services.ai_service.AIService.confirm"><code class="name flex">
 <span>def <span class="ident">confirm</span></span>(<span>self, input_text, console=None)</span>
@@ -973,7 +1086,7 @@ el.replaceWith(d);
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.mcp_core.redactor API documentation</title>
 <meta name="description" content="Two-layer linear-time secret redactor and PEM/PGP private key block scanner.">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -46,14 +46,19 @@ el.replaceWith(d);
 <h2 class="section-title" id="header-functions">Functions</h2>
 <dl>
 <dt id="connpy.mcp_core.redactor.collect_node_known_secrets"><code class="name flex">
-<span>def <span class="ident">collect_node_known_secrets</span></span>(<span>node_id: str, config_obj: Any) ‑> set[str]</span>
+<span>def <span class="ident">collect_node_known_secrets</span></span>(<span>node_id: str, config_obj: Any, *, decrypt_secrets: bool = True) ‑> set[str]</span>
 </code></dt>
 <dd>
 <details class="source">
 <summary>
 <span>Expand source code</span>
 </summary>
-<pre><code class="python">def collect_node_known_secrets(node_id: str, config_obj: Any) -&gt; set[str]:
+<pre><code class="python">def collect_node_known_secrets(
+    node_id: str,
+    config_obj: Any,
+    *,
+    decrypt_secrets: bool = True,
+) -&gt; set[str]:
     &#34;&#34;&#34;Collect known password and fallback secrets for a node in RAM without raising.&#34;&#34;&#34;
     if config_obj is None or not isinstance(node_id, str) or not node_id:
         return set()
@@ -74,52 +79,106 @@ el.replaceWith(d);
         profiles_raw = getattr(config_obj, &#34;profiles&#34;, None)
         profiles_map = profiles_raw if isinstance(profiles_raw, dict) else {}
 
-        with suppress(Exception):
-            from Crypto.Cipher import PKCS1_OAEP
-            from Crypto.PublicKey import RSA
+        node_uid = node_data.get(&#34;unique_id&#34;) if isinstance(node_data, dict) else None
+        owner_scope = (
+            f&#34;node:{node_uid}&#34;
+            if isinstance(node_uid, str) and node_uid.strip()
+            else f&#34;node:{node_id}&#34;
+        )
 
-            priv_key = getattr(config_obj, &#34;_privatekey_obj&#34;, None)
-            if priv_key is None:
-                key_path = getattr(config_obj, &#34;key&#34;, None)
-                if isinstance(key_path, str) and key_path and os.path.exists(key_path):
-                    with open(key_path, encoding=&#34;utf-8&#34;) as kf:
-                        priv_key = RSA.import_key(kf.read())
-            if priv_key is not None:
-                cipher = PKCS1_OAEP.new(priv_key)
+        if decrypt_secrets:
+            store = getattr(config_obj, &#34;secret_store&#34;, None)
+            with suppress(Exception):
+                from Crypto.Cipher import PKCS1_OAEP
+                from Crypto.PublicKey import RSA
 
-                def _decrypt_blob(blob_str: str) -&gt; str:
-                    raw_bytes = ast.literal_eval(blob_str)
-                    return cipher.decrypt(raw_bytes).decode(&#34;utf-8&#34;)
+                priv_key = getattr(config_obj, &#34;_privatekey_obj&#34;, None)
+                if priv_key is None:
+                    key_path = getattr(config_obj, &#34;key&#34;, None)
+                    if isinstance(key_path, str) and key_path and os.path.exists(key_path):
+                        with open(key_path, encoding=&#34;utf-8&#34;) as kf:
+                            priv_key = RSA.import_key(kf.read())
+                if priv_key is not None:
+                    cipher = PKCS1_OAEP.new(priv_key)
 
-                decrypt_fn = _decrypt_blob
+            def _decrypt_blob(blob_str: str) -&gt; str:
+                raw_blob, scoped_owner, scoped_ft = unwrap_scoped_secret(blob_str)
+                eff_scope = scoped_owner or owner_scope
+                eff_ft = scoped_ft or &#34;node.password&#34;
+                if is_enc_v2_blob(raw_blob) and store is not None:
+                    return store.decrypt(
+                        raw_blob,
+                        owner_scope=eff_scope,
+                        field_type=eff_ft,
+                    )
+                if cipher is not None:
+                    raw_bytes = decode_legacy_rsa_bytes_literal(raw_blob)
+                    if raw_bytes is not None:
+                        return cipher.decrypt(raw_bytes).decode(&#34;utf-8&#34;)
+                raise ValueError(&#34;Unable to decrypt blob&#34;)
 
-        _collect_password_spec(node_data.get(&#34;password&#34;), profiles_map, decrypt_fn, secrets_out)
-        _collect_fallback_spec(node_data.get(&#34;fallback&#34;), profiles_map, decrypt_fn, secrets_out)
+            decrypt_fn = _decrypt_blob
+
+        _collect_password_spec(
+            node_data.get(&#34;password&#34;),
+            profiles_map,
+            decrypt_fn if decrypt_secrets else None,
+            secrets_out,
+            owner_scope=owner_scope,
+            field_type=&#34;node.password&#34;,
+        )
+        _collect_fallback_spec(
+            node_data.get(&#34;fallback&#34;),
+            profiles_map,
+            decrypt_fn if decrypt_secrets else None,
+            secrets_out,
+            owner_scope=owner_scope,
+            field_type=&#34;node.fallback&#34;,
+        )
 
         tags_val = node_data.get(&#34;tags&#34;)
         if isinstance(tags_val, dict):
-            _collect_fallback_spec(tags_val.get(&#34;fallback&#34;), profiles_map, decrypt_fn, secrets_out)
-            _collect_fallback_spec(tags_val.get(&#34;_fallback&#34;), profiles_map, decrypt_fn, secrets_out)
+            _collect_fallback_spec(
+                tags_val.get(&#34;fallback&#34;),
+                profiles_map,
+                decrypt_fn if decrypt_secrets else None,
+                secrets_out,
+                owner_scope=owner_scope,
+                field_type=&#34;node.fallback&#34;,
+            )
+            _collect_fallback_spec(
+                tags_val.get(&#34;_fallback&#34;),
+                profiles_map,
+                decrypt_fn if decrypt_secrets else None,
+                secrets_out,
+                owner_scope=owner_scope,
+                field_type=&#34;node.fallback&#34;,
+            )
 
         user_val = node_data.get(&#34;user&#34;)
         if isinstance(user_val, str) and user_val.startswith(&#34;@&#34;) and user_val[1:] in profiles_map:
             user_prof = profiles_map.get(user_val[1:])
             if isinstance(user_prof, dict):
+                user_scope = f&#34;profile:{user_val[1:]}&#34;
                 _collect_password_spec(
                     user_prof.get(&#34;password&#34;),
                     profiles_map,
-                    decrypt_fn,
+                    decrypt_fn if decrypt_secrets else None,
                     secrets_out,
                     visited=frozenset({user_val[1:]}),
                     depth=1,
+                    owner_scope=user_scope,
+                    field_type=&#34;node.password&#34;,
                 )
                 _collect_fallback_spec(
                     user_prof.get(&#34;fallback&#34;),
                     profiles_map,
-                    decrypt_fn,
+                    decrypt_fn if decrypt_secrets else None,
                     secrets_out,
                     visited=frozenset({user_val[1:]}),
                     depth=1,
+                    owner_scope=user_scope,
+                    field_type=&#34;node.fallback&#34;,
                 )
 
         return {s for s in secrets_out if isinstance(s, str) and s}
@@ -158,6 +217,17 @@ el.replaceWith(d);
     total_count += key_count
 
     out_lower: str | None = out.lower()
+    for pattern, repl, hint in _TOKEN_RULES:
+        if hint is not None:
+            if out_lower is None:
+                out_lower = out.lower()
+            if not _matches_any_hint(out_lower, hint):
+                continue
+        out, n = pattern.subn(repl, out)
+        if n:
+            total_count += n
+            out_lower = None
+
     for pattern, repl, hint in _LINE_RULES:
         if out_lower is None:
             out_lower = out.lower()
@@ -166,16 +236,6 @@ el.replaceWith(d);
             total_count += n
             out_lower = None
 
-    if out_lower is None:
-        out_lower = out.lower()
-    for pattern, repl, hint in _TOKEN_RULES:
-        if not _matches_any_hint(out_lower, hint):
-            continue
-        out, n = pattern.subn(repl, out)
-        if n:
-            total_count += n
-            out_lower = out.lower()
-
     return out, total_count</code></pre>
 </details>
 <div class="desc"><p>Apply two-layer linear-time redaction (known secrets + private keys + NOS patterns).</p></div>
@@ -183,6 +243,99 @@ el.replaceWith(d);
 </dl>
 </section>
 <section>
+<h2 class="section-title" id="header-classes">Classes</h2>
+<dl>
+<dt id="connpy.mcp_core.redactor.ScopedSessionRedactor"><code class="flex name class">
+<span>class <span class="ident">ScopedSessionRedactor</span></span>
+<span>(</span><span>*,<br>config_obj: Any = None,<br>targets: Iterable[str] = (),<br>enabled: bool = True,<br>decrypt_secrets: bool = True,<br>extra_secrets: Iterable[str] = ())</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class ScopedSessionRedactor:
+    &#34;&#34;&#34;JIT per-execution redactor clearing decrypted secrets strictly on exit (0 decryptions when decrypt_secrets=False).&#34;&#34;&#34;
+
+    def __init__(
+        self,
+        *,
+        config_obj: Any = None,
+        targets: Iterable[str] = (),
+        enabled: bool = True,
+        decrypt_secrets: bool = True,
+        extra_secrets: Iterable[str] = (),
+    ) -&gt; None:
+        self._config_obj = config_obj
+        self._targets = tuple(targets)
+        self._enabled = bool(enabled)
+        self._decrypt_secrets = bool(decrypt_secrets)
+        self._extra_secrets = [s for s in extra_secrets if isinstance(s, str) and s]
+        self._secrets: set[str] = set()
+        self._active = False
+
+    @property
+    def known_secrets(self) -&gt; set[str]:
+        return set(self._secrets)
+
+    def __enter__(self) -&gt; ScopedSessionRedactor:  # noqa: PYI034
+        self._secrets.clear()
+        if self._enabled and self._config_obj is not None:
+            for nid in self._targets:
+                self._secrets.update(
+                    collect_node_known_secrets(
+                        nid,
+                        self._config_obj,
+                        decrypt_secrets=self._decrypt_secrets,
+                    )
+                )
+        if self._enabled and self._extra_secrets:
+            self._secrets.update(self._extra_secrets)
+        self._active = True
+        return self
+
+    def redact(self, text: str) -&gt; tuple[str, int]:
+        return redact_output(text, known_secrets=self._secrets, enabled=self._enabled)
+
+    def __exit__(self, *_exc: object) -&gt; None:
+        self._secrets.clear()
+        self._extra_secrets.clear()
+        self._active = False</code></pre>
+</details>
+<div class="desc"><p>JIT per-execution redactor clearing decrypted secrets strictly on exit (0 decryptions when decrypt_secrets=False).</p></div>
+<h3>Instance variables</h3>
+<dl>
+<dt id="connpy.mcp_core.redactor.ScopedSessionRedactor.known_secrets"><code class="name">prop <span class="ident">known_secrets</span> : set[str]</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">@property
+def known_secrets(self) -&gt; set[str]:
+    return set(self._secrets)</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+</dl>
+<h3>Methods</h3>
+<dl>
+<dt id="connpy.mcp_core.redactor.ScopedSessionRedactor.redact"><code class="name flex">
+<span>def <span class="ident">redact</span></span>(<span>self, text: str) ‑> tuple[str, int]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def redact(self, text: str) -&gt; tuple[str, int]:
+    return redact_output(text, known_secrets=self._secrets, enabled=self._enabled)</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+</dl>
 </section>
 </article>
 <nav id="sidebar">
@@ -201,11 +354,22 @@ el.replaceWith(d);
 <li><code><a title="connpy.mcp_core.redactor.redact_output" href="#connpy.mcp_core.redactor.redact_output">redact_output</a></code></li>
 </ul>
 </li>
+<li><h3><a href="#header-classes">Classes</a></h3>
+<ul>
+<li>
+<h4><code><a title="connpy.mcp_core.redactor.ScopedSessionRedactor" href="#connpy.mcp_core.redactor.ScopedSessionRedactor">ScopedSessionRedactor</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.mcp_core.redactor.ScopedSessionRedactor.known_secrets" href="#connpy.mcp_core.redactor.ScopedSessionRedactor.known_secrets">known_secrets</a></code></li>
+<li><code><a title="connpy.mcp_core.redactor.ScopedSessionRedactor.redact" href="#connpy.mcp_core.redactor.ScopedSessionRedactor.redact">redact</a></code></li>
+</ul>
+</li>
+</ul>
+</li>
 </ul>
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

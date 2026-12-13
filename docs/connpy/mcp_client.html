@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.mcp_client API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -97,8 +97,67 @@ el.replaceWith(d);
         self.sessions: dict[str, dict[str, Any]] = {}  # name -&gt; {session, stack}
         self.tool_cache: dict[str, list[dict[str, Any]]] = {}
         self._server_configs: dict[str, dict[str, Any]] = {}
+        self._server_provenance: dict[str, Any] = {}
         self._connecting: dict[str, asyncio.Future] = {}
         self._initialized = True
+
+    def _resolve_mcp_secret_jit(self, server_name: str, raw_val: Any, prov_key: tuple[Any, ...]) -&gt; Any:
+        &#34;&#34;&#34;Resolve $ENV_VAR or provenance-matched enc:v2 credential in RAM without mutating config.&#34;&#34;&#34;
+        if not isinstance(raw_val, str) or raw_val == &#34;&#34;:
+            return raw_val
+        if raw_val.startswith(&#34;$&#34;) and len(raw_val) &gt; 1:
+            var_name = raw_val[2:-1] if (raw_val.startswith(&#34;${&#34;) and raw_val.endswith(&#34;}&#34;)) else raw_val[1:]
+            return os.environ.get(var_name, &#34;&#34;)
+
+        from .auth_token_store import _is_mock_obj
+        from .secret_store import is_enc_v2_blob
+        from .services.exceptions import AADOwnerMismatchError, KeybagIntegrityError
+
+        if not is_enc_v2_blob(raw_val):
+            return raw_val
+
+        field_prov = (self._server_provenance.get(&#34;mcp_server_fields&#34;) or {}).get(prov_key)
+        srv_prov = (self._server_provenance.get(&#34;mcp_servers&#34;) or {}).get(server_name)
+        owner = field_prov or srv_prov or &#34;user&#34;
+        owner_cfg = (
+            self.config
+            if owner == &#34;user&#34;
+            else (None if _is_mock_obj(self.config) else getattr(self.config, &#34;_shared_config&#34;, None))
+        )
+        store = None if (owner_cfg is None or _is_mock_obj(owner_cfg)) else getattr(owner_cfg, &#34;secret_store&#34;, None)
+        if store is None:
+            raise KeybagIntegrityError(
+                f&#34;enc:v2 SecretStore unavailable for MCP server &#39;{server_name}&#39; ({owner} provenance)&#34;
+            )
+        try:
+            return store.decrypt(raw_val, owner_scope=&#34;global:ai&#34;, field_type=&#34;ai.engineer.api_key&#34;)
+        except AADOwnerMismatchError:
+            return store.decrypt(raw_val, owner_scope=&#34;global:ai&#34;, field_type=&#34;ai.architect.api_key&#34;)
+
+    def _resolve_runtime_headers(self, server_name: str, cfg: dict[str, Any]) -&gt; dict[str, str]:
+        headers: dict[str, str] = {}
+        raw_hdrs = cfg.get(&#34;headers&#34;)
+        if isinstance(raw_hdrs, dict):
+            for hk, hv in raw_hdrs.items():
+                if hv not in (None, &#34;&#34;):
+                    resolved = self._resolve_mcp_secret_jit(server_name, hv, (server_name, &#34;headers&#34;, hk))
+                    if isinstance(resolved, str) and resolved:
+                        headers[str(hk)] = resolved
+
+        existing_lower = {k.lower() for k in headers}
+        for token_key in (&#34;bearer_token&#34;, &#34;token&#34;):
+            raw_tok = cfg.get(token_key)
+            if raw_tok not in (None, &#34;&#34;) and &#34;authorization&#34; not in existing_lower:
+                resolved = self._resolve_mcp_secret_jit(server_name, raw_tok, (server_name, token_key))
+                if isinstance(resolved, str) and resolved:
+                    headers[&#34;Authorization&#34;] = resolved if resolved.startswith(&#34;Bearer &#34;) else f&#34;Bearer {resolved}&#34;
+                    existing_lower.add(&#34;authorization&#34;)
+        raw_api_key = cfg.get(&#34;api_key&#34;)
+        if raw_api_key not in (None, &#34;&#34;) and &#34;x-api-key&#34; not in existing_lower:
+            resolved = self._resolve_mcp_secret_jit(server_name, raw_api_key, (server_name, &#34;api_key&#34;))
+            if isinstance(resolved, str) and resolved:
+                headers[&#34;X-API-Key&#34;] = resolved
+        return headers
 
     async def get_tools_for_llm(self, os_filter: str | None = None) -&gt; list[dict[str, Any]]:
         &#34;&#34;&#34;Fetches tools from enabled MCP servers that match the OS filter.&#34;&#34;&#34;
@@ -107,9 +166,22 @@ el.replaceWith(d);
 
         all_llm_tools = []
         try:
-            if hasattr(self.config, &#34;get_effective_setting&#34;):
+            from .auth_token_store import _is_mock_obj
+
+            prov_fn = (
+                None
+                if _is_mock_obj(self.config)
+                else getattr(self.config, &#34;get_effective_ai_with_provenance&#34;, None)
+            )
+            if callable(prov_fn) and not _is_mock_obj(prov_fn):
+                ai_cfg, prov = prov_fn()
+                self._server_provenance = prov if isinstance(prov, dict) else {}
+                mcp_config = ai_cfg.get(&#34;mcp_servers&#34;, {}) if isinstance(ai_cfg, dict) else {}
+            elif hasattr(self.config, &#34;get_effective_setting&#34;):
+                self._server_provenance = {}
                 mcp_config = self.config.get_effective_setting(&#34;ai&#34;, {}).get(&#34;mcp_servers&#34;, {})
             else:
+                self._server_provenance = {}
                 mcp_config = self.config.config.get(&#34;ai&#34;, {}).get(&#34;mcp_servers&#34;, {}) if hasattr(self.config, &#34;config&#34;) else {}
         except Exception:  # noqa: BLE001
             return []
@@ -183,6 +255,8 @@ el.replaceWith(d);
             except Exception:  # noqa: BLE001
                 return None
 
+        runtime_headers = self._resolve_runtime_headers(name, cfg)
+
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
         self._connecting[name] = fut
@@ -192,7 +266,8 @@ el.replaceWith(d);
             stack = AsyncExitStack()
 
             async def _do_connect():
-                read, write = await stack.enter_async_context(sse_client(url))
+                ctx = sse_client(url, headers=runtime_headers) if runtime_headers else sse_client(url)
+                read, write = await stack.enter_async_context(ctx)
                 session = await stack.enter_async_context(ClientSession(read, write))
                 await session.initialize()
                 return session
@@ -317,9 +392,22 @@ el.replaceWith(d);
 
     all_llm_tools = []
     try:
-        if hasattr(self.config, &#34;get_effective_setting&#34;):
+        from .auth_token_store import _is_mock_obj
+
+        prov_fn = (
+            None
+            if _is_mock_obj(self.config)
+            else getattr(self.config, &#34;get_effective_ai_with_provenance&#34;, None)
+        )
+        if callable(prov_fn) and not _is_mock_obj(prov_fn):
+            ai_cfg, prov = prov_fn()
+            self._server_provenance = prov if isinstance(prov, dict) else {}
+            mcp_config = ai_cfg.get(&#34;mcp_servers&#34;, {}) if isinstance(ai_cfg, dict) else {}
+        elif hasattr(self.config, &#34;get_effective_setting&#34;):
+            self._server_provenance = {}
             mcp_config = self.config.get_effective_setting(&#34;ai&#34;, {}).get(&#34;mcp_servers&#34;, {})
         else:
+            self._server_provenance = {}
             mcp_config = self.config.config.get(&#34;ai&#34;, {}).get(&#34;mcp_servers&#34;, {}) if hasattr(self.config, &#34;config&#34;) else {}
     except Exception:  # noqa: BLE001
         return []
@@ -438,7 +526,7 @@ el.replaceWith(d);
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

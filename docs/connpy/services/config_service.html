@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.services.config_service API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -48,7 +48,7 @@ el.replaceWith(d);
 <dl>
 <dt id="connpy.services.config_service.ConfigService"><code class="flex name class">
 <span>class <span class="ident">ConfigService</span></span>
-<span>(</span><span>config=None)</span>
+<span>(</span><span>config, *, is_remote_user_workspace: bool = False)</span>
 </code></dt>
 <dd>
 <details class="source">
@@ -58,10 +58,48 @@ el.replaceWith(d);
 <pre><code class="python">class ConfigService(BaseService):
     &#34;&#34;&#34;Business logic for general application settings and state configuration.&#34;&#34;&#34;
 
-    def get_settings(self) -&gt; Dict[str, Any]:
-        &#34;&#34;&#34;Get the global configuration settings block.&#34;&#34;&#34;
-        settings = self.config.config.copy()
+    def __init__(self, config, *, is_remote_user_workspace: bool = False):
+        super().__init__(config)
+        self._is_remote_user_workspace = bool(is_remote_user_workspace)
+
+    def _is_v2_cfg(self) -&gt; bool:
+        cfg = getattr(self, &#34;config&#34;, None)
+        if cfg is None or _is_mock_obj(cfg):
+            return False
+        fn = getattr(cfg, &#34;_is_v2_security_active&#34;, None)
+        if callable(fn) and not _is_mock_obj(fn):
+            res = fn()
+            if isinstance(res, bool):
+                return res
+        return False
+
+    def is_v2_security_active(self) -&gt; bool:
+        &#34;&#34;&#34;Return True if local vault or bound remote ConfigStub has enc:v2 enabled.&#34;&#34;&#34;
+        bound_self = getattr(getattr(self, &#34;encrypt_password&#34;, None), &#34;__self__&#34;, None)
+        if (
+            bound_self is not None
+            and bound_self is not self
+            and not _is_mock_obj(bound_self)
+            and callable(getattr(bound_self, &#34;is_v2_security_active&#34;, None))
+        ):
+            return bool(bound_self.is_v2_security_active())
+        return self._is_v2_cfg()
+
+    def get_settings(self) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Get personal configuration settings block, stripping residual server-only keys.&#34;&#34;&#34;
+        raw_cfg = getattr(self.config, &#34;config&#34;, None)
+        settings = deepcopy(raw_cfg) if isinstance(raw_cfg, dict) else {}
+        for srv_key in SERVER_ONLY_SETTING_KEYS:
+            settings.pop(srv_key, None)
+        if isinstance(settings.get(&#34;tls&#34;), dict):
+            settings[&#34;tls&#34;] = {
+                k: v for k, v in settings[&#34;tls&#34;].items() if k in ALLOWED_CLIENT_TLS_KEYS
+            }
         settings[&#34;configfolder&#34;] = self.config.defaultdir
+        if self._is_v2_cfg():
+            cur_msv = settings.get(&#34;min_security_version&#34;, 1)
+            eff_msv = cur_msv if isinstance(cur_msv, int) and not isinstance(cur_msv, bool) else 1
+            settings[&#34;min_security_version&#34;] = max(2, eff_msv)
         return settings
 
     def get_default_dir(self) -&gt; str:
@@ -69,27 +107,101 @@ el.replaceWith(d);
         return self.config.defaultdir
 
     def set_config_folder(self, folder_path: str):
-        &#34;&#34;&#34;Set the default location for config file by writing to ~/.config/conn/.folder&#34;&#34;&#34;
-        if not os.path.isdir(folder_path):
-            raise ConnpyError(f&#34;readable_dir:{folder_path} is not a valid path&#34;)
-            
-        pathfile = os.path.join(self.config.anchor_path, &#34;.folder&#34;)
-        folder = os.path.abspath(folder_path).rstrip(&#39;/&#39;)
-        
+        &#34;&#34;&#34;Set the default location for config file by writing atomically to .folder (0o600).&#34;&#34;&#34;
+        from ..auth_token_store import write_safe_folder_pointer
+
         try:
-            with open(pathfile, &#34;w&#34;) as f:
-                f.write(str(folder))
+            write_safe_folder_pointer(self.config.anchor_path, folder_path)
+        except ConnpyError:
+            raise
         except Exception as e:
-            raise ConnpyError(f&#34;Failed to save config folder: {e}&#34;)
+            raise ConnpyError(f&#34;Failed to save config folder: {e}&#34;) from e
 
     def update_setting(self, key, value):
-        &#34;&#34;&#34;Update a setting in the configuration file.&#34;&#34;&#34;
+        &#34;&#34;&#34;Update a personal setting in config.yaml, rejecting server-daemon &amp; host-local remote-workspace keys.&#34;&#34;&#34;
+        if self._is_remote_user_workspace and key in {&#34;sync_instance&#34;, &#34;sync_retention&#34;}:
+            raise InvalidConfigurationError(
+                f&#34;Setting &#39;{key}&#39; is strictly host-local and cannot be configured on a remote-user server workspace&#34;
+            )
+        if key == &#34;sync_instance&#34; and value is not None:
+            try:
+                value = validate_sync_instance(value)
+            except (TypeError, ValueError) as exc:
+                raise InvalidConfigurationError(str(exc)) from None
+        elif key == &#34;sync_retention&#34; and value is not None:
+            try:
+                value = validate_sync_retention(value)
+            except (TypeError, ValueError) as exc:
+                raise InvalidConfigurationError(str(exc)) from None
+        if key in SERVER_ONLY_SETTING_KEYS or key == &#34;configfolder&#34;:
+            raise InvalidConfigurationError(
+                f&#34;Setting &#39;{key}&#39; is managed locally in server.yaml (run &#39;connpy server&#39;) &#34;
+                &#34;and cannot be modified via ConfigService.update_setting&#34;
+            )
+        if isinstance(key, str) and key.startswith(&#34;tls.&#34;):
+            raise InvalidConfigurationError(
+                f&#34;Dotted setting &#39;{key}&#39; is rejected; server TLS settings belong in server.yaml &#34;
+                &#34;and client TLS settings must use dict &#39;tls&#39; with allowed client keys only&#34;
+            )
+        if key == &#34;tls&#34;:
+            if not isinstance(value, dict):
+                raise InvalidConfigurationError(
+                    &#34;Personal &#39;tls&#39; setting must be a dict containing only client keys &#34;
+                    f&#34;{sorted(ALLOWED_CLIENT_TLS_KEYS)}&#34;
+                )
+            disallowed = set(value.keys()) - ALLOWED_CLIENT_TLS_KEYS
+            if disallowed:
+                raise InvalidConfigurationError(
+                    f&#34;Server TLS keys {sorted(disallowed)} are not permitted in personal config.yaml; &#34;
+                    f&#34;allowed client TLS keys are {sorted(ALLOWED_CLIENT_TLS_KEYS)}&#34;
+                )
+        if key == &#34;unlock_ttl_seconds&#34; and value is not None:
+            if isinstance(value, float) and not isinstance(value, bool) and math.isfinite(value) and value.is_integer():
+                value = int(value)
+            value = parse_unlock_ttl(value)
+        elif key == &#34;auto_cache_interactive_unlock&#34; and value is not None and not isinstance(value, bool):
+            raise InvalidConfigurationError(&#34;auto_cache_interactive_unlock must be a boolean&#34;)
+        cfg = self.config
+        if (
+            cfg is not None
+            and not _is_mock_obj(cfg)
+            and callable(getattr(cfg, &#34;transactional_update&#34;, None))
+        ):
+            cfg.transactional_update(lambda c: c.config.__setitem__(key, value))
+            return
         self.config.config[key] = value
         self.config._saveconfig(self.config.file)
 
-    def encrypt_password(self, password):
-        &#34;&#34;&#34;Encrypt a password using the application&#39;s configuration encryption key.&#34;&#34;&#34;
+    def encrypt_password(self, password, *, owner_scope: str = &#34;&#34;, field_type: str = &#34;&#34;):
+        &#34;&#34;&#34;Encrypt a password using enc:v2 AAD scoping (when active) or legacy RSA.&#34;&#34;&#34;
+        if owner_scope or field_type or self._is_v2_cfg():
+            return self.config.encrypt(password, owner_scope=owner_scope, field_type=field_type)
         return self.config.encrypt(password)
+
+    def encrypt_password_envelope(
+        self,
+        password: str,
+        *,
+        owner_scope: str = &#34;&#34;,
+        field_type: str = &#34;&#34;,
+    ) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Encrypt password and return value, v2_active flag, and active kek_kid metadata.&#34;&#34;&#34;
+        v2_active = self._is_v2_cfg()
+        encrypted = self.encrypt_password(
+            password,
+            owner_scope=owner_scope,
+            field_type=field_type,
+        )
+        kek_kid = &#34;&#34;
+        if v2_active:
+            store = getattr(self.config, &#34;secret_store&#34;, None)
+            if store is not None:
+                kek_kid = str(store.read_keybag_public_header().get(&#34;kek_kid&#34;) or &#34;&#34;)
+        return {
+            &#34;value&#34;: encrypted,
+            &#34;v2_active&#34;: bool(v2_active),
+            &#34;kek_kid&#34;: kek_kid,
+        }
         
     def apply_theme_from_file(self, theme_input):
         &#34;&#34;&#34;Apply &#39;dark&#39;, &#39;light&#39; theme or load a YAML theme file and save it to the configuration.&#34;&#34;&#34;
@@ -129,12 +241,173 @@ el.replaceWith(d);
             
         # Persist and return merged styles
         self.update_setting(&#34;theme&#34;, valid_styles)
-        return valid_styles</code></pre>
+        return valid_styles
+
+    def export_user_backup_bundle(
+        self,
+        *,
+        username: str = &#34;&#34;,
+        include_ai_sessions: bool = False,
+        include_plugins: bool = False,
+        restore_challenge_nonce: str = &#34;&#34;,
+    ) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Export zero-knowledge encrypted user workspace state (stripping .osk and local device slots).&#34;&#34;&#34;
+        cfg = self.config
+        defaultdir = getattr(cfg, &#34;defaultdir&#34;, &#34;&#34;) or &#34;&#34;
+        if not defaultdir or not os.path.isdir(defaultdir):
+            raise InvalidConfigurationError(&#34;User configuration directory is unavailable for backup export&#34;)
+
+        with cfg._mutation_lock:
+            doc = {
+                &#34;config&#34;: deepcopy(cfg.config),
+                &#34;connections&#34;: deepcopy(cfg.connections),
+                &#34;profiles&#34;: deepcopy(cfg.profiles),
+            }
+            if isinstance(doc.get(&#34;config&#34;), dict) and self._is_remote_user_workspace:
+                doc[&#34;config&#34;].pop(&#34;sync_instance&#34;, None)
+                doc[&#34;config&#34;].pop(&#34;sync_retention&#34;, None)
+            inv_sha = canonical_inventory_sha256(doc[&#34;connections&#34;], doc[&#34;profiles&#34;])
+            v2_active = self._is_v2_cfg()
+
+        config_yaml_text = yaml.dump(
+            doc,
+            Dumper=NoAliasDumper,
+            default_flow_style=False,
+            sort_keys=False,
+        )
+        keybag_json = &#34;&#34;
+        keyset_json = &#34;&#34;
+        if v2_active:
+            kb_path = os.path.join(defaultdir, KEYBAG_FILENAME)
+            ks_path = os.path.join(defaultdir, VAULT_KEYSET_FILENAME)
+            hdr = read_keybag_public_header(kb_path)
+            portable_kb = export_portable_keybag_dict(hdr)
+            keybag_json = json.dumps(portable_kb, indent=2, sort_keys=False)
+            keyset_json = read_regular_0600_text(ks_path, strict_mode=True, max_bytes=1024).strip()
+
+        eff_inst = get_effective_sync_instance(cfg) or &#34;&#34;
+        manifest = {
+            &#34;schema_version&#34;: 2 if v2_active else 1,
+            &#34;scope&#34;: &#34;remote-user&#34; if self._is_remote_user_workspace else &#34;local&#34;,
+            &#34;username&#34;: username,
+            &#34;sync_instance&#34;: eff_inst,
+            &#34;inventory_sha256&#34;: inv_sha,
+            &#34;has_enc_v2&#34;: v2_active,
+            &#34;include_ai_sessions&#34;: bool(include_ai_sessions),
+            &#34;include_plugins&#34;: bool(include_plugins),
+        }
+        manifest_json = json.dumps(manifest, sort_keys=True)
+
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, &#34;w&#34;, compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(&#34;config.yaml&#34;, config_yaml_text.encode(&#34;utf-8&#34;))
+            if v2_active:
+                zf.writestr(&#34;keybag.portable.json&#34;, keybag_json.encode(&#34;utf-8&#34;))
+                zf.writestr(VAULT_KEYSET_FILENAME, (keyset_json + &#34;\n&#34;).encode(&#34;utf-8&#34;))
+                zf.writestr(&#34;backup_manifest.json&#34;, manifest_json.encode(&#34;utf-8&#34;))
+
+        return {
+            &#34;archive_bytes&#34;: zip_buf.getvalue(),
+            &#34;config_yaml&#34;: config_yaml_text,
+            &#34;keybag_json&#34;: keybag_json,
+            &#34;vault_keyset_json&#34;: keyset_json,
+            &#34;manifest_json&#34;: manifest_json,
+            &#34;inventory_sha256&#34;: inv_sha,
+            &#34;security_mode&#34;: &#34;enc:v2&#34; if v2_active else &#34;legacy&#34;,
+            &#34;username&#34;: username,
+            &#34;effective_sync_instance&#34;: eff_inst,
+            &#34;has_enc_v2&#34;: bool(v2_active),
+            &#34;restore_challenge_nonce&#34;: restore_challenge_nonce,
+        }
+
+    def import_user_backup_bundle(
+        self,
+        *,
+        archive_bytes: bytes = b&#34;&#34;,
+        config_yaml: str = &#34;&#34;,
+        keybag_json: str = &#34;&#34;,
+        vault_keyset_json: str = &#34;&#34;,
+        expected_inventory_sha256: str = &#34;&#34;,
+        restore_config: bool = True,
+        restore_nodes: bool = True,
+        restore_ai: bool = False,
+        restore_mcp: bool = False,
+        allow_high_kdf_cost: bool = False,
+        adopt_vault: bool = False,
+        passphrase: str | None = None,
+        recovery_key: str | None = None,
+    ) -&gt; dict[str, Any]:
+        &#34;&#34;&#34;Validate &amp; apply a user backup bundle uniformly via SyncService, stripping host-local keys.&#34;&#34;&#34;
+        import tempfile
+        from contextlib import suppress
+
+        from .sync_service import SyncService
+
+        cfg = self.config
+        if not archive_bytes:
+            if not config_yaml:
+                raise InvalidConfigurationError(&#34;User backup bundle missing archive_bytes and config_yaml&#34;)
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, &#34;w&#34;, compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(&#34;config.yaml&#34;, config_yaml.encode(&#34;utf-8&#34;))
+                if keybag_json:
+                    zf.writestr(&#34;keybag.portable.json&#34;, keybag_json.encode(&#34;utf-8&#34;))
+                if vault_keyset_json:
+                    zf.writestr(VAULT_KEYSET_FILENAME, (vault_keyset_json.strip() + &#34;\n&#34;).encode(&#34;utf-8&#34;))
+            archive_bytes = zbuf.getvalue()
+
+        if expected_inventory_sha256:
+            with cfg._mutation_lock:
+                cur_sha = canonical_inventory_sha256(cfg.connections, cfg.profiles)
+            if cur_sha != expected_inventory_sha256:
+                raise InvalidConfigurationError(
+                    &#34;Workspace inventory changed concurrently (CAS inventory_sha256 mismatch)&#34;
+                )
+
+        sync_svc = SyncService(cfg)
+        with tempfile.NamedTemporaryFile(suffix=&#34;.zip&#34;, delete=False) as tf:
+            tf.write(archive_bytes)
+            tmp_zip = tf.name
+        try:
+            ok = sync_svc.perform_restore(
+                tmp_zip,
+                restore_config=bool(restore_config),
+                restore_nodes=bool(restore_nodes),
+                restore_ai=bool(restore_ai),
+                restore_mcp=bool(restore_mcp),
+                allow_high_kdf_cost=bool(allow_high_kdf_cost),
+                adopt_vault=bool(adopt_vault),
+                passphrase=passphrase,
+                recovery_key=recovery_key,
+                interactive=False,
+                _strip_host_local=bool(self._is_remote_user_workspace),
+                _skip_sync_pending_lock=True,
+                _allow_zk_server_commit=bool(self._is_remote_user_workspace),
+            )
+        finally:
+            with suppress(OSError):
+                os.unlink(tmp_zip)
+        if not ok:
+            raise InvalidConfigurationError(&#34;Failed to restore user backup bundle&#34;)
+        if self._is_remote_user_workspace:
+            with cfg._mutation_lock:
+                changed = False
+                for hk in (&#34;sync_instance&#34;, &#34;sync_retention&#34;):
+                    if hk in cfg.config:
+                        cfg.config.pop(hk, None)
+                        changed = True
+                if changed:
+                    cfg._saveconfig_unlocked(cfg.file, _raise_on_error=True)
+        return {
+            &#34;status&#34;: &#34;imported&#34;,
+            &#34;inventory_sha256&#34;: canonical_inventory_sha256(cfg.connections, cfg.profiles),
+        }</code></pre>
 </details>
 <div class="desc"><p>Business logic for general application settings and state configuration.</p>
 <p>Initialize the service.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>config</code></strong></dt>
 <dd>An instance of configfile (or None to instantiate a new one/use global context).</dd>
 </dl></div>
@@ -195,18 +468,142 @@ el.replaceWith(d);
 <div class="desc"><p>Apply 'dark', 'light' theme or load a YAML theme file and save it to the configuration.</p></div>
 </dd>
 <dt id="connpy.services.config_service.ConfigService.encrypt_password"><code class="name flex">
-<span>def <span class="ident">encrypt_password</span></span>(<span>self, password)</span>
+<span>def <span class="ident">encrypt_password</span></span>(<span>self, password, *, owner_scope: str = '', field_type: str = '')</span>
 </code></dt>
 <dd>
 <details class="source">
 <summary>
 <span>Expand source code</span>
 </summary>
-<pre><code class="python">def encrypt_password(self, password):
-    &#34;&#34;&#34;Encrypt a password using the application&#39;s configuration encryption key.&#34;&#34;&#34;
+<pre><code class="python">def encrypt_password(self, password, *, owner_scope: str = &#34;&#34;, field_type: str = &#34;&#34;):
+    &#34;&#34;&#34;Encrypt a password using enc:v2 AAD scoping (when active) or legacy RSA.&#34;&#34;&#34;
+    if owner_scope or field_type or self._is_v2_cfg():
+        return self.config.encrypt(password, owner_scope=owner_scope, field_type=field_type)
     return self.config.encrypt(password)</code></pre>
 </details>
-<div class="desc"><p>Encrypt a password using the application's configuration encryption key.</p></div>
+<div class="desc"><p>Encrypt a password using enc:v2 AAD scoping (when active) or legacy RSA.</p></div>
+</dd>
+<dt id="connpy.services.config_service.ConfigService.encrypt_password_envelope"><code class="name flex">
+<span>def <span class="ident">encrypt_password_envelope</span></span>(<span>self, password: str, *, owner_scope: str = '', field_type: str = '') ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def encrypt_password_envelope(
+    self,
+    password: str,
+    *,
+    owner_scope: str = &#34;&#34;,
+    field_type: str = &#34;&#34;,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Encrypt password and return value, v2_active flag, and active kek_kid metadata.&#34;&#34;&#34;
+    v2_active = self._is_v2_cfg()
+    encrypted = self.encrypt_password(
+        password,
+        owner_scope=owner_scope,
+        field_type=field_type,
+    )
+    kek_kid = &#34;&#34;
+    if v2_active:
+        store = getattr(self.config, &#34;secret_store&#34;, None)
+        if store is not None:
+            kek_kid = str(store.read_keybag_public_header().get(&#34;kek_kid&#34;) or &#34;&#34;)
+    return {
+        &#34;value&#34;: encrypted,
+        &#34;v2_active&#34;: bool(v2_active),
+        &#34;kek_kid&#34;: kek_kid,
+    }</code></pre>
+</details>
+<div class="desc"><p>Encrypt password and return value, v2_active flag, and active kek_kid metadata.</p></div>
+</dd>
+<dt id="connpy.services.config_service.ConfigService.export_user_backup_bundle"><code class="name flex">
+<span>def <span class="ident">export_user_backup_bundle</span></span>(<span>self,<br>*,<br>username: str = '',<br>include_ai_sessions: bool = False,<br>include_plugins: bool = False,<br>restore_challenge_nonce: str = '') ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def export_user_backup_bundle(
+    self,
+    *,
+    username: str = &#34;&#34;,
+    include_ai_sessions: bool = False,
+    include_plugins: bool = False,
+    restore_challenge_nonce: str = &#34;&#34;,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Export zero-knowledge encrypted user workspace state (stripping .osk and local device slots).&#34;&#34;&#34;
+    cfg = self.config
+    defaultdir = getattr(cfg, &#34;defaultdir&#34;, &#34;&#34;) or &#34;&#34;
+    if not defaultdir or not os.path.isdir(defaultdir):
+        raise InvalidConfigurationError(&#34;User configuration directory is unavailable for backup export&#34;)
+
+    with cfg._mutation_lock:
+        doc = {
+            &#34;config&#34;: deepcopy(cfg.config),
+            &#34;connections&#34;: deepcopy(cfg.connections),
+            &#34;profiles&#34;: deepcopy(cfg.profiles),
+        }
+        if isinstance(doc.get(&#34;config&#34;), dict) and self._is_remote_user_workspace:
+            doc[&#34;config&#34;].pop(&#34;sync_instance&#34;, None)
+            doc[&#34;config&#34;].pop(&#34;sync_retention&#34;, None)
+        inv_sha = canonical_inventory_sha256(doc[&#34;connections&#34;], doc[&#34;profiles&#34;])
+        v2_active = self._is_v2_cfg()
+
+    config_yaml_text = yaml.dump(
+        doc,
+        Dumper=NoAliasDumper,
+        default_flow_style=False,
+        sort_keys=False,
+    )
+    keybag_json = &#34;&#34;
+    keyset_json = &#34;&#34;
+    if v2_active:
+        kb_path = os.path.join(defaultdir, KEYBAG_FILENAME)
+        ks_path = os.path.join(defaultdir, VAULT_KEYSET_FILENAME)
+        hdr = read_keybag_public_header(kb_path)
+        portable_kb = export_portable_keybag_dict(hdr)
+        keybag_json = json.dumps(portable_kb, indent=2, sort_keys=False)
+        keyset_json = read_regular_0600_text(ks_path, strict_mode=True, max_bytes=1024).strip()
+
+    eff_inst = get_effective_sync_instance(cfg) or &#34;&#34;
+    manifest = {
+        &#34;schema_version&#34;: 2 if v2_active else 1,
+        &#34;scope&#34;: &#34;remote-user&#34; if self._is_remote_user_workspace else &#34;local&#34;,
+        &#34;username&#34;: username,
+        &#34;sync_instance&#34;: eff_inst,
+        &#34;inventory_sha256&#34;: inv_sha,
+        &#34;has_enc_v2&#34;: v2_active,
+        &#34;include_ai_sessions&#34;: bool(include_ai_sessions),
+        &#34;include_plugins&#34;: bool(include_plugins),
+    }
+    manifest_json = json.dumps(manifest, sort_keys=True)
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, &#34;w&#34;, compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(&#34;config.yaml&#34;, config_yaml_text.encode(&#34;utf-8&#34;))
+        if v2_active:
+            zf.writestr(&#34;keybag.portable.json&#34;, keybag_json.encode(&#34;utf-8&#34;))
+            zf.writestr(VAULT_KEYSET_FILENAME, (keyset_json + &#34;\n&#34;).encode(&#34;utf-8&#34;))
+            zf.writestr(&#34;backup_manifest.json&#34;, manifest_json.encode(&#34;utf-8&#34;))
+
+    return {
+        &#34;archive_bytes&#34;: zip_buf.getvalue(),
+        &#34;config_yaml&#34;: config_yaml_text,
+        &#34;keybag_json&#34;: keybag_json,
+        &#34;vault_keyset_json&#34;: keyset_json,
+        &#34;manifest_json&#34;: manifest_json,
+        &#34;inventory_sha256&#34;: inv_sha,
+        &#34;security_mode&#34;: &#34;enc:v2&#34; if v2_active else &#34;legacy&#34;,
+        &#34;username&#34;: username,
+        &#34;effective_sync_instance&#34;: eff_inst,
+        &#34;has_enc_v2&#34;: bool(v2_active),
+        &#34;restore_challenge_nonce&#34;: restore_challenge_nonce,
+    }</code></pre>
+</details>
+<div class="desc"><p>Export zero-knowledge encrypted user workspace state (stripping .osk and local device slots).</p></div>
 </dd>
 <dt id="connpy.services.config_service.ConfigService.get_default_dir"><code class="name flex">
 <span>def <span class="ident">get_default_dir</span></span>(<span>self) ‑> str</span>
@@ -223,20 +620,146 @@ el.replaceWith(d);
 <div class="desc"><p>Get the default configuration directory.</p></div>
 </dd>
 <dt id="connpy.services.config_service.ConfigService.get_settings"><code class="name flex">
-<span>def <span class="ident">get_settings</span></span>(<span>self) ‑> Dict[str, Any]</span>
+<span>def <span class="ident">get_settings</span></span>(<span>self) ‑> dict[str, typing.Any]</span>
 </code></dt>
 <dd>
 <details class="source">
 <summary>
 <span>Expand source code</span>
 </summary>
-<pre><code class="python">def get_settings(self) -&gt; Dict[str, Any]:
-    &#34;&#34;&#34;Get the global configuration settings block.&#34;&#34;&#34;
-    settings = self.config.config.copy()
+<pre><code class="python">def get_settings(self) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Get personal configuration settings block, stripping residual server-only keys.&#34;&#34;&#34;
+    raw_cfg = getattr(self.config, &#34;config&#34;, None)
+    settings = deepcopy(raw_cfg) if isinstance(raw_cfg, dict) else {}
+    for srv_key in SERVER_ONLY_SETTING_KEYS:
+        settings.pop(srv_key, None)
+    if isinstance(settings.get(&#34;tls&#34;), dict):
+        settings[&#34;tls&#34;] = {
+            k: v for k, v in settings[&#34;tls&#34;].items() if k in ALLOWED_CLIENT_TLS_KEYS
+        }
     settings[&#34;configfolder&#34;] = self.config.defaultdir
+    if self._is_v2_cfg():
+        cur_msv = settings.get(&#34;min_security_version&#34;, 1)
+        eff_msv = cur_msv if isinstance(cur_msv, int) and not isinstance(cur_msv, bool) else 1
+        settings[&#34;min_security_version&#34;] = max(2, eff_msv)
     return settings</code></pre>
 </details>
-<div class="desc"><p>Get the global configuration settings block.</p></div>
+<div class="desc"><p>Get personal configuration settings block, stripping residual server-only keys.</p></div>
+</dd>
+<dt id="connpy.services.config_service.ConfigService.import_user_backup_bundle"><code class="name flex">
+<span>def <span class="ident">import_user_backup_bundle</span></span>(<span>self,<br>*,<br>archive_bytes: bytes = b'',<br>config_yaml: str = '',<br>keybag_json: str = '',<br>vault_keyset_json: str = '',<br>expected_inventory_sha256: str = '',<br>restore_config: bool = True,<br>restore_nodes: bool = True,<br>restore_ai: bool = False,<br>restore_mcp: bool = False,<br>allow_high_kdf_cost: bool = False,<br>adopt_vault: bool = False,<br>passphrase: str | None = None,<br>recovery_key: str | None = None) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def import_user_backup_bundle(
+    self,
+    *,
+    archive_bytes: bytes = b&#34;&#34;,
+    config_yaml: str = &#34;&#34;,
+    keybag_json: str = &#34;&#34;,
+    vault_keyset_json: str = &#34;&#34;,
+    expected_inventory_sha256: str = &#34;&#34;,
+    restore_config: bool = True,
+    restore_nodes: bool = True,
+    restore_ai: bool = False,
+    restore_mcp: bool = False,
+    allow_high_kdf_cost: bool = False,
+    adopt_vault: bool = False,
+    passphrase: str | None = None,
+    recovery_key: str | None = None,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Validate &amp; apply a user backup bundle uniformly via SyncService, stripping host-local keys.&#34;&#34;&#34;
+    import tempfile
+    from contextlib import suppress
+
+    from .sync_service import SyncService
+
+    cfg = self.config
+    if not archive_bytes:
+        if not config_yaml:
+            raise InvalidConfigurationError(&#34;User backup bundle missing archive_bytes and config_yaml&#34;)
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, &#34;w&#34;, compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(&#34;config.yaml&#34;, config_yaml.encode(&#34;utf-8&#34;))
+            if keybag_json:
+                zf.writestr(&#34;keybag.portable.json&#34;, keybag_json.encode(&#34;utf-8&#34;))
+            if vault_keyset_json:
+                zf.writestr(VAULT_KEYSET_FILENAME, (vault_keyset_json.strip() + &#34;\n&#34;).encode(&#34;utf-8&#34;))
+        archive_bytes = zbuf.getvalue()
+
+    if expected_inventory_sha256:
+        with cfg._mutation_lock:
+            cur_sha = canonical_inventory_sha256(cfg.connections, cfg.profiles)
+        if cur_sha != expected_inventory_sha256:
+            raise InvalidConfigurationError(
+                &#34;Workspace inventory changed concurrently (CAS inventory_sha256 mismatch)&#34;
+            )
+
+    sync_svc = SyncService(cfg)
+    with tempfile.NamedTemporaryFile(suffix=&#34;.zip&#34;, delete=False) as tf:
+        tf.write(archive_bytes)
+        tmp_zip = tf.name
+    try:
+        ok = sync_svc.perform_restore(
+            tmp_zip,
+            restore_config=bool(restore_config),
+            restore_nodes=bool(restore_nodes),
+            restore_ai=bool(restore_ai),
+            restore_mcp=bool(restore_mcp),
+            allow_high_kdf_cost=bool(allow_high_kdf_cost),
+            adopt_vault=bool(adopt_vault),
+            passphrase=passphrase,
+            recovery_key=recovery_key,
+            interactive=False,
+            _strip_host_local=bool(self._is_remote_user_workspace),
+            _skip_sync_pending_lock=True,
+            _allow_zk_server_commit=bool(self._is_remote_user_workspace),
+        )
+    finally:
+        with suppress(OSError):
+            os.unlink(tmp_zip)
+    if not ok:
+        raise InvalidConfigurationError(&#34;Failed to restore user backup bundle&#34;)
+    if self._is_remote_user_workspace:
+        with cfg._mutation_lock:
+            changed = False
+            for hk in (&#34;sync_instance&#34;, &#34;sync_retention&#34;):
+                if hk in cfg.config:
+                    cfg.config.pop(hk, None)
+                    changed = True
+            if changed:
+                cfg._saveconfig_unlocked(cfg.file, _raise_on_error=True)
+    return {
+        &#34;status&#34;: &#34;imported&#34;,
+        &#34;inventory_sha256&#34;: canonical_inventory_sha256(cfg.connections, cfg.profiles),
+    }</code></pre>
+</details>
+<div class="desc"><p>Validate &amp; apply a user backup bundle uniformly via SyncService, stripping host-local keys.</p></div>
+</dd>
+<dt id="connpy.services.config_service.ConfigService.is_v2_security_active"><code class="name flex">
+<span>def <span class="ident">is_v2_security_active</span></span>(<span>self) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def is_v2_security_active(self) -&gt; bool:
+    &#34;&#34;&#34;Return True if local vault or bound remote ConfigStub has enc:v2 enabled.&#34;&#34;&#34;
+    bound_self = getattr(getattr(self, &#34;encrypt_password&#34;, None), &#34;__self__&#34;, None)
+    if (
+        bound_self is not None
+        and bound_self is not self
+        and not _is_mock_obj(bound_self)
+        and callable(getattr(bound_self, &#34;is_v2_security_active&#34;, None))
+    ):
+        return bool(bound_self.is_v2_security_active())
+    return self._is_v2_cfg()</code></pre>
+</details>
+<div class="desc"><p>Return True if local vault or bound remote ConfigStub has enc:v2 enabled.</p></div>
 </dd>
 <dt id="connpy.services.config_service.ConfigService.set_config_folder"><code class="name flex">
 <span>def <span class="ident">set_config_folder</span></span>(<span>self, folder_path: str)</span>
@@ -247,20 +770,17 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def set_config_folder(self, folder_path: str):
-    &#34;&#34;&#34;Set the default location for config file by writing to ~/.config/conn/.folder&#34;&#34;&#34;
-    if not os.path.isdir(folder_path):
-        raise ConnpyError(f&#34;readable_dir:{folder_path} is not a valid path&#34;)
-        
-    pathfile = os.path.join(self.config.anchor_path, &#34;.folder&#34;)
-    folder = os.path.abspath(folder_path).rstrip(&#39;/&#39;)
-    
+    &#34;&#34;&#34;Set the default location for config file by writing atomically to .folder (0o600).&#34;&#34;&#34;
+    from ..auth_token_store import write_safe_folder_pointer
+
     try:
-        with open(pathfile, &#34;w&#34;) as f:
-            f.write(str(folder))
+        write_safe_folder_pointer(self.config.anchor_path, folder_path)
+    except ConnpyError:
+        raise
     except Exception as e:
-        raise ConnpyError(f&#34;Failed to save config folder: {e}&#34;)</code></pre>
+        raise ConnpyError(f&#34;Failed to save config folder: {e}&#34;) from e</code></pre>
 </details>
-<div class="desc"><p>Set the default location for config file by writing to ~/.config/conn/.folder</p></div>
+<div class="desc"><p>Set the default location for config file by writing atomically to .folder (0o600).</p></div>
 </dd>
 <dt id="connpy.services.config_service.ConfigService.update_setting"><code class="name flex">
 <span>def <span class="ident">update_setting</span></span>(<span>self, key, value)</span>
@@ -271,11 +791,61 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def update_setting(self, key, value):
-    &#34;&#34;&#34;Update a setting in the configuration file.&#34;&#34;&#34;
+    &#34;&#34;&#34;Update a personal setting in config.yaml, rejecting server-daemon &amp; host-local remote-workspace keys.&#34;&#34;&#34;
+    if self._is_remote_user_workspace and key in {&#34;sync_instance&#34;, &#34;sync_retention&#34;}:
+        raise InvalidConfigurationError(
+            f&#34;Setting &#39;{key}&#39; is strictly host-local and cannot be configured on a remote-user server workspace&#34;
+        )
+    if key == &#34;sync_instance&#34; and value is not None:
+        try:
+            value = validate_sync_instance(value)
+        except (TypeError, ValueError) as exc:
+            raise InvalidConfigurationError(str(exc)) from None
+    elif key == &#34;sync_retention&#34; and value is not None:
+        try:
+            value = validate_sync_retention(value)
+        except (TypeError, ValueError) as exc:
+            raise InvalidConfigurationError(str(exc)) from None
+    if key in SERVER_ONLY_SETTING_KEYS or key == &#34;configfolder&#34;:
+        raise InvalidConfigurationError(
+            f&#34;Setting &#39;{key}&#39; is managed locally in server.yaml (run &#39;connpy server&#39;) &#34;
+            &#34;and cannot be modified via ConfigService.update_setting&#34;
+        )
+    if isinstance(key, str) and key.startswith(&#34;tls.&#34;):
+        raise InvalidConfigurationError(
+            f&#34;Dotted setting &#39;{key}&#39; is rejected; server TLS settings belong in server.yaml &#34;
+            &#34;and client TLS settings must use dict &#39;tls&#39; with allowed client keys only&#34;
+        )
+    if key == &#34;tls&#34;:
+        if not isinstance(value, dict):
+            raise InvalidConfigurationError(
+                &#34;Personal &#39;tls&#39; setting must be a dict containing only client keys &#34;
+                f&#34;{sorted(ALLOWED_CLIENT_TLS_KEYS)}&#34;
+            )
+        disallowed = set(value.keys()) - ALLOWED_CLIENT_TLS_KEYS
+        if disallowed:
+            raise InvalidConfigurationError(
+                f&#34;Server TLS keys {sorted(disallowed)} are not permitted in personal config.yaml; &#34;
+                f&#34;allowed client TLS keys are {sorted(ALLOWED_CLIENT_TLS_KEYS)}&#34;
+            )
+    if key == &#34;unlock_ttl_seconds&#34; and value is not None:
+        if isinstance(value, float) and not isinstance(value, bool) and math.isfinite(value) and value.is_integer():
+            value = int(value)
+        value = parse_unlock_ttl(value)
+    elif key == &#34;auto_cache_interactive_unlock&#34; and value is not None and not isinstance(value, bool):
+        raise InvalidConfigurationError(&#34;auto_cache_interactive_unlock must be a boolean&#34;)
+    cfg = self.config
+    if (
+        cfg is not None
+        and not _is_mock_obj(cfg)
+        and callable(getattr(cfg, &#34;transactional_update&#34;, None))
+    ):
+        cfg.transactional_update(lambda c: c.config.__setitem__(key, value))
+        return
     self.config.config[key] = value
     self.config._saveconfig(self.config.file)</code></pre>
 </details>
-<div class="desc"><p>Update a setting in the configuration file.</p></div>
+<div class="desc"><p>Update a personal setting in config.yaml, rejecting server-daemon &amp; host-local remote-workspace keys.</p></div>
 </dd>
 </dl>
 <h3>Inherited members</h3>
@@ -307,8 +877,12 @@ el.replaceWith(d);
 <ul class="">
 <li><code><a title="connpy.services.config_service.ConfigService.apply_theme_from_file" href="#connpy.services.config_service.ConfigService.apply_theme_from_file">apply_theme_from_file</a></code></li>
 <li><code><a title="connpy.services.config_service.ConfigService.encrypt_password" href="#connpy.services.config_service.ConfigService.encrypt_password">encrypt_password</a></code></li>
+<li><code><a title="connpy.services.config_service.ConfigService.encrypt_password_envelope" href="#connpy.services.config_service.ConfigService.encrypt_password_envelope">encrypt_password_envelope</a></code></li>
+<li><code><a title="connpy.services.config_service.ConfigService.export_user_backup_bundle" href="#connpy.services.config_service.ConfigService.export_user_backup_bundle">export_user_backup_bundle</a></code></li>
 <li><code><a title="connpy.services.config_service.ConfigService.get_default_dir" href="#connpy.services.config_service.ConfigService.get_default_dir">get_default_dir</a></code></li>
 <li><code><a title="connpy.services.config_service.ConfigService.get_settings" href="#connpy.services.config_service.ConfigService.get_settings">get_settings</a></code></li>
+<li><code><a title="connpy.services.config_service.ConfigService.import_user_backup_bundle" href="#connpy.services.config_service.ConfigService.import_user_backup_bundle">import_user_backup_bundle</a></code></li>
+<li><code><a title="connpy.services.config_service.ConfigService.is_v2_security_active" href="#connpy.services.config_service.ConfigService.is_v2_security_active">is_v2_security_active</a></code></li>
 <li><code><a title="connpy.services.config_service.ConfigService.set_config_folder" href="#connpy.services.config_service.ConfigService.set_config_folder">set_config_folder</a></code></li>
 <li><code><a title="connpy.services.config_service.ConfigService.update_setting" href="#connpy.services.config_service.ConfigService.update_setting">update_setting</a></code></li>
 </ul>
@@ -319,7 +893,7 @@ el.replaceWith(d);
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

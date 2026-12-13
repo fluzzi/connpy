@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.cli.config_handler API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -78,6 +78,8 @@ el.replaceWith(d);
             &#34;service_mode&#34;: self.set_service_mode,
             &#34;remote_host&#34;: self.set_remote_host,
             &#34;sync_remote&#34;: self.set_sync_remote,
+            &#34;sync_instance&#34;: self.set_sync_instance,
+            &#34;sync_retention&#34;: self.set_sync_retention,
             &#34;shell_command&#34;: self.set_shell_config,
             &#34;shell_prompt&#34;: self.set_shell_config,
             &#34;shell_os&#34;: self.set_shell_config,
@@ -86,6 +88,9 @@ el.replaceWith(d);
             &#34;max_hop_host_attempts&#34;: self.set_auth_budget,
             &#34;max_global_user_attempts&#34;: self.set_auth_budget,
             &#34;disable_fallback_on_insecure_hostkey&#34;: self.set_disable_fallback_on_insecure_hostkey,
+            &#34;unlock_ttl_seconds&#34;: self.set_unlock_ttl,
+            &#34;auto_cache_interactive_unlock&#34;: self.set_auto_cache_unlock,
+            &#34;tls_ca_cert&#34;: self.set_ca_cert,
         }
         handler = actions.get(getattr(args, &#34;command&#34;, None))
         if handler:
@@ -96,43 +101,61 @@ el.replaceWith(d);
 
     def show_config(self, args):
         settings = self.app.services.config_svc.get_settings()
-        yaml_str = yaml.dump(settings, sort_keys=False, default_flow_style=False)
+        masked_settings = mask_cli_display_data(settings)
+        yaml_str = yaml.dump(masked_settings, sort_keys=False, default_flow_style=False)
         printer.data(&#34;Current Configuration&#34;, yaml_str)
 
     def set_service_mode(self, args):
         new_mode = args.data[0]
-        if new_mode == &#34;remote&#34;:
-            settings = self.app.services.config_svc.get_settings()
-            if not settings.get(&#34;remote_host&#34;):
-                printer.error(&#34;Remote host must be configured before switching to remote mode&#34;)
-                return
-        
-        self.app.services.config_svc.update_setting(&#34;service_mode&#34;, new_mode)
-        
-        # Immediate sync of fzf/text cache files for the new mode
-        try:
-            # 1. Clear old cache files to avoid discrepancies if fetch fails
-            self.app.config._generate_nodes_cache(nodes=[], folders=[], profiles=[])
-            
-            # 2. Re-initialize services for the new mode
-            from ..services.provider import ServiceProvider
-            settings = self.app.services.config_svc.get_settings()
-            new_services = ServiceProvider(self.app.config, mode=new_mode, remote_host=settings.get(&#34;remote_host&#34;))
-            
-            # 3. Fetch data from new mode and generate cache
-            nodes = new_services.nodes.list_nodes()
-            folders = new_services.nodes.list_folders()
-            profiles = new_services.profiles.list_profiles()
-            new_services.nodes.generate_cache(nodes=nodes, folders=folders, profiles=profiles)
-            
-            printer.success(&#34;Config saved&#34;)
-        except Exception as e:
-            printer.success(&#34;Config saved&#34;)
-            printer.warning(f&#34;Note: Could not synchronize fzf cache: {e}&#34;)
+        settings = self.app.services.config_svc.get_settings()
+        remote_host = settings.get(&#34;remote_host&#34;)
+        if new_mode == &#34;remote&#34; and not remote_host:
+            printer.error(&#34;Remote host must be configured before switching to remote mode&#34;)
+            return
 
+        from ..services.provider import ServiceProvider
+
+        allow_insecure = resolve_allow_insecure_legacy(args=args, app=self.app)
+        prior_mode = settings.get(&#34;service_mode&#34;, &#34;local&#34;)
+        new_services = ServiceProvider(
+            self.app.config,
+            mode=new_mode,
+            remote_host=remote_host,
+            allow_insecure_legacy=allow_insecure,
+        )
+        try:
+            try:
+                self.app.services.config_svc.update_setting(&#34;service_mode&#34;, new_mode)
+            except Exception:
+                if isinstance(getattr(self.app.config, &#34;config&#34;, None), dict):
+                    self.app.config.config[&#34;service_mode&#34;] = prior_mode
+                raise
+
+            # Immediate sync of fzf/text cache files for the new mode
+            try:
+                self.app.config._generate_nodes_cache(nodes=[], folders=[], profiles=[])
+                nodes = new_services.nodes.list_nodes()
+                folders = new_services.nodes.list_folders()
+                profiles = new_services.profiles.list_profiles()
+                new_services.nodes.generate_cache(nodes=nodes, folders=folders, profiles=profiles)
+                printer.success(&#34;Config saved&#34;)
+            except Exception as e:  # noqa: BLE001
+                printer.success(&#34;Config saved&#34;)
+                printer.warning(f&#34;Note: Could not synchronize fzf cache: {e}&#34;)
+        finally:
+            new_services.close()
 
     def set_remote_host(self, args):
-        self.app.services.config_svc.update_setting(&#34;remote_host&#34;, args.data[0])
+        from ..grpc_layer.tls import parse_grpc_endpoint
+
+        allow_insecure = resolve_allow_insecure_legacy(args=args, app=self.app)
+        ep = parse_grpc_endpoint(args.data[0], allow_insecure_legacy=allow_insecure)
+        if ep.scheme == &#34;grpc&#34; and not ep.is_loopback:
+            printer.warning(
+                f&#34;Configured insecure non-loopback endpoint &#39;{ep.normalized_config_value}&#39; via --allow-insecure-legacy. &#34;
+                &#34;Switch to &#39;grpcs://&#39; as soon as the server supports TLS.&#34;
+            )
+        self.app.services.config_svc.update_setting(&#34;remote_host&#34;, ep.normalized_config_value)
         printer.success(&#34;Config saved&#34;)
 
     def set_theme(self, args):
@@ -189,7 +212,15 @@ el.replaceWith(d);
             settings = self.app.services.config_svc.get_settings()
             aiconfig = settings.get(&#34;ai&#34;, {})
             val = args.data[0]
-            
+            cfg_svc = self.app.services.config_svc
+            v2_active = False
+            if not _is_mock_obj(cfg_svc):
+                fn = getattr(cfg_svc, &#34;is_v2_security_active&#34;, None)
+                if callable(fn) and not _is_mock_obj(fn):
+                    res = fn()
+                    if isinstance(res, bool):
+                        v2_active = res
+
             # Check for unset/clear request
             if val.lower() in [&#34;none&#34;, &#34;clear&#34;, &#34;&#34;]:
                 if args.command in aiconfig:
@@ -199,13 +230,52 @@ el.replaceWith(d);
                 if args.command in [&#34;engineer_auth&#34;, &#34;architect_auth&#34;]:
                     parsed_val = self._parse_auth_value(val)
                     if parsed_val is not None:
+                        if (
+                            v2_active
+                            and isinstance(parsed_val, dict)
+                            and isinstance(parsed_val.get(&#34;api_key&#34;), str)
+                            and parsed_val[&#34;api_key&#34;] != &#34;&#34;
+                            and not parsed_val[&#34;api_key&#34;].startswith((&#34;$&#34;, &#34;@&#34;))
+                            and not is_enc_v2_blob(parsed_val[&#34;api_key&#34;])
+                        ):
+                            ft = (
+                                &#34;ai.engineer.api_key&#34;
+                                if args.command == &#34;engineer_auth&#34;
+                                else &#34;ai.architect.api_key&#34;
+                            )
+                            enc_ak = cfg_svc.encrypt_password(
+                                parsed_val[&#34;api_key&#34;],
+                                owner_scope=&#34;global:ai&#34;,
+                                field_type=ft,
+                            )
+                            if not is_enc_v2_blob(enc_ak):
+                                raise SecretFormatSkewError(&#34;Expected enc:v2 envelope for AI API key&#34;)
+                            parsed_val[&#34;api_key&#34;] = enc_ak
                         aiconfig[args.command] = parsed_val
                     else:
                         if args.command in aiconfig:
                             del aiconfig[args.command]
                 else:
+                    if (
+                        v2_active
+                        and args.command in (&#34;engineer_api_key&#34;, &#34;architect_api_key&#34;)
+                        and not val.startswith((&#34;$&#34;, &#34;@&#34;))
+                        and not is_enc_v2_blob(val)
+                    ):
+                        ft = (
+                            &#34;ai.engineer.api_key&#34;
+                            if args.command == &#34;engineer_api_key&#34;
+                            else &#34;ai.architect.api_key&#34;
+                        )
+                        val = cfg_svc.encrypt_password(
+                            val,
+                            owner_scope=&#34;global:ai&#34;,
+                            field_type=ft,
+                        )
+                        if not is_enc_v2_blob(val):
+                            raise SecretFormatSkewError(&#34;Expected enc:v2 envelope for AI API key&#34;)
                     aiconfig[args.command] = val
-            
+
             self.app.services.config_svc.update_setting(&#34;ai&#34;, aiconfig)
             printer.success(&#34;Config saved&#34;)
         except (ConnpyError, InvalidConfigurationError) as e:
@@ -320,7 +390,196 @@ el.replaceWith(d);
             &#34;disable_fallback_on_insecure_hostkey&#34;,
             val,
         )
-        printer.success(&#34;Config saved&#34;)</code></pre>
+        printer.success(&#34;Config saved&#34;)
+
+    def set_unlock_ttl(self, args):
+        raw_val = args.data[0] if isinstance(args.data, list) else args.data
+        try:
+            ttl = parse_unlock_ttl(raw_val)
+        except InvalidConfigurationError as exc:
+            printer.error(str(exc))
+            raise
+        self.app.services.config_svc.update_setting(&#34;unlock_ttl_seconds&#34;, ttl)
+        printer.success(&#34;Config saved&#34;)
+
+    def set_sync_instance(self, args):
+        &#34;&#34;&#34;Always store host-local sync_instance in the local config.yaml (never on remote server).&#34;&#34;&#34;
+        raw_val = args.data[0] if isinstance(args.data, list) else args.data
+        try:
+            val = validate_sync_instance(raw_val)
+        except (ValueError, TypeError) as exc:
+            printer.error(str(exc))
+            raise InvalidConfigurationError(str(exc)) from None
+        from ..services.config_service import ConfigService
+
+        cfg_obj = self.app.config
+        if _is_mock_obj(cfg_obj):
+            cfg_obj.config[&#34;sync_instance&#34;] = val
+            cfg_obj._saveconfig(cfg_obj.file)
+        else:
+            ConfigService(cfg_obj, is_remote_user_workspace=False).update_setting(&#34;sync_instance&#34;, val)
+        printer.success(f&#34;Local sync_instance set to &#39;{val}&#39;.&#34;)
+
+    def set_sync_retention(self, args):
+        &#34;&#34;&#34;Always store host-local sync_retention in the local config.yaml (never on remote server).&#34;&#34;&#34;
+        raw_val = args.data[0] if isinstance(args.data, list) else args.data
+        if isinstance(raw_val, bool):
+            raise InvalidConfigurationError(&#34;Invalid sync_retention: boolean is not permitted&#34;)
+        if isinstance(raw_val, int):
+            parsed = raw_val
+        elif isinstance(raw_val, str) and re.fullmatch(r&#34;[+-]?\d+&#34;, raw_val.strip()):
+            parsed = int(raw_val.strip())
+        else:
+            raise InvalidConfigurationError(
+                f&#34;Invalid sync_retention: expected integer in 1..500, got {raw_val!r}&#34;
+            )
+        try:
+            val = validate_sync_retention(parsed)
+        except (ValueError, TypeError) as exc:
+            printer.error(str(exc))
+            raise InvalidConfigurationError(str(exc)) from None
+        from ..services.config_service import ConfigService
+
+        cfg_obj = self.app.config
+        if _is_mock_obj(cfg_obj):
+            cfg_obj.config[&#34;sync_retention&#34;] = val
+            cfg_obj._saveconfig(cfg_obj.file)
+        else:
+            ConfigService(cfg_obj, is_remote_user_workspace=False).update_setting(&#34;sync_retention&#34;, val)
+        printer.success(f&#34;Local sync_retention set to {val}.&#34;)
+
+    def set_auto_cache_unlock(self, args):
+        raw_val = args.data[0] if isinstance(args.data, list) else args.data
+        if isinstance(raw_val, bool):
+            val = raw_val
+        elif isinstance(raw_val, str) and raw_val.strip().lower() in (&#34;true&#34;, &#34;false&#34;):
+            val = raw_val.strip().lower() == &#34;true&#34;
+        else:
+            msg = &#34;Invalid auto_cache_interactive_unlock: expected &#39;true&#39; or &#39;false&#39;&#34;
+            printer.error(msg)
+            raise InvalidConfigurationError(msg)
+        self.app.services.config_svc.update_setting(&#34;auto_cache_interactive_unlock&#34;, val)
+        printer.success(&#34;Config saved&#34;)
+
+    def set_ca_cert(self, args):
+        &#34;&#34;&#34;Set or unset client tls.ca_cert with fail-fast PEM validation and legacy tls key preservation.&#34;&#34;&#34;
+        raw_val = args.data[0] if isinstance(args.data, list) else args.data
+        val = &#34;&#34; if raw_val is None else str(raw_val).strip()
+
+        cfg_obj = getattr(self.app, &#34;config&#34;, None)
+        raw_cfg_dict = getattr(cfg_obj, &#34;config&#34;, None) if (cfg_obj is not None and not _is_mock_obj(cfg_obj)) else None
+        if isinstance(raw_cfg_dict, dict) and isinstance(raw_cfg_dict.get(&#34;tls&#34;), dict):
+            tls_cfg = dict(raw_cfg_dict[&#34;tls&#34;])
+        else:
+            settings_tls = self.app.services.config_svc.get_settings().get(&#34;tls&#34;)
+            tls_cfg = dict(settings_tls) if isinstance(settings_tls, dict) else {}
+
+        if val.lower() in (&#34;none&#34;, &#34;clear&#34;, &#34;&#34;):
+            tls_cfg.pop(&#34;ca_cert&#34;, None)
+            if not tls_cfg:
+                if (
+                    cfg_obj is not None
+                    and not _is_mock_obj(cfg_obj)
+                    and callable(getattr(cfg_obj, &#34;transactional_update&#34;, None))
+                ):
+                    cfg_obj.transactional_update(lambda c: c.config.pop(&#34;tls&#34;, None))
+                else:
+                    if isinstance(getattr(cfg_obj, &#34;config&#34;, None), dict):
+                        cfg_obj.config.pop(&#34;tls&#34;, None)
+                    if callable(getattr(cfg_obj, &#34;_saveconfig&#34;, None)):
+                        cfg_obj._saveconfig(cfg_obj.file)
+            elif (
+                any(k not in ALLOWED_CLIENT_TLS_KEYS for k in tls_cfg)
+                and cfg_obj is not None
+                and not _is_mock_obj(cfg_obj)
+                and callable(getattr(cfg_obj, &#34;transactional_update&#34;, None))
+            ):
+                def _pop_ca_preserving(c):
+                    cur = c.config.get(&#34;tls&#34;)
+                    if isinstance(cur, dict):
+                        updated = dict(cur)
+                        updated.pop(&#34;ca_cert&#34;, None)
+                        if updated:
+                            c.config[&#34;tls&#34;] = updated
+                        else:
+                            c.config.pop(&#34;tls&#34;, None)
+
+                cfg_obj.transactional_update(_pop_ca_preserving)
+            else:
+                self.app.services.config_svc.update_setting(&#34;tls&#34;, tls_cfg)
+            printer.success(&#34;Config saved&#34;)
+            return
+
+        abs_path = os.path.abspath(os.path.expanduser(val))
+        try:
+            from cryptography import x509
+
+            from ..grpc_layer.tls import (
+                _cert_valid_from,
+                _cert_valid_until,
+                _parse_pem_certificates,
+                _read_pem_file_follow_symlinks,
+            )
+
+            pem_bytes = _read_pem_file_follow_symlinks(
+                abs_path,
+                label=&#34;ca_cert&#34;,
+                is_private_key=False,
+            )
+            if _PRIVATE_KEY_PEM_RE.search(pem_bytes):
+                raise InvalidConfigurationError(
+                    &#34;Refusing private key PEM as tls.ca_cert; pass the public CA certificate PEM.&#34;
+                )
+            certs = _parse_pem_certificates(pem_bytes, label=&#34;ca_cert&#34;)
+        except InvalidConfigurationError as exc:
+            printer.error(str(exc))
+            raise
+
+        now = datetime.datetime.now(_UTC)
+        has_valid_time = any(
+            _cert_valid_from(cert) &lt;= now &lt;= _cert_valid_until(cert) for cert in certs
+        )
+        if not has_valid_time:
+            printer.warning(
+                &#34;Configured CA certificate is expired or not yet valid (saved anyway).&#34;
+            )
+
+        has_ca_bc = False
+        for cert in certs:
+            try:
+                bc = cert.extensions.get_extension_for_class(x509.BasicConstraints)
+                if bc.value.ca:
+                    has_ca_bc = True
+                    break
+            except x509.ExtensionNotFound:
+                continue
+        if not has_ca_bc:
+            printer.warning(
+                &#34;Configured certificate does not advertise BasicConstraints CA:TRUE (saved anyway).&#34;
+            )
+
+        tls_cfg[&#34;ca_cert&#34;] = abs_path
+        if (
+            any(k not in ALLOWED_CLIENT_TLS_KEYS for k in tls_cfg)
+            and cfg_obj is not None
+            and not _is_mock_obj(cfg_obj)
+            and callable(getattr(cfg_obj, &#34;transactional_update&#34;, None))
+        ):
+            def _set_ca_preserving(c):
+                cur = c.config.get(&#34;tls&#34;)
+                updated = dict(cur) if isinstance(cur, dict) else {}
+                updated[&#34;ca_cert&#34;] = abs_path
+                c.config[&#34;tls&#34;] = updated
+
+            cfg_obj.transactional_update(_set_ca_preserving)
+        else:
+            self.app.services.config_svc.update_setting(&#34;tls&#34;, tls_cfg)
+
+        if os.environ.get(&#34;CONNPY_TLS_CA_CERT&#34;):
+            printer.info(
+                &#34;Note: CONNPY_TLS_CA_CERT is set in environment and takes precedence over tls.ca_cert while exported.&#34;
+            )
+        printer.success(f&#34;Config saved (tls.ca_cert={abs_path})&#34;)</code></pre>
 </details>
 <div class="desc"></div>
 <h3>Methods</h3>
@@ -352,6 +611,8 @@ el.replaceWith(d);
         &#34;service_mode&#34;: self.set_service_mode,
         &#34;remote_host&#34;: self.set_remote_host,
         &#34;sync_remote&#34;: self.set_sync_remote,
+        &#34;sync_instance&#34;: self.set_sync_instance,
+        &#34;sync_retention&#34;: self.set_sync_retention,
         &#34;shell_command&#34;: self.set_shell_config,
         &#34;shell_prompt&#34;: self.set_shell_config,
         &#34;shell_os&#34;: self.set_shell_config,
@@ -360,6 +621,9 @@ el.replaceWith(d);
         &#34;max_hop_host_attempts&#34;: self.set_auth_budget,
         &#34;max_global_user_attempts&#34;: self.set_auth_budget,
         &#34;disable_fallback_on_insecure_hostkey&#34;: self.set_disable_fallback_on_insecure_hostkey,
+        &#34;unlock_ttl_seconds&#34;: self.set_unlock_ttl,
+        &#34;auto_cache_interactive_unlock&#34;: self.set_auto_cache_unlock,
+        &#34;tls_ca_cert&#34;: self.set_ca_cert,
     }
     handler = actions.get(getattr(args, &#34;command&#34;, None))
     if handler:
@@ -383,7 +647,15 @@ el.replaceWith(d);
         settings = self.app.services.config_svc.get_settings()
         aiconfig = settings.get(&#34;ai&#34;, {})
         val = args.data[0]
-        
+        cfg_svc = self.app.services.config_svc
+        v2_active = False
+        if not _is_mock_obj(cfg_svc):
+            fn = getattr(cfg_svc, &#34;is_v2_security_active&#34;, None)
+            if callable(fn) and not _is_mock_obj(fn):
+                res = fn()
+                if isinstance(res, bool):
+                    v2_active = res
+
         # Check for unset/clear request
         if val.lower() in [&#34;none&#34;, &#34;clear&#34;, &#34;&#34;]:
             if args.command in aiconfig:
@@ -393,13 +665,52 @@ el.replaceWith(d);
             if args.command in [&#34;engineer_auth&#34;, &#34;architect_auth&#34;]:
                 parsed_val = self._parse_auth_value(val)
                 if parsed_val is not None:
+                    if (
+                        v2_active
+                        and isinstance(parsed_val, dict)
+                        and isinstance(parsed_val.get(&#34;api_key&#34;), str)
+                        and parsed_val[&#34;api_key&#34;] != &#34;&#34;
+                        and not parsed_val[&#34;api_key&#34;].startswith((&#34;$&#34;, &#34;@&#34;))
+                        and not is_enc_v2_blob(parsed_val[&#34;api_key&#34;])
+                    ):
+                        ft = (
+                            &#34;ai.engineer.api_key&#34;
+                            if args.command == &#34;engineer_auth&#34;
+                            else &#34;ai.architect.api_key&#34;
+                        )
+                        enc_ak = cfg_svc.encrypt_password(
+                            parsed_val[&#34;api_key&#34;],
+                            owner_scope=&#34;global:ai&#34;,
+                            field_type=ft,
+                        )
+                        if not is_enc_v2_blob(enc_ak):
+                            raise SecretFormatSkewError(&#34;Expected enc:v2 envelope for AI API key&#34;)
+                        parsed_val[&#34;api_key&#34;] = enc_ak
                     aiconfig[args.command] = parsed_val
                 else:
                     if args.command in aiconfig:
                         del aiconfig[args.command]
             else:
+                if (
+                    v2_active
+                    and args.command in (&#34;engineer_api_key&#34;, &#34;architect_api_key&#34;)
+                    and not val.startswith((&#34;$&#34;, &#34;@&#34;))
+                    and not is_enc_v2_blob(val)
+                ):
+                    ft = (
+                        &#34;ai.engineer.api_key&#34;
+                        if args.command == &#34;engineer_api_key&#34;
+                        else &#34;ai.architect.api_key&#34;
+                    )
+                    val = cfg_svc.encrypt_password(
+                        val,
+                        owner_scope=&#34;global:ai&#34;,
+                        field_type=ft,
+                    )
+                    if not is_enc_v2_blob(val):
+                        raise SecretFormatSkewError(&#34;Expected enc:v2 envelope for AI API key&#34;)
                 aiconfig[args.command] = val
-        
+
         self.app.services.config_svc.update_setting(&#34;ai&#34;, aiconfig)
         printer.success(&#34;Config saved&#34;)
     except (ConnpyError, InvalidConfigurationError) as e:
@@ -464,6 +775,159 @@ el.replaceWith(d);
     printer.success(&#34;Config saved&#34;)</code></pre>
 </details>
 <div class="desc"></div>
+</dd>
+<dt id="connpy.cli.config_handler.ConfigHandler.set_auto_cache_unlock"><code class="name flex">
+<span>def <span class="ident">set_auto_cache_unlock</span></span>(<span>self, args)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def set_auto_cache_unlock(self, args):
+    raw_val = args.data[0] if isinstance(args.data, list) else args.data
+    if isinstance(raw_val, bool):
+        val = raw_val
+    elif isinstance(raw_val, str) and raw_val.strip().lower() in (&#34;true&#34;, &#34;false&#34;):
+        val = raw_val.strip().lower() == &#34;true&#34;
+    else:
+        msg = &#34;Invalid auto_cache_interactive_unlock: expected &#39;true&#39; or &#39;false&#39;&#34;
+        printer.error(msg)
+        raise InvalidConfigurationError(msg)
+    self.app.services.config_svc.update_setting(&#34;auto_cache_interactive_unlock&#34;, val)
+    printer.success(&#34;Config saved&#34;)</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.config_handler.ConfigHandler.set_ca_cert"><code class="name flex">
+<span>def <span class="ident">set_ca_cert</span></span>(<span>self, args)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def set_ca_cert(self, args):
+    &#34;&#34;&#34;Set or unset client tls.ca_cert with fail-fast PEM validation and legacy tls key preservation.&#34;&#34;&#34;
+    raw_val = args.data[0] if isinstance(args.data, list) else args.data
+    val = &#34;&#34; if raw_val is None else str(raw_val).strip()
+
+    cfg_obj = getattr(self.app, &#34;config&#34;, None)
+    raw_cfg_dict = getattr(cfg_obj, &#34;config&#34;, None) if (cfg_obj is not None and not _is_mock_obj(cfg_obj)) else None
+    if isinstance(raw_cfg_dict, dict) and isinstance(raw_cfg_dict.get(&#34;tls&#34;), dict):
+        tls_cfg = dict(raw_cfg_dict[&#34;tls&#34;])
+    else:
+        settings_tls = self.app.services.config_svc.get_settings().get(&#34;tls&#34;)
+        tls_cfg = dict(settings_tls) if isinstance(settings_tls, dict) else {}
+
+    if val.lower() in (&#34;none&#34;, &#34;clear&#34;, &#34;&#34;):
+        tls_cfg.pop(&#34;ca_cert&#34;, None)
+        if not tls_cfg:
+            if (
+                cfg_obj is not None
+                and not _is_mock_obj(cfg_obj)
+                and callable(getattr(cfg_obj, &#34;transactional_update&#34;, None))
+            ):
+                cfg_obj.transactional_update(lambda c: c.config.pop(&#34;tls&#34;, None))
+            else:
+                if isinstance(getattr(cfg_obj, &#34;config&#34;, None), dict):
+                    cfg_obj.config.pop(&#34;tls&#34;, None)
+                if callable(getattr(cfg_obj, &#34;_saveconfig&#34;, None)):
+                    cfg_obj._saveconfig(cfg_obj.file)
+        elif (
+            any(k not in ALLOWED_CLIENT_TLS_KEYS for k in tls_cfg)
+            and cfg_obj is not None
+            and not _is_mock_obj(cfg_obj)
+            and callable(getattr(cfg_obj, &#34;transactional_update&#34;, None))
+        ):
+            def _pop_ca_preserving(c):
+                cur = c.config.get(&#34;tls&#34;)
+                if isinstance(cur, dict):
+                    updated = dict(cur)
+                    updated.pop(&#34;ca_cert&#34;, None)
+                    if updated:
+                        c.config[&#34;tls&#34;] = updated
+                    else:
+                        c.config.pop(&#34;tls&#34;, None)
+
+            cfg_obj.transactional_update(_pop_ca_preserving)
+        else:
+            self.app.services.config_svc.update_setting(&#34;tls&#34;, tls_cfg)
+        printer.success(&#34;Config saved&#34;)
+        return
+
+    abs_path = os.path.abspath(os.path.expanduser(val))
+    try:
+        from cryptography import x509
+
+        from ..grpc_layer.tls import (
+            _cert_valid_from,
+            _cert_valid_until,
+            _parse_pem_certificates,
+            _read_pem_file_follow_symlinks,
+        )
+
+        pem_bytes = _read_pem_file_follow_symlinks(
+            abs_path,
+            label=&#34;ca_cert&#34;,
+            is_private_key=False,
+        )
+        if _PRIVATE_KEY_PEM_RE.search(pem_bytes):
+            raise InvalidConfigurationError(
+                &#34;Refusing private key PEM as tls.ca_cert; pass the public CA certificate PEM.&#34;
+            )
+        certs = _parse_pem_certificates(pem_bytes, label=&#34;ca_cert&#34;)
+    except InvalidConfigurationError as exc:
+        printer.error(str(exc))
+        raise
+
+    now = datetime.datetime.now(_UTC)
+    has_valid_time = any(
+        _cert_valid_from(cert) &lt;= now &lt;= _cert_valid_until(cert) for cert in certs
+    )
+    if not has_valid_time:
+        printer.warning(
+            &#34;Configured CA certificate is expired or not yet valid (saved anyway).&#34;
+        )
+
+    has_ca_bc = False
+    for cert in certs:
+        try:
+            bc = cert.extensions.get_extension_for_class(x509.BasicConstraints)
+            if bc.value.ca:
+                has_ca_bc = True
+                break
+        except x509.ExtensionNotFound:
+            continue
+    if not has_ca_bc:
+        printer.warning(
+            &#34;Configured certificate does not advertise BasicConstraints CA:TRUE (saved anyway).&#34;
+        )
+
+    tls_cfg[&#34;ca_cert&#34;] = abs_path
+    if (
+        any(k not in ALLOWED_CLIENT_TLS_KEYS for k in tls_cfg)
+        and cfg_obj is not None
+        and not _is_mock_obj(cfg_obj)
+        and callable(getattr(cfg_obj, &#34;transactional_update&#34;, None))
+    ):
+        def _set_ca_preserving(c):
+            cur = c.config.get(&#34;tls&#34;)
+            updated = dict(cur) if isinstance(cur, dict) else {}
+            updated[&#34;ca_cert&#34;] = abs_path
+            c.config[&#34;tls&#34;] = updated
+
+        cfg_obj.transactional_update(_set_ca_preserving)
+    else:
+        self.app.services.config_svc.update_setting(&#34;tls&#34;, tls_cfg)
+
+    if os.environ.get(&#34;CONNPY_TLS_CA_CERT&#34;):
+        printer.info(
+            &#34;Note: CONNPY_TLS_CA_CERT is set in environment and takes precedence over tls.ca_cert while exported.&#34;
+        )
+    printer.success(f&#34;Config saved (tls.ca_cert={abs_path})&#34;)</code></pre>
+</details>
+<div class="desc"><p>Set or unset client tls.ca_cert with fail-fast PEM validation and legacy tls key preservation.</p></div>
 </dd>
 <dt id="connpy.cli.config_handler.ConfigHandler.set_case"><code class="name flex">
 <span>def <span class="ident">set_case</span></span>(<span>self, args)</span>
@@ -568,7 +1032,16 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def set_remote_host(self, args):
-    self.app.services.config_svc.update_setting(&#34;remote_host&#34;, args.data[0])
+    from ..grpc_layer.tls import parse_grpc_endpoint
+
+    allow_insecure = resolve_allow_insecure_legacy(args=args, app=self.app)
+    ep = parse_grpc_endpoint(args.data[0], allow_insecure_legacy=allow_insecure)
+    if ep.scheme == &#34;grpc&#34; and not ep.is_loopback:
+        printer.warning(
+            f&#34;Configured insecure non-loopback endpoint &#39;{ep.normalized_config_value}&#39; via --allow-insecure-legacy. &#34;
+            &#34;Switch to &#39;grpcs://&#39; as soon as the server supports TLS.&#34;
+        )
+    self.app.services.config_svc.update_setting(&#34;remote_host&#34;, ep.normalized_config_value)
     printer.success(&#34;Config saved&#34;)</code></pre>
 </details>
 <div class="desc"></div>
@@ -583,34 +1056,43 @@ el.replaceWith(d);
 </summary>
 <pre><code class="python">def set_service_mode(self, args):
     new_mode = args.data[0]
-    if new_mode == &#34;remote&#34;:
-        settings = self.app.services.config_svc.get_settings()
-        if not settings.get(&#34;remote_host&#34;):
-            printer.error(&#34;Remote host must be configured before switching to remote mode&#34;)
-            return
-    
-    self.app.services.config_svc.update_setting(&#34;service_mode&#34;, new_mode)
-    
-    # Immediate sync of fzf/text cache files for the new mode
+    settings = self.app.services.config_svc.get_settings()
+    remote_host = settings.get(&#34;remote_host&#34;)
+    if new_mode == &#34;remote&#34; and not remote_host:
+        printer.error(&#34;Remote host must be configured before switching to remote mode&#34;)
+        return
+
+    from ..services.provider import ServiceProvider
+
+    allow_insecure = resolve_allow_insecure_legacy(args=args, app=self.app)
+    prior_mode = settings.get(&#34;service_mode&#34;, &#34;local&#34;)
+    new_services = ServiceProvider(
+        self.app.config,
+        mode=new_mode,
+        remote_host=remote_host,
+        allow_insecure_legacy=allow_insecure,
+    )
     try:
-        # 1. Clear old cache files to avoid discrepancies if fetch fails
-        self.app.config._generate_nodes_cache(nodes=[], folders=[], profiles=[])
-        
-        # 2. Re-initialize services for the new mode
-        from ..services.provider import ServiceProvider
-        settings = self.app.services.config_svc.get_settings()
-        new_services = ServiceProvider(self.app.config, mode=new_mode, remote_host=settings.get(&#34;remote_host&#34;))
-        
-        # 3. Fetch data from new mode and generate cache
-        nodes = new_services.nodes.list_nodes()
-        folders = new_services.nodes.list_folders()
-        profiles = new_services.profiles.list_profiles()
-        new_services.nodes.generate_cache(nodes=nodes, folders=folders, profiles=profiles)
-        
-        printer.success(&#34;Config saved&#34;)
-    except Exception as e:
-        printer.success(&#34;Config saved&#34;)
-        printer.warning(f&#34;Note: Could not synchronize fzf cache: {e}&#34;)</code></pre>
+        try:
+            self.app.services.config_svc.update_setting(&#34;service_mode&#34;, new_mode)
+        except Exception:
+            if isinstance(getattr(self.app.config, &#34;config&#34;, None), dict):
+                self.app.config.config[&#34;service_mode&#34;] = prior_mode
+            raise
+
+        # Immediate sync of fzf/text cache files for the new mode
+        try:
+            self.app.config._generate_nodes_cache(nodes=[], folders=[], profiles=[])
+            nodes = new_services.nodes.list_nodes()
+            folders = new_services.nodes.list_folders()
+            profiles = new_services.profiles.list_profiles()
+            new_services.nodes.generate_cache(nodes=nodes, folders=folders, profiles=profiles)
+            printer.success(&#34;Config saved&#34;)
+        except Exception as e:  # noqa: BLE001
+            printer.success(&#34;Config saved&#34;)
+            printer.warning(f&#34;Note: Could not synchronize fzf cache: {e}&#34;)
+    finally:
+        new_services.close()</code></pre>
 </details>
 <div class="desc"></div>
 </dd>
@@ -640,6 +1122,34 @@ el.replaceWith(d);
 </details>
 <div class="desc"></div>
 </dd>
+<dt id="connpy.cli.config_handler.ConfigHandler.set_sync_instance"><code class="name flex">
+<span>def <span class="ident">set_sync_instance</span></span>(<span>self, args)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def set_sync_instance(self, args):
+    &#34;&#34;&#34;Always store host-local sync_instance in the local config.yaml (never on remote server).&#34;&#34;&#34;
+    raw_val = args.data[0] if isinstance(args.data, list) else args.data
+    try:
+        val = validate_sync_instance(raw_val)
+    except (ValueError, TypeError) as exc:
+        printer.error(str(exc))
+        raise InvalidConfigurationError(str(exc)) from None
+    from ..services.config_service import ConfigService
+
+    cfg_obj = self.app.config
+    if _is_mock_obj(cfg_obj):
+        cfg_obj.config[&#34;sync_instance&#34;] = val
+        cfg_obj._saveconfig(cfg_obj.file)
+    else:
+        ConfigService(cfg_obj, is_remote_user_workspace=False).update_setting(&#34;sync_instance&#34;, val)
+    printer.success(f&#34;Local sync_instance set to &#39;{val}&#39;.&#34;)</code></pre>
+</details>
+<div class="desc"><p>Always store host-local sync_instance in the local config.yaml (never on remote server).</p></div>
+</dd>
 <dt id="connpy.cli.config_handler.ConfigHandler.set_sync_remote"><code class="name flex">
 <span>def <span class="ident">set_sync_remote</span></span>(<span>self, args)</span>
 </code></dt>
@@ -655,6 +1165,44 @@ el.replaceWith(d);
     printer.success(&#34;Config saved&#34;)</code></pre>
 </details>
 <div class="desc"></div>
+</dd>
+<dt id="connpy.cli.config_handler.ConfigHandler.set_sync_retention"><code class="name flex">
+<span>def <span class="ident">set_sync_retention</span></span>(<span>self, args)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def set_sync_retention(self, args):
+    &#34;&#34;&#34;Always store host-local sync_retention in the local config.yaml (never on remote server).&#34;&#34;&#34;
+    raw_val = args.data[0] if isinstance(args.data, list) else args.data
+    if isinstance(raw_val, bool):
+        raise InvalidConfigurationError(&#34;Invalid sync_retention: boolean is not permitted&#34;)
+    if isinstance(raw_val, int):
+        parsed = raw_val
+    elif isinstance(raw_val, str) and re.fullmatch(r&#34;[+-]?\d+&#34;, raw_val.strip()):
+        parsed = int(raw_val.strip())
+    else:
+        raise InvalidConfigurationError(
+            f&#34;Invalid sync_retention: expected integer in 1..500, got {raw_val!r}&#34;
+        )
+    try:
+        val = validate_sync_retention(parsed)
+    except (ValueError, TypeError) as exc:
+        printer.error(str(exc))
+        raise InvalidConfigurationError(str(exc)) from None
+    from ..services.config_service import ConfigService
+
+    cfg_obj = self.app.config
+    if _is_mock_obj(cfg_obj):
+        cfg_obj.config[&#34;sync_retention&#34;] = val
+        cfg_obj._saveconfig(cfg_obj.file)
+    else:
+        ConfigService(cfg_obj, is_remote_user_workspace=False).update_setting(&#34;sync_retention&#34;, val)
+    printer.success(f&#34;Local sync_retention set to {val}.&#34;)</code></pre>
+</details>
+<div class="desc"><p>Always store host-local sync_retention in the local config.yaml (never on remote server).</p></div>
 </dd>
 <dt id="connpy.cli.config_handler.ConfigHandler.set_theme"><code class="name flex">
 <span>def <span class="ident">set_theme</span></span>(<span>self, args)</span>
@@ -672,6 +1220,26 @@ el.replaceWith(d);
         printer.success(f&#34;Theme &#39;{args.data[0]}&#39; applied and saved&#34;)
     except (ConnpyError, InvalidConfigurationError) as e:
         printer.error(str(e))</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.cli.config_handler.ConfigHandler.set_unlock_ttl"><code class="name flex">
+<span>def <span class="ident">set_unlock_ttl</span></span>(<span>self, args)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def set_unlock_ttl(self, args):
+    raw_val = args.data[0] if isinstance(args.data, list) else args.data
+    try:
+        ttl = parse_unlock_ttl(raw_val)
+    except InvalidConfigurationError as exc:
+        printer.error(str(exc))
+        raise
+    self.app.services.config_svc.update_setting(&#34;unlock_ttl_seconds&#34;, ttl)
+    printer.success(&#34;Config saved&#34;)</code></pre>
 </details>
 <div class="desc"></div>
 </dd>
@@ -698,7 +1266,8 @@ el.replaceWith(d);
 </summary>
 <pre><code class="python">def show_config(self, args):
     settings = self.app.services.config_svc.get_settings()
-    yaml_str = yaml.dump(settings, sort_keys=False, default_flow_style=False)
+    masked_settings = mask_cli_display_data(settings)
+    yaml_str = yaml.dump(masked_settings, sort_keys=False, default_flow_style=False)
     printer.data(&#34;Current Configuration&#34;, yaml_str)</code></pre>
 </details>
 <div class="desc"></div>
@@ -739,6 +1308,8 @@ el.replaceWith(d);
 <li><code><a title="connpy.cli.config_handler.ConfigHandler.dispatch" href="#connpy.cli.config_handler.ConfigHandler.dispatch">dispatch</a></code></li>
 <li><code><a title="connpy.cli.config_handler.ConfigHandler.set_ai_config" href="#connpy.cli.config_handler.ConfigHandler.set_ai_config">set_ai_config</a></code></li>
 <li><code><a title="connpy.cli.config_handler.ConfigHandler.set_auth_budget" href="#connpy.cli.config_handler.ConfigHandler.set_auth_budget">set_auth_budget</a></code></li>
+<li><code><a title="connpy.cli.config_handler.ConfigHandler.set_auto_cache_unlock" href="#connpy.cli.config_handler.ConfigHandler.set_auto_cache_unlock">set_auto_cache_unlock</a></code></li>
+<li><code><a title="connpy.cli.config_handler.ConfigHandler.set_ca_cert" href="#connpy.cli.config_handler.ConfigHandler.set_ca_cert">set_ca_cert</a></code></li>
 <li><code><a title="connpy.cli.config_handler.ConfigHandler.set_case" href="#connpy.cli.config_handler.ConfigHandler.set_case">set_case</a></code></li>
 <li><code><a title="connpy.cli.config_handler.ConfigHandler.set_configfolder" href="#connpy.cli.config_handler.ConfigHandler.set_configfolder">set_configfolder</a></code></li>
 <li><code><a title="connpy.cli.config_handler.ConfigHandler.set_disable_fallback_on_insecure_hostkey" href="#connpy.cli.config_handler.ConfigHandler.set_disable_fallback_on_insecure_hostkey">set_disable_fallback_on_insecure_hostkey</a></code></li>
@@ -747,8 +1318,11 @@ el.replaceWith(d);
 <li><code><a title="connpy.cli.config_handler.ConfigHandler.set_remote_host" href="#connpy.cli.config_handler.ConfigHandler.set_remote_host">set_remote_host</a></code></li>
 <li><code><a title="connpy.cli.config_handler.ConfigHandler.set_service_mode" href="#connpy.cli.config_handler.ConfigHandler.set_service_mode">set_service_mode</a></code></li>
 <li><code><a title="connpy.cli.config_handler.ConfigHandler.set_shell_config" href="#connpy.cli.config_handler.ConfigHandler.set_shell_config">set_shell_config</a></code></li>
+<li><code><a title="connpy.cli.config_handler.ConfigHandler.set_sync_instance" href="#connpy.cli.config_handler.ConfigHandler.set_sync_instance">set_sync_instance</a></code></li>
 <li><code><a title="connpy.cli.config_handler.ConfigHandler.set_sync_remote" href="#connpy.cli.config_handler.ConfigHandler.set_sync_remote">set_sync_remote</a></code></li>
+<li><code><a title="connpy.cli.config_handler.ConfigHandler.set_sync_retention" href="#connpy.cli.config_handler.ConfigHandler.set_sync_retention">set_sync_retention</a></code></li>
 <li><code><a title="connpy.cli.config_handler.ConfigHandler.set_theme" href="#connpy.cli.config_handler.ConfigHandler.set_theme">set_theme</a></code></li>
+<li><code><a title="connpy.cli.config_handler.ConfigHandler.set_unlock_ttl" href="#connpy.cli.config_handler.ConfigHandler.set_unlock_ttl">set_unlock_ttl</a></code></li>
 <li><code><a title="connpy.cli.config_handler.ConfigHandler.show_completion" href="#connpy.cli.config_handler.ConfigHandler.show_completion">show_completion</a></code></li>
 <li><code><a title="connpy.cli.config_handler.ConfigHandler.show_config" href="#connpy.cli.config_handler.ConfigHandler.show_config">show_config</a></code></li>
 <li><code><a title="connpy.cli.config_handler.ConfigHandler.show_fzf_wrapper" href="#connpy.cli.config_handler.ConfigHandler.show_fzf_wrapper">show_fzf_wrapper</a></code></li>
@@ -760,7 +1334,7 @@ el.replaceWith(d);
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

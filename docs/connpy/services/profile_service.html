@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.services.profile_service API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -132,11 +132,24 @@ el.replaceWith(d);
                 _visited=_visited | {name},
                 _depth=_depth + 1,
                 _profiles_snapshot=profiles,
+                _current_profile=name,
             )
         return profile
 
+    @staticmethod
+    def _is_v2_active(cfg) -&gt; bool:
+        if cfg is None or _is_mock_obj(cfg):
+            return False
+        fn = getattr(cfg, &#34;_is_v2_security_active&#34;, None)
+        if callable(fn) and not _is_mock_obj(fn):
+            res = fn()
+            if isinstance(res, bool):
+                return res
+        return False
+
     def add_profile(self, name, data):
         &#34;&#34;&#34;Add a new profile.&#34;&#34;&#34;
+        validate_profile_name(name)
         filtered_data = {k: deepcopy(v) for k, v in data.items() if k in self._ALLOWED_KEYS}
         self._validate_profile_payload(filtered_data)
 
@@ -144,14 +157,30 @@ el.replaceWith(d);
             def _mut(cfg):
                 if name in cfg.profiles:
                     raise ProfileAlreadyExistsError(f&#34;Profile &#39;{name}&#39; already exists.&#34;)
-                cfg._profiles_add_unlocked(id=name, **filtered_data)
+                payload = deepcopy(filtered_data)
+                if self._is_v2_active(cfg):
+                    payload = validate_locked_vault_write_post_cas(
+                        cfg,
+                        payload,
+                        owner_scope=f&#34;profile:{name}&#34;,
+                        existing_entry=None,
+                    )
+                cfg._profiles_add_unlocked(id=name, **payload)
 
             self.config.transactional_update(_mut)
             return
 
         if name in self.config.profiles:
             raise ProfileAlreadyExistsError(f&#34;Profile &#39;{name}&#39; already exists.&#34;)
-        self.config._profiles_add(id=name, **filtered_data)
+        payload = deepcopy(filtered_data)
+        if self._is_v2_active(self.config):
+            payload = validate_locked_vault_write_post_cas(
+                self.config,
+                payload,
+                owner_scope=f&#34;profile:{name}&#34;,
+                existing_entry=None,
+            )
+        self.config._profiles_add(id=name, **payload)
         self.config._saveconfig(self.config.file)
 
     def resolve_node_data(
@@ -161,8 +190,9 @@ el.replaceWith(d);
         _visited=frozenset(),
         _depth=0,
         _profiles_snapshot=None,
+        _current_profile=&#34;&#34;,
     ):
-        &#34;&#34;&#34;Resolve profile references (@profile) in node data while preserving compose and scalar secrets.&#34;&#34;&#34;
+        &#34;&#34;&#34;Resolve profile references (@profile) in node data while preserving ScopedSecretStr provenance.&#34;&#34;&#34;
         from ..auth_utils import is_compose_expression
 
         if _depth &gt; MAX_PROFILE_DEPTH:
@@ -174,6 +204,14 @@ el.replaceWith(d);
             else self._get_profiles_snapshot()
         )
         resolved = deepcopy(node_data)
+        own_uid = str(resolved.get(&#34;unique_id&#34;) or &#34;&#34;)
+        own_scope = f&#34;profile:{_current_profile}&#34; if _current_profile else (f&#34;node:{own_uid}&#34; if own_uid else &#34;&#34;)
+
+        def _wrap_direct_pw(val: Any) -&gt; Any:
+            if not own_scope or not isinstance(val, str) or val == &#34;&#34;:
+                return val
+            ft = &#34;compose&#34; if is_compose_expression(val) else &#34;node.password&#34;
+            return wrap_scoped_secret(val, owner_scope=own_scope, field_type=ft)
 
         auth_referenced_profiles = []
         for key in (&#34;user&#34;, &#34;password&#34;):
@@ -207,18 +245,33 @@ el.replaceWith(d);
                 _visited=_visited | {prof_name},
                 _depth=_depth + 1,
                 _profiles_snapshot=profiles,
+                _current_profile=prof_name,
             )
 
+        wrap_fb_fn = (
+            getattr(self.config, &#34;_wrap_fallback_provenance_unlocked&#34;, None)
+            if (self.config is not None and not _is_mock_obj(self.config))
+            else None
+        )
+        if own_scope and callable(wrap_fb_fn) and not _is_mock_obj(wrap_fb_fn):
+            if resolved.get(&#34;fallback&#34;) not in (None, &#34;&#34;, []):
+                resolved[&#34;fallback&#34;] = wrap_fb_fn(resolved[&#34;fallback&#34;], owner_scope=own_scope)
+            if isinstance(resolved.get(&#34;tags&#34;), dict) and resolved[&#34;tags&#34;].get(&#34;fallback&#34;) not in (None, &#34;&#34;, []):
+                resolved[&#34;tags&#34;][&#34;fallback&#34;] = wrap_fb_fn(resolved[&#34;tags&#34;][&#34;fallback&#34;], owner_scope=own_scope)
+
         for key, value in list(resolved.items()):
-            if key == &#34;fallback&#34;:
+            if key in (&#34;fallback&#34;, &#34;unique_id&#34;):
                 continue
             if key == &#34;password&#34;:
                 if isinstance(value, str):
                     if is_compose_expression(value):
+                        resolved[&#34;password&#34;] = _wrap_direct_pw(value)
                         continue
                     if value.startswith(&#34;@&#34;) and value[1:] in profiles:
                         prof_obj = _get_resolved_ref(value[1:])
                         resolved[&#34;password&#34;] = prof_obj.get(&#34;password&#34;, &#34;&#34;)
+                    else:
+                        resolved[&#34;password&#34;] = _wrap_direct_pw(value)
                 elif isinstance(value, list):
                     resolved_list = []
                     for item in value:
@@ -233,7 +286,7 @@ el.replaceWith(d);
                                 if &#34;password&#34; in prof_obj:
                                     resolved_list.append(prof_obj[&#34;password&#34;])
                         else:
-                            resolved_list.append(item)
+                            resolved_list.append(_wrap_direct_pw(item))
                     resolved[&#34;password&#34;] = resolved_list
                 continue
 
@@ -262,6 +315,19 @@ el.replaceWith(d);
             with suppress(ProfileNotFoundError):
                 base_profile = _get_resolved_ref(base_profile_name)
                 for key in (&#34;user&#34;, &#34;password&#34;, &#34;fallback&#34;):
+                    if key == &#34;fallback&#34;:
+                        has_direct_fb = resolved.get(&#34;fallback&#34;) not in (&#34;&#34;, [], None) or (
+                            isinstance(resolved.get(&#34;tags&#34;), dict)
+                            and resolved[&#34;tags&#34;].get(&#34;fallback&#34;) not in (&#34;&#34;, [], None)
+                        )
+                        if has_direct_fb:
+                            continue
+                        val = base_profile.get(&#34;fallback&#34;)
+                        if val in (&#34;&#34;, [], None) and isinstance(base_profile.get(&#34;tags&#34;), dict):
+                            val = base_profile[&#34;tags&#34;].get(&#34;fallback&#34;)
+                        if val not in (&#34;&#34;, [], None):
+                            resolved[&#34;fallback&#34;] = deepcopy(val)
+                        continue
                     val = base_profile.get(key)
                     if (
                         key not in resolved or resolved[key] in (&#34;&#34;, [], None)
@@ -388,16 +454,25 @@ el.replaceWith(d);
 
     def update_profile(self, name, data):
         &#34;&#34;&#34;Update an existing profile.&#34;&#34;&#34;
+        validate_profile_name(name)
         if _supports_transactional_update(self.config):
             def _mut(cfg):
                 if name not in cfg.profiles:
                     raise ProfileNotFoundError(f&#34;Profile &#39;{name}&#39; not found.&#34;)
-                updated_data = deepcopy(cfg.profiles[name])
+                existing_entry = cfg.profiles[name]
+                updated_data = deepcopy(existing_entry)
                 updated_data.update(deepcopy(data))
                 filtered_data = {
                     k: v for k, v in updated_data.items() if k in self._ALLOWED_KEYS
                 }
                 self._validate_profile_payload(filtered_data)
+                if self._is_v2_active(cfg):
+                    filtered_data = validate_locked_vault_write_post_cas(
+                        cfg,
+                        filtered_data,
+                        owner_scope=f&#34;profile:{name}&#34;,
+                        existing_entry=existing_entry,
+                    )
                 cfg._profiles_add_unlocked(id=name, **filtered_data)
 
             self.config.transactional_update(_mut)
@@ -410,13 +485,21 @@ el.replaceWith(d);
         updated_data.update(data)
         filtered_data = {k: v for k, v in updated_data.items() if k in self._ALLOWED_KEYS}
         self._validate_profile_payload(filtered_data)
+        if self._is_v2_active(self.config):
+            filtered_data = validate_locked_vault_write_post_cas(
+                self.config,
+                filtered_data,
+                owner_scope=f&#34;profile:{name}&#34;,
+                existing_entry=existing,
+            )
         self.config._profiles_add(id=name, **filtered_data)
         self.config._saveconfig(self.config.file)</code></pre>
 </details>
 <div class="desc"><p>Business logic for node profiles management.</p>
 <p>Initialize the service.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>config</code></strong></dt>
 <dd>An instance of configfile (or None to instantiate a new one/use global context).</dd>
 </dl></div>
@@ -436,6 +519,7 @@ el.replaceWith(d);
 </summary>
 <pre><code class="python">def add_profile(self, name, data):
     &#34;&#34;&#34;Add a new profile.&#34;&#34;&#34;
+    validate_profile_name(name)
     filtered_data = {k: deepcopy(v) for k, v in data.items() if k in self._ALLOWED_KEYS}
     self._validate_profile_payload(filtered_data)
 
@@ -443,14 +527,30 @@ el.replaceWith(d);
         def _mut(cfg):
             if name in cfg.profiles:
                 raise ProfileAlreadyExistsError(f&#34;Profile &#39;{name}&#39; already exists.&#34;)
-            cfg._profiles_add_unlocked(id=name, **filtered_data)
+            payload = deepcopy(filtered_data)
+            if self._is_v2_active(cfg):
+                payload = validate_locked_vault_write_post_cas(
+                    cfg,
+                    payload,
+                    owner_scope=f&#34;profile:{name}&#34;,
+                    existing_entry=None,
+                )
+            cfg._profiles_add_unlocked(id=name, **payload)
 
         self.config.transactional_update(_mut)
         return
 
     if name in self.config.profiles:
         raise ProfileAlreadyExistsError(f&#34;Profile &#39;{name}&#39; already exists.&#34;)
-    self.config._profiles_add(id=name, **filtered_data)
+    payload = deepcopy(filtered_data)
+    if self._is_v2_active(self.config):
+        payload = validate_locked_vault_write_post_cas(
+            self.config,
+            payload,
+            owner_scope=f&#34;profile:{name}&#34;,
+            existing_entry=None,
+        )
+    self.config._profiles_add(id=name, **payload)
     self.config._saveconfig(self.config.file)</code></pre>
 </details>
 <div class="desc"><p>Add a new profile.</p></div>
@@ -520,6 +620,7 @@ el.replaceWith(d);
             _visited=_visited | {name},
             _depth=_depth + 1,
             _profiles_snapshot=profiles,
+            _current_profile=name,
         )
     return profile</code></pre>
 </details>
@@ -562,8 +663,9 @@ el.replaceWith(d);
     _visited=frozenset(),
     _depth=0,
     _profiles_snapshot=None,
+    _current_profile=&#34;&#34;,
 ):
-    &#34;&#34;&#34;Resolve profile references (@profile) in node data while preserving compose and scalar secrets.&#34;&#34;&#34;
+    &#34;&#34;&#34;Resolve profile references (@profile) in node data while preserving ScopedSecretStr provenance.&#34;&#34;&#34;
     from ..auth_utils import is_compose_expression
 
     if _depth &gt; MAX_PROFILE_DEPTH:
@@ -575,6 +677,14 @@ el.replaceWith(d);
         else self._get_profiles_snapshot()
     )
     resolved = deepcopy(node_data)
+    own_uid = str(resolved.get(&#34;unique_id&#34;) or &#34;&#34;)
+    own_scope = f&#34;profile:{_current_profile}&#34; if _current_profile else (f&#34;node:{own_uid}&#34; if own_uid else &#34;&#34;)
+
+    def _wrap_direct_pw(val: Any) -&gt; Any:
+        if not own_scope or not isinstance(val, str) or val == &#34;&#34;:
+            return val
+        ft = &#34;compose&#34; if is_compose_expression(val) else &#34;node.password&#34;
+        return wrap_scoped_secret(val, owner_scope=own_scope, field_type=ft)
 
     auth_referenced_profiles = []
     for key in (&#34;user&#34;, &#34;password&#34;):
@@ -608,18 +718,33 @@ el.replaceWith(d);
             _visited=_visited | {prof_name},
             _depth=_depth + 1,
             _profiles_snapshot=profiles,
+            _current_profile=prof_name,
         )
 
+    wrap_fb_fn = (
+        getattr(self.config, &#34;_wrap_fallback_provenance_unlocked&#34;, None)
+        if (self.config is not None and not _is_mock_obj(self.config))
+        else None
+    )
+    if own_scope and callable(wrap_fb_fn) and not _is_mock_obj(wrap_fb_fn):
+        if resolved.get(&#34;fallback&#34;) not in (None, &#34;&#34;, []):
+            resolved[&#34;fallback&#34;] = wrap_fb_fn(resolved[&#34;fallback&#34;], owner_scope=own_scope)
+        if isinstance(resolved.get(&#34;tags&#34;), dict) and resolved[&#34;tags&#34;].get(&#34;fallback&#34;) not in (None, &#34;&#34;, []):
+            resolved[&#34;tags&#34;][&#34;fallback&#34;] = wrap_fb_fn(resolved[&#34;tags&#34;][&#34;fallback&#34;], owner_scope=own_scope)
+
     for key, value in list(resolved.items()):
-        if key == &#34;fallback&#34;:
+        if key in (&#34;fallback&#34;, &#34;unique_id&#34;):
             continue
         if key == &#34;password&#34;:
             if isinstance(value, str):
                 if is_compose_expression(value):
+                    resolved[&#34;password&#34;] = _wrap_direct_pw(value)
                     continue
                 if value.startswith(&#34;@&#34;) and value[1:] in profiles:
                     prof_obj = _get_resolved_ref(value[1:])
                     resolved[&#34;password&#34;] = prof_obj.get(&#34;password&#34;, &#34;&#34;)
+                else:
+                    resolved[&#34;password&#34;] = _wrap_direct_pw(value)
             elif isinstance(value, list):
                 resolved_list = []
                 for item in value:
@@ -634,7 +759,7 @@ el.replaceWith(d);
                             if &#34;password&#34; in prof_obj:
                                 resolved_list.append(prof_obj[&#34;password&#34;])
                     else:
-                        resolved_list.append(item)
+                        resolved_list.append(_wrap_direct_pw(item))
                 resolved[&#34;password&#34;] = resolved_list
             continue
 
@@ -663,6 +788,19 @@ el.replaceWith(d);
         with suppress(ProfileNotFoundError):
             base_profile = _get_resolved_ref(base_profile_name)
             for key in (&#34;user&#34;, &#34;password&#34;, &#34;fallback&#34;):
+                if key == &#34;fallback&#34;:
+                    has_direct_fb = resolved.get(&#34;fallback&#34;) not in (&#34;&#34;, [], None) or (
+                        isinstance(resolved.get(&#34;tags&#34;), dict)
+                        and resolved[&#34;tags&#34;].get(&#34;fallback&#34;) not in (&#34;&#34;, [], None)
+                    )
+                    if has_direct_fb:
+                        continue
+                    val = base_profile.get(&#34;fallback&#34;)
+                    if val in (&#34;&#34;, [], None) and isinstance(base_profile.get(&#34;tags&#34;), dict):
+                        val = base_profile[&#34;tags&#34;].get(&#34;fallback&#34;)
+                    if val not in (&#34;&#34;, [], None):
+                        resolved[&#34;fallback&#34;] = deepcopy(val)
+                    continue
                 val = base_profile.get(key)
                 if (
                     key not in resolved or resolved[key] in (&#34;&#34;, [], None)
@@ -678,7 +816,7 @@ el.replaceWith(d);
 
     return resolved</code></pre>
 </details>
-<div class="desc"><p>Resolve profile references (@profile) in node data while preserving compose and scalar secrets.</p></div>
+<div class="desc"><p>Resolve profile references (@profile) in node data while preserving ScopedSecretStr provenance.</p></div>
 </dd>
 <dt id="connpy.services.profile_service.ProfileService.resolve_node_metadata"><code class="name flex">
 <span>def <span class="ident">resolve_node_metadata</span></span>(<span>self, node_data: dict[str, typing.Any]) ‑> dict[str, typing.Any]</span>
@@ -779,16 +917,25 @@ el.replaceWith(d);
 </summary>
 <pre><code class="python">def update_profile(self, name, data):
     &#34;&#34;&#34;Update an existing profile.&#34;&#34;&#34;
+    validate_profile_name(name)
     if _supports_transactional_update(self.config):
         def _mut(cfg):
             if name not in cfg.profiles:
                 raise ProfileNotFoundError(f&#34;Profile &#39;{name}&#39; not found.&#34;)
-            updated_data = deepcopy(cfg.profiles[name])
+            existing_entry = cfg.profiles[name]
+            updated_data = deepcopy(existing_entry)
             updated_data.update(deepcopy(data))
             filtered_data = {
                 k: v for k, v in updated_data.items() if k in self._ALLOWED_KEYS
             }
             self._validate_profile_payload(filtered_data)
+            if self._is_v2_active(cfg):
+                filtered_data = validate_locked_vault_write_post_cas(
+                    cfg,
+                    filtered_data,
+                    owner_scope=f&#34;profile:{name}&#34;,
+                    existing_entry=existing_entry,
+                )
             cfg._profiles_add_unlocked(id=name, **filtered_data)
 
         self.config.transactional_update(_mut)
@@ -801,6 +948,13 @@ el.replaceWith(d);
     updated_data.update(data)
     filtered_data = {k: v for k, v in updated_data.items() if k in self._ALLOWED_KEYS}
     self._validate_profile_payload(filtered_data)
+    if self._is_v2_active(self.config):
+        filtered_data = validate_locked_vault_write_post_cas(
+            self.config,
+            filtered_data,
+            owner_scope=f&#34;profile:{name}&#34;,
+            existing_entry=existing,
+        )
     self.config._profiles_add(id=name, **filtered_data)
     self.config._saveconfig(self.config.file)</code></pre>
 </details>
@@ -849,7 +1003,7 @@ el.replaceWith(d);
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

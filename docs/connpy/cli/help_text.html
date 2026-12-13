@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.cli.help_text API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -57,6 +57,56 @@ el.replaceWith(d);
         return &#34;Export /path/to/file.yml \[@subfolder1]\[@folder1] \[@subfolderN]\[@folderN]&#34;
     if type == &#34;import&#34;:
         return &#34;Import /path/to/file.yml&#34;
+    if type == &#34;config-dir&#34;:
+        return &#34;Use an isolated configuration directory (containing config.yaml and keybag.json)&#34;
+    if type == &#34;strip-secrets&#34;:
+        return &#34;Strip source node-bound secrets instead of copying encrypted secrets to the cloned node&#34;
+    if type == &#34;security&#34;:
+        return (
+            &#34;Manage enc:v2 vault encryption, crash-journaled v1-&gt;v2 migration (--config-dir and --server supported), &#34;
+            &#34;restore recovery (&#39;restore-recover --resume | --rollback | --abandon --yes&#39;), &#34;
+            &#34;slot enrollment (keyring, k8s), recovery keys, lockless read-only &#39;status&#39;, and read-only &#39;verify&#39;. &#34;
+            &#34;Use &#39;--server&#39; (with local access) to manage &lt;server_root&gt;/server.keybag.json independently of personal keybag.json. &#34;
+            &#34;If a corrupt .restore.journal.json blocks operations, verify vault health with &#39;connpy security verify&#39;, &#34;
+            &#34;then run &#39;connpy security restore-recover --abandon --yes&#39;. &#34;
+            &#34;Note: once migrated to enc:v2, legacy v1 CLI/gRPC clients cannot decrypt enc:v2 secrets and must be upgraded.&#34;
+        )
+    if type == &#34;server&#34;:
+        return (
+            &#34;Manage dedicated server configuration (&lt;server_root&gt;/server.yaml, server.keybag.json, shared_plugins/). &#34;
+            &#34;Subcommands: &#39;show&#39;, &#39;init-vault [--enroll-keyring]&#39;, &#39;migrate [--include-shared-ai] [--include-shared-plugins] [--resume | --rollback] [--yes]&#39;, &#34;
+            &#34;&#39;restore-recover [--resume | --rollback]&#39;, &#39;bind-sso &lt;user&gt; --provider &lt;p&gt; --sub &lt;sub&gt; [--iss &lt;iss&gt;]&#39;, and &#34;
+            &#34;&#39;rename-legacy-user &lt;old_name&gt; &lt;new_name&gt;&#39; (strictly quarantined legacy reserved usernames only; active healthy accounts are rejected). &#34;
+            &#34;Daemon flags: &#39;--server-instance&#39;, &#39;--require-auth&#39;, &#39;--allow-remote-admin-backup&#39;, &#39;--tls-{cert,key,client-ca-cert,require-client-cert}&#39;, &#34;
+            &#34;and shared AI flags (&#39;--engineer-*&#39;, &#39;--architect-*&#39;, &#39;--trusted-commands&#39;, &#39;--mcp-{add,remove}&#39;, &#39;--clear-ai&#39;). &#34;
+            &#34;SSO TOFU Security: automatic TOFU binding requires boolean email_verified is True and exact issuer match; &#34;
+            &#34;IdPs omitting email_verified or emitting string &#39;true&#39; (e.g., Azure AD / Cognito) are rejected fail-closed and require &#34;
+            &#34;&#39;connpy server bind-sso &lt;username&gt; --provider &lt;p&gt; --sub &lt;sub&gt; [--iss &lt;iss&gt;]&#39;. Multi-tenant IdPs using allow_legacy_tofu_binding should restrict allowed_domains. &#34;
+            &#34;Server DR Notes: server-admin bundles omit __pycache__/ and *.pyc/*.pyo within a 4 MiB tar cap. If a Pod/daemon holds RWO .server.serve.lock &#34;
+            &#34;across a restore CrashLoop, scale replicas to 0 (e.g. Kubernetes replicas: 0) before running &#39;connpy server restore-recover --resume | --rollback&#39;. &#34;
+            &#34;Local server-side only.&#34;
+        )
+    if type == &#34;user&#34;:
+        return (
+            &#34;Manage server user accounts and explicit RBAC roles in users/registry.yaml (local server-side only). &#34;
+            &#34;Supports &#39;--add &lt;user&gt; [--admin] [--path &lt;dir&gt;]&#39;, &#39;--set-role &lt;user&gt; &lt;user|admin&gt;&#39;, &#39;--del &lt;user&gt;&#39;, &#39;--list&#39;, &#39;--show &lt;user&gt;&#39;, and &#39;--regen-password &lt;user&gt;&#39;.&#34;
+        )
+    if type == &#34;plugin&#34;:
+        return (
+            &#34;Manage local, remote (&#39;--remote&#39;), or shared multi-user server plugins (&#39;--shared&#39;, stored in &lt;server_root&gt;/shared_plugins/).&#34;
+        )
+    if type == &#34;sync&#34;:
+        return (
+            &#34;Multi-instance Zero-Knowledge Google Drive synchronization (--scope local | remote-user | server-admin), paginated listing, and 5-file CAS restore. &#34;
+            &#34;Host-local settings: &#39;connpy config --sync-instance &lt;name&gt;&#39; &amp; &#39;--sync-retention &lt;1-500&gt;&#39; (default 20; generic hostnames stay unpinned). &#34;
+            &#34;Retention &amp; Prune: upload-before-prune within exact v2 scope/instance buckets and &#39;connpy sync --prune [--dry-run]&#39; (legacy v1 backups are preserved/never pruned). &#34;
+            &#34;Restore &amp; Transfer: &#39;--full&#39; restores all enc:v2 sections plus local host tools after preview (omit via &#39;--restore --config --nodes --ai --mcp&#39;); &#34;
+            &#34;&#39;--include-host-tools&#39; restores wireshark_path/command_center_path/shell locally; &#39;--ai&#39;/&#39;--mcp&#39; enc:v2 only &#34;
+            &#34;(remote-user defaults AI/MCP off unless explicit or &#39;--full&#39;, and strips host tools &amp; stdio mcp_servers); &#39;--from-user&#39;/&#39;--from-host&#39;, &#39;--remote-to-local&#39;/&#39;--local-to-remote&#39; &#34;
+            &#34;(&#39;--replace&#39;, &#39;--merge&#39;, &#39;--profile-collision {fail,keep-local,take-remote}&#39;, &#39;--adopt-vault&#39;). &#34;
+            &#34;Argon2id KDF Ceilings: incoming backups default to 512 MiB / t=10 / p=8; &#39;--allow-high-kdf-cost&#39; raises the override ceiling to 2 GiB / t=30 / p=16 (hard OOM cap). &#34;
+            &#34;gRPC Size Remedy: inventories/bundles exceeding the 3 MiB..4 MiB gRPC ceiling should be split across folders or backed up via Drive remote-user scope.&#34;
+        )
     if type == &#34;node&#34;:
         return &#34;node\[@subfolder]\[@folder]\nConnect to specific node or show all matching nodes\n\[@subfolder]\[@folder]\nShow all available connections globally or in specified path&#34;
     if type == &#34;usage&#34;:
@@ -169,7 +219,8 @@ compdef _connpy_autocomplete connpy
 &#39;&#39;&#39;
     if type == &#34;fzf_wrapper_bash&#34;:
         return &#39;&#39;&#39;\n#Here starts bash 0ms fzf wrapper for connpy
-connpy() {
+unalias connpy conn c 2&gt;/dev/null || true
+function connpy {
     if [ $# -eq 0 ]; then
         local selected
         local configdir=$(cat ~/.config/conn/.folder 2&gt;/dev/null || echo ~/.config/conn)
@@ -186,12 +237,18 @@ connpy() {
         command connpy &#34;$@&#34;
     fi
 }
-alias c=&#34;connpy&#34;
+function conn {
+    connpy &#34;$@&#34;
+}
+function c {
+    connpy &#34;$@&#34;
+}
 #Here ends bash 0ms fzf wrapper for connpy
 &#39;&#39;&#39;
     if type == &#34;fzf_wrapper_zsh&#34;:
         return &#39;&#39;&#39;\n#Here starts zsh 0ms fzf wrapper for connpy
-connpy() {
+unalias connpy conn c 2&gt;/dev/null || true
+function connpy {
     if [ $# -eq 0 ]; then
         local selected
         local configdir=$(cat ~/.config/conn/.folder 2&gt;/dev/null || echo ~/.config/conn)
@@ -208,7 +265,12 @@ connpy() {
         command connpy &#34;$@&#34;
     fi
 }
-alias c=&#34;connpy&#34;
+function conn {
+    connpy &#34;$@&#34;
+}
+function c {
+    connpy &#34;$@&#34;
+}
 #Here ends zsh 0ms fzf wrapper for connpy
 &#39;&#39;&#39;
     if type == &#34;run&#34;:
@@ -218,7 +280,7 @@ alias c=&#34;connpy&#34;
 tasks:
 - name: &#34;Config&#34;
 
-  action: &#39;run&#39; #Action can be test or run. Mandatory
+  action: &#39;run&#39; #Action can be test, run, or configure. Mandatory
 
   nodes: #List of nodes to work on. Mandatory
   - &#39;router1@office&#39; #You can add specific nodes
@@ -249,7 +311,7 @@ tasks:
     vrouterN@aws:
       id: 5
   
-  output: /home/user/logs #Type of output, if null you only get Connection and test result. Choices are: null,stdout,/path/to/folder. Folder path works on both &#39;run&#39; and &#39;test&#39; actions.
+  output: /home/user/logs #Type of output, if null you only get Connection and test result. Choices are: null,stdout,/path/to/folder. Folder path works on &#39;run&#39;, &#39;configure&#39;, and &#39;test&#39; actions.
   
   options:
     prompt: r&#39;&gt;$|#$|\$$|&gt;.$|#.$|\$.$&#39; #Optional prompt to check on your devices, default should work on most devices.
@@ -307,7 +369,7 @@ tasks:
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

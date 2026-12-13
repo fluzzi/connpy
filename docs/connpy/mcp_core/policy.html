@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.mcp_core.policy API documentation</title>
 <meta name="description" content="Native 2-axis startup-frozen policy engine, multi-stage command classifier, and field guards.">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -166,13 +166,13 @@ el.replaceWith(d);
 
     # Stage 3b: L2_DESTRUCTIVE (before L1, L0, and trusted_patterns)
     if fam.startswith(&#34;nos_&#34;):
-        if _check_nos_l2(toks_low):
+        if _check_nos_l2(toks_low, fam=fam):
             return (CommandTier.L2_DESTRUCTIVE, f&#34;Destructive NOS command for os_family={fam}&#34;)
     elif fam == &#34;linux&#34;:
         if _check_linux_l2(toks_low):
             return (CommandTier.L2_DESTRUCTIVE, &#34;Destructive Linux command&#34;)
     else:  # unknown: union of NOS + Linux
-        if _check_nos_l2(toks_low) or _check_linux_l2(toks_low):
+        if _check_nos_l2(toks_low, fam=fam) or _check_linux_l2(toks_low):
             return (CommandTier.L2_DESTRUCTIVE, &#34;Destructive command on unknown OS&#34;)
 
     # Stage 3c: L1_CONFIGURE (before L0 and trusted_patterns)
@@ -221,6 +221,69 @@ el.replaceWith(d);
     return (CommandTier.UNKNOWN_CMD, f&#34;Unclassified command for os_family={fam}&#34;)</code></pre>
 </details>
 <div class="desc"><p>Classify a single command fail-closed across Stages 1-4.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.classify_command_sequence"><code class="name flex">
+<span>def <span class="ident">classify_command_sequence</span></span>(<span>commands: Sequence[str],<br>*,<br>os_family: str = 'unknown',<br>trusted_patterns: Iterable[re.Pattern[str]] = ()) ‑> list[tuple[<a title="connpy.mcp_core.policy.CommandTier" href="#connpy.mcp_core.policy.CommandTier">CommandTier</a>, str]]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def classify_command_sequence(
+    commands: Sequence[str],
+    *,
+    os_family: str = &#34;unknown&#34;,
+    trusted_patterns: Iterable[re.Pattern[str]] = (),
+) -&gt; list[tuple[CommandTier, str]]:
+    &#34;&#34;&#34;Classify a sequential list/tuple of commands with local per-call NOS config-mode state.&#34;&#34;&#34;
+    if not isinstance(commands, (list, tuple)):
+        return [(CommandTier.BLOCKED_INJECTION, &#34;Commands must be a list or tuple of strings&#34;)]
+    if not commands:
+        return []
+
+    fam = (
+        os_family
+        if os_family in (*OS_FAMILIES.keys(), &#34;linux&#34;, &#34;unknown&#34;)
+        else resolve_os_family(os_family)
+    )
+    trusted_tuple = tuple(trusted_patterns)
+    in_config_mode = False
+    entry_seqs = _NOS_CONFIG_ENTRY_SEQUENCES.get(fam, frozenset())
+    results: list[tuple[CommandTier, str]] = []
+
+    for cmd in commands:
+        if not in_config_mode:
+            if (
+                fam in _STATEFUL_CONFIG_OS_FAMILIES
+                and isinstance(cmd, str)
+                and cmd.strip()
+                and cmd.isascii()
+                and not _CTRL_CHAR_RE.search(cmd)
+                and not any(tok in cmd for tok in _UNIVERSAL_INJECTION_TOKS)
+                and &#34;|&#34; not in cmd
+            ):
+                tokens = _tokenize_head(cmd.strip(), fam)
+                if tokens and tuple(t.lower() for t in tokens) in entry_seqs:
+                    in_config_mode = True
+                    results.append((
+                        CommandTier.L1_CONFIGURE,
+                        f&#34;Entered NOS configuration mode for os_family={fam}&#34;,
+                    ))
+                    continue
+            results.append(
+                classify_command(cmd, os_family=fam, trusted_patterns=trusted_tuple)
+            )
+            continue
+
+        tier, reason, in_config_mode = _classify_inside_config_mode(
+            cmd, fam=fam, trusted_patterns=trusted_tuple
+        )
+        results.append((tier, reason))
+
+    return results</code></pre>
+</details>
+<div class="desc"><p>Classify a sequential list/tuple of commands with local per-call NOS config-mode state.</p></div>
 </dd>
 <dt id="connpy.mcp_core.policy.extract_secret_profile_refs"><code class="name flex">
 <span>def <span class="ident">extract_secret_profile_refs</span></span>(<span>payload: dict[str, Any], profiles: dict[str, Any]) ‑> set[str]</span>
@@ -306,6 +369,37 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Return True if node_raw has direct or @profile-inherited password or fallback secrets.</p></div>
 </dd>
+<dt id="connpy.mcp_core.policy.normalize_os_alias"><code class="name flex">
+<span>def <span class="ident">normalize_os_alias</span></span>(<span>raw_os: Any) ‑> str</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def normalize_os_alias(raw_os: Any) -&gt; str:
+    &#34;&#34;&#34;Normalize a raw OS string and map known vendor/platform aliases to canonical tokens.&#34;&#34;&#34;
+    collapsed = normalize_os_raw(raw_os)
+    if collapsed == &#34;unknown&#34;:
+        return &#34;unknown&#34;
+    return OS_ALIAS_MAP.get(collapsed, collapsed)</code></pre>
+</details>
+<div class="desc"><p>Normalize a raw OS string and map known vendor/platform aliases to canonical tokens.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.normalize_os_raw"><code class="name flex">
+<span>def <span class="ident">normalize_os_raw</span></span>(<span>raw_os: Any) ‑> str</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def normalize_os_raw(raw_os: Any) -&gt; str:
+    &#34;&#34;&#34;Normalize a raw OS tag/string into lowercase collapsed form or &#39;unknown&#39;.&#34;&#34;&#34;
+    return _normalize_os_raw_with_validity(raw_os)[0]</code></pre>
+</details>
+<div class="desc"><p>Normalize a raw OS tag/string into lowercase collapsed form or 'unknown'.</p></div>
+</dd>
 <dt id="connpy.mcp_core.policy.resolve_effective_os_from_raw"><code class="name flex">
 <span>def <span class="ident">resolve_effective_os_from_raw</span></span>(<span>node_raw: dict[str, Any] | Any, profiles: dict[str, Any] | Any) ‑> str</span>
 </code></dt>
@@ -338,12 +432,63 @@ el.replaceWith(d);
         raw_tags = prof.get(&#34;tags&#34;)
         depth += 1
     if isinstance(raw_tags, dict):
-        os_val = raw_tags.get(&#34;os&#34;)
-        if isinstance(os_val, str) and os_val.strip():
-            return os_val.strip().lower()
+        return normalize_os_raw(raw_tags.get(&#34;os&#34;))
     return &#34;unknown&#34;</code></pre>
 </details>
 <div class="desc"><p>Resolve effective lowercase OS tag from a raw node dict and @profile tags chain.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.resolve_effective_protocol_from_raw"><code class="name flex">
+<span>def <span class="ident">resolve_effective_protocol_from_raw</span></span>(<span>node_raw: dict[str, Any] | Any, profiles: dict[str, Any] | Any) ‑> str</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def resolve_effective_protocol_from_raw(
+    node_raw: dict[str, Any] | Any,
+    profiles: dict[str, Any] | Any,
+) -&gt; str:
+    &#34;&#34;&#34;Resolve effective lowercase protocol from a raw node dict and @profile chain fail-closed.&#34;&#34;&#34;
+    if not isinstance(node_raw, dict):
+        raise ProtocolResolutionError(
+            &#34;Invalid node payload for protocol resolution: expected dict&#34;
+        )
+    prof_map = profiles if isinstance(profiles, dict) else {}
+    cur = node_raw.get(&#34;protocol&#34;)
+    visited: set[str] = set()
+    depth = 0
+    while isinstance(cur, str) and cur.startswith(&#34;@&#34;):
+        if not _PROFILE_REF_RE.fullmatch(cur):
+            raise ProtocolResolutionError(f&#34;Invalid protocol profile reference &#39;{cur}&#39;&#34;)
+        pname = cur[1:]
+        if depth &gt;= MAX_PROFILE_DEPTH or pname in visited:
+            raise ProtocolResolutionError(
+                f&#34;Circular or overly deep protocol profile reference involving &#39;{pname}&#39;&#34;
+            )
+        visited.add(pname)
+        prof = prof_map.get(pname)
+        if not isinstance(prof, dict):
+            raise ProtocolResolutionError(
+                f&#34;Referenced protocol profile &#39;{cur}&#39; not found&#34;
+            )
+        cur = prof.get(&#34;protocol&#34;)
+        depth += 1
+
+    if cur in (&#34;&#34;, None):
+        return &#34;ssh&#34;
+    if not isinstance(cur, str):
+        raise ProtocolResolutionError(&#34;Invalid protocol: expected string&#34;)
+    proto = cur.strip().lower()
+    if not proto:
+        return &#34;ssh&#34;
+    if proto not in _VALID_PROTOCOLS:
+        raise ProtocolResolutionError(
+            f&#34;Invalid protocol &#39;{cur}&#39;: allowed values are {sorted(_VALID_PROTOCOLS)}&#34;
+        )
+    return proto</code></pre>
+</details>
+<div class="desc"><p>Resolve effective lowercase protocol from a raw node dict and @profile chain fail-closed.</p></div>
 </dd>
 <dt id="connpy.mcp_core.policy.resolve_os_family"><code class="name flex">
 <span>def <span class="ident">resolve_os_family</span></span>(<span>raw_os: Any) ‑> str</span>
@@ -355,10 +500,8 @@ el.replaceWith(d);
 </summary>
 <pre><code class="python">def resolve_os_family(raw_os: Any) -&gt; str:
     &#34;&#34;&#34;Normalize an OS string into a known OS family or &#39;unknown&#39;.&#34;&#34;&#34;
-    if not isinstance(raw_os, str):
-        return &#34;unknown&#34;
-    norm = raw_os.strip().lower()
-    if not norm or not _OS_TOKEN_RE.fullmatch(norm):
+    norm = normalize_os_alias(raw_os)
+    if norm == &#34;unknown&#34;:
         return &#34;unknown&#34;
     for family, aliases in OS_FAMILIES.items():
         if norm in aliases:
@@ -425,6 +568,17 @@ el.replaceWith(d);
                 _check_no_ctrl_or_bidi(entry[&#34;user&#34;], &#34;fallback.user&#34;)
         normalized[&#34;fallback&#34;] = norm_fb
 
+    if (
+        &#34;protocol&#34; in normalized
+        and normalized[&#34;protocol&#34;] not in (&#34;&#34;, None)
+        and isinstance(normalized[&#34;protocol&#34;], str)
+    ):
+        stripped_proto = normalized[&#34;protocol&#34;].strip()
+        if not stripped_proto:
+            normalized[&#34;protocol&#34;] = &#34;&#34;
+        elif not stripped_proto.startswith(&#34;@&#34;):
+            normalized[&#34;protocol&#34;] = stripped_proto.lower()
+
     pw = normalized.get(&#34;password&#34;)
     if is_compose_expression(pw):
         validate_compose_syntax(pw)
@@ -449,6 +603,20 @@ el.replaceWith(d);
     del partial  # Reserved for caller clarity; validation inspects all present keys.
     if not isinstance(payload, dict):
         raise TypeError(&#34;Node payload must be a dict&#34;)
+    non_str_keys = [repr(k) for k in payload if not isinstance(k, str)]
+    if non_str_keys:
+        raise ValueError(f&#34;Invalid node field key(s): {&#39;, &#39;.join(non_str_keys)}&#34;)
+    unknown_keys = sorted(k for k in payload if k not in ALLOWED_MCP_NODE_FIELDS)
+    if unknown_keys:
+        raise ValueError(f&#34;Unsupported node field(s): {&#39;, &#39;.join(unknown_keys)}&#34;)
+
+    if &#34;password&#34; in payload and payload[&#34;password&#34;] not in (&#34;&#34;, None):
+        pw = payload[&#34;password&#34;]
+        if isinstance(pw, list):
+            if not all(isinstance(item, str) for item in pw):
+                raise ValueError(&#34;Invalid password: list elements must be strings&#34;)
+        elif not isinstance(pw, str):
+            raise ValueError(&#34;Invalid password: expected string or list of strings&#34;)
 
     if &#34;host&#34; in payload and payload[&#34;host&#34;] not in (&#34;&#34;, None):
         host = payload[&#34;host&#34;]
@@ -547,7 +715,12 @@ el.replaceWith(d);
             _validate_tags_dict_recursive(tags)
             if &#34;os&#34; in tags and tags[&#34;os&#34;] not in (&#34;&#34;, None):
                 os_val = tags[&#34;os&#34;]
-                if not isinstance(os_val, str) or not _SAFE_OS_TAG_RE.fullmatch(os_val):
+                if (
+                    not isinstance(os_val, str)
+                    or not _OS_RAW_ALLOWED_RE.fullmatch(os_val)
+                    or os_val.strip(&#34; &#34;) != os_val
+                    or not _SAFE_OS_TAG_RE.fullmatch(os_val)
+                ):
                     raise ValueError(f&#34;Invalid tags.os &#39;{os_val}&#39;&#34;)
         else:
             raise ValueError(&#34;Invalid tags: expected dict or @profile&#34;)</code></pre>
@@ -609,7 +782,7 @@ el.replaceWith(d);
 </dd>
 <dt id="connpy.mcp_core.policy.PolicyConfig"><code class="flex name class">
 <span>class <span class="ident">PolicyConfig</span></span>
-<span>(</span><span>inventory_mode: str = 'readonly',<br>allow_inventory_delete: bool = False,<br>allow_clone_endpoint_override: bool = False,<br>backup_dir: str | None = None,<br>backup_keep: int = 20,<br>device_mode: str = 'readonly',<br>allow_destructive: bool = False,<br>max_target_nodes: int = 1,<br>allow_folder_targets: bool = False,<br>allow_wildcards: bool = False,<br>block_jumphosts: bool = True,<br>allowed_protocols: tuple[str, ...] = ('ssh', 'telnet'),<br>denied_protocols: tuple[str, ...] = ('kubectl', 'docker', 'ssm', 'mosh'),<br>allowed_write_folders: tuple[str, ...] = (),<br>deny_write_folders: tuple[str, ...] = (),<br>deny_target_patterns: tuple[str, ...] = (),<br>reload_min_interval_ms: int = 0,<br>audit_log_path: str | None = None,<br>audit_fail_closed: bool = False,<br>trust_requested: bool = False,<br>legacy_trust_effective: bool = False,<br>trusted_commands: tuple[str, ...] = (),<br>approval_mode: str = 'cli-signed',<br>proposal_dir: str | None = None,<br>proposal_key_file: str | None = None,<br>proposal_ttl_seconds: int = 900,<br>max_pending_proposals: int = 256,<br>allow_os_retag: bool = False)</span>
+<span>(</span><span>inventory_mode: str = 'readonly',<br>allow_inventory_delete: bool = False,<br>allow_clone_endpoint_override: bool = False,<br>backup_dir: str | None = None,<br>backup_keep: int = 20,<br>device_mode: str = 'readonly',<br>allow_destructive: bool = False,<br>max_target_nodes: int = 1,<br>allow_folder_targets: bool = False,<br>allow_wildcards: bool = False,<br>block_jumphosts: bool = True,<br>allowed_protocols: tuple[str, ...] = ('ssh', 'telnet'),<br>denied_protocols: tuple[str, ...] = ('kubectl', 'docker', 'ssm', 'mosh'),<br>allowed_write_folders: tuple[str, ...] = (),<br>deny_write_folders: tuple[str, ...] = (),<br>deny_target_patterns: tuple[str, ...] = (),<br>reload_min_interval_ms: int = 0,<br>audit_log_path: str | None = None,<br>audit_fail_closed: bool = False,<br>trust_requested: bool = False,<br>legacy_trust_effective: bool = False,<br>trusted_commands: tuple[str, ...] = (),<br>approval_mode: str = 'cli-signed',<br>proposal_dir: str | None = None,<br>proposal_key_file: str | None = None,<br>proposal_ttl_seconds: int = 900,<br>max_pending_proposals: int = 256,<br>allow_os_retag: bool = False,<br>elicit_write_folders: tuple[str, ...] = (),<br>elicit_timeout_seconds: int = 3600)</span>
 </code></dt>
 <dd>
 <details class="source">
@@ -648,16 +821,29 @@ class PolicyConfig:
     proposal_ttl_seconds: int = 900
     max_pending_proposals: int = 256
     allow_os_retag: bool = False
+    elicit_write_folders: tuple[str, ...] = ()
+    elicit_timeout_seconds: int = 3600
 
     def semantic_policy_dict(self) -&gt; dict[str, Any]:
-        &#34;&#34;&#34;Return persistent inventory/write-guard policy rules for server/CLI parity.&#34;&#34;&#34;
+        &#34;&#34;&#34;Return persistent inventory/write-guard policy rules for server/CLI parity.
+
+        Note: ``approval_mode`` configures the proposal delivery/approval transport
+        channel rather than persistent inventory/write-guard rules, so it is excluded
+        here (while ``PolicyEngine.policy_hash`` still hashes full ``asdict(config)``).
+        Pre-upgrade pending proposals without protocol fields or carrying legacy
+        ``approval_mode`` in their stored ``semantic_policy_hash`` will surface
+        advisory ``policy_changed_since_proposal=True`` on CLI ``show``/``approve``;
+        this flag is warning-only and does not block approval, while
+        ``ProposalExecutor`` still enforces active protocol and write-folder rules.
+        &#34;&#34;&#34;
         return {
             &#34;allow_inventory_delete&#34;: bool(self.allow_inventory_delete),
             &#34;allow_clone_endpoint_override&#34;: bool(self.allow_clone_endpoint_override),
             &#34;allow_os_retag&#34;: bool(self.allow_os_retag),
+            &#34;allowed_protocols&#34;: list(self.allowed_protocols),
+            &#34;denied_protocols&#34;: list(self.denied_protocols),
             &#34;allowed_write_folders&#34;: list(self.allowed_write_folders),
             &#34;deny_write_folders&#34;: list(self.deny_write_folders),
-            &#34;approval_mode&#34;: str(self.approval_mode),
         }
 
     def semantic_proposal_policy_hash(self) -&gt; str:
@@ -720,6 +906,8 @@ class PolicyConfig:
                 tier1[&#34;trust_requested&#34;] = tier1.pop(&#34;trust&#34;)
             if &#34;proposal_ttl&#34; in tier1 and &#34;proposal_ttl_seconds&#34; not in tier1:
                 tier1[&#34;proposal_ttl_seconds&#34;] = tier1.pop(&#34;proposal_ttl&#34;)
+            if &#34;elicit_timeout&#34; in tier1 and &#34;elicit_timeout_seconds&#34; not in tier1:
+                tier1[&#34;elicit_timeout_seconds&#34;] = tier1.pop(&#34;elicit_timeout&#34;)
         elif policy is not None:
             raise InvalidConfigurationError(&#34;Invalid policy argument: expected PolicyConfig or dict&#34;)
 
@@ -728,6 +916,8 @@ class PolicyConfig:
             yaml_norm[&#34;audit_log_path&#34;] = yaml_norm.pop(&#34;audit_log&#34;)
         if &#34;proposal_ttl&#34; in yaml_norm and &#34;proposal_ttl_seconds&#34; not in yaml_norm:
             yaml_norm[&#34;proposal_ttl_seconds&#34;] = yaml_norm.pop(&#34;proposal_ttl&#34;)
+        if &#34;elicit_timeout&#34; in yaml_norm and &#34;elicit_timeout_seconds&#34; not in yaml_norm:
+            yaml_norm[&#34;elicit_timeout_seconds&#34;] = yaml_norm.pop(&#34;elicit_timeout&#34;)
 
         # Determine trust_requested (Tier 1 &gt; Env &gt; arg)
         if &#34;trust_requested&#34; in tier1 and tier1[&#34;trust_requested&#34;] is not None:
@@ -761,6 +951,8 @@ class PolicyConfig:
                 &#34;denied_protocols&#34;: (),
                 &#34;allowed_write_folders&#34;: (),
                 &#34;deny_write_folders&#34;: (),
+                &#34;elicit_write_folders&#34;: (),
+                &#34;elicit_timeout_seconds&#34;: 3600,
                 &#34;deny_target_patterns&#34;: (),
                 &#34;reload_min_interval_ms&#34;: 0,
                 &#34;audit_log_path&#34;: None,
@@ -789,6 +981,8 @@ class PolicyConfig:
                 &#34;denied_protocols&#34;: (&#34;kubectl&#34;, &#34;docker&#34;, &#34;ssm&#34;, &#34;mosh&#34;),
                 &#34;allowed_write_folders&#34;: (),
                 &#34;deny_write_folders&#34;: (),
+                &#34;elicit_write_folders&#34;: (),
+                &#34;elicit_timeout_seconds&#34;: 3600,
                 &#34;deny_target_patterns&#34;: (),
                 &#34;reload_min_interval_ms&#34;: 0,
                 &#34;audit_log_path&#34;: None,
@@ -817,6 +1011,8 @@ class PolicyConfig:
             &#34;denied_protocols&#34;: &#34;CONNPY_MCP_DENIED_PROTOCOLS&#34;,
             &#34;allowed_write_folders&#34;: &#34;CONNPY_MCP_ALLOWED_WRITE_FOLDERS&#34;,
             &#34;deny_write_folders&#34;: &#34;CONNPY_MCP_DENY_WRITE_FOLDERS&#34;,
+            &#34;elicit_write_folders&#34;: &#34;CONNPY_MCP_ELICIT_WRITE_FOLDERS&#34;,
+            &#34;elicit_timeout_seconds&#34;: &#34;CONNPY_MCP_ELICIT_TIMEOUT&#34;,
             &#34;deny_target_patterns&#34;: &#34;CONNPY_MCP_DENY_TARGET_PATTERNS&#34;,
             &#34;reload_min_interval_ms&#34;: &#34;CONNPY_MCP_RELOAD_MIN_INTERVAL_MS&#34;,
             &#34;audit_log_path&#34;: &#34;CONNPY_MCP_AUDIT_LOG&#34;,
@@ -852,12 +1048,12 @@ class PolicyConfig:
         raw_approval_mode = _pick(&#34;approval_mode&#34;)
         if not isinstance(raw_approval_mode, str):
             raise InvalidConfigurationError(
-                f&#34;Invalid approval_mode: expected &#39;cli-signed&#39;, got {raw_approval_mode!r}&#34;
+                f&#34;Invalid approval_mode {raw_approval_mode!r}: expected one of &#39;cli-signed&#39; or &#39;hybrid&#39;&#34;
             )
         approval_mode = raw_approval_mode.strip().lower()
-        if approval_mode != &#34;cli-signed&#34;:
+        if approval_mode not in _VALID_APPROVAL_MODES:
             raise InvalidConfigurationError(
-                f&#34;Invalid approval_mode {raw_approval_mode!r}: only &#39;cli-signed&#39; is permitted in Phase 3&#34;
+                f&#34;Invalid approval_mode {raw_approval_mode!r}: expected one of &#39;cli-signed&#39; or &#39;hybrid&#39;&#34;
             )
 
         raw_proposal_dir = _pick(&#34;proposal_dir&#34;)
@@ -932,6 +1128,12 @@ class PolicyConfig:
         )
         deny_write_folders = _parse_str_tuple_strict(
             _pick(&#34;deny_write_folders&#34;), &#34;deny_write_folders&#34;
+        )
+        elicit_write_folders = _parse_str_tuple_strict(
+            _pick(&#34;elicit_write_folders&#34;), &#34;elicit_write_folders&#34;
+        )
+        elicit_timeout_seconds = _parse_int_range_strict(
+            _pick(&#34;elicit_timeout_seconds&#34;), &#34;elicit_timeout_seconds&#34;, 0, 86400
         )
         deny_target_patterns = _validate_regex_tuple(
             _pick(&#34;deny_target_patterns&#34;), &#34;deny_target_patterns&#34;
@@ -1015,10 +1217,21 @@ class PolicyConfig:
             proposal_ttl_seconds=proposal_ttl_seconds,
             max_pending_proposals=max_pending_proposals,
             allow_os_retag=allow_os_retag,
+            elicit_write_folders=elicit_write_folders,
+            elicit_timeout_seconds=elicit_timeout_seconds,
         )</code></pre>
 </details>
 <div class="desc"><p>Startup-frozen 2-axis MCP policy configuration.</p></div>
-<h3>Class variables</h3>
+<h3>Static methods</h3>
+<dl>
+<dt id="connpy.mcp_core.policy.PolicyConfig.from_sources"><code class="name flex">
+<span>def <span class="ident">from_sources</span></span>(<span>*,<br>config: Any = None,<br>trust: bool = False,<br>policy: <a title="connpy.mcp_core.policy.PolicyConfig" href="#connpy.mcp_core.policy.PolicyConfig">PolicyConfig</a> | dict[str, Any] | None = None) ‑> <a title="connpy.mcp_core.policy.PolicyConfig" href="#connpy.mcp_core.policy.PolicyConfig">PolicyConfig</a></span>
+</code></dt>
+<dd>
+<div class="desc"><p>Resolve PolicyConfig with precedence: CLI/override &gt; Env &gt; YAML &gt; Defaults/Legacy Preset.</p></div>
+</dd>
+</dl>
+<h3>Instance variables</h3>
 <dl>
 <dt id="connpy.mcp_core.policy.PolicyConfig.allow_clone_endpoint_override"><code class="name">var <span class="ident">allow_clone_endpoint_override</span> : bool</code></dt>
 <dd>
@@ -1092,6 +1305,14 @@ class PolicyConfig:
 <dd>
 <div class="desc"></div>
 </dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.elicit_timeout_seconds"><code class="name">var <span class="ident">elicit_timeout_seconds</span> : int</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyConfig.elicit_write_folders"><code class="name">var <span class="ident">elicit_write_folders</span> : tuple[str, ...]</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
 <dt id="connpy.mcp_core.policy.PolicyConfig.inventory_mode"><code class="name">var <span class="ident">inventory_mode</span> : str</code></dt>
 <dd>
 <div class="desc"></div>
@@ -1133,15 +1354,6 @@ class PolicyConfig:
 <div class="desc"></div>
 </dd>
 </dl>
-<h3>Static methods</h3>
-<dl>
-<dt id="connpy.mcp_core.policy.PolicyConfig.from_sources"><code class="name flex">
-<span>def <span class="ident">from_sources</span></span>(<span>*,<br>config: Any = None,<br>trust: bool = False,<br>policy: <a title="connpy.mcp_core.policy.PolicyConfig" href="#connpy.mcp_core.policy.PolicyConfig">PolicyConfig</a> | dict[str, Any] | None = None) ‑> <a title="connpy.mcp_core.policy.PolicyConfig" href="#connpy.mcp_core.policy.PolicyConfig">PolicyConfig</a></span>
-</code></dt>
-<dd>
-<div class="desc"><p>Resolve PolicyConfig with precedence: CLI/override &gt; Env &gt; YAML &gt; Defaults/Legacy Preset.</p></div>
-</dd>
-</dl>
 <h3>Methods</h3>
 <dl>
 <dt id="connpy.mcp_core.policy.PolicyConfig.semantic_policy_dict"><code class="name flex">
@@ -1153,17 +1365,36 @@ class PolicyConfig:
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def semantic_policy_dict(self) -&gt; dict[str, Any]:
-    &#34;&#34;&#34;Return persistent inventory/write-guard policy rules for server/CLI parity.&#34;&#34;&#34;
+    &#34;&#34;&#34;Return persistent inventory/write-guard policy rules for server/CLI parity.
+
+    Note: ``approval_mode`` configures the proposal delivery/approval transport
+    channel rather than persistent inventory/write-guard rules, so it is excluded
+    here (while ``PolicyEngine.policy_hash`` still hashes full ``asdict(config)``).
+    Pre-upgrade pending proposals without protocol fields or carrying legacy
+    ``approval_mode`` in their stored ``semantic_policy_hash`` will surface
+    advisory ``policy_changed_since_proposal=True`` on CLI ``show``/``approve``;
+    this flag is warning-only and does not block approval, while
+    ``ProposalExecutor`` still enforces active protocol and write-folder rules.
+    &#34;&#34;&#34;
     return {
         &#34;allow_inventory_delete&#34;: bool(self.allow_inventory_delete),
         &#34;allow_clone_endpoint_override&#34;: bool(self.allow_clone_endpoint_override),
         &#34;allow_os_retag&#34;: bool(self.allow_os_retag),
+        &#34;allowed_protocols&#34;: list(self.allowed_protocols),
+        &#34;denied_protocols&#34;: list(self.denied_protocols),
         &#34;allowed_write_folders&#34;: list(self.allowed_write_folders),
         &#34;deny_write_folders&#34;: list(self.deny_write_folders),
-        &#34;approval_mode&#34;: str(self.approval_mode),
     }</code></pre>
 </details>
-<div class="desc"><p>Return persistent inventory/write-guard policy rules for server/CLI parity.</p></div>
+<div class="desc"><p>Return persistent inventory/write-guard policy rules for server/CLI parity.</p>
+<p>Note: <code>approval_mode</code> configures the proposal delivery/approval transport
+channel rather than persistent inventory/write-guard rules, so it is excluded
+here (while <code>PolicyEngine.policy_hash</code> still hashes full <code>asdict(config)</code>).
+Pre-upgrade pending proposals without protocol fields or carrying legacy
+<code>approval_mode</code> in their stored <code>semantic_policy_hash</code> will surface
+advisory <code>policy_changed_since_proposal=True</code> on CLI <code>show</code>/<code>approve</code>;
+this flag is warning-only and does not block approval, while
+<code>ProposalExecutor</code> still enforces active protocol and write-folder rules.</p></div>
 </dd>
 <dt id="connpy.mcp_core.policy.PolicyConfig.semantic_proposal_policy_hash"><code class="name flex">
 <span>def <span class="ident">semantic_proposal_policy_hash</span></span>(<span>self) ‑> str</span>
@@ -1188,7 +1419,7 @@ class PolicyConfig:
 </dd>
 <dt id="connpy.mcp_core.policy.PolicyDecision"><code class="flex name class">
 <span>class <span class="ident">PolicyDecision</span></span>
-<span>(</span><span>allowed: bool,<br>decision: str,<br>reason: str,<br>tier: <a title="connpy.mcp_core.policy.CommandTier" href="#connpy.mcp_core.policy.CommandTier">CommandTier</a> | None = None,<br>os_family: str = 'unknown',<br>warnings: tuple[str, ...] = ())</span>
+<span>(</span><span>allowed: bool,<br>decision: str,<br>reason: str,<br>tier: <a title="connpy.mcp_core.policy.CommandTier" href="#connpy.mcp_core.policy.CommandTier">CommandTier</a> | None = None,<br>os_family: str = 'unknown',<br>warnings: tuple[str, ...] = (),<br>normalized_os: str = 'unknown')</span>
 </code></dt>
 <dd>
 <details class="source">
@@ -1204,16 +1435,21 @@ class PolicyDecision:
     reason: str
     tier: CommandTier | None = None
     os_family: str = &#34;unknown&#34;
-    warnings: tuple[str, ...] = ()</code></pre>
+    warnings: tuple[str, ...] = ()
+    normalized_os: str = &#34;unknown&#34;</code></pre>
 </details>
 <div class="desc"><p>Result of evaluating a command or policy rule.</p></div>
-<h3>Class variables</h3>
+<h3>Instance variables</h3>
 <dl>
 <dt id="connpy.mcp_core.policy.PolicyDecision.allowed"><code class="name">var <span class="ident">allowed</span> : bool</code></dt>
 <dd>
 <div class="desc"></div>
 </dd>
 <dt id="connpy.mcp_core.policy.PolicyDecision.decision"><code class="name">var <span class="ident">decision</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyDecision.normalized_os"><code class="name">var <span class="ident">normalized_os</span> : str</code></dt>
 <dd>
 <div class="desc"></div>
 </dd>
@@ -1248,9 +1484,26 @@ class PolicyDecision:
     &#34;&#34;&#34;Startup-frozen 2-axis authoritative MCP policy evaluator.&#34;&#34;&#34;
 
     def __init__(self, config: PolicyConfig) -&gt; None:
-        if config.approval_mode != &#34;cli-signed&#34;:
+        if (
+            not isinstance(config.approval_mode, str)
+            or config.approval_mode not in _VALID_APPROVAL_MODES
+        ):
             raise InvalidConfigurationError(
-                f&#34;Invalid approval_mode {config.approval_mode!r}: only &#39;cli-signed&#39; is permitted in Phase 3&#34;
+                f&#34;Invalid approval_mode {config.approval_mode!r}: expected one of &#39;cli-signed&#39; or &#39;hybrid&#39;&#34;
+            )
+        if not isinstance(config.elicit_write_folders, (tuple, list)) or any(
+            not isinstance(p, str) for p in config.elicit_write_folders
+        ):
+            raise InvalidConfigurationError(
+                &#34;Invalid elicit_write_folders: sequence elements must be strings&#34;
+            )
+        if (
+            isinstance(config.elicit_timeout_seconds, bool)
+            or not isinstance(config.elicit_timeout_seconds, int)
+            or not (0 &lt;= config.elicit_timeout_seconds &lt;= 86400)
+        ):
+            raise InvalidConfigurationError(
+                f&#34;Invalid elicit_timeout_seconds {config.elicit_timeout_seconds!r}: expected integer in [0, 86400]&#34;
             )
         self.config = config
         self._compiled_deny_targets: tuple[re.Pattern[str], ...] = tuple(
@@ -1282,15 +1535,16 @@ class PolicyDecision:
         &#34;&#34;&#34;Build a startup-frozen PolicyEngine from constructor, env, YAML, and defaults.&#34;&#34;&#34;
         return cls(PolicyConfig.from_sources(config=config, trust=trust, policy=policy))
 
-    def evaluate_command(self, cmd: str, os_name: str = &#34;unknown&#34;) -&gt; PolicyDecision:
-        &#34;&#34;&#34;Classify cmd for os_name and enforce Axis B Device Plane matrix.&#34;&#34;&#34;
-        fam = resolve_os_family(os_name)
-        tier, cls_reason = classify_command(
-            cmd,
-            os_family=fam,
-            trusted_patterns=self._compiled_trusted,
-        )
-
+    def _decision_for_tier(
+        self,
+        cmd: str,
+        *,
+        fam: str,
+        norm_os: str,
+        tier: CommandTier,
+        cls_reason: str,
+    ) -&gt; PolicyDecision:
+        &#34;&#34;&#34;Apply Axis B Device Plane matrix to a classified CommandTier.&#34;&#34;&#34;
         if tier == CommandTier.BLOCKED_INJECTION:
             if self.config.legacy_trust_effective:
                 return PolicyDecision(
@@ -1299,6 +1553,7 @@ class PolicyDecision:
                     reason=&#34;Allowed under deprecated legacy trust mode&#34;,
                     tier=tier,
                     os_family=fam,
+                    normalized_os=norm_os,
                 )
             return PolicyDecision(
                 allowed=False,
@@ -1306,6 +1561,7 @@ class PolicyDecision:
                 reason=cls_reason,
                 tier=tier,
                 os_family=fam,
+                normalized_os=norm_os,
             )
 
         if self.config.legacy_trust_effective:
@@ -1317,6 +1573,7 @@ class PolicyDecision:
                 tier=tier,
                 os_family=fam,
                 warnings=warnings,
+                normalized_os=norm_os,
             )
 
         if tier == CommandTier.L0_READONLY:
@@ -1328,6 +1585,7 @@ class PolicyDecision:
                 tier=tier,
                 os_family=fam,
                 warnings=warnings,
+                normalized_os=norm_os,
             )
 
         if tier == CommandTier.L1_CONFIGURE:
@@ -1344,6 +1602,7 @@ class PolicyDecision:
                 tier=tier,
                 os_family=fam,
                 warnings=warnings,
+                normalized_os=norm_os,
             )
 
         # L2_DESTRUCTIVE or UNKNOWN_CMD
@@ -1358,7 +1617,58 @@ class PolicyDecision:
             ),
             tier=tier,
             os_family=fam,
+            normalized_os=norm_os,
         )
+
+    def evaluate_command(self, cmd: str, os_name: str = &#34;unknown&#34;) -&gt; PolicyDecision:
+        &#34;&#34;&#34;Classify cmd for os_name and enforce Axis B Device Plane matrix.&#34;&#34;&#34;
+        norm_os = normalize_os_alias(os_name)
+        fam = resolve_os_family(os_name)
+        tier, cls_reason = classify_command(
+            cmd,
+            os_family=fam,
+            trusted_patterns=self._compiled_trusted,
+        )
+        return self._decision_for_tier(
+            cmd,
+            fam=fam,
+            norm_os=norm_os,
+            tier=tier,
+            cls_reason=cls_reason,
+        )
+
+    def evaluate_commands(
+        self, commands: Sequence[str], os_name: str = &#34;unknown&#34;
+    ) -&gt; list[PolicyDecision]:
+        &#34;&#34;&#34;Classify a sequence of commands for os_name and enforce Axis B Device Plane matrix.&#34;&#34;&#34;
+        norm_os = normalize_os_alias(os_name)
+        fam = resolve_os_family(os_name)
+        if not isinstance(commands, (list, tuple)):
+            return [
+                PolicyDecision(
+                    allowed=False,
+                    decision=&#34;denied&#34;,
+                    reason=&#34;Commands must be a list or tuple of strings&#34;,
+                    tier=CommandTier.BLOCKED_INJECTION,
+                    os_family=fam,
+                    normalized_os=norm_os,
+                )
+            ]
+        classified = classify_command_sequence(
+            commands,
+            os_family=fam,
+            trusted_patterns=self._compiled_trusted,
+        )
+        return [
+            self._decision_for_tier(
+                cmd,
+                fam=fam,
+                norm_os=norm_os,
+                tier=tier,
+                cls_reason=cls_reason,
+            )
+            for cmd, (tier, cls_reason) in zip(commands, classified, strict=True)
+        ]
 
     def is_command_allowed(self, cmd: str, os_name: str = &#34;unknown&#34;) -&gt; bool:
         &#34;&#34;&#34;Boolean compatibility helper for ConnpyMCPServer.is_safe_command.&#34;&#34;&#34;
@@ -1383,6 +1693,25 @@ class PolicyDecision:
             )
         return True, &#34;&#34;
 
+    @staticmethod
+    def _match_write_folder_pattern(
+        loc_val: str,
+        pat_raw: str,
+        *,
+        case_sensitive: bool = False,
+    ) -&gt; bool:
+        &#34;&#34;&#34;Return True iff target folder location matches pattern.&#34;&#34;&#34;
+        pat = pat_raw.strip().lstrip(&#34;@&#34;)
+        lv = loc_val if case_sensitive else loc_val.lower()
+        pv = pat if case_sensitive else pat.lower()
+        if lv == &#34;&#34;:
+            return pv == &#34;&#34;
+        if pv == &#34;&#34;:
+            return False
+        if &#34;@&#34; in pv:
+            return lv == pv
+        return lv == pv or lv.startswith(pv + &#34;@&#34;) or lv.endswith(&#34;@&#34; + pv)
+
     def check_write_folder_allowed(
         self,
         unique_id: str,
@@ -1390,38 +1719,69 @@ class PolicyDecision:
         is_folder: bool = False,
         case_sensitive: bool = False,
     ) -&gt; tuple[bool, str]:
-        &#34;&#34;&#34;Enforce deny_write_folders and allowed_write_folders on target location.&#34;&#34;&#34;
+        &#34;&#34;&#34;Enforce Axis A deny_write_folders and allowed_write_folders on target location.&#34;&#34;&#34;
         if not self.config.deny_write_folders and not self.config.allowed_write_folders:
             return True, &#34;&#34;
-        if is_folder:
-            loc = unique_id.lstrip(&#34;@&#34;)
-        else:
-            loc = unique_id.partition(&#34;@&#34;)[2]
-
-        def _matches(loc_val: str, pat_raw: str) -&gt; bool:
-            pat = pat_raw.strip().lstrip(&#34;@&#34;)
-            lv = loc_val if case_sensitive else loc_val.lower()
-            pv = pat if case_sensitive else pat.lower()
-            if lv == &#34;&#34;:
-                return pv == &#34;&#34;
-            if pv == &#34;&#34;:
-                return False
-            if &#34;@&#34; in pv:
-                return lv == pv
-            return lv == pv or lv.startswith(pv + &#34;@&#34;) or lv.endswith(&#34;@&#34; + pv)
+        loc = unique_id.lstrip(&#34;@&#34;) if is_folder else unique_id.partition(&#34;@&#34;)[2]
 
         for denied in self.config.deny_write_folders:
-            if _matches(loc, denied):
+            if self._match_write_folder_pattern(loc, denied, case_sensitive=case_sensitive):
                 return False, f&#34;Write target &#39;{unique_id}&#39; is blocked by deny_write_folders&#34;
 
         if self.config.allowed_write_folders and not any(
-            _matches(loc, allow) for allow in self.config.allowed_write_folders
+            self._match_write_folder_pattern(loc, allow, case_sensitive=case_sensitive)
+            for allow in self.config.allowed_write_folders
         ):
             return (
                 False,
                 f&#34;Write target &#39;{unique_id}&#39; is outside allowed_write_folders&#34;,
             )
-        return True, &#34;&#34;</code></pre>
+        return True, &#34;&#34;
+
+    def evaluate_device_write_folder(
+        self,
+        unique_id: str,
+        *,
+        is_folder: bool = False,
+        case_sensitive: bool = False,
+    ) -&gt; tuple[str, str]:
+        &#34;&#34;&#34;Evaluate Axis B device write-folder policy with strict precedence.
+
+        Precedence: deny_write_folders &gt; elicit_write_folders &gt; allowed_write_folders &gt; default deny (RO).
+        Returns (decision, reason) where decision is &#39;allowed&#39;, &#39;elicit_required&#39;, or &#39;denied&#39;.
+        &#34;&#34;&#34;
+        if (
+            not self.config.deny_write_folders
+            and not self.config.elicit_write_folders
+            and not self.config.allowed_write_folders
+        ):
+            return &#34;allowed&#34;, &#34;&#34;
+
+        loc = unique_id.lstrip(&#34;@&#34;) if is_folder else unique_id.partition(&#34;@&#34;)[2]
+
+        for denied in self.config.deny_write_folders:
+            if self._match_write_folder_pattern(loc, denied, case_sensitive=case_sensitive):
+                return &#34;denied&#34;, f&#34;Write target &#39;{unique_id}&#39; is blocked by deny_write_folders&#34;
+
+        for elicit_pat in self.config.elicit_write_folders:
+            if self._match_write_folder_pattern(loc, elicit_pat, case_sensitive=case_sensitive):
+                return (
+                    &#34;elicit_required&#34;,
+                    f&#34;Write target &#39;{unique_id}&#39; requires MCP elicitation approval (elicit_write_folders)&#34;,
+                )
+
+        if any(
+            self._match_write_folder_pattern(loc, allow, case_sensitive=case_sensitive)
+            for allow in self.config.allowed_write_folders
+        ):
+            return &#34;allowed&#34;, &#34;&#34;
+
+        if self.config.allowed_write_folders or self.config.elicit_write_folders:
+            return (
+                &#34;denied&#34;,
+                f&#34;Write target &#39;{unique_id}&#39; is outside allowed_write_folders / elicit_write_folders (default read-only)&#34;,
+            )
+        return &#34;allowed&#34;, &#34;&#34;</code></pre>
 </details>
 <div class="desc"><p>Startup-frozen 2-axis authoritative MCP policy evaluator.</p></div>
 <h3>Static methods</h3>
@@ -1489,32 +1849,18 @@ class PolicyDecision:
     is_folder: bool = False,
     case_sensitive: bool = False,
 ) -&gt; tuple[bool, str]:
-    &#34;&#34;&#34;Enforce deny_write_folders and allowed_write_folders on target location.&#34;&#34;&#34;
+    &#34;&#34;&#34;Enforce Axis A deny_write_folders and allowed_write_folders on target location.&#34;&#34;&#34;
     if not self.config.deny_write_folders and not self.config.allowed_write_folders:
         return True, &#34;&#34;
-    if is_folder:
-        loc = unique_id.lstrip(&#34;@&#34;)
-    else:
-        loc = unique_id.partition(&#34;@&#34;)[2]
-
-    def _matches(loc_val: str, pat_raw: str) -&gt; bool:
-        pat = pat_raw.strip().lstrip(&#34;@&#34;)
-        lv = loc_val if case_sensitive else loc_val.lower()
-        pv = pat if case_sensitive else pat.lower()
-        if lv == &#34;&#34;:
-            return pv == &#34;&#34;
-        if pv == &#34;&#34;:
-            return False
-        if &#34;@&#34; in pv:
-            return lv == pv
-        return lv == pv or lv.startswith(pv + &#34;@&#34;) or lv.endswith(&#34;@&#34; + pv)
+    loc = unique_id.lstrip(&#34;@&#34;) if is_folder else unique_id.partition(&#34;@&#34;)[2]
 
     for denied in self.config.deny_write_folders:
-        if _matches(loc, denied):
+        if self._match_write_folder_pattern(loc, denied, case_sensitive=case_sensitive):
             return False, f&#34;Write target &#39;{unique_id}&#39; is blocked by deny_write_folders&#34;
 
     if self.config.allowed_write_folders and not any(
-        _matches(loc, allow) for allow in self.config.allowed_write_folders
+        self._match_write_folder_pattern(loc, allow, case_sensitive=case_sensitive)
+        for allow in self.config.allowed_write_folders
     ):
         return (
             False,
@@ -1522,7 +1868,7 @@ class PolicyDecision:
         )
     return True, &#34;&#34;</code></pre>
 </details>
-<div class="desc"><p>Enforce deny_write_folders and allowed_write_folders on target location.</p></div>
+<div class="desc"><p>Enforce Axis A deny_write_folders and allowed_write_folders on target location.</p></div>
 </dd>
 <dt id="connpy.mcp_core.policy.PolicyEngine.evaluate_command"><code class="name flex">
 <span>def <span class="ident">evaluate_command</span></span>(<span>self, cmd: str, os_name: str = 'unknown') ‑> <a title="connpy.mcp_core.policy.PolicyDecision" href="#connpy.mcp_core.policy.PolicyDecision">PolicyDecision</a></span>
@@ -1534,83 +1880,122 @@ class PolicyDecision:
 </summary>
 <pre><code class="python">def evaluate_command(self, cmd: str, os_name: str = &#34;unknown&#34;) -&gt; PolicyDecision:
     &#34;&#34;&#34;Classify cmd for os_name and enforce Axis B Device Plane matrix.&#34;&#34;&#34;
+    norm_os = normalize_os_alias(os_name)
     fam = resolve_os_family(os_name)
     tier, cls_reason = classify_command(
         cmd,
         os_family=fam,
         trusted_patterns=self._compiled_trusted,
     )
-
-    if tier == CommandTier.BLOCKED_INJECTION:
-        if self.config.legacy_trust_effective:
-            return PolicyDecision(
-                allowed=True,
-                decision=&#34;allowed&#34;,
-                reason=&#34;Allowed under deprecated legacy trust mode&#34;,
-                tier=tier,
-                os_family=fam,
-            )
-        return PolicyDecision(
-            allowed=False,
-            decision=&#34;denied&#34;,
-            reason=cls_reason,
-            tier=tier,
-            os_family=fam,
-        )
-
-    if self.config.legacy_trust_effective:
-        warnings = tuple(_explain_command_warnings(cmd, tier, True))
-        return PolicyDecision(
-            allowed=True,
-            decision=&#34;allowed&#34;,
-            reason=&#34;Allowed under legacy trust mode&#34;,
-            tier=tier,
-            os_family=fam,
-            warnings=warnings,
-        )
-
-    if tier == CommandTier.L0_READONLY:
-        warnings = tuple(_explain_command_warnings(cmd, tier, True))
-        return PolicyDecision(
-            allowed=True,
-            decision=&#34;allowed&#34;,
-            reason=cls_reason,
-            tier=tier,
-            os_family=fam,
-            warnings=warnings,
-        )
-
-    if tier == CommandTier.L1_CONFIGURE:
-        allowed = self.config.device_mode in (&#34;configure&#34;, &#34;full&#34;)
-        warnings = tuple(_explain_command_warnings(cmd, tier, allowed))
-        return PolicyDecision(
-            allowed=allowed,
-            decision=&#34;allowed&#34; if allowed else &#34;denied&#34;,
-            reason=(
-                cls_reason
-                if allowed
-                else f&#34;Device mode &#39;{self.config.device_mode}&#39; denies L1_CONFIGURE commands&#34;
-            ),
-            tier=tier,
-            os_family=fam,
-            warnings=warnings,
-        )
-
-    # L2_DESTRUCTIVE or UNKNOWN_CMD
-    allowed = self.config.device_mode == &#34;full&#34; and self.config.allow_destructive
-    return PolicyDecision(
-        allowed=allowed,
-        decision=&#34;allowed&#34; if allowed else &#34;denied&#34;,
-        reason=(
-            cls_reason
-            if allowed
-            else f&#34;Device policy (device_mode=&#39;{self.config.device_mode}&#39;, allow_destructive={self.config.allow_destructive}) denies {tier.value}&#34;
-        ),
+    return self._decision_for_tier(
+        cmd,
+        fam=fam,
+        norm_os=norm_os,
         tier=tier,
-        os_family=fam,
+        cls_reason=cls_reason,
     )</code></pre>
 </details>
 <div class="desc"><p>Classify cmd for os_name and enforce Axis B Device Plane matrix.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyEngine.evaluate_commands"><code class="name flex">
+<span>def <span class="ident">evaluate_commands</span></span>(<span>self, commands: Sequence[str], os_name: str = 'unknown') ‑> list[<a title="connpy.mcp_core.policy.PolicyDecision" href="#connpy.mcp_core.policy.PolicyDecision">PolicyDecision</a>]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def evaluate_commands(
+    self, commands: Sequence[str], os_name: str = &#34;unknown&#34;
+) -&gt; list[PolicyDecision]:
+    &#34;&#34;&#34;Classify a sequence of commands for os_name and enforce Axis B Device Plane matrix.&#34;&#34;&#34;
+    norm_os = normalize_os_alias(os_name)
+    fam = resolve_os_family(os_name)
+    if not isinstance(commands, (list, tuple)):
+        return [
+            PolicyDecision(
+                allowed=False,
+                decision=&#34;denied&#34;,
+                reason=&#34;Commands must be a list or tuple of strings&#34;,
+                tier=CommandTier.BLOCKED_INJECTION,
+                os_family=fam,
+                normalized_os=norm_os,
+            )
+        ]
+    classified = classify_command_sequence(
+        commands,
+        os_family=fam,
+        trusted_patterns=self._compiled_trusted,
+    )
+    return [
+        self._decision_for_tier(
+            cmd,
+            fam=fam,
+            norm_os=norm_os,
+            tier=tier,
+            cls_reason=cls_reason,
+        )
+        for cmd, (tier, cls_reason) in zip(commands, classified, strict=True)
+    ]</code></pre>
+</details>
+<div class="desc"><p>Classify a sequence of commands for os_name and enforce Axis B Device Plane matrix.</p></div>
+</dd>
+<dt id="connpy.mcp_core.policy.PolicyEngine.evaluate_device_write_folder"><code class="name flex">
+<span>def <span class="ident">evaluate_device_write_folder</span></span>(<span>self, unique_id: str, *, is_folder: bool = False, case_sensitive: bool = False) ‑> tuple[str, str]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def evaluate_device_write_folder(
+    self,
+    unique_id: str,
+    *,
+    is_folder: bool = False,
+    case_sensitive: bool = False,
+) -&gt; tuple[str, str]:
+    &#34;&#34;&#34;Evaluate Axis B device write-folder policy with strict precedence.
+
+    Precedence: deny_write_folders &gt; elicit_write_folders &gt; allowed_write_folders &gt; default deny (RO).
+    Returns (decision, reason) where decision is &#39;allowed&#39;, &#39;elicit_required&#39;, or &#39;denied&#39;.
+    &#34;&#34;&#34;
+    if (
+        not self.config.deny_write_folders
+        and not self.config.elicit_write_folders
+        and not self.config.allowed_write_folders
+    ):
+        return &#34;allowed&#34;, &#34;&#34;
+
+    loc = unique_id.lstrip(&#34;@&#34;) if is_folder else unique_id.partition(&#34;@&#34;)[2]
+
+    for denied in self.config.deny_write_folders:
+        if self._match_write_folder_pattern(loc, denied, case_sensitive=case_sensitive):
+            return &#34;denied&#34;, f&#34;Write target &#39;{unique_id}&#39; is blocked by deny_write_folders&#34;
+
+    for elicit_pat in self.config.elicit_write_folders:
+        if self._match_write_folder_pattern(loc, elicit_pat, case_sensitive=case_sensitive):
+            return (
+                &#34;elicit_required&#34;,
+                f&#34;Write target &#39;{unique_id}&#39; requires MCP elicitation approval (elicit_write_folders)&#34;,
+            )
+
+    if any(
+        self._match_write_folder_pattern(loc, allow, case_sensitive=case_sensitive)
+        for allow in self.config.allowed_write_folders
+    ):
+        return &#34;allowed&#34;, &#34;&#34;
+
+    if self.config.allowed_write_folders or self.config.elicit_write_folders:
+        return (
+            &#34;denied&#34;,
+            f&#34;Write target &#39;{unique_id}&#39; is outside allowed_write_folders / elicit_write_folders (default read-only)&#34;,
+        )
+    return &#34;allowed&#34;, &#34;&#34;</code></pre>
+</details>
+<div class="desc"><p>Evaluate Axis B device write-folder policy with strict precedence.</p>
+<p>Precedence: deny_write_folders &gt; elicit_write_folders &gt; allowed_write_folders &gt; default deny (RO).
+Returns (decision, reason) where decision is 'allowed', 'elicit_required', or 'denied'.</p></div>
 </dd>
 <dt id="connpy.mcp_core.policy.PolicyEngine.is_command_allowed"><code class="name flex">
 <span>def <span class="ident">is_command_allowed</span></span>(<span>self, cmd: str, os_name: str = 'unknown') ‑> bool</span>
@@ -1627,6 +2012,26 @@ class PolicyDecision:
 <div class="desc"><p>Boolean compatibility helper for ConnpyMCPServer.is_safe_command.</p></div>
 </dd>
 </dl>
+</dd>
+<dt id="connpy.mcp_core.policy.ProtocolResolutionError"><code class="flex name class">
+<span>class <span class="ident">ProtocolResolutionError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class ProtocolResolutionError(ValueError):
+    &#34;&#34;&#34;Raised when resolving a node&#39;s effective protocol fails closed (invalid, missing, or cyclic).&#34;&#34;&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised when resolving a node's effective protocol fails closed (invalid, missing, or cyclic).</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li>builtins.ValueError</li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
 </dd>
 </dl>
 </section>
@@ -1645,9 +2050,13 @@ class PolicyDecision:
 <ul class="">
 <li><code><a title="connpy.mcp_core.policy.check_profile_endpoint_binding" href="#connpy.mcp_core.policy.check_profile_endpoint_binding">check_profile_endpoint_binding</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.classify_command" href="#connpy.mcp_core.policy.classify_command">classify_command</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.classify_command_sequence" href="#connpy.mcp_core.policy.classify_command_sequence">classify_command_sequence</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.extract_secret_profile_refs" href="#connpy.mcp_core.policy.extract_secret_profile_refs">extract_secret_profile_refs</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.has_stored_secrets" href="#connpy.mcp_core.policy.has_stored_secrets">has_stored_secrets</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.normalize_os_alias" href="#connpy.mcp_core.policy.normalize_os_alias">normalize_os_alias</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.normalize_os_raw" href="#connpy.mcp_core.policy.normalize_os_raw">normalize_os_raw</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.resolve_effective_os_from_raw" href="#connpy.mcp_core.policy.resolve_effective_os_from_raw">resolve_effective_os_from_raw</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.resolve_effective_protocol_from_raw" href="#connpy.mcp_core.policy.resolve_effective_protocol_from_raw">resolve_effective_protocol_from_raw</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.resolve_os_family" href="#connpy.mcp_core.policy.resolve_os_family">resolve_os_family</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.validate_and_normalize_node_payload" href="#connpy.mcp_core.policy.validate_and_normalize_node_payload">validate_and_normalize_node_payload</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.validate_mcp_node_fields" href="#connpy.mcp_core.policy.validate_mcp_node_fields">validate_mcp_node_fields</a></code></li>
@@ -1686,6 +2095,8 @@ class PolicyDecision:
 <li><code><a title="connpy.mcp_core.policy.PolicyConfig.deny_target_patterns" href="#connpy.mcp_core.policy.PolicyConfig.deny_target_patterns">deny_target_patterns</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.PolicyConfig.deny_write_folders" href="#connpy.mcp_core.policy.PolicyConfig.deny_write_folders">deny_write_folders</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.PolicyConfig.device_mode" href="#connpy.mcp_core.policy.PolicyConfig.device_mode">device_mode</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.elicit_timeout_seconds" href="#connpy.mcp_core.policy.PolicyConfig.elicit_timeout_seconds">elicit_timeout_seconds</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyConfig.elicit_write_folders" href="#connpy.mcp_core.policy.PolicyConfig.elicit_write_folders">elicit_write_folders</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.PolicyConfig.from_sources" href="#connpy.mcp_core.policy.PolicyConfig.from_sources">from_sources</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.PolicyConfig.inventory_mode" href="#connpy.mcp_core.policy.PolicyConfig.inventory_mode">inventory_mode</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.PolicyConfig.legacy_trust_effective" href="#connpy.mcp_core.policy.PolicyConfig.legacy_trust_effective">legacy_trust_effective</a></code></li>
@@ -1706,6 +2117,7 @@ class PolicyDecision:
 <ul class="two-column">
 <li><code><a title="connpy.mcp_core.policy.PolicyDecision.allowed" href="#connpy.mcp_core.policy.PolicyDecision.allowed">allowed</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.PolicyDecision.decision" href="#connpy.mcp_core.policy.PolicyDecision.decision">decision</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyDecision.normalized_os" href="#connpy.mcp_core.policy.PolicyDecision.normalized_os">normalized_os</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.PolicyDecision.os_family" href="#connpy.mcp_core.policy.PolicyDecision.os_family">os_family</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.PolicyDecision.reason" href="#connpy.mcp_core.policy.PolicyDecision.reason">reason</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.PolicyDecision.tier" href="#connpy.mcp_core.policy.PolicyDecision.tier">tier</a></code></li>
@@ -1719,9 +2131,14 @@ class PolicyDecision:
 <li><code><a title="connpy.mcp_core.policy.PolicyEngine.check_target_pattern_denylist" href="#connpy.mcp_core.policy.PolicyEngine.check_target_pattern_denylist">check_target_pattern_denylist</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.PolicyEngine.check_write_folder_allowed" href="#connpy.mcp_core.policy.PolicyEngine.check_write_folder_allowed">check_write_folder_allowed</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.PolicyEngine.evaluate_command" href="#connpy.mcp_core.policy.PolicyEngine.evaluate_command">evaluate_command</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyEngine.evaluate_commands" href="#connpy.mcp_core.policy.PolicyEngine.evaluate_commands">evaluate_commands</a></code></li>
+<li><code><a title="connpy.mcp_core.policy.PolicyEngine.evaluate_device_write_folder" href="#connpy.mcp_core.policy.PolicyEngine.evaluate_device_write_folder">evaluate_device_write_folder</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.PolicyEngine.from_sources" href="#connpy.mcp_core.policy.PolicyEngine.from_sources">from_sources</a></code></li>
 <li><code><a title="connpy.mcp_core.policy.PolicyEngine.is_command_allowed" href="#connpy.mcp_core.policy.PolicyEngine.is_command_allowed">is_command_allowed</a></code></li>
 </ul>
+</li>
+<li>
+<h4><code><a title="connpy.mcp_core.policy.ProtocolResolutionError" href="#connpy.mcp_core.policy.ProtocolResolutionError">ProtocolResolutionError</a></code></h4>
 </li>
 </ul>
 </li>
@@ -1729,7 +2146,7 @@ class PolicyDecision:
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

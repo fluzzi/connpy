@@ -1,0 +1,1832 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
+<meta name="generator" content="pdoc3 0.11.6">
+<title>connpy.cli.status_handler API documentation</title>
+<meta name="description" content="Read-only `conn status [--check] [--json]` diagnostic subcommand and fast-path dispatcher.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/typography.min.css" integrity="sha512-Y1DYSb995BAfxobCkKepB1BqJJTPrOp3zPL74AWFugHHmmdcvO+C48WLrUOlhGMc0QG7AE3f7gmvvcrmX2fDoA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/default.min.css" crossorigin>
+<style>:root{--highlight-color:#fe9}.flex{display:flex !important}body{line-height:1.5em}#content{padding:20px}#sidebar{padding:1.5em;overflow:hidden}#sidebar > *:last-child{margin-bottom:2cm}.http-server-breadcrumbs{font-size:130%;margin:0 0 15px 0}#footer{font-size:.75em;padding:5px 30px;border-top:1px solid #ddd;text-align:right}#footer p{margin:0 0 0 1em;display:inline-block}#footer p:last-child{margin-right:30px}h1,h2,h3,h4,h5{font-weight:300}h1{font-size:2.5em;line-height:1.1em}h2{font-size:1.75em;margin:2em 0 .50em 0}h3{font-size:1.4em;margin:1.6em 0 .7em 0}h4{margin:0;font-size:105%}h1:target,h2:target,h3:target,h4:target,h5:target,h6:target{background:var(--highlight-color);padding:.2em 0}a{color:#058;text-decoration:none;transition:color .2s ease-in-out}a:visited{color:#503}a:hover{color:#b62}.title code{font-weight:bold}h2[id^="header-"]{margin-top:2em}.ident{color:#900;font-weight:bold}pre code{font-size:.8em;line-height:1.4em;padding:1em;display:block}code{background:#f3f3f3;font-family:"DejaVu Sans Mono",monospace;padding:1px 4px;overflow-wrap:break-word}h1 code{background:transparent}pre{border-top:1px solid #ccc;border-bottom:1px solid #ccc;margin:1em 0}#http-server-module-list{display:flex;flex-flow:column}#http-server-module-list div{display:flex}#http-server-module-list dt{min-width:10%}#http-server-module-list p{margin-top:0}.toc ul,#index{list-style-type:none;margin:0;padding:0}#index code{background:transparent}#index h3{border-bottom:1px solid #ddd}#index ul{padding:0}#index h4{margin-top:.6em;font-weight:bold}@media (min-width:200ex){#index .two-column{column-count:2}}@media (min-width:300ex){#index .two-column{column-count:3}}dl{margin-bottom:2em}dl dl:last-child{margin-bottom:4em}dd{margin:0 0 1em 3em}#header-classes + dl > dd{margin-bottom:3em}dd dd{margin-left:2em}dd p{margin:10px 0}.name{background:#eee;font-size:.85em;padding:5px 10px;display:inline-block;min-width:40%}.name:hover{background:#e0e0e0}dt:target .name{background:var(--highlight-color)}.name > span:first-child{white-space:nowrap}.name.class > span:nth-child(2){margin-left:.4em}.inherited{color:#999;border-left:5px solid #eee;padding-left:1em}.inheritance em{font-style:normal;font-weight:bold}.desc h2{font-weight:400;font-size:1.25em}.desc h3{font-size:1em}.desc dt code{background:inherit}.source > summary,.git-link-div{color:#666;text-align:right;font-weight:400;font-size:.8em;text-transform:uppercase}.source summary > *{white-space:nowrap;cursor:pointer}.git-link{color:inherit;margin-left:1em}.source pre{max-height:500px;overflow:auto;margin:0}.source pre code{font-size:12px;overflow:visible;min-width:max-content}.hlist{list-style:none}.hlist li{display:inline}.hlist li:after{content:',\2002'}.hlist li:last-child:after{content:none}.hlist .hlist{display:inline;padding-left:1em}img{max-width:100%}td{padding:0 .5em}.admonition{padding:.1em 1em;margin:1em 0}.admonition-title{font-weight:bold}.admonition.note,.admonition.info,.admonition.important{background:#aef}.admonition.todo,.admonition.versionadded,.admonition.tip,.admonition.hint{background:#dfd}.admonition.warning,.admonition.versionchanged,.admonition.deprecated{background:#fd4}.admonition.error,.admonition.danger,.admonition.caution{background:lightpink}</style>
+<style media="screen and (min-width: 700px)">@media screen and (min-width:700px){#sidebar{width:30%;height:100vh;overflow:auto;position:sticky;top:0}#content{width:70%;max-width:100ch;padding:3em 4em;border-left:1px solid #ddd}pre code{font-size:1em}.name{font-size:1em}main{display:flex;flex-direction:row-reverse;justify-content:flex-end}.toc ul ul,#index ul ul{padding-left:1em}.toc > ul > li{margin-top:.5em}}</style>
+<style media="print">@media print{#sidebar h1{page-break-before:always}.source{display:none}}@media print{*{background:transparent !important;color:#000 !important;box-shadow:none !important;text-shadow:none !important}a[href]:after{content:" (" attr(href) ")";font-size:90%}a[href][title]:after{content:none}abbr[title]:after{content:" (" attr(title) ")"}.ir a:after,a[href^="javascript:"]:after,a[href^="#"]:after{content:""}pre,blockquote{border:1px solid #999;page-break-inside:avoid}thead{display:table-header-group}tr,img{page-break-inside:avoid}img{max-width:100% !important}@page{margin:0.5cm}p,h2,h3{orphans:3;widows:3}h1,h2,h3,h4,h5,h6{page-break-after:avoid}}</style>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha512-D9gUyxqja7hBtkWpPWGt9wfbfaMGVt9gnyCvYa+jojwwPHLCzUm5i8rpk7vD7wNee9bA35eYIjobYPaQuKS1MQ==" crossorigin></script>
+<script>window.addEventListener('DOMContentLoaded', () => {
+hljs.configure({languages: ['bash', 'css', 'diff', 'graphql', 'ini', 'javascript', 'json', 'plaintext', 'python', 'python-repl', 'rust', 'shell', 'sql', 'typescript', 'xml', 'yaml']});
+hljs.highlightAll();
+/* Collapse source docstrings */
+setTimeout(() => {
+[...document.querySelectorAll('.hljs.language-python > .hljs-string')]
+.filter(el => el.innerHTML.length > 200 && ['"""', "'''"].includes(el.innerHTML.substring(0, 3)))
+.forEach(el => {
+let d = document.createElement('details');
+d.classList.add('hljs-string');
+d.innerHTML = '<summary>"""</summary>' + el.innerHTML.substring(3);
+el.replaceWith(d);
+});
+}, 100);
+})</script>
+</head>
+<body>
+<main>
+<article id="content">
+<header>
+<h1 class="title">Module <code>connpy.cli.status_handler</code></h1>
+</header>
+<section id="section-intro">
+<p>Read-only <code>conn status [--check] [--json]</code> diagnostic subcommand and fast-path dispatcher.</p>
+</section>
+<section>
+</section>
+<section>
+</section>
+<section>
+<h2 class="section-title" id="header-functions">Functions</h2>
+<dl>
+<dt id="connpy.cli.status_handler.build_status_parser"><code class="name flex">
+<span>def <span class="ident">build_status_parser</span></span>(<span>*, use_rich_help: bool = False, error_handler=None) ‑> argparse.ArgumentParser</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def build_status_parser(*, use_rich_help: bool = False, error_handler=None) -&gt; argparse.ArgumentParser:
+    &#34;&#34;&#34;Build standalone argparse parser for `connpy status` matching full `connapp` semantics.&#34;&#34;&#34;
+    if use_rich_help:
+        from ..connapp import _get_rich_help_formatter
+
+        formatter_cls = _get_rich_help_formatter()
+    else:
+        formatter_cls = argparse.HelpFormatter
+
+    parser = argparse.ArgumentParser(
+        prog=&#34;connpy status&#34;,
+        description=&#34;Show consolidated diagnostic status across vault, auth/TLS, sync, and MCP&#34;,
+        formatter_class=formatter_cls,
+    )
+    if error_handler is not None:
+        parser.error = error_handler
+    parser.add_argument(
+        &#34;--check&#34;,
+        dest=&#34;check&#34;,
+        action=&#34;store_true&#34;,
+        default=False,
+        help=&#34;Verify remote auth/TLS and exit non-zero on FAIL&#34;,
+    )
+    parser.add_argument(
+        &#34;--json&#34;,
+        dest=&#34;json_output&#34;,
+        action=&#34;store_true&#34;,
+        default=False,
+        help=&#34;Output diagnostic report as single-line UTF-8 JSON&#34;,
+    )
+    parser.add_argument(
+        &#34;--allow-insecure-legacy&#34;,
+        dest=&#34;allow_insecure_legacy&#34;,
+        action=&#34;store_true&#34;,
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        &#34;--config-dir&#34;,
+        dest=&#34;config_dir&#34;,
+        nargs=1,
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
+    return parser</code></pre>
+</details>
+<div class="desc"><p>Build standalone argparse parser for <code><a title="connpy" href="../index.html">connpy</a> status</code> matching full <code>connapp</code> semantics.</p></div>
+</dd>
+<dt id="connpy.cli.status_handler.is_status_fastpath_argv"><code class="name flex">
+<span>def <span class="ident">is_status_fastpath_argv</span></span>(<span>argv: Sequence[str]) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def is_status_fastpath_argv(argv: Sequence[str]) -&gt; bool:
+    &#34;&#34;&#34;Return True only when argv invokes `status` cleanly with supported global prefix flags.&#34;&#34;&#34;
+    tokens = [str(tok) for tok in (argv or ())]
+    if _scan_leading_status_prefix(tokens) is None:
+        return False
+    try:
+        _, _, read_only = parse_cli_bootstrap_args_ex([&#34;connpy&#34;, *tokens])
+    except InvalidConfigurationError:
+        return False
+    return bool(read_only)</code></pre>
+</details>
+<div class="desc"><p>Return True only when argv invokes <code>status</code> cleanly with supported global prefix flags.</p></div>
+</dd>
+<dt id="connpy.cli.status_handler.run_status_fastpath"><code class="name flex">
+<span>def <span class="ident">run_status_fastpath</span></span>(<span>cfg_path: str | None, argv: Sequence[str]) ‑> Any</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def run_status_fastpath(cfg_path: str | None, argv: Sequence[str]) -&gt; Any:
+    &#34;&#34;&#34;Execute `conn status` strictly read-only without ServiceProvider, inventory load, or plugins.&#34;&#34;&#34;
+    status_argv, allow_insecure = _extract_status_subargs(argv)
+    parser = build_status_parser(
+        use_rich_help=_wants_status_help(status_argv),
+        error_handler=_status_argparse_error,
+    )
+    args = parser.parse_args(status_argv)
+    eff_cfg_path = cfg_path
+    if eff_cfg_path is None:
+        eff_cfg_path, _, _ = parse_cli_bootstrap_args_ex([&#34;connpy&#34;, *argv])
+
+    json_output = bool(getattr(args, &#34;json_output&#34;, False))
+
+    def _exec() -&gt; Any:
+        conf = configfile(conf=eff_cfg_path, recovery_mode=True, read_only=True)
+        if not _is_mock_obj(conf):
+            conf._allow_insecure_legacy = allow_insecure
+        user_theme = conf.config.get(&#34;theme&#34;, {}) if isinstance(getattr(conf, &#34;config&#34;, None), dict) else {}
+        if isinstance(user_theme, dict):
+            active_styles = printer.apply_theme(user_theme)
+            if &#34;rich_argparse&#34; in sys.modules:
+                from ..connapp import _get_rich_help_formatter
+
+                _get_rich_help_formatter(active_styles)
+        app_stub = SimpleNamespace(
+            config=conf,
+            services=None,
+            allow_insecure_legacy=allow_insecure,
+        )
+        return StatusHandler(app_stub).dispatch(args)
+
+    try:
+        if json_output:
+            with printer.redirect_stdout_to_stderr():
+                return _exec()
+        return _exec()
+    except ConnpyError as exc:
+        printer.error(sanitize_log_message(str(exc)))
+        sys.exit(1)
+    except KeyboardInterrupt:
+        printer.warning(&#34;Operation cancelled by user.&#34;)
+        sys.exit(130)</code></pre>
+</details>
+<div class="desc"><p>Execute <code>conn status</code> strictly read-only without ServiceProvider, inventory load, or plugins.</p></div>
+</dd>
+</dl>
+</section>
+<section>
+<h2 class="section-title" id="header-classes">Classes</h2>
+<dl>
+<dt id="connpy.cli.status_handler.StatusHandler"><code class="flex name class">
+<span>class <span class="ident">StatusHandler</span></span>
+<span>(</span><span>app: Any)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class StatusHandler:
+    &#34;&#34;&#34;Strictly read-only diagnostic collector and Rich/JSON renderer for `conn status`.&#34;&#34;&#34;
+
+    def __init__(self, app: Any) -&gt; None:
+        self.app = app
+
+    @staticmethod
+    def _probe_existing_lock_nonblocking(lock_path: str) -&gt; Literal[&#34;free&#34;, &#34;busy&#34;, &#34;unsafe&#34;]:
+        &#34;&#34;&#34;Probe lockfile non-blockingly WITHOUT creating it (`0` O_CREAT).&#34;&#34;&#34;
+        if not lock_path or not os.path.lexists(lock_path):
+            return &#34;free&#34;
+        open_flags = os.O_RDONLY | getattr(os, &#34;O_NOFOLLOW&#34;, 0) | getattr(os, &#34;O_NONBLOCK&#34;, 0)
+        try:
+            fd = os.open(lock_path, open_flags)
+        except FileNotFoundError:
+            return &#34;free&#34;
+        except OSError:
+            return &#34;unsafe&#34;
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                return &#34;unsafe&#34;
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError as exc:
+                busy_errnos = {
+                    e
+                    for e in (
+                        errno.EAGAIN,
+                        errno.EACCES,
+                        getattr(errno, &#34;EWOULDBLOCK&#34;, errno.EAGAIN),
+                    )
+                    if e is not None
+                }
+                if isinstance(exc, BlockingIOError) or exc.errno in busy_errnos:
+                    return &#34;busy&#34;
+                return &#34;unsafe&#34;
+            with suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            return &#34;free&#34;
+        finally:
+            with suppress(OSError):
+                os.close(fd)
+
+    @staticmethod
+    def _add_finding(
+        findings: list[dict[str, Any]],
+        section: str,
+        severity: Literal[&#34;WARN&#34;, &#34;FAIL&#34;],
+        summary: str,
+        fix: str | None = None,
+    ) -&gt; None:
+        findings.append(
+            {
+                &#34;section&#34;: section,
+                &#34;severity&#34;: severity,
+                &#34;summary&#34;: sanitize_log_message(summary),
+                &#34;fix&#34;: sanitize_log_message(fix) if fix else None,
+            }
+        )
+
+    @staticmethod
+    def _decode_jwt_metadata(token: str) -&gt; tuple[bool, dict[str, Any]]:
+        parts = token.split(&#34;.&#34;)
+        if len(parts) != 3 or not all(parts):
+            return False, {}
+        b64_payload = parts[1]
+        if not _BASE64URL_RE.fullmatch(b64_payload):
+            return False, {}
+        padded = b64_payload + &#34;=&#34; * ((4 - len(b64_payload) % 4) % 4)
+        try:
+            payload_bytes = base64.urlsafe_b64decode(padded.encode(&#34;ascii&#34;))
+            payload = json.loads(payload_bytes.decode(&#34;utf-8&#34;))
+        except (ValueError, UnicodeDecodeError, binascii.Error):
+            return False, {}
+        if not isinstance(payload, dict):
+            return False, {}
+
+        raw_sub = payload.get(&#34;sub&#34;)
+        subject = sanitize_log_message(str(raw_sub)) if raw_sub is not None else None
+        exp = payload.get(&#34;exp&#34;)
+        if exp is None:
+            return True, {&#34;subject&#34;: subject, &#34;expires_at&#34;: None, &#34;remaining_seconds&#34;: None, &#34;expired&#34;: False}
+
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+            return False, {}
+        exp_f = float(exp)
+        if not math.isfinite(exp_f):
+            return False, {}
+        try:
+            exp_dt = datetime.datetime.fromtimestamp(exp_f, tz=_UTC)
+        except (OverflowError, OSError, ValueError):
+            return False, {}
+
+        remaining = exp_f - datetime.datetime.now(_UTC).timestamp()
+        return True, {
+            &#34;subject&#34;: subject,
+            &#34;expires_at&#34;: exp_dt.strftime(&#34;%Y-%m-%d %H:%M:%S UTC&#34;),
+            &#34;remaining_seconds&#34;: int(remaining),
+            &#34;expired&#34;: remaining &lt;= 0,
+        }
+
+    def _collect_mode_context(
+        self,
+        cfg_obj: Any,
+        cfg_dict: dict[str, Any],
+        findings: list[dict[str, Any]],
+    ) -&gt; dict[str, Any]:
+        defaultdir = getattr(cfg_obj, &#34;defaultdir&#34;, None)
+        cfg_file = getattr(cfg_obj, &#34;file&#34;, None)
+        config_exists = bool(isinstance(cfg_file, str) and cfg_file and os.path.lexists(cfg_file))
+        parse_failed = bool(getattr(cfg_obj, &#34;_recovery_parse_failed&#34;, False))
+
+        service_mode = cfg_dict.get(&#34;service_mode&#34;, &#34;local&#34;) if not parse_failed else &#34;local&#34;
+        if not isinstance(service_mode, str) or not service_mode:
+            service_mode = &#34;local&#34;
+        remote_host = cfg_dict.get(&#34;remote_host&#34;) if not parse_failed else None
+        if isinstance(remote_host, str):
+            remote_host = remote_host.strip() or None
+        else:
+            remote_host = None
+
+        if parse_failed:
+            self._add_finding(
+                findings,
+                &#34;mode_context&#34;,
+                &#34;FAIL&#34;,
+                &#34;config.yaml exists on disk but failed read/YAML/schema validation&#34;,
+                &#34;conn sync --restore&#34;,
+            )
+
+        if service_mode == &#34;remote&#34; and not remote_host:
+            self._add_finding(
+                findings,
+                &#34;mode_context&#34;,
+                &#34;FAIL&#34;,
+                &#34;service_mode is &#39;remote&#39; but remote_host is not configured&#34;,
+                &#34;conn config --remote grpcs://HOST:PORT&#34;,
+            )
+        elif service_mode not in (&#34;local&#34;, &#34;remote&#34;):
+            self._add_finding(
+                findings,
+                &#34;mode_context&#34;,
+                &#34;WARN&#34;,
+                f&#34;Unexpected service_mode &#39;{service_mode}&#39;&#34;,
+                &#34;conn config --service-mode local&#34;,
+            )
+
+        active_context = cfg_dict.get(&#34;current_context&#34;, &#34;all&#34;) if not parse_failed else &#34;all&#34;
+        if not isinstance(active_context, str) or not active_context:
+            active_context = &#34;all&#34;
+        ctx_err = False
+        is_all_ctx = True
+        if not parse_failed and cfg_dict:
+            is_all_ctx = is_default_all_context_cfg(cfg_dict)
+            if not is_all_ctx:
+                _, ctx_err = compile_active_context_patterns_with_status(cfg_dict)
+        if ctx_err:
+            self._add_finding(
+                findings,
+                &#34;mode_context&#34;,
+                &#34;WARN&#34;,
+                f&#34;Active context &#39;{active_context}&#39; has invalid regex pattern(s)&#34;,
+                &#34;conn context all --set&#34;,
+            )
+        elif not is_all_ctx:
+            self._add_finding(
+                findings,
+                &#34;mode_context&#34;,
+                &#34;WARN&#34;,
+                f&#34;Active context &#39;{active_context}&#39; is filtering visible nodes/folders&#34;,
+                &#34;conn context all --set&#34;,
+            )
+
+        conns = getattr(cfg_obj, &#34;connections&#34;, None)
+        case_sensitive = bool(cfg_dict.get(&#34;case&#34;, False)) if isinstance(cfg_dict, dict) else False
+        legacy_status_shadowed = False
+        if isinstance(conns, dict):
+            for k in conns:
+                if k == &#34;type&#34; or not isinstance(k, str):
+                    continue
+                if (k == &#34;status&#34;) or (not case_sensitive and k.lower() == &#34;status&#34;):
+                    legacy_status_shadowed = True
+                    break
+        if legacy_status_shadowed:
+            self._add_finding(
+                findings,
+                &#34;mode_context&#34;,
+                &#34;WARN&#34;,
+                &#34;Legacy node/folder named &#39;status&#39; is shadowed by &#39;conn status&#39;; access it via &#39;conn node status&#39;&#34;,
+                &#34;conn node -s status&#34;,
+            )
+
+        return {
+            &#34;configfolder&#34;: defaultdir,
+            &#34;config_file&#34;: cfg_file,
+            &#34;config_exists&#34;: config_exists,
+            &#34;parse_failed&#34;: parse_failed,
+            &#34;service_mode&#34;: service_mode,
+            &#34;remote_host&#34;: remote_host,
+            &#34;active_context&#34;: active_context,
+            &#34;context_is_all&#34;: is_all_ctx,
+            &#34;legacy_status_node_shadowed&#34;: legacy_status_shadowed,
+        }
+
+    def _inspect_registry_mode_b_readonly(
+        self,
+        defaultdir: str | None,
+        findings: list[dict[str, Any]],
+    ) -&gt; tuple[bool, bool, str | None]:
+        &#34;&#34;&#34;Strictly read-only Mode B detection without instantiating UserService.&#34;&#34;&#34;
+        if not defaultdir or not os.path.isdir(defaultdir):
+            return False, False, None
+        reg_path = os.path.join(defaultdir, &#34;users&#34;, &#34;registry.yaml&#34;)
+        if not os.path.lexists(reg_path):
+            return False, False, None
+        try:
+            raw = _safe_read_regular_file_bytes(
+                reg_path, max_bytes=_MAX_REGISTRY_BYTES, allow_symlink=False
+            )
+            doc = _fast_yaml_safe_load(raw.decode(&#34;utf-8&#34;))
+        except Exception as exc:  # noqa: BLE001
+            self._add_finding(
+                findings,
+                &#34;vault&#34;,
+                &#34;FAIL&#34;,
+                f&#34;User registry (users/registry.yaml) is unreadable or corrupt: {exc}&#34;,
+                &#34;conn user --list&#34;,
+            )
+            return False, True, str(exc)
+
+        if not isinstance(doc, dict):
+            return False, True, None
+        users = doc.get(&#34;users&#34;)
+        if not isinstance(users, dict):
+            return False, True, None
+        norm_root = os.path.realpath(os.path.abspath(defaultdir))
+        has_mode_b = any(
+            isinstance(entry, dict)
+            and entry.get(&#34;enabled&#34;, True) is not False
+            and bool(cp := entry.get(&#34;config_path&#34;))
+            and os.path.realpath(os.path.abspath(str(cp))) == norm_root
+            for entry in users.values()
+        )
+        return has_mode_b, True, None
+
+    def _collect_vault(
+        self,
+        cfg_obj: Any,
+        cfg_dict: dict[str, Any],
+        config_exists: bool,
+        parse_failed: bool,
+        check: bool,
+        findings: list[dict[str, Any]],
+    ) -&gt; dict[str, Any]:
+        defaultdir = getattr(cfg_obj, &#34;defaultdir&#34;, None)
+        dir_exists = bool(isinstance(defaultdir, str) and defaultdir and os.path.isdir(defaultdir))
+
+        vault_lock_state = &#34;free&#34;
+        mig_journal = False
+        res_journal = False
+        if dir_exists:
+            assert isinstance(defaultdir, str)
+            vault_lock_state = self._probe_existing_lock_nonblocking(
+                os.path.join(defaultdir, VAULT_LOCK_FILENAME)
+            )
+            if vault_lock_state == &#34;busy&#34;:
+                self._add_finding(
+                    findings,
+                    &#34;vault&#34;,
+                    &#34;WARN&#34;,
+                    &#34;User vault lock (.vault.lock) is currently held by another process&#34;,
+                    None,
+                )
+            elif vault_lock_state == &#34;unsafe&#34;:
+                self._add_finding(
+                    findings,
+                    &#34;vault&#34;,
+                    &#34;FAIL&#34;,
+                    &#34;User vault lock (.vault.lock) is unsafe (symlink/FIFO/owner mismatch)&#34;,
+                    &#34;conn security status&#34;,
+                )
+            mig_journal = os.path.lexists(os.path.join(defaultdir, MIGRATE_JOURNAL_FILENAME))
+            res_journal = os.path.lexists(os.path.join(defaultdir, RESTORE_JOURNAL_FILENAME))
+            if mig_journal:
+                self._add_finding(
+                    findings,
+                    &#34;vault&#34;,
+                    &#34;FAIL&#34;,
+                    &#34;Interrupted vault migration detected (.migrate.journal.json)&#34;,
+                    &#34;conn security migrate --resume&#34;,
+                )
+            if res_journal:
+                self._add_finding(
+                    findings,
+                    &#34;vault&#34;,
+                    &#34;FAIL&#34;,
+                    &#34;Interrupted Drive restore detected (.restore.journal.json)&#34;,
+                    &#34;conn security restore-recover --resume&#34;,
+                )
+
+        store = getattr(cfg_obj, &#34;secret_store&#34;, None)
+        key_path = getattr(cfg_obj, &#34;key&#34;, None)
+        residual_osk = bool(isinstance(key_path, str) and key_path and os.path.lexists(key_path))
+        vault_mode = &#34;uninitialized&#34;
+        vault_st: dict[str, Any] = {
+            &#34;v2_active&#34;: False,
+            &#34;keybag_exists&#34;: False,
+            &#34;unlocked&#34;: False,
+            &#34;unlock_source&#34;: None,
+            &#34;keyutils_ttl_remaining&#34;: None,
+            &#34;slots&#34;: [],
+            &#34;vault_keyset_consistent&#34;: True,
+        }
+        keybag_error: str | None = None
+        if store is not None and not _is_mock_obj(store) and dir_exists:
+            try:
+                vault_st = store.get_status(repair_keyset=False, allow_keyring=check)
+            except Exception as exc:  # noqa: BLE001
+                keybag_error = sanitize_log_message(str(exc))
+                self._add_finding(
+                    findings,
+                    &#34;vault&#34;,
+                    &#34;FAIL&#34;,
+                    f&#34;Vault keybag error: {keybag_error}&#34;,
+                    &#34;conn security status&#34;,
+                )
+            else:
+                if vault_st.get(&#34;v2_active&#34;):
+                    vault_mode = &#34;enc:v2&#34;
+                    if not vault_st.get(&#34;vault_keyset_consistent&#34;, True):
+                        self._add_finding(
+                            findings,
+                            &#34;vault&#34;,
+                            &#34;WARN&#34;,
+                            &#34;Vault keyset marker (.vault.keyset) is missing or out of sync&#34;,
+                            &#34;conn security status&#34;,
+                        )
+                    if vault_st.get(&#34;portable_rekey_pending&#34;):
+                        self._add_finding(
+                            findings,
+                            &#34;vault&#34;,
+                            &#34;WARN&#34;,
+                            &#34;Portable keybag rekey is pending unlock merge&#34;,
+                            &#34;conn security unlock&#34;,
+                        )
+                    if not vault_st.get(&#34;unlocked&#34;):
+                        self._add_finding(
+                            findings,
+                            &#34;vault&#34;,
+                            &#34;WARN&#34;,
+                            &#34;enc:v2 vault is locked&#34;,
+                            &#34;conn security unlock&#34;,
+                        )
+                    if residual_osk:
+                        self._add_finding(
+                            findings,
+                            &#34;vault&#34;,
+                            &#34;WARN&#34;,
+                            &#34;Legacy .osk RSA key remains alongside enc:v2 vault&#34;,
+                            &#34;conn security retire-legacy&#34;,
+                        )
+                elif config_exists or residual_osk:
+                    vault_mode = &#34;v1_legacy&#34;
+                    self._add_finding(
+                        findings,
+                        &#34;vault&#34;,
+                        &#34;WARN&#34;,
+                        &#34;Vault is using legacy v1 RSA encryption (.osk)&#34;,
+                        &#34;conn security migrate&#34;,
+                    )
+        elif config_exists or residual_osk:
+            vault_mode = &#34;v1_legacy&#34;
+            self._add_finding(
+                findings,
+                &#34;vault&#34;,
+                &#34;WARN&#34;,
+                &#34;Vault is using legacy v1 RSA encryption (.osk)&#34;,
+                &#34;conn security migrate&#34;,
+            )
+
+        dup_uids = getattr(cfg_obj, &#34;_diagnostic_duplicate_uids&#34;, None) or []
+        if dup_uids:
+            self._add_finding(
+                findings,
+                &#34;vault&#34;,
+                &#34;WARN&#34;,
+                f&#34;Detected {len(dup_uids)} duplicate node unique_id(s)&#34;,
+                &#34;conn security repair-ids&#34;,
+            )
+
+        misplaced_keys: list[str] = []
+        if not parse_failed and isinstance(cfg_dict, dict) and cfg_dict:
+            _, legacy_present = extract_legacy_daemon_keys_from_config_dict({&#34;config&#34;: cfg_dict})
+            extra_srv = [k for k in sorted(SERVER_ONLY_SETTING_KEYS) if k in cfg_dict and k not in legacy_present]
+            misplaced_keys = sorted(set(legacy_present) | set(extra_srv))
+            if misplaced_keys:
+                self._add_finding(
+                    findings,
+                    &#34;vault&#34;,
+                    &#34;WARN&#34;,
+                    f&#34;Misplaced server setting(s) in config.yaml: {&#39;, &#39;.join(misplaced_keys)}&#34;,
+                    &#34;conn server migrate&#34;,
+                )
+
+        srv_lock_state = &#34;free&#34;
+        srv_mig_j = False
+        srv_res_j = False
+        srv_restart = False
+        has_mode_b = False
+        reg_exists = False
+        srv_state: str | None = None
+        srv_vault_info: dict[str, Any] | None = None
+        login_rate_limit_enabled: bool | None = None
+
+        if dir_exists:
+            assert isinstance(defaultdir, str)
+            srv_lock_state = self._probe_existing_lock_nonblocking(
+                os.path.join(defaultdir, SERVER_VAULT_LOCK_FILENAME)
+            )
+            if srv_lock_state == &#34;busy&#34;:
+                self._add_finding(
+                    findings,
+                    &#34;vault&#34;,
+                    &#34;WARN&#34;,
+                    &#34;Server vault lock (.server.vault.lock) is currently held&#34;,
+                    None,
+                )
+            elif srv_lock_state == &#34;unsafe&#34;:
+                self._add_finding(
+                    findings,
+                    &#34;vault&#34;,
+                    &#34;FAIL&#34;,
+                    &#34;Server vault lock (.server.vault.lock) is unsafe&#34;,
+                    &#34;conn security --server status&#34;,
+                )
+            srv_mig_j = os.path.lexists(os.path.join(defaultdir, SERVER_MIGRATE_JOURNAL_FILENAME))
+            srv_res_j = os.path.lexists(os.path.join(defaultdir, SERVER_RESTORE_JOURNAL_FILENAME))
+            srv_restart = os.path.lexists(os.path.join(defaultdir, SERVER_RESTART_REQUIRED_FILENAME))
+            if srv_mig_j:
+                self._add_finding(
+                    findings,
+                    &#34;vault&#34;,
+                    &#34;FAIL&#34;,
+                    &#34;Interrupted server migration detected (.server_migrate.journal.json)&#34;,
+                    &#34;conn server migrate --resume&#34;,
+                )
+            if srv_res_j:
+                self._add_finding(
+                    findings,
+                    &#34;vault&#34;,
+                    &#34;FAIL&#34;,
+                    &#34;Interrupted server restore detected (.server_restore.journal.json)&#34;,
+                    &#34;conn server restore-recover --resume&#34;,
+                )
+            if srv_restart:
+                self._add_finding(
+                    findings,
+                    &#34;vault&#34;,
+                    &#34;WARN&#34;,
+                    &#34;Server restart required marker (.server_restart_required) is present&#34;,
+                    None,
+                )
+
+            has_mode_b, reg_exists, reg_err = self._inspect_registry_mode_b_readonly(defaultdir, findings)
+            if has_mode_b:
+                self._add_finding(
+                    findings,
+                    &#34;vault&#34;,
+                    &#34;WARN&#34;,
+                    &#34;Mode B user(s) in users/registry.yaml point to server root directory&#34;,
+                    &#34;conn server migrate&#34;,
+                )
+
+            srv_yaml_exists = os.path.lexists(os.path.join(defaultdir, SERVER_CONFIG_FILENAME))
+            srv_kb_exists = os.path.lexists(os.path.join(defaultdir, SERVER_KEYBAG_FILENAME))
+            has_server_context = bool(
+                srv_yaml_exists
+                or srv_kb_exists
+                or has_post_migration_evidence(defaultdir)
+                or reg_exists
+                or reg_err
+                or misplaced_keys
+            )
+            if has_server_context:
+                srv_cfg = ServerConfig(
+                    defaultdir,
+                    has_mode_b_at_root=has_mode_b,
+                    raise_on_error=False,
+                    recovery_mode=True,
+                )
+                srv_state = srv_cfg.state
+                if srv_state == &#34;C&#34;:
+                    self._add_finding(
+                        findings,
+                        &#34;vault&#34;,
+                        &#34;FAIL&#34;,
+                        &#34;Server configuration is in fail-closed State C&#34;,
+                        &#34;conn server show&#34;,
+                    )
+                elif srv_state == &#34;B&#34; and (reg_exists or srv_kb_exists) and not misplaced_keys:
+                    self._add_finding(
+                        findings,
+                        &#34;vault&#34;,
+                        &#34;WARN&#34;,
+                        &#34;Server is in pre-migration State B fallback (server.yaml missing)&#34;,
+                        &#34;conn server migrate&#34;,
+                    )
+                elif srv_state == &#34;A&#34;:
+                    try:
+                        rl_cfg = resolve_login_rate_limit_config(server_config=srv_cfg)
+                        login_rate_limit_enabled = bool(rl_cfg.enabled)
+                        if not rl_cfg.enabled:
+                            self._add_finding(
+                                findings,
+                                &#34;vault&#34;,
+                                &#34;WARN&#34;,
+                                &#34;Server login_rate_limit protection is disabled&#34;,
+                                None,
+                            )
+                    except InvalidConfigurationError as rl_exc:
+                        self._add_finding(
+                            findings,
+                            &#34;vault&#34;,
+                            &#34;FAIL&#34;,
+                            f&#34;Invalid server login_rate_limit configuration: {rl_exc}&#34;,
+                            &#34;conn server show&#34;,
+                        )
+
+            if srv_kb_exists:
+                srv_store = SecretStore(defaultdir, vault_domain=&#34;server&#34;)
+                try:
+                    srv_v = srv_store.get_status(repair_keyset=False, allow_keyring=check)
+                    srv_vault_info = {
+                        &#34;v2_active&#34;: bool(srv_v.get(&#34;v2_active&#34;)),
+                        &#34;unlocked&#34;: bool(srv_v.get(&#34;unlocked&#34;)),
+                        &#34;unlock_source&#34;: srv_v.get(&#34;unlock_source&#34;),
+                        &#34;keyutils_ttl_remaining&#34;: srv_v.get(&#34;keyutils_ttl_remaining&#34;),
+                        &#34;slots&#34;: list(srv_v.get(&#34;slots&#34;) or []),
+                        &#34;vault_keyset_consistent&#34;: bool(srv_v.get(&#34;vault_keyset_consistent&#34;, True)),
+                    }
+                    if not srv_v.get(&#34;unlocked&#34;):
+                        self._add_finding(
+                            findings,
+                            &#34;vault&#34;,
+                            &#34;WARN&#34;,
+                            &#34;Server enc:v2 vault is locked&#34;,
+                            &#34;conn security --server unlock&#34;,
+                        )
+                    if not srv_v.get(&#34;vault_keyset_consistent&#34;, True):
+                        self._add_finding(
+                            findings,
+                            &#34;vault&#34;,
+                            &#34;WARN&#34;,
+                            &#34;Server vault keyset marker (.server.vault.keyset) is out of sync&#34;,
+                            &#34;conn security --server status&#34;,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    srv_vault_info = {&#34;v2_active&#34;: True, &#34;unlocked&#34;: False, &#34;keybag_error&#34;: str(exc)}
+                    self._add_finding(
+                        findings,
+                        &#34;vault&#34;,
+                        &#34;FAIL&#34;,
+                        f&#34;Server vault keybag error: {exc}&#34;,
+                        &#34;conn security --server status&#34;,
+                    )
+
+        return {
+            &#34;mode&#34;: vault_mode,
+            &#34;v2_active&#34;: bool(vault_st.get(&#34;v2_active&#34;)),
+            &#34;unlocked&#34;: bool(vault_st.get(&#34;unlocked&#34;)),
+            &#34;unlock_source&#34;: vault_st.get(&#34;unlock_source&#34;),
+            &#34;keyutils_ttl_remaining&#34;: vault_st.get(&#34;keyutils_ttl_remaining&#34;),
+            &#34;slots&#34;: list(vault_st.get(&#34;slots&#34;) or []),
+            &#34;vault_keyset_consistent&#34;: bool(vault_st.get(&#34;vault_keyset_consistent&#34;, True)),
+            &#34;lock_state&#34;: vault_lock_state,
+            &#34;residual_osk&#34;: residual_osk,
+            &#34;migration_journal_present&#34;: mig_journal,
+            &#34;restore_journal_present&#34;: res_journal,
+            &#34;duplicate_uid_count&#34;: len(dup_uids),
+            &#34;misplaced_server_keys&#34;: misplaced_keys,
+            &#34;keybag_error&#34;: keybag_error,
+            &#34;server_state&#34;: srv_state,
+            &#34;server_lock_state&#34;: srv_lock_state,
+            &#34;server_migration_journal_present&#34;: srv_mig_j,
+            &#34;server_restore_journal_present&#34;: srv_res_j,
+            &#34;server_restart_required&#34;: srv_restart,
+            &#34;mode_b_at_root&#34;: has_mode_b,
+            &#34;server_vault&#34;: srv_vault_info,
+            &#34;login_rate_limit_enabled&#34;: login_rate_limit_enabled,
+        }
+
+    def _collect_auth_tls(
+        self,
+        cfg_obj: Any,
+        cfg_dict: dict[str, Any],
+        service_mode: str,
+        remote_host: str | None,
+        check: bool,
+        allow_insecure: bool,
+        findings: list[dict[str, Any]],
+    ) -&gt; dict[str, Any]:
+        endpoint = None
+        endpoint_valid = True
+        if remote_host:
+            try:
+                endpoint = tls.parse_grpc_endpoint(
+                    remote_host,
+                    allow_insecure_legacy=allow_insecure,
+                )
+            except InvalidConfigurationError as exc:
+                endpoint_valid = False
+                self._add_finding(
+                    findings,
+                    &#34;auth_tls&#34;,
+                    &#34;FAIL&#34;,
+                    f&#34;Invalid remote_host &#39;{remote_host}&#39;: {exc}&#34;,
+                    &#34;conn config --remote grpcs://HOST:PORT&#34;,
+                )
+            else:
+                if endpoint.scheme == &#34;grpc&#34; and not endpoint.is_loopback:
+                    self._add_finding(
+                        findings,
+                        &#34;auth_tls&#34;,
+                        &#34;WARN&#34;,
+                        f&#34;Non-loopback endpoint &#39;{endpoint.target}&#39; uses plaintext grpc://&#34;,
+                        f&#34;conn config --remote grpcs://{endpoint.target}&#34;,
+                    )
+
+        env_ca = (os.environ.get(&#34;CONNPY_TLS_CA_CERT&#34;) or &#34;&#34;).strip()
+        tls_sec = cfg_dict.get(&#34;tls&#34;) if isinstance(cfg_dict.get(&#34;tls&#34;), dict) else {}
+        cfg_ca = str(tls_sec.get(&#34;ca_cert&#34;) or &#34;&#34;).strip()
+        eff_ca = env_ca or cfg_ca or None
+        ca_source = &#34;CONNPY_TLS_CA_CERT&#34; if env_ca else (&#34;tls.ca_cert&#34; if cfg_ca else None)
+        ca_valid: bool | None = None
+        ca_days_remaining: float | None = None
+        ca_sha256: str | None = None
+        if eff_ca:
+            try:
+                ca_info = tls.validate_client_ca_cert_file(eff_ca)
+                ca_sha256 = ca_info[&#34;sha256&#34;]
+                ca_days_remaining = round(float(ca_info[&#34;days_remaining&#34;]), 2)
+                if not ca_info[&#34;is_time_valid&#34;]:
+                    ca_valid = False
+                    self._add_finding(
+                        findings,
+                        &#34;auth_tls&#34;,
+                        &#34;FAIL&#34;,
+                        f&#34;Configured CA certificate ({ca_source}) is expired or not yet valid&#34;,
+                        &#34;conn config --ca-cert /path/to/ca.crt&#34;,
+                    )
+                else:
+                    ca_valid = True
+                    if ca_info[&#34;days_remaining&#34;] &lt;= 14.0:
+                        self._add_finding(
+                            findings,
+                            &#34;auth_tls&#34;,
+                            &#34;WARN&#34;,
+                            f&#34;Configured CA certificate ({ca_source}) expires in {max(0, int(ca_info[&#39;days_remaining&#39;]))}d&#34;,
+                            &#34;conn config --ca-cert /path/to/ca.crt&#34;,
+                        )
+                if not ca_info[&#34;has_ca_basic_constraints&#34;]:
+                    self._add_finding(
+                        findings,
+                        &#34;auth_tls&#34;,
+                        &#34;WARN&#34;,
+                        f&#34;Configured CA certificate ({ca_source}) lacks BasicConstraints CA:TRUE&#34;,
+                        None,
+                    )
+            except InvalidConfigurationError as exc:
+                ca_valid = False
+                self._add_finding(
+                    findings,
+                    &#34;auth_tls&#34;,
+                    &#34;FAIL&#34;,
+                    f&#34;Invalid CA certificate ({ca_source}): {exc}&#34;,
+                    &#34;conn config --ca-cert /path/to/ca.crt&#34;,
+                )
+
+        store = TokenStore.for_config(cfg_obj)
+        scope_arg = endpoint.target if endpoint is not None else remote_host
+        tok: str | None = None
+        tok_source: str | None = None
+        tok_type: str | None = None
+        tok_masked: str | None = None
+        tok_subject: str | None = None
+        tok_expires_at: str | None = None
+        tok_resolve_err = False
+
+        try:
+            tok, tok_source = store.resolve_token_with_source(
+                scope_arg,
+                keyring_timeout=(None if check else STATUS_FAST_KEYRING_TIMEOUT_SECONDS),
+            )
+        except TokenStoreSecurityError as exc:
+            tok_resolve_err = True
+            fix_cmd = f&#34;chmod 600 {store.token_file}&#34; if store.token_file else &#34;conn login&#34;
+            self._add_finding(
+                findings,
+                &#34;auth_tls&#34;,
+                &#34;FAIL&#34;,
+                f&#34;Token store security error: {exc}&#34;,
+                fix_cmd,
+            )
+        except TokenStoreError as exc:
+            tok_resolve_err = True
+            if &#34;timed out&#34; in str(exc).lower():
+                if not check:
+                    self._add_finding(
+                        findings,
+                        &#34;auth_tls&#34;,
+                        &#34;WARN&#34;,
+                        &#34;OS keyring lookup did not complete within 80ms (run &#39;conn status --check&#39;)&#34;,
+                        &#34;conn status --check&#34;,
+                    )
+                else:
+                    sev: Literal[&#34;WARN&#34;, &#34;FAIL&#34;] = &#34;FAIL&#34; if service_mode == &#34;remote&#34; else &#34;WARN&#34;
+                    self._add_finding(
+                        findings,
+                        &#34;auth_tls&#34;,
+                        sev,
+                        f&#34;OS keyring lookup timed out after {KEYRING_RESOLVE_TIMEOUT_SECONDS:.1f}s (check OS keyring daemon or export CONNPY_TOKEN)&#34;,
+                        &#34;conn login&#34;,
+                    )
+            else:
+                self._add_finding(
+                    findings,
+                    &#34;auth_tls&#34;,
+                    &#34;FAIL&#34;,
+                    f&#34;Token store error: {exc}&#34;,
+                    &#34;conn login&#34;,
+                )
+
+        if tok:
+            if tok.startswith(&#34;cnp_pat_&#34;):
+                tok_type = &#34;pat&#34;
+                if _PAT_TOKEN_RE.fullmatch(tok):
+                    tok_masked = f&#34;{tok[:16]}...&#34;
+                else:
+                    tok_masked = &#34;cnp_pat_***&#34;
+                    self._add_finding(
+                        findings,
+                        &#34;auth_tls&#34;,
+                        &#34;WARN&#34;,
+                        &#34;Local Personal Access Token (PAT) has malformed format&#34;,
+                        &#34;conn login&#34;,
+                    )
+            else:
+                ok_jwt, jwt_meta = self._decode_jwt_metadata(tok)
+                if not ok_jwt:
+                    tok_type = &#34;unknown&#34;
+                    tok_masked = &#34;***&#34;
+                    self._add_finding(
+                        findings,
+                        &#34;auth_tls&#34;,
+                        &#34;WARN&#34;,
+                        &#34;Unparseable local session token&#34;,
+                        &#34;conn login&#34;,
+                    )
+                else:
+                    tok_type = &#34;jwt&#34;
+                    tok_subject = jwt_meta.get(&#34;subject&#34;)
+                    tok_expires_at = jwt_meta.get(&#34;expires_at&#34;)
+                    tok_masked = f&#34;jwt:{tok_subject}&#34; if tok_subject else &#34;jwt:***&#34;
+                    rem_s = jwt_meta.get(&#34;remaining_seconds&#34;)
+                    if rem_s is not None:
+                        if rem_s &lt;= 0:
+                            self._add_finding(
+                                findings,
+                                &#34;auth_tls&#34;,
+                                &#34;FAIL&#34;,
+                                &#34;Local session JWT has expired&#34;,
+                                &#34;conn login&#34;,
+                            )
+                        elif rem_s &lt;= 7200:
+                            self._add_finding(
+                                findings,
+                                &#34;auth_tls&#34;,
+                                &#34;WARN&#34;,
+                                f&#34;Local session JWT expires in {max(0, int(rem_s // 60))}m&#34;,
+                                &#34;conn login&#34;,
+                            )
+        elif not tok_resolve_err and service_mode == &#34;remote&#34;:
+            self._add_finding(
+                findings,
+                &#34;auth_tls&#34;,
+                &#34;WARN&#34;,
+                &#34;No local authentication token found for remote server&#34;,
+                &#34;conn login&#34;,
+            )
+
+        tls_probe: dict[str, Any] | None = None
+        remote_reachable: bool | None = None
+        sso_providers: list[str] | None = None
+        auth_verified: bool | None = None
+        pat_days_remaining: float | None = None
+
+        if check and endpoint is not None:
+            try:
+                tls_probe = tls.probe_tls_handshake(
+                    endpoint,
+                    config=cfg_obj,
+                    timeout=STATUS_CHECK_RPC_TIMEOUT_SECONDS,
+                )
+                cert_days = tls_probe.get(&#34;cert_days_remaining&#34;)
+                if cert_days is not None:
+                    if cert_days &lt;= 0:
+                        self._add_finding(
+                            findings,
+                            &#34;auth_tls&#34;,
+                            &#34;FAIL&#34;,
+                            &#34;Server TLS leaf certificate has expired&#34;,
+                            None,
+                        )
+                    elif cert_days &lt;= 14.0:
+                        self._add_finding(
+                            findings,
+                            &#34;auth_tls&#34;,
+                            &#34;WARN&#34;,
+                            f&#34;Server TLS leaf certificate expires in {max(0, int(cert_days))}d&#34;,
+                            None,
+                        )
+            except Exception as exc:  # noqa: BLE001
+                tls_probe = {&#34;tls_enabled&#34;: endpoint.scheme != &#34;grpc&#34;, &#34;error&#34;: sanitize_log_message(str(exc))}
+                self._add_finding(
+                    findings,
+                    &#34;auth_tls&#34;,
+                    &#34;FAIL&#34;,
+                    f&#34;TLS handshake check failed: {exc}&#34;,
+                    &#34;conn config --ca-cert /path/to/ca.crt&#34;,
+                )
+
+            from google.protobuf.empty_pb2 import Empty
+
+            from ..grpc_layer import connpy_pb2_grpc
+            from ..grpc_layer.stubs import AuthStub
+
+            raw_ch = None
+            try:
+                ch, raw_ch, _ = tls.build_client_channel(
+                    endpoint.normalized_config_value,
+                    config=cfg_obj,
+                    token_provider=(lambda: tok) if tok else None,
+                    allow_insecure_legacy=allow_insecure,
+                )
+                try:
+                    sso_resp = connpy_pb2_grpc.AuthServiceStub(ch).get_sso_providers(
+                        Empty(),
+                        timeout=STATUS_CHECK_RPC_TIMEOUT_SECONDS,
+                    )
+                    remote_reachable = True
+                    sso_providers = [
+                        sanitize_log_message(str(p)) for p in (getattr(sso_resp, &#34;providers&#34;, None) or ())
+                    ]
+                except Exception as exc:  # noqa: BLE001
+                    remote_reachable = False
+                    self._add_finding(
+                        findings,
+                        &#34;auth_tls&#34;,
+                        &#34;FAIL&#34;,
+                        f&#34;Remote gRPC probe failed: {tls.format_tls_error_hint(str(exc), endpoint)}&#34;,
+                        None,
+                    )
+
+                if tok and remote_reachable is not False:
+                    auth_stub = AuthStub(ch, remote_host=endpoint.normalized_config_value)
+                    try:
+                        tokens_list = auth_stub.list_api_tokens(timeout=STATUS_CHECK_RPC_TIMEOUT_SECONDS)
+                        auth_verified = True
+                        if tok.startswith(&#34;cnp_pat_&#34;):
+                            matches = [
+                                t
+                                for t in (tokens_list or [])
+                                if isinstance(t, dict) and t.get(&#34;token_prefix&#34;) == tok[:16]
+                            ]
+                            if len(matches) == 1:
+                                raw_exp = matches[0].get(&#34;expires_at&#34;)
+                                if isinstance(raw_exp, str) and raw_exp.strip():
+                                    iso = raw_exp.strip()
+                                    if iso.endswith((&#34;Z&#34;, &#34;z&#34;)):
+                                        iso = iso[:-1] + &#34;+00:00&#34;
+                                    try:
+                                        exp_dt = datetime.datetime.fromisoformat(iso)
+                                        if exp_dt.tzinfo is None:
+                                            exp_dt = exp_dt.replace(tzinfo=_UTC)
+                                        days_rem = (exp_dt - datetime.datetime.now(_UTC)).total_seconds() / 86400.0
+                                        pat_days_remaining = round(days_rem, 2)
+                                        if days_rem &lt;= 0:
+                                            self._add_finding(
+                                                findings,
+                                                &#34;auth_tls&#34;,
+                                                &#34;FAIL&#34;,
+                                                &#34;Remote PAT has expired&#34;,
+                                                &#34;conn login&#34;,
+                                            )
+                                        elif days_rem &lt;= 7.0:
+                                            self._add_finding(
+                                                findings,
+                                                &#34;auth_tls&#34;,
+                                                &#34;WARN&#34;,
+                                                f&#34;Remote PAT expires in {max(0, int(days_rem))}d&#34;,
+                                                &#34;conn login --create-token &lt;name&gt; --save&#34;,
+                                            )
+                                    except (ValueError, TypeError, OverflowError):
+                                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        grpc_code = getattr(exc, &#34;grpc_code&#34;, None)
+                        if grpc_code is None and callable(getattr(exc, &#34;code&#34;, None)):
+                            with suppress(Exception):
+                                grpc_code = exc.code()
+                        import grpc
+
+                        msg_low = str(exc).lower()
+                        if grpc_code == grpc.StatusCode.UNAUTHENTICATED or any(
+                            m in msg_low
+                            for m in (&#34;unauthenticated&#34;, &#34;invalid or expired token&#34;, &#34;authorization token is missing&#34;)
+                        ):
+                            auth_verified = False
+                            self._add_finding(
+                                findings,
+                                &#34;auth_tls&#34;,
+                                &#34;FAIL&#34;,
+                                &#34;Remote authentication failed (token invalid, revoked, or expired)&#34;,
+                                &#34;conn login&#34;,
+                            )
+                        elif grpc_code == grpc.StatusCode.PERMISSION_DENIED:
+                            auth_verified = True
+                            self._add_finding(
+                                findings,
+                                &#34;auth_tls&#34;,
+                                &#34;WARN&#34;,
+                                &#34;Token accepted, but permission denied to inspect PAT metadata&#34;,
+                                None,
+                            )
+                        else:
+                            auth_verified = False
+                            self._add_finding(
+                                findings,
+                                &#34;auth_tls&#34;,
+                                &#34;FAIL&#34;,
+                                f&#34;Remote token verification failed: {tls.format_tls_error_hint(str(exc), endpoint)}&#34;,
+                                &#34;conn login&#34;,
+                            )
+            except Exception as exc:  # noqa: BLE001
+                if remote_reachable is None:
+                    remote_reachable = False
+                    self._add_finding(
+                        findings,
+                        &#34;auth_tls&#34;,
+                        &#34;FAIL&#34;,
+                        f&#34;Failed to construct remote gRPC channel: {tls.format_tls_error_hint(str(exc), endpoint)}&#34;,
+                        &#34;conn config --ca-cert /path/to/ca.crt&#34;,
+                    )
+            finally:
+                if raw_ch is not None:
+                    with suppress(Exception):
+                        raw_ch.close()
+
+        return {
+            &#34;endpoint&#34;: endpoint.normalized_config_value if endpoint is not None else remote_host,
+            &#34;endpoint_valid&#34;: endpoint_valid,
+            &#34;ca_cert_path&#34;: eff_ca,
+            &#34;ca_source&#34;: ca_source,
+            &#34;ca_valid&#34;: ca_valid,
+            &#34;ca_days_remaining&#34;: ca_days_remaining,
+            &#34;ca_sha256&#34;: ca_sha256,
+            &#34;token_present&#34;: bool(tok),
+            &#34;token_source&#34;: tok_source,
+            &#34;token_type&#34;: tok_type,
+            &#34;token_masked&#34;: tok_masked,
+            &#34;token_subject&#34;: tok_subject,
+            &#34;token_expires_at&#34;: tok_expires_at,
+            &#34;tls_probe&#34;: tls_probe,
+            &#34;remote_reachable&#34;: remote_reachable,
+            &#34;sso_providers&#34;: sso_providers,
+            &#34;auth_verified&#34;: auth_verified,
+            &#34;pat_days_remaining&#34;: pat_days_remaining,
+        }
+
+    def _collect_sync(
+        self,
+        cfg_obj: Any,
+        cfg_dict: dict[str, Any],
+        findings: list[dict[str, Any]],
+    ) -&gt; dict[str, Any]:
+        defaultdir = getattr(cfg_obj, &#34;defaultdir&#34;, None)
+        dir_exists = bool(isinstance(defaultdir, str) and defaultdir and os.path.isdir(defaultdir))
+        sync_enabled = bool(cfg_dict.get(&#34;sync&#34;, False))
+        sync_remote = bool(cfg_dict.get(&#34;sync_remote&#34;, False))
+
+        sync_instance: str | None = None
+        sync_instance_src = &#34;unknown&#34;
+        try:
+            sync_instance, sync_instance_src = resolve_sync_instance_with_source(cfg_dict)
+        except (TypeError, ValueError) as exc:
+            self._add_finding(
+                findings,
+                &#34;sync&#34;,
+                &#34;WARN&#34;,
+                f&#34;Invalid sync_instance setting: {exc}&#34;,
+                &#34;conn config --sync-instance &lt;name&gt;&#34;,
+            )
+
+        sync_retention: int | None = None
+        try:
+            sync_retention = get_effective_sync_retention(cfg_dict)
+        except (TypeError, ValueError) as exc:
+            self._add_finding(
+                findings,
+                &#34;sync&#34;,
+                &#34;WARN&#34;,
+                f&#34;Invalid sync_retention setting: {exc}&#34;,
+                &#34;conn config --sync-retention 20&#34;,
+            )
+
+        gtoken_present = False
+        gtoken_valid = False
+        pending_lock_state = &#34;free&#34;
+        pending_state: str = &#34;absent&#34;
+        remote_pending_lock_state = &#34;free&#34;
+        remote_pending_state: str = &#34;absent&#34;
+        txn_marker_present = False
+        portable_pending_present = False
+
+        if dir_exists:
+            assert isinstance(defaultdir, str)
+            gtok_path = os.path.join(defaultdir, &#34;gtoken.json&#34;)
+            gtoken_present = os.path.lexists(gtok_path)
+            if gtoken_present:
+                open_flags = os.O_RDONLY | getattr(os, &#34;O_NOFOLLOW&#34;, 0) | getattr(os, &#34;O_NONBLOCK&#34;, 0)
+                fd = -1
+                try:
+                    fd = os.open(gtok_path, open_flags)
+                    st = os.fstat(fd)
+                    if (
+                        stat.S_ISREG(st.st_mode)
+                        and st.st_uid == os.getuid()
+                        and (st.st_mode &amp; 0o077) == 0
+                        and st.st_size &lt;= _MAX_GTOKEN_BYTES
+                    ):
+                        with os.fdopen(fd, &#34;rb&#34;) as fp:
+                            fd = -1
+                            raw = fp.read(_MAX_GTOKEN_BYTES + 1)
+                        if len(raw) &lt;= _MAX_GTOKEN_BYTES:
+                            parsed = json.loads(raw.decode(&#34;utf-8&#34;))
+                            if isinstance(parsed, dict) and (
+                                parsed.get(&#34;refresh_token&#34;) or parsed.get(&#34;token&#34;)
+                            ):
+                                gtoken_valid = True
+                except (OSError, ValueError, UnicodeDecodeError):
+                    gtoken_valid = False
+                finally:
+                    if fd &gt;= 0:
+                        with suppress(OSError):
+                            os.close(fd)
+                if sync_enabled and not gtoken_valid:
+                    self._add_finding(
+                        findings,
+                        &#34;sync&#34;,
+                        &#34;WARN&#34;,
+                        &#34;Auto-sync is enabled but gtoken.json is invalid or has unsafe permissions&#34;,
+                        &#34;conn sync --login&#34;,
+                    )
+            elif sync_enabled:
+                self._add_finding(
+                    findings,
+                    &#34;sync&#34;,
+                    &#34;WARN&#34;,
+                    &#34;Auto-sync is enabled but Google Drive token (gtoken.json) is missing&#34;,
+                    &#34;conn sync --login&#34;,
+                )
+
+            pending_lock_state = self._probe_existing_lock_nonblocking(
+                os.path.join(defaultdir, SYNC_PENDING_LOCK_FILENAME)
+            )
+            if pending_lock_state == &#34;busy&#34;:
+                pending_state = &#34;busy&#34;
+                self._add_finding(
+                    findings,
+                    &#34;sync&#34;,
+                    &#34;WARN&#34;,
+                    &#34;Local sync lock (.sync.pending.lock) is currently held&#34;,
+                    &#34;conn sync --once&#34;,
+                )
+            elif pending_lock_state == &#34;unsafe&#34;:
+                pending_state = &#34;unsafe&#34;
+                self._add_finding(
+                    findings,
+                    &#34;sync&#34;,
+                    &#34;FAIL&#34;,
+                    &#34;Local sync lock (.sync.pending.lock) is unsafe&#34;,
+                    &#34;conn sync --clear-pending&#34;,
+                )
+            elif os.path.lexists(os.path.join(defaultdir, SYNC_PENDING_FILENAME)):
+                tok, _ = _read_pending_marker_raw(defaultdir)
+                if tok == &#34;present_malformed&#34;:
+                    pending_state = &#34;malformed&#34;
+                    self._add_finding(
+                        findings,
+                        &#34;sync&#34;,
+                        &#34;FAIL&#34;,
+                        &#34;Malformed local pending sync marker (.sync.pending)&#34;,
+                        &#34;conn sync --clear-pending&#34;,
+                    )
+                elif tok is not None:
+                    pending_state = &#34;present&#34;
+                    self._add_finding(
+                        findings,
+                        &#34;sync&#34;,
+                        &#34;WARN&#34;,
+                        &#34;Local pending Drive sync marker (.sync.pending) awaiting upload&#34;,
+                        &#34;conn sync --once&#34;,
+                    )
+
+            remote_pending_lock_state = self._probe_existing_lock_nonblocking(
+                os.path.join(defaultdir, REMOTE_SYNC_PENDING_LOCK_FILENAME)
+            )
+            if remote_pending_lock_state == &#34;busy&#34;:
+                remote_pending_state = &#34;busy&#34;
+                self._add_finding(
+                    findings,
+                    &#34;sync&#34;,
+                    &#34;WARN&#34;,
+                    &#34;Remote sync lock (.remote_sync.pending.lock) is currently held&#34;,
+                    &#34;conn sync --once --scope remote-user&#34;,
+                )
+            elif remote_pending_lock_state == &#34;unsafe&#34;:
+                remote_pending_state = &#34;unsafe&#34;
+                self._add_finding(
+                    findings,
+                    &#34;sync&#34;,
+                    &#34;FAIL&#34;,
+                    &#34;Remote sync lock (.remote_sync.pending.lock) is unsafe&#34;,
+                    &#34;conn sync --clear-pending&#34;,
+                )
+            elif os.path.lexists(os.path.join(defaultdir, REMOTE_SYNC_PENDING_FILENAME)):
+                r_seq, _ = _read_remote_pending_marker_raw(defaultdir)
+                if r_seq == &#34;present_malformed&#34;:
+                    remote_pending_state = &#34;malformed&#34;
+                    self._add_finding(
+                        findings,
+                        &#34;sync&#34;,
+                        &#34;FAIL&#34;,
+                        &#34;Malformed remote pending sync marker (.remote_sync.pending)&#34;,
+                        &#34;conn sync --clear-pending&#34;,
+                    )
+                elif r_seq is not None:
+                    remote_pending_state = &#34;present&#34;
+                    self._add_finding(
+                        findings,
+                        &#34;sync&#34;,
+                        &#34;WARN&#34;,
+                        &#34;Remote pending Drive sync marker (.remote_sync.pending) awaiting upload&#34;,
+                        &#34;conn sync --once --scope remote-user&#34;,
+                    )
+
+            txn_marker_present = os.path.lexists(
+                os.path.join(defaultdir, &#34;.restore.txn.json&#34;)
+            ) or os.path.lexists(os.path.join(defaultdir, &#34;.sync.txn&#34;))
+            if txn_marker_present:
+                self._add_finding(
+                    findings,
+                    &#34;sync&#34;,
+                    &#34;WARN&#34;,
+                    &#34;Residual sync/restore transaction marker present (.restore.txn.json / .sync.txn)&#34;,
+                    &#34;conn sync --status&#34;,
+                )
+
+            portable_pending_present = os.path.lexists(
+                os.path.join(defaultdir, PORTABLE_KEYBAG_PENDING_FILENAME)
+            )
+            if portable_pending_present:
+                self._add_finding(
+                    findings,
+                    &#34;sync&#34;,
+                    &#34;WARN&#34;,
+                    &#34;Pending portable keybag sidecar (.keybag.portable.pending.json) awaiting unlock merge&#34;,
+                    &#34;conn security unlock&#34;,
+                )
+
+        return {
+            &#34;sync_enabled&#34;: sync_enabled,
+            &#34;sync_remote&#34;: sync_remote,
+            &#34;sync_instance&#34;: sync_instance,
+            &#34;sync_instance_source&#34;: sync_instance_src,
+            &#34;sync_retention&#34;: sync_retention,
+            &#34;gtoken_present&#34;: gtoken_present,
+            &#34;gtoken_valid&#34;: gtoken_valid,
+            &#34;pending_lock_state&#34;: pending_lock_state,
+            &#34;pending_state&#34;: pending_state,
+            &#34;remote_pending_lock_state&#34;: remote_pending_lock_state,
+            &#34;remote_pending_state&#34;: remote_pending_state,
+            &#34;txn_marker_present&#34;: txn_marker_present,
+            &#34;portable_keybag_pending_present&#34;: portable_pending_present,
+        }
+
+    def _collect_mcp_completion(
+        self,
+        cfg_obj: Any,
+        cfg_dict: dict[str, Any],
+        findings: list[dict[str, Any]],
+    ) -&gt; dict[str, Any]:
+        defaultdir = getattr(cfg_obj, &#34;defaultdir&#34;, None)
+        dir_exists = bool(isinstance(defaultdir, str) and defaultdir and os.path.isdir(defaultdir))
+
+        candidates: list[str] = []
+        env_pdir = (os.environ.get(&#34;CONNPY_MCP_PROPOSAL_DIR&#34;) or &#34;&#34;).strip()
+        if env_pdir:
+            candidates.append(env_pdir)
+        ai_sec = cfg_dict.get(&#34;ai&#34;) if isinstance(cfg_dict.get(&#34;ai&#34;), dict) else {}
+        mcp_pol = ai_sec.get(&#34;mcp_policy&#34;) if isinstance(ai_sec.get(&#34;mcp_policy&#34;), dict) else {}
+        cfg_pdir = mcp_pol.get(&#34;proposal_dir&#34;) or ai_sec.get(&#34;proposal_dir&#34;)
+        if isinstance(cfg_pdir, str) and cfg_pdir.strip():
+            candidates.append(cfg_pdir.strip())
+        if isinstance(defaultdir, str) and defaultdir:
+            candidates.append(os.path.join(defaultdir, &#34;proposals&#34;))
+        if not env_pdir and not (isinstance(cfg_pdir, str) and cfg_pdir.strip()):
+            candidates.append(
+                os.path.join(
+                    os.path.realpath(tempfile.gettempdir()),
+                    f&#34;connpy_mcp_proposals_{os.getuid()}&#34;,
+                )
+            )
+
+        checked_dirs: list[str] = []
+        seen_dirs: set[str] = set()
+        total_pending = 0
+        integrity_failures: list[str] = []
+        for raw_pdir in candidates:
+            abs_pdir = os.path.abspath(os.path.expanduser(raw_pdir))
+            if abs_pdir in seen_dirs:
+                continue
+            seen_dirs.add(abs_pdir)
+            if not os.path.lexists(abs_pdir) or os.path.islink(abs_pdir) or not os.path.isdir(abs_pdir):
+                continue
+            if not os.path.lexists(os.path.join(abs_pdir, &#34;.proposal_hmac.key&#34;)):
+                continue
+            checked_dirs.append(abs_pdir)
+            from ..mcp_core.proposals import ProposalError, ProposalStore
+
+            try:
+                pstore = ProposalStore(
+                    abs_pdir,
+                    create_key=False,
+                    read_only=True,
+                    config_dir=defaultdir if isinstance(defaultdir, str) and defaultdir else None,
+                )
+                res = pstore.list_proposals()
+            except (ProposalError, OSError) as exc:
+                integrity_failures.append(f&#34;{abs_pdir}: {exc}&#34;)
+                self._add_finding(
+                    findings,
+                    &#34;mcp_completion&#34;,
+                    &#34;FAIL&#34;,
+                    f&#34;MCP proposal store error in {abs_pdir}: {exc}&#34;,
+                    &#34;conn ai --mcp proposals list&#34;,
+                )
+                continue
+
+            dir_failures = list(res.get(&#34;integrity_failures&#34;) or [])
+            if dir_failures:
+                integrity_failures.extend(str(f) for f in dir_failures)
+                self._add_finding(
+                    findings,
+                    &#34;mcp_completion&#34;,
+                    &#34;FAIL&#34;,
+                    f&#34;MCP proposal integrity failure(s) in {abs_pdir}: {&#39;, &#39;.join(str(f) for f in dir_failures)}&#34;,
+                    &#34;conn ai --mcp proposals list&#34;,
+                )
+            pending_here = sum(
+                1
+                for item in (res.get(&#34;proposals&#34;) or [])
+                if isinstance(item, dict) and item.get(&#34;status&#34;) in (&#34;pending&#34;, &#34;pending_unlock&#34;)
+            )
+            total_pending += pending_here
+
+        if total_pending &gt; 0:
+            self._add_finding(
+                findings,
+                &#34;mcp_completion&#34;,
+                &#34;WARN&#34;,
+                f&#34;{total_pending} pending MCP proposal(s) awaiting review&#34;,
+                &#34;conn ai --mcp proposals list&#34;,
+            )
+
+        home_dir = os.path.expanduser(&#34;~&#34;)
+        completion_installed = False
+        rc_checked: list[str] = []
+        for rc_name in (&#34;.bashrc&#34;, &#34;.bash_profile&#34;, &#34;.zshrc&#34;):
+            rc_path = os.path.join(home_dir, rc_name)
+            txt = _safe_read_bounded_rc(rc_path)
+            if txt is not None:
+                rc_checked.append(rc_name)
+                if &#34;connpy.completion&#34; in txt or &#34;connpy config --completion&#34; in txt:
+                    completion_installed = True
+
+        unsafe_cache_files: list[str] = []
+        if dir_exists:
+            assert isinstance(defaultdir, str)
+            parent_unsafe = False
+            with suppress(OSError):
+                p_st = os.lstat(defaultdir)
+                parent_unsafe = (
+                    stat.S_ISLNK(p_st.st_mode)
+                    or not stat.S_ISDIR(p_st.st_mode)
+                    or p_st.st_uid != os.getuid()
+                    or _is_unsafe_non_owner_writable(p_st)
+                )
+            for cname in (
+                &#34;.fzf_nodes_cache.txt&#34;,
+                &#34;.folders_cache.txt&#34;,
+                &#34;.profiles_cache.txt&#34;,
+                &#34;.config.cache.json&#34;,
+            ):
+                cpath = os.path.join(defaultdir, cname)
+                if not os.path.lexists(cpath):
+                    continue
+                try:
+                    c_st = os.lstat(cpath)
+                    bad_file = (
+                        stat.S_ISLNK(c_st.st_mode)
+                        or not stat.S_ISREG(c_st.st_mode)
+                        or c_st.st_uid != os.getuid()
+                        or (stat.S_IMODE(c_st.st_mode) &amp; 0o077) != 0
+                        or parent_unsafe
+                    )
+                except OSError:
+                    bad_file = True
+                if bad_file:
+                    unsafe_cache_files.append(cname)
+            if unsafe_cache_files:
+                self._add_finding(
+                    findings,
+                    &#34;mcp_completion&#34;,
+                    &#34;WARN&#34;,
+                    f&#34;Unsafe permissions on completion/config cache file(s): {&#39;, &#39;.join(unsafe_cache_files)}&#34;,
+                    &#34;conn config&#34;,
+                )
+
+        return {
+            &#34;proposal_dirs_checked&#34;: checked_dirs,
+            &#34;pending_proposals&#34;: total_pending,
+            &#34;proposal_integrity_failures&#34;: integrity_failures,
+            &#34;completion_installed&#34;: completion_installed,
+            &#34;rc_files_checked&#34;: rc_checked,
+            &#34;unsafe_cache_files&#34;: unsafe_cache_files,
+        }
+
+    @staticmethod
+    def _compute_overall_status(findings: list[dict[str, Any]]) -&gt; Literal[&#34;OK&#34;, &#34;WARN&#34;, &#34;FAIL&#34;]:
+        if any(f.get(&#34;severity&#34;) == &#34;FAIL&#34; for f in findings):
+            return &#34;FAIL&#34;
+        if any(f.get(&#34;severity&#34;) == &#34;WARN&#34; for f in findings):
+            return &#34;WARN&#34;
+        return &#34;OK&#34;
+
+    @staticmethod
+    def _render_panel(report: dict[str, Any]) -&gt; None:
+        overall = report[&#34;overall_status&#34;]
+        if overall == &#34;FAIL&#34;:
+            title = &#34;[fail]Connpy Status — ✗ FAIL[/fail]&#34;
+            border = &#34;fail&#34;
+        elif overall == &#34;WARN&#34;:
+            title = &#34;[warning]Connpy Status — ! WARN[/warning]&#34;
+            border = &#34;warning&#34;
+        else:
+            title = &#34;[pass]Connpy Status — ✓ OK[/pass]&#34;
+            border = &#34;pass&#34;
+
+        def _e(val: Any) -&gt; str:
+            return escape(sanitize_log_message(str(val)))
+
+        mc = report[&#34;mode_context&#34;]
+        vt = report[&#34;vault&#34;]
+        at = report[&#34;auth_tls&#34;]
+        sy = report[&#34;sync&#34;]
+        mp = report[&#34;mcp_completion&#34;]
+        lines: list[str] = []
+
+        lines.append(&#34;[header]Mode &amp; Context[/header]&#34;)
+        lines.append(
+            f&#34;  Config Dir: {_e(mc.get(&#39;configfolder&#39;) or &#39;n/a&#39;)} &#34;
+            f&#34;(exists={mc.get(&#39;config_exists&#39;)}, mode={_e(mc.get(&#39;service_mode&#39;))})&#34;
+        )
+        if mc.get(&#34;remote_host&#34;):
+            lines.append(f&#34;  Remote Host: {_e(mc[&#39;remote_host&#39;])}&#34;)
+        lines.append(f&#34;  Active Context: {_e(mc.get(&#39;active_context&#39;))}&#34;)
+
+        lines.append(&#34;&#34;)
+        lines.append(&#34;[header]Vault Security[/header]&#34;)
+        ttl_str = f&#34;, ttl={_e(vt[&#39;keyutils_ttl_remaining&#39;])}&#34; if vt.get(&#34;keyutils_ttl_remaining&#34;) else &#34;&#34;
+        src_str = f&#34; via {_e(vt[&#39;unlock_source&#39;])}{ttl_str}&#34; if vt.get(&#34;unlock_source&#34;) else &#34;&#34;
+        slots_str = &#34;, &#34;.join(_e(s) for s in (vt.get(&#34;slots&#34;) or [])) or &#34;none&#34;
+        lines.append(
+            f&#34;  User Vault: {_e(vt.get(&#39;mode&#39;))} &#34;
+            f&#34;(unlocked={vt.get(&#39;unlocked&#39;)}{src_str}, slots=\\[{slots_str}], lock={_e(vt.get(&#39;lock_state&#39;))})&#34;
+        )
+        if vt.get(&#34;server_state&#34;) or vt.get(&#34;server_vault&#34;):
+            lines.append(
+                f&#34;  Server State: {_e(vt.get(&#39;server_state&#39;) or &#39;n/a&#39;)} &#34;
+                f&#34;(mode_b_at_root={vt.get(&#39;mode_b_at_root&#39;)}, lock={_e(vt.get(&#39;server_lock_state&#39;))})&#34;
+            )
+
+        lines.append(&#34;&#34;)
+        lines.append(&#34;[header]Auth &amp; TLS[/header]&#34;)
+        lines.append(
+            f&#34;  Endpoint: {_e(at.get(&#39;endpoint&#39;) or &#39;none&#39;)} &#34;
+            f&#34;(ca={_e(at.get(&#39;ca_cert_path&#39;) or &#39;default&#39;)}, ca_source={_e(at.get(&#39;ca_source&#39;) or &#39;default&#39;)})&#34;
+        )
+        if at.get(&#34;token_present&#34;):
+            exp_part = f&#34;, expires={_e(at[&#39;token_expires_at&#39;])}&#34; if at.get(&#34;token_expires_at&#34;) else &#34;&#34;
+            lines.append(
+                f&#34;  Token: {_e(at.get(&#39;token_masked&#39;))} &#34;
+                f&#34;(type={_e(at.get(&#39;token_type&#39;))}, source={_e(at.get(&#39;token_source&#39;))}{exp_part})&#34;
+            )
+        else:
+            lines.append(&#34;  Token: none&#34;)
+        probe = at.get(&#34;tls_probe&#34;)
+        if isinstance(probe, dict):
+            if probe.get(&#34;error&#34;):
+                lines.append(f&#34;  TLS Probe: FAIL ({_e(probe[&#39;error&#39;])})&#34;)
+            else:
+                sans_str = &#34;, &#34;.join(_e(s) for s in (probe.get(&#34;server_sans&#34;) or [])) or &#34;none&#34;
+                lines.append(
+                    f&#34;  TLS Probe: {_e(probe.get(&#39;tls_version&#39;))} &#34;
+                    f&#34;CN={_e(probe.get(&#39;server_cn&#39;) or &#39;n/a&#39;)} SANs=\\[{sans_str}] &#34;
+                    f&#34;CA={_e(probe.get(&#39;ca_source&#39;) or &#39;none&#39;)}&#34;
+                )
+        if report.get(&#34;checked_remote&#34;):
+            sso_list = at.get(&#34;sso_providers&#34;)
+            sso_str = &#34;, &#34;.join(_e(p) for p in sso_list) if isinstance(sso_list, list) else &#34;n/a&#34;
+            lines.append(
+                f&#34;  Remote Check: reachable={at.get(&#39;remote_reachable&#39;)}, &#34;
+                f&#34;auth_verified={at.get(&#39;auth_verified&#39;)}, sso=\\[{sso_str}]&#34;
+            )
+
+        lines.append(&#34;&#34;)
+        lines.append(&#34;[header]Drive Sync[/header]&#34;)
+        lines.append(
+            f&#34;  Auto-Sync: {sy.get(&#39;sync_enabled&#39;)} (sync_remote={sy.get(&#39;sync_remote&#39;)}, &#34;
+            f&#34;instance={_e(sy.get(&#39;sync_instance&#39;))}, retention={sy.get(&#39;sync_retention&#39;)})&#34;
+        )
+        lines.append(
+            f&#34;  Tokens/Markers: gtoken_valid={sy.get(&#39;gtoken_valid&#39;)}, &#34;
+            f&#34;pending={_e(sy.get(&#39;pending_state&#39;))}, remote_pending={_e(sy.get(&#39;remote_pending_state&#39;))}&#34;
+        )
+
+        lines.append(&#34;&#34;)
+        lines.append(&#34;[header]MCP &amp; Completion[/header]&#34;)
+        lines.append(
+            f&#34;  Proposals: pending={mp.get(&#39;pending_proposals&#39;)}, &#34;
+            f&#34;integrity_failures={len(mp.get(&#39;proposal_integrity_failures&#39;) or [])}&#34;
+        )
+        lines.append(
+            f&#34;  Completion: rc_installed={mp.get(&#39;completion_installed&#39;)}, &#34;
+            f&#34;unsafe_caches={len(mp.get(&#39;unsafe_cache_files&#39;) or [])}&#34;
+        )
+
+        findings = report.get(&#34;findings&#34;) or []
+        if findings:
+            lines.append(&#34;&#34;)
+            lines.append(&#34;[header]Actionable Fixes[/header]&#34;)
+            seen_fixes: set[tuple[str, str, str | None]] = set()
+            for f in findings:
+                key = (str(f.get(&#34;severity&#34;)), str(f.get(&#34;summary&#34;)), f.get(&#34;fix&#34;))
+                if key in seen_fixes:
+                    continue
+                seen_fixes.add(key)
+                sev = f.get(&#34;severity&#34;, &#34;WARN&#34;)
+                badge = &#34;[fail]✗ FAIL[/fail]&#34; if sev == &#34;FAIL&#34; else &#34;[warning]! WARN[/warning]&#34;
+                fix_part = f&#34; -&gt; Fix: [info]{_e(f[&#39;fix&#39;])}[/info]&#34; if f.get(&#34;fix&#34;) else &#34;&#34;
+                lines.append(f&#34;  {badge} {_e(f.get(&#39;summary&#39;))}{fix_part}&#34;)
+
+        body = Text.from_markup(&#34;\n&#34;.join(lines))
+        printer._get_console().print(
+            Panel(body, title=title, border_style=border, expand=False)
+        )
+
+    def dispatch(self, args: Any) -&gt; dict[str, Any]:
+        check = bool(getattr(args, &#34;check&#34;, False))
+        json_output = bool(getattr(args, &#34;json_output&#34;, False))
+        allow_insecure = resolve_allow_insecure_legacy(args=args, app=self.app)
+
+        cfg_obj = getattr(self.app, &#34;config&#34;, None)
+        raw_cfg = getattr(cfg_obj, &#34;config&#34;, None)
+        cfg_dict = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+
+        findings: list[dict[str, Any]] = []
+        mode_context = self._collect_mode_context(cfg_obj, cfg_dict, findings)
+        vault = self._collect_vault(
+            cfg_obj,
+            cfg_dict,
+            bool(mode_context[&#34;config_exists&#34;]),
+            bool(mode_context[&#34;parse_failed&#34;]),
+            check,
+            findings,
+        )
+        auth_tls = self._collect_auth_tls(
+            cfg_obj,
+            cfg_dict,
+            str(mode_context[&#34;service_mode&#34;]),
+            mode_context[&#34;remote_host&#34;],
+            check,
+            allow_insecure,
+            findings,
+        )
+        sync_sec = self._collect_sync(cfg_obj, cfg_dict, findings)
+        mcp_completion = self._collect_mcp_completion(cfg_obj, cfg_dict, findings)
+
+        overall_status = self._compute_overall_status(findings)
+        raw_report: dict[str, Any] = {
+            &#34;overall_status&#34;: overall_status,
+            &#34;checked_remote&#34;: check,
+            &#34;mode_context&#34;: mode_context,
+            &#34;vault&#34;: vault,
+            &#34;auth_tls&#34;: auth_tls,
+            &#34;sync&#34;: sync_sec,
+            &#34;mcp_completion&#34;: mcp_completion,
+            &#34;findings&#34;: findings,
+        }
+        report = _sanitize_json_obj(raw_report)
+
+        if json_output:
+            with printer.redirect_stdout_to_stderr():
+                printer.write_json_stdout(report)
+        else:
+            self._render_panel(report)
+
+        if check and overall_status == &#34;FAIL&#34;:
+            sys.exit(1)
+        return report</code></pre>
+</details>
+<div class="desc"><p>Strictly read-only diagnostic collector and Rich/JSON renderer for <code>conn status</code>.</p></div>
+<h3>Methods</h3>
+<dl>
+<dt id="connpy.cli.status_handler.StatusHandler.dispatch"><code class="name flex">
+<span>def <span class="ident">dispatch</span></span>(<span>self, args: Any) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def dispatch(self, args: Any) -&gt; dict[str, Any]:
+    check = bool(getattr(args, &#34;check&#34;, False))
+    json_output = bool(getattr(args, &#34;json_output&#34;, False))
+    allow_insecure = resolve_allow_insecure_legacy(args=args, app=self.app)
+
+    cfg_obj = getattr(self.app, &#34;config&#34;, None)
+    raw_cfg = getattr(cfg_obj, &#34;config&#34;, None)
+    cfg_dict = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+
+    findings: list[dict[str, Any]] = []
+    mode_context = self._collect_mode_context(cfg_obj, cfg_dict, findings)
+    vault = self._collect_vault(
+        cfg_obj,
+        cfg_dict,
+        bool(mode_context[&#34;config_exists&#34;]),
+        bool(mode_context[&#34;parse_failed&#34;]),
+        check,
+        findings,
+    )
+    auth_tls = self._collect_auth_tls(
+        cfg_obj,
+        cfg_dict,
+        str(mode_context[&#34;service_mode&#34;]),
+        mode_context[&#34;remote_host&#34;],
+        check,
+        allow_insecure,
+        findings,
+    )
+    sync_sec = self._collect_sync(cfg_obj, cfg_dict, findings)
+    mcp_completion = self._collect_mcp_completion(cfg_obj, cfg_dict, findings)
+
+    overall_status = self._compute_overall_status(findings)
+    raw_report: dict[str, Any] = {
+        &#34;overall_status&#34;: overall_status,
+        &#34;checked_remote&#34;: check,
+        &#34;mode_context&#34;: mode_context,
+        &#34;vault&#34;: vault,
+        &#34;auth_tls&#34;: auth_tls,
+        &#34;sync&#34;: sync_sec,
+        &#34;mcp_completion&#34;: mcp_completion,
+        &#34;findings&#34;: findings,
+    }
+    report = _sanitize_json_obj(raw_report)
+
+    if json_output:
+        with printer.redirect_stdout_to_stderr():
+            printer.write_json_stdout(report)
+    else:
+        self._render_panel(report)
+
+    if check and overall_status == &#34;FAIL&#34;:
+        sys.exit(1)
+    return report</code></pre>
+</details>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+</dl>
+</section>
+</article>
+<nav id="sidebar">
+<div class="toc">
+<ul></ul>
+</div>
+<ul id="index">
+<li><h3>Super-module</h3>
+<ul>
+<li><code><a title="connpy.cli" href="index.html">connpy.cli</a></code></li>
+</ul>
+</li>
+<li><h3><a href="#header-functions">Functions</a></h3>
+<ul class="">
+<li><code><a title="connpy.cli.status_handler.build_status_parser" href="#connpy.cli.status_handler.build_status_parser">build_status_parser</a></code></li>
+<li><code><a title="connpy.cli.status_handler.is_status_fastpath_argv" href="#connpy.cli.status_handler.is_status_fastpath_argv">is_status_fastpath_argv</a></code></li>
+<li><code><a title="connpy.cli.status_handler.run_status_fastpath" href="#connpy.cli.status_handler.run_status_fastpath">run_status_fastpath</a></code></li>
+</ul>
+</li>
+<li><h3><a href="#header-classes">Classes</a></h3>
+<ul>
+<li>
+<h4><code><a title="connpy.cli.status_handler.StatusHandler" href="#connpy.cli.status_handler.StatusHandler">StatusHandler</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.cli.status_handler.StatusHandler.dispatch" href="#connpy.cli.status_handler.StatusHandler.dispatch">dispatch</a></code></li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</nav>
+</main>
+<footer id="footer">
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
+</footer>
+</body>
+</html>

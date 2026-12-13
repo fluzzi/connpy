@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.cli.node_handler API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -239,7 +239,8 @@ el.replaceWith(d);
             
         try:
             node = self.app.services.nodes.get_node_details(matches[0])
-            yaml_output = yaml.dump(node, sort_keys=False, default_flow_style=False)
+            masked_node = mask_cli_display_data(node)
+            yaml_output = yaml.dump(masked_node, sort_keys=False, default_flow_style=False)
             printer.data(matches[0], yaml_output)
         except ConnpyError as e:
             printer.error(str(e))
@@ -275,20 +276,70 @@ el.replaceWith(d);
         # Use first match as base for defaults if multiple matches exist
         base_unique = matches[0]
         base_uniques = self.app.services.nodes.explode_unique(base_unique)
-        updatenode = self.forms.questions_nodes(base_unique, base_uniques, edit=edits)
+        try:
+            supports_defer = &#34;defer_encryption&#34; in inspect.signature(self.forms.questions_nodes).parameters
+        except (TypeError, ValueError):
+            supports_defer = False
+        if supports_defer:
+            updatenode = self.forms.questions_nodes(base_unique, base_uniques, edit=edits, defer_encryption=True)
+        else:
+            updatenode = self.forms.questions_nodes(base_unique, base_uniques, edit=edits)
         if not updatenode:
             sys.exit(7)
-            
+
+        def _is_v2_active() -&gt; bool:
+            cfg_svc = getattr(getattr(self.app, &#34;services&#34;, None), &#34;config_svc&#34;, None)
+            if cfg_svc is not None and not _is_mock_obj(cfg_svc):
+                fn = getattr(cfg_svc, &#34;is_v2_security_active&#34;, None)
+                if callable(fn) and not _is_mock_obj(fn):
+                    res = fn()
+                    if isinstance(res, bool):
+                        return res
+            return False
+
+        def _seal_deferred_for_target(payload: dict, target_details: dict) -&gt; dict:
+            out = dict(payload)
+            deferred = bool(out.pop(&#34;_deferred_secrets&#34;, False))
+            raw_t_uid = target_details.get(&#34;unique_id&#34;) if isinstance(target_details, dict) else None
+            raw_o_uid = out.get(&#34;unique_id&#34;)
+            if isinstance(raw_t_uid, str) and raw_t_uid:
+                target_uid = raw_t_uid
+            elif isinstance(raw_o_uid, str) and raw_o_uid:
+                target_uid = raw_o_uid
+            else:
+                target_uid = &#34;&#34;
+            v2_active = _is_v2_active()
+            if v2_active and not target_uid:
+                target_uid = generate_node_unique_id()
+            if target_uid:
+                out[&#34;unique_id&#34;] = target_uid
+            if deferred and edits.get(&#34;password&#34;) and isinstance(out.get(&#34;password&#34;), str) and out[&#34;password&#34;] != &#34;&#34;:
+                if v2_active:
+                    enc = self.app.services.config_svc.encrypt_password(
+                        out[&#34;password&#34;],
+                        owner_scope=f&#34;node:{target_uid}&#34;,
+                        field_type=&#34;node.password&#34;,
+                    )
+                    if not is_enc_v2_blob(enc):
+                        raise SecretFormatSkewError(
+                            &#34;Expected enc:v2 envelope in v2 mode, received legacy format&#34;
+                        )
+                    out[&#34;password&#34;] = enc
+                else:
+                    out[&#34;password&#34;] = self.app.services.config_svc.encrypt_password(out[&#34;password&#34;])
+            return out
+
         try:
             if len(matches) == 1:
+                sealed_one = _seal_deferred_for_target(updatenode, node_details[matches[0]])
                 # Comparison for &#34;Nothing to do&#34;
                 current = node_details[matches[0]].copy()
                 current.update(uniques)
                 current[&#34;type&#34;] = &#34;connection&#34;
-                if sorted(updatenode.items()) == sorted(current.items()):
+                if sorted(sealed_one.items()) == sorted(current.items()):
                     printer.info(&#34;Nothing to do here&#34;)
                     return
-                self.app.services.nodes.update_node(matches[0], updatenode)
+                self.app.services.nodes.update_node(matches[0], sealed_one)
                 printer.success(f&#34;{args.data} edited successfully&#34;)
             else:
                 changed_items = []
@@ -296,15 +347,18 @@ el.replaceWith(d);
                     updated_item = self.app.services.nodes.explode_unique(k)
                     updated_item[&#34;type&#34;] = &#34;connection&#34;
                     updated_item.update(node_details[k])
-                    
+
                     this_item_changed = False
                     for key, should_edit in edits.items():
                         if should_edit:
                             this_item_changed = True
                             updated_item[key] = updatenode[key]
-                    
+
+                    if updatenode.get(&#34;_deferred_secrets&#34;):
+                        updated_item[&#34;_deferred_secrets&#34;] = True
+
                     if this_item_changed:
-                        changed_items.append((k, updated_item))
+                        changed_items.append((k, _seal_deferred_for_target(updated_item, node_details[k])))
                 
                 editcount = len(changed_items)
                 for i, (k, updated_item) in enumerate(changed_items):
@@ -543,20 +597,70 @@ def forms(self):
     # Use first match as base for defaults if multiple matches exist
     base_unique = matches[0]
     base_uniques = self.app.services.nodes.explode_unique(base_unique)
-    updatenode = self.forms.questions_nodes(base_unique, base_uniques, edit=edits)
+    try:
+        supports_defer = &#34;defer_encryption&#34; in inspect.signature(self.forms.questions_nodes).parameters
+    except (TypeError, ValueError):
+        supports_defer = False
+    if supports_defer:
+        updatenode = self.forms.questions_nodes(base_unique, base_uniques, edit=edits, defer_encryption=True)
+    else:
+        updatenode = self.forms.questions_nodes(base_unique, base_uniques, edit=edits)
     if not updatenode:
         sys.exit(7)
-        
+
+    def _is_v2_active() -&gt; bool:
+        cfg_svc = getattr(getattr(self.app, &#34;services&#34;, None), &#34;config_svc&#34;, None)
+        if cfg_svc is not None and not _is_mock_obj(cfg_svc):
+            fn = getattr(cfg_svc, &#34;is_v2_security_active&#34;, None)
+            if callable(fn) and not _is_mock_obj(fn):
+                res = fn()
+                if isinstance(res, bool):
+                    return res
+        return False
+
+    def _seal_deferred_for_target(payload: dict, target_details: dict) -&gt; dict:
+        out = dict(payload)
+        deferred = bool(out.pop(&#34;_deferred_secrets&#34;, False))
+        raw_t_uid = target_details.get(&#34;unique_id&#34;) if isinstance(target_details, dict) else None
+        raw_o_uid = out.get(&#34;unique_id&#34;)
+        if isinstance(raw_t_uid, str) and raw_t_uid:
+            target_uid = raw_t_uid
+        elif isinstance(raw_o_uid, str) and raw_o_uid:
+            target_uid = raw_o_uid
+        else:
+            target_uid = &#34;&#34;
+        v2_active = _is_v2_active()
+        if v2_active and not target_uid:
+            target_uid = generate_node_unique_id()
+        if target_uid:
+            out[&#34;unique_id&#34;] = target_uid
+        if deferred and edits.get(&#34;password&#34;) and isinstance(out.get(&#34;password&#34;), str) and out[&#34;password&#34;] != &#34;&#34;:
+            if v2_active:
+                enc = self.app.services.config_svc.encrypt_password(
+                    out[&#34;password&#34;],
+                    owner_scope=f&#34;node:{target_uid}&#34;,
+                    field_type=&#34;node.password&#34;,
+                )
+                if not is_enc_v2_blob(enc):
+                    raise SecretFormatSkewError(
+                        &#34;Expected enc:v2 envelope in v2 mode, received legacy format&#34;
+                    )
+                out[&#34;password&#34;] = enc
+            else:
+                out[&#34;password&#34;] = self.app.services.config_svc.encrypt_password(out[&#34;password&#34;])
+        return out
+
     try:
         if len(matches) == 1:
+            sealed_one = _seal_deferred_for_target(updatenode, node_details[matches[0]])
             # Comparison for &#34;Nothing to do&#34;
             current = node_details[matches[0]].copy()
             current.update(uniques)
             current[&#34;type&#34;] = &#34;connection&#34;
-            if sorted(updatenode.items()) == sorted(current.items()):
+            if sorted(sealed_one.items()) == sorted(current.items()):
                 printer.info(&#34;Nothing to do here&#34;)
                 return
-            self.app.services.nodes.update_node(matches[0], updatenode)
+            self.app.services.nodes.update_node(matches[0], sealed_one)
             printer.success(f&#34;{args.data} edited successfully&#34;)
         else:
             changed_items = []
@@ -564,15 +668,18 @@ def forms(self):
                 updated_item = self.app.services.nodes.explode_unique(k)
                 updated_item[&#34;type&#34;] = &#34;connection&#34;
                 updated_item.update(node_details[k])
-                
+
                 this_item_changed = False
                 for key, should_edit in edits.items():
                     if should_edit:
                         this_item_changed = True
                         updated_item[key] = updatenode[key]
-                
+
+                if updatenode.get(&#34;_deferred_secrets&#34;):
+                    updated_item[&#34;_deferred_secrets&#34;] = True
+
                 if this_item_changed:
-                    changed_items.append((k, updated_item))
+                    changed_items.append((k, _seal_deferred_for_target(updated_item, node_details[k])))
             
             editcount = len(changed_items)
             for i, (k, updated_item) in enumerate(changed_items):
@@ -619,7 +726,8 @@ def forms(self):
         
     try:
         node = self.app.services.nodes.get_node_details(matches[0])
-        yaml_output = yaml.dump(node, sort_keys=False, default_flow_style=False)
+        masked_node = mask_cli_display_data(node)
+        yaml_output = yaml.dump(masked_node, sort_keys=False, default_flow_style=False)
         printer.data(matches[0], yaml_output)
     except ConnpyError as e:
         printer.error(str(e))
@@ -677,7 +785,7 @@ def forms(self):
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

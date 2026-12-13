@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.services.plugin_service API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -58,10 +58,82 @@ el.replaceWith(d);
 <pre><code class="python">class PluginService(BaseService):
     &#34;&#34;&#34;Business logic for enabling, disabling, and listing plugins.&#34;&#34;&#34;
 
+    @staticmethod
+    def _validate_shared_plugin_name(name: str) -&gt; str:
+        if not isinstance(name, str) or not _SHARED_PLUGIN_NAME_RE.fullmatch(name):
+            raise InvalidConfigurationError(
+                f&#34;Invalid plugin name {name!r}: must match ^[a-z]{{1,15}}$&#34;
+            )
+        return name
+
+    @staticmethod
+    def _verify_dir_safe(dir_path: str, *, strict_0700: bool) -&gt; bool:
+        try:
+            st = os.lstat(dir_path)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return False
+        if st.st_uid != os.getuid():
+            return False
+        if strict_0700 and (st.st_mode &amp; 0o077) != 0:
+            return False
+        try:
+            fd = os.open(dir_path, os.O_RDONLY | getattr(os, &#34;O_DIRECTORY&#34;, 0) | getattr(os, &#34;O_NOFOLLOW&#34;, 0))
+            os.close(fd)
+        except OSError:
+            return False
+        return True
+
+    @staticmethod
+    def _read_regular_plugin_bytes(path: str, *, require_owner_uid: bool = True, strict_mode: bool = False) -&gt; bytes:
+        open_flags = os.O_RDONLY | getattr(os, &#34;O_NOFOLLOW&#34;, 0) | getattr(os, &#34;O_NONBLOCK&#34;, 0)
+        try:
+            fd = os.open(path, open_flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise InvalidConfigurationError(f&#34;Refusing symlink plugin file: {path}&#34;) from exc
+            raise InvalidConfigurationError(f&#34;Failed to read plugin file &#39;{path}&#39;: {exc}&#34;) from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise InvalidConfigurationError(f&#34;Expected regular plugin file: {path}&#34;)
+            if require_owner_uid and st.st_uid != os.getuid():
+                raise InvalidConfigurationError(f&#34;Plugin file &#39;{path}&#39; not owned by current user (UID {os.getuid()})&#34;)
+            if strict_mode and (st.st_mode &amp; 0o077) != 0:
+                raise InvalidConfigurationError(f&#34;Plugin file &#39;{path}&#39; has insecure permissions&#34;)
+            with os.fdopen(fd, &#34;rb&#34;) as fp:
+                fd = -1
+                return fp.read()
+        finally:
+            if fd &gt;= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _resolve_shared_plugins_dir(self) -&gt; tuple[str | None, bool]:
+        &#34;&#34;&#34;Return (shared_plugins_dir, strict_0700) without inspecting user registry directly.&#34;&#34;&#34;
+        shared = getattr(self.config, &#34;_shared_config&#34;, None)
+        if shared is None or _is_mock_obj(shared):
+            return None, False
+        if is_server_config_instance(shared):
+            if shared.state == &#34;A&#34;:
+                return shared.shared_plugins_dir, True
+            if shared.state == &#34;B&#34;:
+                if shared.has_mode_b_at_root:
+                    return None, False
+                return os.path.join(shared.defaultdir, &#34;plugins&#34;), False
+            return None, False
+        raw_dir = getattr(shared, &#34;defaultdir&#34;, None)
+        if isinstance(raw_dir, (str, os.PathLike)) and not _is_mock_obj(raw_dir):
+            return os.path.join(os.fspath(raw_dir), &#34;plugins&#34;), False
+        return None, False
+
     def _get_plugin_path(self, name, include_disabled=True):
         &#34;&#34;&#34;Resolves the physical path of a plugin by name. Priority: user, shared/global, core.&#34;&#34;&#34;
-        import os
-        
         # 1. User directory
         user_dir = os.path.join(self.config.defaultdir, &#34;plugins&#34;)
         if os.path.exists(user_dir):
@@ -72,41 +144,47 @@ el.replaceWith(d);
                 bkp_file = os.path.join(user_dir, f&#34;{name}.py.bkp&#34;)
                 if os.path.exists(bkp_file):
                     return bkp_file, &#34;user&#34;, False
-                    
+
         # 2. Shared/Global directory
-        if hasattr(self.config, &#34;_shared_config&#34;) and self.config._shared_config:
-            shared_dir = os.path.join(self.config._shared_config.defaultdir, &#34;plugins&#34;)
-            if os.path.exists(shared_dir):
-                p_file = os.path.join(shared_dir, f&#34;{name}.py&#34;)
-                if os.path.exists(p_file):
+        shared_dir, strict_0700 = self._resolve_shared_plugins_dir()
+        if shared_dir and self._verify_dir_safe(shared_dir, strict_0700=strict_0700):
+            p_file = os.path.join(shared_dir, f&#34;{name}.py&#34;)
+            if os.path.lexists(p_file):
+                try:
+                    self._read_regular_plugin_bytes(p_file, require_owner_uid=True, strict_mode=False)
                     return p_file, &#34;shared&#34;, True
-                if include_disabled:
-                    bkp_file = os.path.join(shared_dir, f&#34;{name}.py.bkp&#34;)
-                    if os.path.exists(bkp_file):
+                except InvalidConfigurationError:
+                    pass
+            if include_disabled:
+                bkp_file = os.path.join(shared_dir, f&#34;{name}.py.bkp&#34;)
+                if os.path.lexists(bkp_file):
+                    try:
+                        self._read_regular_plugin_bytes(bkp_file, require_owner_uid=True, strict_mode=False)
                         return bkp_file, &#34;shared&#34;, False
-                        
+                    except InvalidConfigurationError:
+                        pass
+
         # 3. Core plugins
         core_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), &#34;..&#34;, &#34;core_plugins&#34;)
         p_file = os.path.join(core_dir, f&#34;{name}.py&#34;)
         if os.path.exists(p_file):
             return p_file, &#34;core&#34;, True
-            
+
         return None, None, False
 
-
     def list_plugins(self):
-        &#34;&#34;&#34;List all core and user-defined plugins with their status and hash.&#34;&#34;&#34;
-        import os
-        import hashlib
-        
+        &#34;&#34;&#34;List all core, shared, and user-defined plugins with their status and hash.&#34;&#34;&#34;
         all_plugin_info = {}
 
-        def get_hash(path):
+        def get_hash(path, *, verify_safe: bool = False, strict_mode: bool = False):
             try:
+                if verify_safe:
+                    raw = self._read_regular_plugin_bytes(path, require_owner_uid=True, strict_mode=strict_mode)
+                    return hashlib.md5(raw).hexdigest()
                 with open(path, &#34;rb&#34;) as f:
                     return hashlib.md5(f.read()).hexdigest()
             except Exception:
-                return &#34;&#34;
+                return None if verify_safe else &#34;&#34;
 
         # 1. Scan core plugins (lowest priority)
         core_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), &#34;..&#34;, &#34;core_plugins&#34;)
@@ -118,16 +196,19 @@ el.replaceWith(d);
                     all_plugin_info[name] = {&#34;enabled&#34;: True, &#34;hash&#34;: get_hash(path), &#34;origin&#34;: &#34;core&#34;}
 
         # 2. Scan shared plugins (medium priority)
-        if hasattr(self.config, &#34;_shared_config&#34;) and self.config._shared_config:
-            shared_dir = os.path.join(self.config._shared_config.defaultdir, &#34;plugins&#34;)
-            if os.path.exists(shared_dir):
-                for f in os.listdir(shared_dir):
-                    if f.endswith(&#34;.py&#34;):
-                        name = f[:-3]
-                        path = os.path.join(shared_dir, f)
-                        all_plugin_info[name] = {&#34;enabled&#34;: True, &#34;hash&#34;: get_hash(path), &#34;origin&#34;: &#34;shared&#34;}
-                    elif f.endswith(&#34;.py.bkp&#34;):
-                        name = f[:-7]
+        shared_dir, strict_0700 = self._resolve_shared_plugins_dir()
+        if shared_dir and self._verify_dir_safe(shared_dir, strict_0700=strict_0700):
+            for f in os.listdir(shared_dir):
+                if f.endswith(&#34;.py&#34;) and _SHARED_PLUGIN_NAME_RE.fullmatch(f[:-3]):
+                    name = f[:-3]
+                    path = os.path.join(shared_dir, f)
+                    h = get_hash(path, verify_safe=True, strict_mode=False)
+                    if h is not None:
+                        all_plugin_info[name] = {&#34;enabled&#34;: True, &#34;hash&#34;: h, &#34;origin&#34;: &#34;shared&#34;}
+                elif f.endswith(&#34;.py.bkp&#34;) and _SHARED_PLUGIN_NAME_RE.fullmatch(f[:-7]):
+                    name = f[:-7]
+                    bkp_path = os.path.join(shared_dir, f)
+                    if get_hash(bkp_path, verify_safe=True, strict_mode=False) is not None:
                         all_plugin_info[name] = {&#34;enabled&#34;: False, &#34;origin&#34;: &#34;shared&#34;}
 
         # 3. Scan user plugins (highest priority)
@@ -147,8 +228,6 @@ el.replaceWith(d);
 
     def add_plugin(self, name, source_file, update=False):
         &#34;&#34;&#34;Add or update a plugin from a local file.&#34;&#34;&#34;
-        import os
-        import shutil
         from connpy.plugins import Plugins
 
         if not name.isalpha() or not name.islower() or len(name) &gt; 15:
@@ -303,15 +382,168 @@ el.replaceWith(d);
         raise InvalidConfigurationError(f&#34;Plugin &#39;{name}&#39; not found or is already disabled.&#34;)
 
     def get_plugin_source(self, name):
-        import os
-        from ..services.exceptions import InvalidConfigurationError
-        
         path, origin, enabled = self._get_plugin_path(name, include_disabled=False)
         if not path:
             raise InvalidConfigurationError(f&#34;Plugin &#39;{name}&#39; not found&#34;)
-        
+        if origin == &#34;shared&#34;:
+            shared_dir, strict_0700 = self._resolve_shared_plugins_dir()
+            if not shared_dir or not self._verify_dir_safe(shared_dir, strict_0700=strict_0700):
+                raise InvalidConfigurationError(&#34;Shared plugins directory failed security checks&#34;)
+            return self._read_regular_plugin_bytes(path, require_owner_uid=True, strict_mode=False).decode(&#34;utf-8&#34;)
         with open(path, &#34;r&#34;) as f:
             return f.read()
+
+    # ------------------------------------------------------------------
+    # Hardened Local-Only Shared Plugin Management (&lt;server_root&gt;/shared_plugins/)
+    # ------------------------------------------------------------------
+
+    def _shared_server_root(self) -&gt; str:
+        shared = getattr(self.config, &#34;_shared_config&#34;, None)
+        if shared is not None and not _is_mock_obj(shared):
+            sdir = getattr(shared, &#34;defaultdir&#34;, None)
+            if isinstance(sdir, (str, os.PathLike)) and not _is_mock_obj(sdir):
+                return os.path.abspath(os.fspath(sdir))
+        return os.path.abspath(self.config.defaultdir)
+
+    def _require_shared_dir_for_write(self, srv_cfg: ServerConfig) -&gt; str:
+        &#34;&#34;&#34;Bootstrap virgin root first, then ensure 0o700 non-symlink UID-owned shared_plugins/.&#34;&#34;&#34;
+        srv_cfg.ensure_bootstrapped_locked()
+        _ensure_secure_0700_dir(srv_cfg.shared_plugins_dir)
+        return srv_cfg.shared_plugins_dir
+
+    def list_shared_plugins(self) -&gt; dict[str, dict[str, object]]:
+        &#34;&#34;&#34;List validated shared plugins from &lt;server_root&gt;/shared_plugins/.&#34;&#34;&#34;
+        srv_cfg = ServerConfig(self._shared_server_root(), raise_on_error=True)
+        sdir = srv_cfg.shared_plugins_dir
+        if not os.path.lexists(sdir):
+            return {}
+        if not self._verify_dir_safe(sdir, strict_0700=True):
+            raise ServerConfigError(
+                f&#34;Shared plugins directory &#39;{sdir}&#39; failed non-symlink / UID / 0o700 verification&#34;
+            )
+        out: dict[str, dict[str, object]] = {}
+        for fname in sorted(os.listdir(sdir)):
+            if fname.endswith(&#34;.py&#34;) and _SHARED_PLUGIN_NAME_RE.fullmatch(fname[:-3]):
+                fpath = os.path.join(sdir, fname)
+                try:
+                    raw = self._read_regular_plugin_bytes(fpath, require_owner_uid=True, strict_mode=False)
+                except (InvalidConfigurationError, OSError) as exc:
+                    printer.warning(f&#34;Skipping untrusted shared plugin &#39;{fname}&#39;: {exc}&#34;)
+                    continue
+                out[fname[:-3]] = {
+                    &#34;enabled&#34;: True,
+                    &#34;hash&#34;: hashlib.md5(raw).hexdigest(),
+                    &#34;origin&#34;: &#34;shared&#34;,
+                }
+            elif fname.endswith(&#34;.py.bkp&#34;) and _SHARED_PLUGIN_NAME_RE.fullmatch(fname[:-7]):
+                fpath = os.path.join(sdir, fname)
+                try:
+                    self._read_regular_plugin_bytes(fpath, require_owner_uid=True, strict_mode=False)
+                except (InvalidConfigurationError, OSError) as exc:
+                    printer.warning(f&#34;Skipping untrusted shared plugin &#39;{fname}&#39;: {exc}&#34;)
+                    continue
+                out[fname[:-7]] = {&#34;enabled&#34;: False, &#34;origin&#34;: &#34;shared&#34;}
+        return out
+
+    def add_shared_plugin(self, name: str, source_file: str, *, update: bool = False) -&gt; str:
+        &#34;&#34;&#34;Install or update a shared plugin in &lt;server_root&gt;/shared_plugins/ after virgin bootstrap.&#34;&#34;&#34;
+        self._validate_shared_plugin_name(name)
+        if not isinstance(source_file, str) or not source_file.strip():
+            raise InvalidConfigurationError(&#34;Source file path cannot be empty&#34;)
+        if os.path.islink(source_file):
+            raise InvalidConfigurationError(f&#34;Refusing symlink plugin source file: {source_file}&#34;)
+        raw_bytes = self._read_regular_plugin_bytes(source_file, require_owner_uid=True, strict_mode=False)
+        if not raw_bytes:
+            raise InvalidConfigurationError(f&#34;Plugin source file &#39;{source_file}&#39; is empty&#34;)
+
+        srv_cfg = ServerConfig(self._shared_server_root(), raise_on_error=True)
+        with srv_cfg._lock, ServerFileLock(srv_cfg.defaultdir):
+            sdir = self._require_shared_dir_for_write(srv_cfg)
+            target = os.path.join(sdir, f&#34;{name}.py&#34;)
+            disabled = f&#34;{target}.bkp&#34;
+            if os.path.lexists(target) or os.path.lexists(disabled):
+                if not update:
+                    raise InvalidConfigurationError(
+                        f&#34;Shared plugin &#39;{name}&#39; already exists; pass update=True to overwrite&#34;
+                    )
+                for cand in (target, disabled):
+                    if os.path.islink(cand):
+                        raise ServerConfigError(f&#34;Refusing symlink shared plugin file: {cand}&#34;)
+                if os.path.lexists(disabled) and not os.path.lexists(target):
+                    os.unlink(disabled)
+            _atomic_write_0600_bytes(target, raw_bytes)
+            _fsync_dir(sdir)
+            return target
+
+    def delete_shared_plugin(self, name: str) -&gt; None:
+        &#34;&#34;&#34;Delete a shared plugin from &lt;server_root&gt;/shared_plugins/.&#34;&#34;&#34;
+        self._validate_shared_plugin_name(name)
+        srv_cfg = ServerConfig(self._shared_server_root(), raise_on_error=True)
+        with srv_cfg._lock, ServerFileLock(srv_cfg.defaultdir):
+            srv_cfg.ensure_bootstrapped_locked()
+            sdir = srv_cfg.shared_plugins_dir
+            if not os.path.lexists(sdir):
+                raise InvalidConfigurationError(f&#34;Shared plugin &#39;{name}&#39; not found&#34;)
+            if not self._verify_dir_safe(sdir, strict_0700=True):
+                raise ServerConfigError(
+                    f&#34;Shared plugins directory &#39;{sdir}&#39; failed non-symlink / UID / 0o700 verification&#34;
+                )
+            removed = False
+            for fname in (f&#34;{name}.py&#34;, f&#34;{name}.py.bkp&#34;):
+                fpath = os.path.join(sdir, fname)
+                if os.path.lexists(fpath):
+                    st = os.lstat(fpath)
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                        raise ServerConfigError(f&#34;Refusing non-regular shared plugin file: {fpath}&#34;)
+                    if st.st_uid != os.getuid():
+                        raise ServerConfigError(f&#34;Shared plugin &#39;{fpath}&#39; not owned by UID {os.getuid()}&#34;)
+                    os.unlink(fpath)
+                    removed = True
+            if not removed:
+                raise InvalidConfigurationError(f&#34;Shared plugin &#39;{name}&#39; not found&#34;)
+            _fsync_dir(sdir)
+
+    def enable_shared_plugin(self, name: str) -&gt; bool:
+        &#34;&#34;&#34;Enable a disabled shared plugin in &lt;server_root&gt;/shared_plugins/.&#34;&#34;&#34;
+        self._validate_shared_plugin_name(name)
+        srv_cfg = ServerConfig(self._shared_server_root(), raise_on_error=True)
+        with srv_cfg._lock, ServerFileLock(srv_cfg.defaultdir):
+            srv_cfg.ensure_bootstrapped_locked()
+            sdir = srv_cfg.shared_plugins_dir
+            if not self._verify_dir_safe(sdir, strict_0700=True):
+                raise InvalidConfigurationError(f&#34;Shared plugin &#39;{name}&#39; not found&#34;)
+            active = os.path.join(sdir, f&#34;{name}.py&#34;)
+            disabled = f&#34;{active}.bkp&#34;
+            if os.path.lexists(disabled):
+                self._read_regular_plugin_bytes(disabled, require_owner_uid=True, strict_mode=False)
+                os.replace(disabled, active)
+                os.chmod(active, 0o600)
+                _fsync_dir(sdir)
+                return True
+            if os.path.lexists(active):
+                return False
+            raise InvalidConfigurationError(f&#34;Shared plugin &#39;{name}&#39; not found&#34;)
+
+    def disable_shared_plugin(self, name: str) -&gt; bool:
+        &#34;&#34;&#34;Disable an active shared plugin in &lt;server_root&gt;/shared_plugins/.&#34;&#34;&#34;
+        self._validate_shared_plugin_name(name)
+        srv_cfg = ServerConfig(self._shared_server_root(), raise_on_error=True)
+        with srv_cfg._lock, ServerFileLock(srv_cfg.defaultdir):
+            srv_cfg.ensure_bootstrapped_locked()
+            sdir = srv_cfg.shared_plugins_dir
+            if not self._verify_dir_safe(sdir, strict_0700=True):
+                raise InvalidConfigurationError(f&#34;Shared plugin &#39;{name}&#39; not found&#34;)
+            active = os.path.join(sdir, f&#34;{name}.py&#34;)
+            disabled = f&#34;{active}.bkp&#34;
+            if os.path.lexists(active):
+                self._read_regular_plugin_bytes(active, require_owner_uid=True, strict_mode=False)
+                os.replace(active, disabled)
+                os.chmod(disabled, 0o600)
+                _fsync_dir(sdir)
+                return True
+            if os.path.lexists(disabled):
+                return False
+            raise InvalidConfigurationError(f&#34;Shared plugin &#39;{name}&#39; not found or already disabled&#34;)
 
     def invoke_plugin(self, name, args_dict):
         import sys, io
@@ -411,8 +643,9 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Business logic for enabling, disabling, and listing plugins.</p>
 <p>Initialize the service.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>config</code></strong></dt>
 <dd>An instance of configfile (or None to instantiate a new one/use global context).</dd>
 </dl></div>
@@ -432,8 +665,6 @@ el.replaceWith(d);
 </summary>
 <pre><code class="python">def add_plugin(self, name, source_file, update=False):
     &#34;&#34;&#34;Add or update a plugin from a local file.&#34;&#34;&#34;
-    import os
-    import shutil
     from connpy.plugins import Plugins
 
     if not name.isalpha() or not name.islower() or len(name) &gt; 15:
@@ -484,6 +715,46 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Add or update a plugin from bytes (gRPC).</p></div>
 </dd>
+<dt id="connpy.services.plugin_service.PluginService.add_shared_plugin"><code class="name flex">
+<span>def <span class="ident">add_shared_plugin</span></span>(<span>self, name: str, source_file: str, *, update: bool = False) ‑> str</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def add_shared_plugin(self, name: str, source_file: str, *, update: bool = False) -&gt; str:
+    &#34;&#34;&#34;Install or update a shared plugin in &lt;server_root&gt;/shared_plugins/ after virgin bootstrap.&#34;&#34;&#34;
+    self._validate_shared_plugin_name(name)
+    if not isinstance(source_file, str) or not source_file.strip():
+        raise InvalidConfigurationError(&#34;Source file path cannot be empty&#34;)
+    if os.path.islink(source_file):
+        raise InvalidConfigurationError(f&#34;Refusing symlink plugin source file: {source_file}&#34;)
+    raw_bytes = self._read_regular_plugin_bytes(source_file, require_owner_uid=True, strict_mode=False)
+    if not raw_bytes:
+        raise InvalidConfigurationError(f&#34;Plugin source file &#39;{source_file}&#39; is empty&#34;)
+
+    srv_cfg = ServerConfig(self._shared_server_root(), raise_on_error=True)
+    with srv_cfg._lock, ServerFileLock(srv_cfg.defaultdir):
+        sdir = self._require_shared_dir_for_write(srv_cfg)
+        target = os.path.join(sdir, f&#34;{name}.py&#34;)
+        disabled = f&#34;{target}.bkp&#34;
+        if os.path.lexists(target) or os.path.lexists(disabled):
+            if not update:
+                raise InvalidConfigurationError(
+                    f&#34;Shared plugin &#39;{name}&#39; already exists; pass update=True to overwrite&#34;
+                )
+            for cand in (target, disabled):
+                if os.path.islink(cand):
+                    raise ServerConfigError(f&#34;Refusing symlink shared plugin file: {cand}&#34;)
+            if os.path.lexists(disabled) and not os.path.lexists(target):
+                os.unlink(disabled)
+        _atomic_write_0600_bytes(target, raw_bytes)
+        _fsync_dir(sdir)
+        return target</code></pre>
+</details>
+<div class="desc"><p>Install or update a shared plugin in <server_root>/shared_plugins/ after virgin bootstrap.</p></div>
+</dd>
 <dt id="connpy.services.plugin_service.PluginService.delete_plugin"><code class="name flex">
 <span>def <span class="ident">delete_plugin</span></span>(<span>self, name)</span>
 </code></dt>
@@ -515,6 +786,44 @@ el.replaceWith(d);
         raise InvalidConfigurationError(f&#34;Plugin &#39;{name}&#39; not found.&#34;)</code></pre>
 </details>
 <div class="desc"><p>Remove a plugin file permanently.</p></div>
+</dd>
+<dt id="connpy.services.plugin_service.PluginService.delete_shared_plugin"><code class="name flex">
+<span>def <span class="ident">delete_shared_plugin</span></span>(<span>self, name: str) ‑> None</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def delete_shared_plugin(self, name: str) -&gt; None:
+    &#34;&#34;&#34;Delete a shared plugin from &lt;server_root&gt;/shared_plugins/.&#34;&#34;&#34;
+    self._validate_shared_plugin_name(name)
+    srv_cfg = ServerConfig(self._shared_server_root(), raise_on_error=True)
+    with srv_cfg._lock, ServerFileLock(srv_cfg.defaultdir):
+        srv_cfg.ensure_bootstrapped_locked()
+        sdir = srv_cfg.shared_plugins_dir
+        if not os.path.lexists(sdir):
+            raise InvalidConfigurationError(f&#34;Shared plugin &#39;{name}&#39; not found&#34;)
+        if not self._verify_dir_safe(sdir, strict_0700=True):
+            raise ServerConfigError(
+                f&#34;Shared plugins directory &#39;{sdir}&#39; failed non-symlink / UID / 0o700 verification&#34;
+            )
+        removed = False
+        for fname in (f&#34;{name}.py&#34;, f&#34;{name}.py.bkp&#34;):
+            fpath = os.path.join(sdir, fname)
+            if os.path.lexists(fpath):
+                st = os.lstat(fpath)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    raise ServerConfigError(f&#34;Refusing non-regular shared plugin file: {fpath}&#34;)
+                if st.st_uid != os.getuid():
+                    raise ServerConfigError(f&#34;Shared plugin &#39;{fpath}&#39; not owned by UID {os.getuid()}&#34;)
+                os.unlink(fpath)
+                removed = True
+        if not removed:
+            raise InvalidConfigurationError(f&#34;Shared plugin &#39;{name}&#39; not found&#34;)
+        _fsync_dir(sdir)</code></pre>
+</details>
+<div class="desc"><p>Delete a shared plugin from <server_root>/shared_plugins/.</p></div>
 </dd>
 <dt id="connpy.services.plugin_service.PluginService.disable_plugin"><code class="name flex">
 <span>def <span class="ident">disable_plugin</span></span>(<span>self, name)</span>
@@ -557,6 +866,37 @@ el.replaceWith(d);
     raise InvalidConfigurationError(f&#34;Plugin &#39;{name}&#39; not found or is already disabled.&#34;)</code></pre>
 </details>
 <div class="desc"><p>Deactivate a plugin by renaming it to a backup file.</p></div>
+</dd>
+<dt id="connpy.services.plugin_service.PluginService.disable_shared_plugin"><code class="name flex">
+<span>def <span class="ident">disable_shared_plugin</span></span>(<span>self, name: str) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def disable_shared_plugin(self, name: str) -&gt; bool:
+    &#34;&#34;&#34;Disable an active shared plugin in &lt;server_root&gt;/shared_plugins/.&#34;&#34;&#34;
+    self._validate_shared_plugin_name(name)
+    srv_cfg = ServerConfig(self._shared_server_root(), raise_on_error=True)
+    with srv_cfg._lock, ServerFileLock(srv_cfg.defaultdir):
+        srv_cfg.ensure_bootstrapped_locked()
+        sdir = srv_cfg.shared_plugins_dir
+        if not self._verify_dir_safe(sdir, strict_0700=True):
+            raise InvalidConfigurationError(f&#34;Shared plugin &#39;{name}&#39; not found&#34;)
+        active = os.path.join(sdir, f&#34;{name}.py&#34;)
+        disabled = f&#34;{active}.bkp&#34;
+        if os.path.lexists(active):
+            self._read_regular_plugin_bytes(active, require_owner_uid=True, strict_mode=False)
+            os.replace(active, disabled)
+            os.chmod(disabled, 0o600)
+            _fsync_dir(sdir)
+            return True
+        if os.path.lexists(disabled):
+            return False
+        raise InvalidConfigurationError(f&#34;Shared plugin &#39;{name}&#39; not found or already disabled&#34;)</code></pre>
+</details>
+<div class="desc"><p>Disable an active shared plugin in <server_root>/shared_plugins/.</p></div>
 </dd>
 <dt id="connpy.services.plugin_service.PluginService.enable_plugin"><code class="name flex">
 <span>def <span class="ident">enable_plugin</span></span>(<span>self, name)</span>
@@ -607,6 +947,37 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Activate a plugin by renaming its backup file.</p></div>
 </dd>
+<dt id="connpy.services.plugin_service.PluginService.enable_shared_plugin"><code class="name flex">
+<span>def <span class="ident">enable_shared_plugin</span></span>(<span>self, name: str) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def enable_shared_plugin(self, name: str) -&gt; bool:
+    &#34;&#34;&#34;Enable a disabled shared plugin in &lt;server_root&gt;/shared_plugins/.&#34;&#34;&#34;
+    self._validate_shared_plugin_name(name)
+    srv_cfg = ServerConfig(self._shared_server_root(), raise_on_error=True)
+    with srv_cfg._lock, ServerFileLock(srv_cfg.defaultdir):
+        srv_cfg.ensure_bootstrapped_locked()
+        sdir = srv_cfg.shared_plugins_dir
+        if not self._verify_dir_safe(sdir, strict_0700=True):
+            raise InvalidConfigurationError(f&#34;Shared plugin &#39;{name}&#39; not found&#34;)
+        active = os.path.join(sdir, f&#34;{name}.py&#34;)
+        disabled = f&#34;{active}.bkp&#34;
+        if os.path.lexists(disabled):
+            self._read_regular_plugin_bytes(disabled, require_owner_uid=True, strict_mode=False)
+            os.replace(disabled, active)
+            os.chmod(active, 0o600)
+            _fsync_dir(sdir)
+            return True
+        if os.path.lexists(active):
+            return False
+        raise InvalidConfigurationError(f&#34;Shared plugin &#39;{name}&#39; not found&#34;)</code></pre>
+</details>
+<div class="desc"><p>Enable a disabled shared plugin in <server_root>/shared_plugins/.</p></div>
+</dd>
 <dt id="connpy.services.plugin_service.PluginService.get_plugin_source"><code class="name flex">
 <span>def <span class="ident">get_plugin_source</span></span>(<span>self, name)</span>
 </code></dt>
@@ -616,13 +987,14 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def get_plugin_source(self, name):
-    import os
-    from ..services.exceptions import InvalidConfigurationError
-    
     path, origin, enabled = self._get_plugin_path(name, include_disabled=False)
     if not path:
         raise InvalidConfigurationError(f&#34;Plugin &#39;{name}&#39; not found&#34;)
-    
+    if origin == &#34;shared&#34;:
+        shared_dir, strict_0700 = self._resolve_shared_plugins_dir()
+        if not shared_dir or not self._verify_dir_safe(shared_dir, strict_0700=strict_0700):
+            raise InvalidConfigurationError(&#34;Shared plugins directory failed security checks&#34;)
+        return self._read_regular_plugin_bytes(path, require_owner_uid=True, strict_mode=False).decode(&#34;utf-8&#34;)
     with open(path, &#34;r&#34;) as f:
         return f.read()</code></pre>
 </details>
@@ -743,18 +1115,18 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def list_plugins(self):
-    &#34;&#34;&#34;List all core and user-defined plugins with their status and hash.&#34;&#34;&#34;
-    import os
-    import hashlib
-    
+    &#34;&#34;&#34;List all core, shared, and user-defined plugins with their status and hash.&#34;&#34;&#34;
     all_plugin_info = {}
 
-    def get_hash(path):
+    def get_hash(path, *, verify_safe: bool = False, strict_mode: bool = False):
         try:
+            if verify_safe:
+                raw = self._read_regular_plugin_bytes(path, require_owner_uid=True, strict_mode=strict_mode)
+                return hashlib.md5(raw).hexdigest()
             with open(path, &#34;rb&#34;) as f:
                 return hashlib.md5(f.read()).hexdigest()
         except Exception:
-            return &#34;&#34;
+            return None if verify_safe else &#34;&#34;
 
     # 1. Scan core plugins (lowest priority)
     core_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), &#34;..&#34;, &#34;core_plugins&#34;)
@@ -766,16 +1138,19 @@ el.replaceWith(d);
                 all_plugin_info[name] = {&#34;enabled&#34;: True, &#34;hash&#34;: get_hash(path), &#34;origin&#34;: &#34;core&#34;}
 
     # 2. Scan shared plugins (medium priority)
-    if hasattr(self.config, &#34;_shared_config&#34;) and self.config._shared_config:
-        shared_dir = os.path.join(self.config._shared_config.defaultdir, &#34;plugins&#34;)
-        if os.path.exists(shared_dir):
-            for f in os.listdir(shared_dir):
-                if f.endswith(&#34;.py&#34;):
-                    name = f[:-3]
-                    path = os.path.join(shared_dir, f)
-                    all_plugin_info[name] = {&#34;enabled&#34;: True, &#34;hash&#34;: get_hash(path), &#34;origin&#34;: &#34;shared&#34;}
-                elif f.endswith(&#34;.py.bkp&#34;):
-                    name = f[:-7]
+    shared_dir, strict_0700 = self._resolve_shared_plugins_dir()
+    if shared_dir and self._verify_dir_safe(shared_dir, strict_0700=strict_0700):
+        for f in os.listdir(shared_dir):
+            if f.endswith(&#34;.py&#34;) and _SHARED_PLUGIN_NAME_RE.fullmatch(f[:-3]):
+                name = f[:-3]
+                path = os.path.join(shared_dir, f)
+                h = get_hash(path, verify_safe=True, strict_mode=False)
+                if h is not None:
+                    all_plugin_info[name] = {&#34;enabled&#34;: True, &#34;hash&#34;: h, &#34;origin&#34;: &#34;shared&#34;}
+            elif f.endswith(&#34;.py.bkp&#34;) and _SHARED_PLUGIN_NAME_RE.fullmatch(f[:-7]):
+                name = f[:-7]
+                bkp_path = os.path.join(shared_dir, f)
+                if get_hash(bkp_path, verify_safe=True, strict_mode=False) is not None:
                     all_plugin_info[name] = {&#34;enabled&#34;: False, &#34;origin&#34;: &#34;shared&#34;}
 
     # 3. Scan user plugins (highest priority)
@@ -792,7 +1167,51 @@ el.replaceWith(d);
 
     return all_plugin_info</code></pre>
 </details>
-<div class="desc"><p>List all core and user-defined plugins with their status and hash.</p></div>
+<div class="desc"><p>List all core, shared, and user-defined plugins with their status and hash.</p></div>
+</dd>
+<dt id="connpy.services.plugin_service.PluginService.list_shared_plugins"><code class="name flex">
+<span>def <span class="ident">list_shared_plugins</span></span>(<span>self) ‑> dict[str, dict[str, object]]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def list_shared_plugins(self) -&gt; dict[str, dict[str, object]]:
+    &#34;&#34;&#34;List validated shared plugins from &lt;server_root&gt;/shared_plugins/.&#34;&#34;&#34;
+    srv_cfg = ServerConfig(self._shared_server_root(), raise_on_error=True)
+    sdir = srv_cfg.shared_plugins_dir
+    if not os.path.lexists(sdir):
+        return {}
+    if not self._verify_dir_safe(sdir, strict_0700=True):
+        raise ServerConfigError(
+            f&#34;Shared plugins directory &#39;{sdir}&#39; failed non-symlink / UID / 0o700 verification&#34;
+        )
+    out: dict[str, dict[str, object]] = {}
+    for fname in sorted(os.listdir(sdir)):
+        if fname.endswith(&#34;.py&#34;) and _SHARED_PLUGIN_NAME_RE.fullmatch(fname[:-3]):
+            fpath = os.path.join(sdir, fname)
+            try:
+                raw = self._read_regular_plugin_bytes(fpath, require_owner_uid=True, strict_mode=False)
+            except (InvalidConfigurationError, OSError) as exc:
+                printer.warning(f&#34;Skipping untrusted shared plugin &#39;{fname}&#39;: {exc}&#34;)
+                continue
+            out[fname[:-3]] = {
+                &#34;enabled&#34;: True,
+                &#34;hash&#34;: hashlib.md5(raw).hexdigest(),
+                &#34;origin&#34;: &#34;shared&#34;,
+            }
+        elif fname.endswith(&#34;.py.bkp&#34;) and _SHARED_PLUGIN_NAME_RE.fullmatch(fname[:-7]):
+            fpath = os.path.join(sdir, fname)
+            try:
+                self._read_regular_plugin_bytes(fpath, require_owner_uid=True, strict_mode=False)
+            except (InvalidConfigurationError, OSError) as exc:
+                printer.warning(f&#34;Skipping untrusted shared plugin &#39;{fname}&#39;: {exc}&#34;)
+                continue
+            out[fname[:-7]] = {&#34;enabled&#34;: False, &#34;origin&#34;: &#34;shared&#34;}
+    return out</code></pre>
+</details>
+<div class="desc"><p>List validated shared plugins from <server_root>/shared_plugins/.</p></div>
 </dd>
 </dl>
 <h3>Inherited members</h3>
@@ -824,12 +1243,17 @@ el.replaceWith(d);
 <ul class="">
 <li><code><a title="connpy.services.plugin_service.PluginService.add_plugin" href="#connpy.services.plugin_service.PluginService.add_plugin">add_plugin</a></code></li>
 <li><code><a title="connpy.services.plugin_service.PluginService.add_plugin_from_bytes" href="#connpy.services.plugin_service.PluginService.add_plugin_from_bytes">add_plugin_from_bytes</a></code></li>
+<li><code><a title="connpy.services.plugin_service.PluginService.add_shared_plugin" href="#connpy.services.plugin_service.PluginService.add_shared_plugin">add_shared_plugin</a></code></li>
 <li><code><a title="connpy.services.plugin_service.PluginService.delete_plugin" href="#connpy.services.plugin_service.PluginService.delete_plugin">delete_plugin</a></code></li>
+<li><code><a title="connpy.services.plugin_service.PluginService.delete_shared_plugin" href="#connpy.services.plugin_service.PluginService.delete_shared_plugin">delete_shared_plugin</a></code></li>
 <li><code><a title="connpy.services.plugin_service.PluginService.disable_plugin" href="#connpy.services.plugin_service.PluginService.disable_plugin">disable_plugin</a></code></li>
+<li><code><a title="connpy.services.plugin_service.PluginService.disable_shared_plugin" href="#connpy.services.plugin_service.PluginService.disable_shared_plugin">disable_shared_plugin</a></code></li>
 <li><code><a title="connpy.services.plugin_service.PluginService.enable_plugin" href="#connpy.services.plugin_service.PluginService.enable_plugin">enable_plugin</a></code></li>
+<li><code><a title="connpy.services.plugin_service.PluginService.enable_shared_plugin" href="#connpy.services.plugin_service.PluginService.enable_shared_plugin">enable_shared_plugin</a></code></li>
 <li><code><a title="connpy.services.plugin_service.PluginService.get_plugin_source" href="#connpy.services.plugin_service.PluginService.get_plugin_source">get_plugin_source</a></code></li>
 <li><code><a title="connpy.services.plugin_service.PluginService.invoke_plugin" href="#connpy.services.plugin_service.PluginService.invoke_plugin">invoke_plugin</a></code></li>
 <li><code><a title="connpy.services.plugin_service.PluginService.list_plugins" href="#connpy.services.plugin_service.PluginService.list_plugins">list_plugins</a></code></li>
+<li><code><a title="connpy.services.plugin_service.PluginService.list_shared_plugins" href="#connpy.services.plugin_service.PluginService.list_shared_plugins">list_shared_plugins</a></code></li>
 </ul>
 </li>
 </ul>
@@ -838,7 +1262,7 @@ el.replaceWith(d);
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

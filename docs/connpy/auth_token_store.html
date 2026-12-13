@@ -1,0 +1,1920 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
+<meta name="generator" content="pdoc3 0.11.6">
+<title>connpy.auth_token_store API documentation</title>
+<meta name="description" content="Pure-stdlib unified TokenStore, endpoint host normalization, safe .folder I/O, and secret masking.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/typography.min.css" integrity="sha512-Y1DYSb995BAfxobCkKepB1BqJJTPrOp3zPL74AWFugHHmmdcvO+C48WLrUOlhGMc0QG7AE3f7gmvvcrmX2fDoA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/default.min.css" crossorigin>
+<style>:root{--highlight-color:#fe9}.flex{display:flex !important}body{line-height:1.5em}#content{padding:20px}#sidebar{padding:1.5em;overflow:hidden}#sidebar > *:last-child{margin-bottom:2cm}.http-server-breadcrumbs{font-size:130%;margin:0 0 15px 0}#footer{font-size:.75em;padding:5px 30px;border-top:1px solid #ddd;text-align:right}#footer p{margin:0 0 0 1em;display:inline-block}#footer p:last-child{margin-right:30px}h1,h2,h3,h4,h5{font-weight:300}h1{font-size:2.5em;line-height:1.1em}h2{font-size:1.75em;margin:2em 0 .50em 0}h3{font-size:1.4em;margin:1.6em 0 .7em 0}h4{margin:0;font-size:105%}h1:target,h2:target,h3:target,h4:target,h5:target,h6:target{background:var(--highlight-color);padding:.2em 0}a{color:#058;text-decoration:none;transition:color .2s ease-in-out}a:visited{color:#503}a:hover{color:#b62}.title code{font-weight:bold}h2[id^="header-"]{margin-top:2em}.ident{color:#900;font-weight:bold}pre code{font-size:.8em;line-height:1.4em;padding:1em;display:block}code{background:#f3f3f3;font-family:"DejaVu Sans Mono",monospace;padding:1px 4px;overflow-wrap:break-word}h1 code{background:transparent}pre{border-top:1px solid #ccc;border-bottom:1px solid #ccc;margin:1em 0}#http-server-module-list{display:flex;flex-flow:column}#http-server-module-list div{display:flex}#http-server-module-list dt{min-width:10%}#http-server-module-list p{margin-top:0}.toc ul,#index{list-style-type:none;margin:0;padding:0}#index code{background:transparent}#index h3{border-bottom:1px solid #ddd}#index ul{padding:0}#index h4{margin-top:.6em;font-weight:bold}@media (min-width:200ex){#index .two-column{column-count:2}}@media (min-width:300ex){#index .two-column{column-count:3}}dl{margin-bottom:2em}dl dl:last-child{margin-bottom:4em}dd{margin:0 0 1em 3em}#header-classes + dl > dd{margin-bottom:3em}dd dd{margin-left:2em}dd p{margin:10px 0}.name{background:#eee;font-size:.85em;padding:5px 10px;display:inline-block;min-width:40%}.name:hover{background:#e0e0e0}dt:target .name{background:var(--highlight-color)}.name > span:first-child{white-space:nowrap}.name.class > span:nth-child(2){margin-left:.4em}.inherited{color:#999;border-left:5px solid #eee;padding-left:1em}.inheritance em{font-style:normal;font-weight:bold}.desc h2{font-weight:400;font-size:1.25em}.desc h3{font-size:1em}.desc dt code{background:inherit}.source > summary,.git-link-div{color:#666;text-align:right;font-weight:400;font-size:.8em;text-transform:uppercase}.source summary > *{white-space:nowrap;cursor:pointer}.git-link{color:inherit;margin-left:1em}.source pre{max-height:500px;overflow:auto;margin:0}.source pre code{font-size:12px;overflow:visible;min-width:max-content}.hlist{list-style:none}.hlist li{display:inline}.hlist li:after{content:',\2002'}.hlist li:last-child:after{content:none}.hlist .hlist{display:inline;padding-left:1em}img{max-width:100%}td{padding:0 .5em}.admonition{padding:.1em 1em;margin:1em 0}.admonition-title{font-weight:bold}.admonition.note,.admonition.info,.admonition.important{background:#aef}.admonition.todo,.admonition.versionadded,.admonition.tip,.admonition.hint{background:#dfd}.admonition.warning,.admonition.versionchanged,.admonition.deprecated{background:#fd4}.admonition.error,.admonition.danger,.admonition.caution{background:lightpink}</style>
+<style media="screen and (min-width: 700px)">@media screen and (min-width:700px){#sidebar{width:30%;height:100vh;overflow:auto;position:sticky;top:0}#content{width:70%;max-width:100ch;padding:3em 4em;border-left:1px solid #ddd}pre code{font-size:1em}.name{font-size:1em}main{display:flex;flex-direction:row-reverse;justify-content:flex-end}.toc ul ul,#index ul ul{padding-left:1em}.toc > ul > li{margin-top:.5em}}</style>
+<style media="print">@media print{#sidebar h1{page-break-before:always}.source{display:none}}@media print{*{background:transparent !important;color:#000 !important;box-shadow:none !important;text-shadow:none !important}a[href]:after{content:" (" attr(href) ")";font-size:90%}a[href][title]:after{content:none}abbr[title]:after{content:" (" attr(title) ")"}.ir a:after,a[href^="javascript:"]:after,a[href^="#"]:after{content:""}pre,blockquote{border:1px solid #999;page-break-inside:avoid}thead{display:table-header-group}tr,img{page-break-inside:avoid}img{max-width:100% !important}@page{margin:0.5cm}p,h2,h3{orphans:3;widows:3}h1,h2,h3,h4,h5,h6{page-break-after:avoid}}</style>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha512-D9gUyxqja7hBtkWpPWGt9wfbfaMGVt9gnyCvYa+jojwwPHLCzUm5i8rpk7vD7wNee9bA35eYIjobYPaQuKS1MQ==" crossorigin></script>
+<script>window.addEventListener('DOMContentLoaded', () => {
+hljs.configure({languages: ['bash', 'css', 'diff', 'graphql', 'ini', 'javascript', 'json', 'plaintext', 'python', 'python-repl', 'rust', 'shell', 'sql', 'typescript', 'xml', 'yaml']});
+hljs.highlightAll();
+/* Collapse source docstrings */
+setTimeout(() => {
+[...document.querySelectorAll('.hljs.language-python > .hljs-string')]
+.filter(el => el.innerHTML.length > 200 && ['"""', "'''"].includes(el.innerHTML.substring(0, 3)))
+.forEach(el => {
+let d = document.createElement('details');
+d.classList.add('hljs-string');
+d.innerHTML = '<summary>"""</summary>' + el.innerHTML.substring(3);
+el.replaceWith(d);
+});
+}, 100);
+})</script>
+</head>
+<body>
+<main>
+<article id="content">
+<header>
+<h1 class="title">Module <code>connpy.auth_token_store</code></h1>
+</header>
+<section id="section-intro">
+<p>Pure-stdlib unified TokenStore, endpoint host normalization, safe .folder I/O, and secret masking.</p>
+</section>
+<section>
+</section>
+<section>
+</section>
+<section>
+<h2 class="section-title" id="header-functions">Functions</h2>
+<dl>
+<dt id="connpy.auth_token_store.canonicalize_token_scope"><code class="name flex">
+<span>def <span class="ident">canonicalize_token_scope</span></span>(<span>remote_host: str | None, *, default_port: int = 8048) ‑> tuple[str, str]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def canonicalize_token_scope(
+    remote_host: str | None,
+    *,
+    default_port: int = DEFAULT_GRPC_PORT,
+) -&gt; tuple[str, str]:
+    &#34;&#34;&#34;Return (token://&lt;host_port&gt;, &lt;host_port&gt;) canonical keyring and .token scope.&#34;&#34;&#34;
+    if remote_host is None or (isinstance(remote_host, str) and not remote_host.strip()):
+        host_port = f&#34;127.0.0.1:{default_port}&#34;
+        return f&#34;token://{host_port}&#34;, host_port
+
+    _, canonical_host, port = split_endpoint_raw(remote_host, default_port=default_port)
+    host_port = format_host_port(canonical_host, port)
+    return f&#34;token://{host_port}&#34;, host_port</code></pre>
+</details>
+<div class="desc"><p>Return (token://<host_port>, <host_port>) canonical keyring and .token scope.</p></div>
+</dd>
+<dt id="connpy.auth_token_store.format_host_port"><code class="name flex">
+<span>def <span class="ident">format_host_port</span></span>(<span>canonical_host: str, port: int) ‑> str</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def format_host_port(canonical_host: str, port: int) -&gt; str:
+    &#34;&#34;&#34;Format a canonical host and port, bracketing IPv6 literals.&#34;&#34;&#34;
+    host_fmt = f&#34;[{canonical_host}]&#34; if &#34;:&#34; in canonical_host else canonical_host
+    return f&#34;{host_fmt}:{port}&#34;</code></pre>
+</details>
+<div class="desc"><p>Format a canonical host and port, bracketing IPv6 literals.</p></div>
+</dd>
+<dt id="connpy.auth_token_store.is_strict_loopback_host"><code class="name flex">
+<span>def <span class="ident">is_strict_loopback_host</span></span>(<span>canonical_host: str) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def is_strict_loopback_host(canonical_host: str) -&gt; bool:
+    &#34;&#34;&#34;Return True strictly for canonical numeric loopback addresses 127.0.0.1 and ::1.&#34;&#34;&#34;
+    return canonical_host in (&#34;127.0.0.1&#34;, &#34;::1&#34;)</code></pre>
+</details>
+<div class="desc"><p>Return True strictly for canonical numeric loopback addresses 127.0.0.1 and ::1.</p></div>
+</dd>
+<dt id="connpy.auth_token_store.mask_cli_display_data"><code class="name flex">
+<span>def <span class="ident">mask_cli_display_data</span></span>(<span>obj: Any) ‑> Any</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def mask_cli_display_data(obj: Any) -&gt; Any:
+    &#34;&#34;&#34;Recursively mask secret values in CLI display payloads with &#39;********&#39;.&#34;&#34;&#34;
+    visiting: set[int] = set()
+
+    def _is_preserved_ref(val: str) -&gt; bool:
+        if not val or is_compose_expression(val):
+            return False
+        return (val.startswith(&#34;@&#34;) and len(val) &gt; 1) or (val.startswith(&#34;$&#34;) and len(val) &gt; 1)
+
+    def _mask_scalar_or_ref(val: Any) -&gt; Any:
+        if val is None or val == &#34;&#34;:
+            return val
+        if isinstance(val, str):
+            if _is_preserved_ref(val):
+                return val
+            return &#34;********&#34;
+        if isinstance(val, bool):
+            return val
+        return &#34;********&#34;
+
+    def _recurse(val: Any, *, under_secret_key: bool = False, in_fallback: bool = False) -&gt; Any:
+        if isinstance(val, dict):
+            obj_id = id(val)
+            if obj_id in visiting:
+                return &#34;********&#34;
+            visiting.add(obj_id)
+            try:
+                out: dict[Any, Any] = {}
+                for k, v in val.items():
+                    k_lower = k.lower() if isinstance(k, str) else str(k).lower()
+                    if k_lower in (&#34;engineer_auth&#34;, &#34;architect_auth&#34;):
+                        if v in (None, &#34;&#34;, {}, []) or (isinstance(v, str) and _is_preserved_ref(v)):
+                            out[k] = v
+                        elif isinstance(v, dict):
+                            out[k] = _recurse(v, under_secret_key=True, in_fallback=False)
+                        else:
+                            out[k] = &#34;********&#34;
+                    elif _mask_secret_key(k_lower) or k_lower in _EXTRA_MASKED_EXACT_KEYS:
+                        out[k] = _recurse(v, under_secret_key=True, in_fallback=False)
+                    elif k_lower in (&#34;fallback&#34;, &#34;_fallback&#34;):
+                        if v in (None, &#34;&#34;, []):
+                            out[k] = v
+                        elif isinstance(v, (dict, list, tuple)):
+                            out[k] = _recurse(v, under_secret_key=False, in_fallback=True)
+                        else:
+                            out[k] = _mask_scalar_or_ref(v)
+                    else:
+                        out[k] = _recurse(v, under_secret_key=under_secret_key, in_fallback=False)
+                return out
+            finally:
+                visiting.discard(obj_id)
+
+        if isinstance(val, list):
+            obj_id = id(val)
+            if obj_id in visiting:
+                return &#34;********&#34;
+            visiting.add(obj_id)
+            try:
+                return [
+                    _recurse(item, under_secret_key=under_secret_key, in_fallback=in_fallback)
+                    for item in val
+                ]
+            finally:
+                visiting.discard(obj_id)
+
+        if isinstance(val, tuple):
+            obj_id = id(val)
+            if obj_id in visiting:
+                return &#34;********&#34;
+            visiting.add(obj_id)
+            try:
+                return tuple(
+                    _recurse(item, under_secret_key=under_secret_key, in_fallback=in_fallback)
+                    for item in val
+                )
+            finally:
+                visiting.discard(obj_id)
+
+        if under_secret_key or in_fallback:
+            return _mask_scalar_or_ref(val)
+
+        if isinstance(val, str) and (
+            is_rsa_blob(val) or val.startswith(&#34;enc:v2:&#34;) or is_compose_expression(val)
+        ):
+            return &#34;********&#34;
+
+        return val
+
+    return _recurse(obj)</code></pre>
+</details>
+<div class="desc"><p>Recursively mask secret values in CLI display payloads with '********'.</p></div>
+</dd>
+<dt id="connpy.auth_token_store.normalize_endpoint_host"><code class="name flex">
+<span>def <span class="ident">normalize_endpoint_host</span></span>(<span>raw_host: str) ‑> str</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def normalize_endpoint_host(raw_host: str) -&gt; str:
+    &#34;&#34;&#34;Validate and canonicalize an IPv4, IPv6, or RFC 1123 DNS endpoint host.&#34;&#34;&#34;
+    if not isinstance(raw_host, str):
+        raise InvalidConfigurationError(&#34;Endpoint host must be a string&#34;)
+    if not raw_host or _CONTROL_CHAR_RE.search(raw_host) or any(ch.isspace() for ch in raw_host):
+        raise InvalidConfigurationError(f&#34;Invalid endpoint host: {raw_host!r}&#34;)
+    for forbidden in (&#34;@&#34;, &#34;/&#34;, &#34;?&#34;, &#34;#&#34;, &#34;\\&#34;, &#34;%&#34;):
+        if forbidden in raw_host:
+            raise InvalidConfigurationError(f&#34;Invalid character {forbidden!r} in endpoint host: {raw_host!r}&#34;)
+
+    unbracketed = raw_host
+    was_bracketed = False
+    if raw_host.startswith(&#34;[&#34;) or raw_host.endswith(&#34;]&#34;):
+        if not (raw_host.startswith(&#34;[&#34;) and raw_host.endswith(&#34;]&#34;)):
+            raise InvalidConfigurationError(f&#34;Malformed IPv6 brackets in endpoint host: {raw_host!r}&#34;)
+        unbracketed = raw_host[1:-1]
+        was_bracketed = True
+        if not unbracketed or &#34;[&#34; in unbracketed or &#34;]&#34; in unbracketed or &#34;:&#34; not in unbracketed:
+            raise InvalidConfigurationError(f&#34;Invalid bracketed IPv6 host: {raw_host!r}&#34;)
+
+    try:
+        ip_obj = ipaddress.ip_address(unbracketed)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        if was_bracketed and not isinstance(ip_obj, ipaddress.IPv6Address):
+            raise InvalidConfigurationError(f&#34;IPv4 address cannot be bracketed: {raw_host!r}&#34;)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            raise InvalidConfigurationError(f&#34;IPv4-mapped IPv6 addresses are rejected: {raw_host!r}&#34;)
+        return ip_obj.compressed
+
+    if was_bracketed:
+        raise InvalidConfigurationError(f&#34;Bracketed hostname is not a valid IPv6 address: {raw_host!r}&#34;)
+    if &#34;:&#34; in unbracketed:
+        raise InvalidConfigurationError(f&#34;Unbracketed IPv6 or unexpected &#39;:&#39; in host: {raw_host!r}&#34;)
+
+    dns_host = unbracketed.lower().rstrip(&#34;.&#34;)
+    if not dns_host or len(dns_host) &gt; 253 or &#34;*&#34; in dns_host:
+        raise InvalidConfigurationError(f&#34;Invalid DNS hostname: {raw_host!r}&#34;)
+
+    labels = dns_host.split(&#34;.&#34;)
+    if any(not _RFC1123_LABEL_RE.fullmatch(label) for label in labels):
+        raise InvalidConfigurationError(f&#34;Invalid DNS hostname label in: {raw_host!r}&#34;)
+    if labels[-1].isdigit():
+        raise InvalidConfigurationError(f&#34;Invalid numeric-TLD hostname: {raw_host!r}&#34;)
+    return dns_host</code></pre>
+</details>
+<div class="desc"><p>Validate and canonicalize an IPv4, IPv6, or RFC 1123 DNS endpoint host.</p></div>
+</dd>
+<dt id="connpy.auth_token_store.read_safe_folder_pointer"><code class="name flex">
+<span>def <span class="ident">read_safe_folder_pointer</span></span>(<span>defaultdir: str, *, fallback_to_default: bool = False, warn_stderr: bool = False) ‑> str</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def read_safe_folder_pointer(
+    defaultdir: str,
+    *,
+    fallback_to_default: bool = False,
+    warn_stderr: bool = False,
+) -&gt; str:
+    &#34;&#34;&#34;Safely read &lt;defaultdir&gt;/.folder using O_NOFOLLOW, fstat, and target dir verification.&#34;&#34;&#34;
+    abs_default = os.path.abspath(defaultdir)
+    pathfile = os.path.join(abs_default, &#34;.folder&#34;)
+    open_flags = os.O_RDONLY | getattr(os, &#34;O_NOFOLLOW&#34;, 0) | getattr(os, &#34;O_NONBLOCK&#34;, 0)
+    try:
+        fd = os.open(pathfile, open_flags)
+    except FileNotFoundError:
+        if fallback_to_default:
+            return abs_default
+        raise TokenStoreSecurityError(f&#34;Pointer file not found: {pathfile}&#34;) from None
+    except OSError as exc:
+        msg = f&#34;Unsafe .folder pointer at {pathfile} ({sanitize_log_message(str(exc))}); falling back to {abs_default}&#34;
+        if fallback_to_default:
+            _emit_pointer_warning(msg, warn_stderr=warn_stderr)
+            return abs_default
+        raise TokenStoreSecurityError(msg) from None
+
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise TokenStoreSecurityError(f&#34;.folder pointer is not a regular file: {pathfile}&#34;)
+        if st.st_uid != os.getuid():
+            raise TokenStoreSecurityError(f&#34;.folder pointer is not owned by current user: {pathfile}&#34;)
+        if (st.st_mode &amp; 0o002) != 0:
+            raise TokenStoreSecurityError(f&#34;.folder pointer is world-writable: {pathfile}&#34;)
+        with os.fdopen(fd, &#34;r&#34;, encoding=&#34;utf-8&#34;) as fp:
+            fd_owned = False
+            raw_text = fp.read(4096)
+    except (UnicodeDecodeError, OSError, TokenStoreSecurityError) as exc:
+        if fd_owned:
+            with suppress(OSError):
+                os.close(fd)
+        msg = f&#34;Invalid .folder pointer at {pathfile} ({sanitize_log_message(str(exc))}); falling back to {abs_default}&#34;
+        if fallback_to_default:
+            _emit_pointer_warning(msg, warn_stderr=warn_stderr)
+            return abs_default
+        raise TokenStoreSecurityError(msg) from None
+
+    cleaned_line = raw_text.rstrip(&#34;\r\n&#34;)
+    if not cleaned_line or _CONTROL_CHAR_RE.search(cleaned_line) or any(ch in cleaned_line for ch in (&#34;\r&#34;, &#34;\n&#34;)):
+        msg = f&#34;Unsafe control characters or empty target in .folder at {pathfile}; falling back to {abs_default}&#34;
+        if fallback_to_default:
+            _emit_pointer_warning(msg, warn_stderr=warn_stderr)
+            return abs_default
+        raise TokenStoreSecurityError(msg)
+
+    target = cleaned_line.strip()
+    if not target or not os.path.isabs(target) or _has_parent_traversal(target):
+        msg = f&#34;Unsafe relative or traversal target in .folder at {pathfile}; falling back to {abs_default}&#34;
+        if fallback_to_default:
+            _emit_pointer_warning(msg, warn_stderr=warn_stderr)
+            return abs_default
+        raise TokenStoreSecurityError(msg)
+
+    norm_target = os.path.normpath(target)
+    if norm_target != &#34;/&#34; and norm_target.endswith(&#34;/&#34;):
+        norm_target = norm_target.rstrip(&#34;/&#34;)
+
+    try:
+        t_st = os.lstat(norm_target)
+    except OSError as exc:
+        msg = f&#34;.folder target directory does not exist ({sanitize_log_message(str(exc))}); falling back to {abs_default}&#34;
+        if fallback_to_default:
+            _emit_pointer_warning(msg, warn_stderr=warn_stderr)
+            return abs_default
+        raise TokenStoreSecurityError(msg) from None
+
+    if stat.S_ISLNK(t_st.st_mode) or not stat.S_ISDIR(t_st.st_mode) or t_st.st_uid != os.getuid():
+        msg = f&#34;Unsafe .folder target directory {norm_target} (symlink or owner mismatch); falling back to {abs_default}&#34;
+        if fallback_to_default:
+            _emit_pointer_warning(msg, warn_stderr=warn_stderr)
+            return abs_default
+        raise TokenStoreSecurityError(msg)
+
+    return norm_target</code></pre>
+</details>
+<div class="desc"><p>Safely read <defaultdir>/.folder using O_NOFOLLOW, fstat, and target dir verification.</p></div>
+</dd>
+<dt id="connpy.auth_token_store.resolve_allow_insecure_legacy"><code class="name flex">
+<span>def <span class="ident">resolve_allow_insecure_legacy</span></span>(<span>*, args: Any = None, app: Any = None, config: Any = None) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def resolve_allow_insecure_legacy(
+    *,
+    args: Any = None,
+    app: Any = None,
+    config: Any = None,
+) -&gt; bool:
+    &#34;&#34;&#34;Resolve explicit legacy non-loopback plaintext opt-in safely across CLI/app/config.&#34;&#34;&#34;
+    if args is not None and not _is_mock_obj(args) and getattr(args, &#34;allow_insecure_legacy&#34;, False) is True:
+        return True
+    if app is not None and not _is_mock_obj(app) and getattr(app, &#34;allow_insecure_legacy&#34;, False) is True:
+        return True
+    eff_cfg = config
+    if eff_cfg is None and app is not None and not _is_mock_obj(app):
+        eff_cfg = getattr(app, &#34;config&#34;, None)
+    return bool(
+        eff_cfg is not None
+        and not _is_mock_obj(eff_cfg)
+        and getattr(eff_cfg, &#34;_allow_insecure_legacy&#34;, False) is True
+    )</code></pre>
+</details>
+<div class="desc"><p>Resolve explicit legacy non-loopback plaintext opt-in safely across CLI/app/config.</p></div>
+</dd>
+<dt id="connpy.auth_token_store.scrub_child_environ"><code class="name flex">
+<span>def <span class="ident">scrub_child_environ</span></span>(<span>env: dict[str, str] | None = None) ‑> dict[str, str]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def scrub_child_environ(env: dict[str, str] | None = None) -&gt; dict[str, str]:
+    &#34;&#34;&#34;Return a copy of env with CONNPY_TOKEN and CONNPY_JWT_SECRET scrubbed.&#34;&#34;&#34;
+    cleaned = dict(os.environ if env is None else env)
+    cleaned.pop(&#34;CONNPY_TOKEN&#34;, None)
+    cleaned.pop(&#34;CONNPY_JWT_SECRET&#34;, None)
+    return cleaned</code></pre>
+</details>
+<div class="desc"><p>Return a copy of env with CONNPY_TOKEN and CONNPY_JWT_SECRET scrubbed.</p></div>
+</dd>
+<dt id="connpy.auth_token_store.split_endpoint_raw"><code class="name flex">
+<span>def <span class="ident">split_endpoint_raw</span></span>(<span>raw_endpoint: str, *, default_port: int = 8048) ‑> tuple[str | None, str, int]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def split_endpoint_raw(
+    raw_endpoint: str,
+    *,
+    default_port: int = DEFAULT_GRPC_PORT,
+) -&gt; tuple[str | None, str, int]:
+    &#34;&#34;&#34;Parse optional scheme, canonical host, and integer port from an endpoint string.&#34;&#34;&#34;
+    if not isinstance(raw_endpoint, str):
+        raise InvalidConfigurationError(&#34;gRPC endpoint must be a non-empty string&#34;)
+    if _CONTROL_CHAR_RE.search(raw_endpoint):
+        raise InvalidConfigurationError(&#34;gRPC endpoint contains control characters&#34;)
+
+    stripped = raw_endpoint.strip()
+    if not stripped:
+        raise InvalidConfigurationError(&#34;gRPC endpoint cannot be empty&#34;)
+    if any(ch.isspace() for ch in stripped):
+        raise InvalidConfigurationError(f&#34;gRPC endpoint contains whitespace: {raw_endpoint!r}&#34;)
+
+    scheme: str | None = None
+    authority = stripped
+    if &#34;://&#34; in stripped:
+        raw_scheme, rest = stripped.split(&#34;://&#34;, 1)
+        scheme_lower = raw_scheme.lower()
+        if scheme_lower not in _ALLOWED_SCHEMES:
+            raise InvalidConfigurationError(f&#34;Unsupported gRPC endpoint scheme: {raw_scheme!r}&#34;)
+        scheme = &#34;grpcs&#34; if scheme_lower == &#34;https&#34; else scheme_lower
+        authority = rest
+
+    if not authority:
+        raise InvalidConfigurationError(f&#34;Missing host in gRPC endpoint: {raw_endpoint!r}&#34;)
+    if any(ch in authority for ch in (&#34;/&#34;, &#34;?&#34;, &#34;#&#34;, &#34;\\&#34;, &#34;@&#34;)):
+        raise InvalidConfigurationError(f&#34;gRPC endpoint must not contain path, query, fragment, or userinfo: {raw_endpoint!r}&#34;)
+
+    port = default_port
+    if authority.startswith(&#34;[&#34;):
+        closing = authority.find(&#34;]&#34;)
+        if closing &lt; 0:
+            raise InvalidConfigurationError(f&#34;Unclosed IPv6 bracket in gRPC endpoint: {raw_endpoint!r}&#34;)
+        host_part = authority[: closing + 1]
+        remainder = authority[closing + 1 :]
+        if remainder:
+            if not remainder.startswith(&#34;:&#34;):
+                raise InvalidConfigurationError(f&#34;Invalid port separator in gRPC endpoint: {raw_endpoint!r}&#34;)
+            port_str = remainder[1:]
+            port = _parse_port(port_str, raw_endpoint)
+    else:
+        colon_count = authority.count(&#34;:&#34;)
+        if colon_count &gt; 1:
+            raise InvalidConfigurationError(
+                f&#34;IPv6 addresses in gRPC endpoints must be enclosed in brackets [...]: {raw_endpoint!r}&#34;
+            )
+        if colon_count == 1:
+            host_part, port_str = authority.split(&#34;:&#34;, 1)
+            port = _parse_port(port_str, raw_endpoint)
+        else:
+            host_part = authority
+
+    canonical_host = normalize_endpoint_host(host_part)
+    return scheme, canonical_host, port</code></pre>
+</details>
+<div class="desc"><p>Parse optional scheme, canonical host, and integer port from an endpoint string.</p></div>
+</dd>
+<dt id="connpy.auth_token_store.write_safe_folder_pointer"><code class="name flex">
+<span>def <span class="ident">write_safe_folder_pointer</span></span>(<span>anchor_dir: str, target_dir: str) ‑> str</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def write_safe_folder_pointer(anchor_dir: str, target_dir: str) -&gt; str:
+    &#34;&#34;&#34;Validate target_dir and atomically write &lt;anchor_dir&gt;/.folder with mode 0o600.&#34;&#34;&#34;
+    if not isinstance(target_dir, str):
+        raise ConnpyError(&#34;Config folder path must be a string&#34;)
+    if not target_dir or _CONTROL_CHAR_RE.search(target_dir):
+        raise ConnpyError(&#34;Config folder path contains invalid control characters or is empty&#34;)
+    raw = target_dir.strip()
+    if not raw or _has_parent_traversal(raw):
+        raise ConnpyError(f&#34;Unsafe config folder path: {target_dir!r}&#34;)
+
+    no_slash = raw.rstrip(&#34;/&#34;) or &#34;/&#34;
+    if os.path.islink(no_slash):
+        raise ConnpyError(f&#34;Refusing symlink config folder path: {target_dir!r}&#34;)
+
+    abs_target = os.path.abspath(no_slash)
+    try:
+        t_st = os.lstat(abs_target)
+    except OSError:
+        raise ConnpyError(f&#34;readable_dir:{target_dir} is not a valid path&#34;) from None
+
+    if stat.S_ISLNK(t_st.st_mode) or not stat.S_ISDIR(t_st.st_mode):
+        raise ConnpyError(f&#34;readable_dir:{target_dir} is not a valid path&#34;)
+    if t_st.st_uid != os.getuid():
+        raise ConnpyError(f&#34;Config folder {abs_target} is not owned by current user&#34;)
+
+    abs_anchor = os.path.abspath(anchor_dir)
+    pathfile = os.path.join(abs_anchor, &#34;.folder&#34;)
+    _atomic_write_0600(pathfile, abs_target)
+    return abs_target</code></pre>
+</details>
+<div class="desc"><p>Validate target_dir and atomically write <anchor_dir>/.folder with mode 0o600.</p></div>
+</dd>
+</dl>
+</section>
+<section>
+<h2 class="section-title" id="header-classes">Classes</h2>
+<dl>
+<dt id="connpy.auth_token_store.InsecureKeyringError"><code class="flex name class">
+<span>class <span class="ident">InsecureKeyringError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class InsecureKeyringError(TokenStoreError):
+    &#34;&#34;&#34;Raised when no secure OS keyring is available and file storage is disallowed.&#34;&#34;&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised when no secure OS keyring is available and file storage is disallowed.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.auth_token_store.TokenStoreError" href="#connpy.auth_token_store.TokenStoreError">TokenStoreError</a></li>
+<li><a title="connpy.services.exceptions.ConnpyError" href="services/exceptions.html#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+</dd>
+<dt id="connpy.auth_token_store.TokenStore"><code class="flex name class">
+<span>class <span class="ident">TokenStore</span></span>
+<span>(</span><span>defaultdir: str | None = None)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class TokenStore:
+    &#34;&#34;&#34;Unified credential store backed by OS keyring with single-flight, circuit-breaker, and 0o600 .token.&#34;&#34;&#34;
+
+    def __init__(self, defaultdir: str | None = None) -&gt; None:
+        self.defaultdir = os.path.abspath(defaultdir) if defaultdir else None
+        self.token_file = os.path.join(self.defaultdir, &#34;.token&#34;) if self.defaultdir else None
+        self._cache_dir_key = self.defaultdir or &#34;&lt;memory&gt;&#34;
+
+    @classmethod
+    def for_config(cls, config: Any) -&gt; TokenStore:
+        &#34;&#34;&#34;Create a TokenStore from a config object, guarding against MagicMock.&#34;&#34;&#34;
+        return cls(defaultdir=_extract_defaultdir_from_config(config))
+
+    @staticmethod
+    def clear_ram_cache() -&gt; None:
+        &#34;&#34;&#34;Clear process-wide positive, negative, and circuit-breaker RAM caches.&#34;&#34;&#34;
+        global _GLOBAL_EPOCH
+        with _RAM_LOCK:
+            _GLOBAL_EPOCH += 1
+            for inf in _INFLIGHT.values():
+                inf.invalidated = True
+            _RAM_CACHE.clear()
+            _BREAKER_UNTIL.clear()
+            for scope_key in list(_LAST_CONFIRMED_WRITE):
+                if _PENDING_SET_COUNT.get(scope_key, 0) &lt;= 0:
+                    _LAST_CONFIRMED_WRITE.pop(scope_key, None)
+
+    def invalidate(self, remote_host: str | None = None) -&gt; None:
+        &#34;&#34;&#34;Invalidate RAM cache entries for remote_host (or all entries for this store).&#34;&#34;&#34;
+        global _GLOBAL_EPOCH
+        with _RAM_LOCK:
+            if remote_host is None:
+                _GLOBAL_EPOCH += 1
+                for inf in _INFLIGHT.values():
+                    inf.invalidated = True
+                keys = [k for k in _RAM_CACHE if k[0] == self._cache_dir_key]
+                for k in keys:
+                    _RAM_CACHE.pop(k, None)
+                b_keys = [k for k in _BREAKER_UNTIL if k[0] == self._cache_dir_key]
+                for k in b_keys:
+                    _BREAKER_UNTIL.pop(k, None)
+                return
+            scope_uri, _ = canonicalize_token_scope(remote_host)
+            _SCOPE_EPOCHS[scope_uri] = _SCOPE_EPOCHS.get(scope_uri, 0) + 1
+            cache_key = (self._cache_dir_key, scope_uri)
+            _RAM_CACHE.pop(cache_key, None)
+            _BREAKER_UNTIL.pop(cache_key, None)
+            inf = _INFLIGHT.get((KEYRING_SERVICE_NAME, scope_uri))
+            if inf is not None:
+                inf.invalidated = True
+
+    @staticmethod
+    def _get_secure_keyring_backend() -&gt; Any | None:
+        &#34;&#34;&#34;Return validated leaf keyring backend or None if missing/insecure.&#34;&#34;&#34;
+        try:
+            import keyring
+            kr = keyring.get_keyring()
+        except Exception:  # noqa: BLE001
+            return None
+        if kr is None:
+            return None
+
+        visited: set[int] = set()
+        while type(kr).__name__ == &#34;ChainerBackend&#34; or (
+            hasattr(kr, &#34;backends&#34;) and &#34;Chainer&#34; in type(kr).__name__
+        ):
+            if id(kr) in visited:
+                return None
+            visited.add(id(kr))
+            backends = getattr(kr, &#34;backends&#34;, None)
+            if not backends:
+                return None
+            kr = backends[0]
+
+        cls = type(kr)
+        cls_name = cls.__name__
+        mod_name = getattr(cls, &#34;__module__&#34;, &#34;&#34;) or &#34;&#34;
+        if cls_name in (&#34;PlaintextKeyring&#34;, &#34;NullKeyring&#34;) or &#34;Plaintext&#34; in cls_name:
+            return None
+        if mod_name.startswith(&#34;keyrings.alt&#34;):
+            return None
+        if mod_name in (&#34;keyring.backends.fail&#34;, &#34;keyring.backends.null&#34;):
+            return None
+
+        try:
+            prio = getattr(kr, &#34;priority&#34;, 1)
+            if isinstance(prio, (int, float)) and type(prio) is not bool and prio &lt;= 0:
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+
+        return kr
+
+    @staticmethod
+    def _call_keyring_with_timeout(
+        fn: Callable[..., Any],
+        *args: Any,
+        timeout: float | None = None,
+        write_scope_uri: str | None = None,
+        cache_key: tuple[str, str] | None = None,
+        on_timeout_locked: Callable[[dict[str, Any]], None] | None = None,
+        on_late_complete: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    ) -&gt; Any:
+        if timeout is None:
+            timeout = KEYRING_RESOLVE_TIMEOUT_SECONDS
+        done = threading.Event()
+        box: dict[str, Any] = {}
+        state: dict[str, Any] = {&#34;timed_out&#34;: False}
+        inflight_write_key = (
+            (KEYRING_SERVICE_NAME, write_scope_uri) if write_scope_uri is not None else None
+        )
+
+        if inflight_write_key is not None:
+            with _RAM_LOCK:
+                if _INFLIGHT_WRITES.get(inflight_write_key, 0) &gt;= MAX_INFLIGHT_WRITES_PER_SCOPE:
+                    if cache_key is not None:
+                        _RAM_CACHE[cache_key] = _CacheEntry(
+                            token=None,
+                            source=None,
+                            expires_monotonic=time.monotonic() + KEYRING_CIRCUIT_BREAKER_SECONDS,
+                            error_msg=&#34;OS keyring write concurrency limit reached while backend is hung&#34;,
+                        )
+                    raise TokenStoreError(
+                        &#34;OS keyring write concurrency limit reached while backend is hung&#34;
+                    )
+                _INFLIGHT_WRITES[inflight_write_key] = _INFLIGHT_WRITES.get(inflight_write_key, 0) + 1
+
+        def _worker() -&gt; None:
+            try:
+                box[&#34;result&#34;] = fn(*args)
+            except BaseException as exc:  # noqa: BLE001
+                box[&#34;error&#34;] = exc
+            finally:
+                with _RAM_LOCK:
+                    if inflight_write_key is not None:
+                        cur = _INFLIGHT_WRITES.get(inflight_write_key, 0)
+                        if cur &lt;= 1:
+                            _INFLIGHT_WRITES.pop(inflight_write_key, None)
+                        else:
+                            _INFLIGHT_WRITES[inflight_write_key] = cur - 1
+                    timed_out = bool(state.get(&#34;timed_out&#34;))
+                    done.set()
+                if timed_out and on_late_complete is not None:
+                    on_late_complete(state, box)
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        finished = done.wait(timeout=timeout)
+        if not finished:
+            with _RAM_LOCK:
+                if not done.is_set():
+                    state[&#34;timed_out&#34;] = True
+                    if on_timeout_locked is not None:
+                        on_timeout_locked(state)
+                    raise TokenStoreError(&#34;OS keyring operation timed out&#34;)
+        if &#34;error&#34; in box:
+            raise box[&#34;error&#34;]
+        return box.get(&#34;result&#34;)
+
+    def _token_file_lock(self):
+        if not self.token_file:
+            raise TokenStoreError(&#34;Cannot lock token file without a config directory&#34;)
+        token_file = os.path.abspath(self.token_file)
+        thread_lock = _get_token_file_lock(token_file)
+        token_dir = os.path.dirname(token_file) or &#34;.&#34;
+
+        class _TokenFileLockCtx:
+            def __init__(self) -&gt; None:
+                self._lock_fd: int | None = None
+
+            def __enter__(self) -&gt; _TokenFileLockCtx:  # noqa: PYI034
+                thread_lock.acquire()
+                try:
+                    os.makedirs(token_dir, mode=0o700, exist_ok=True)
+                    lock_path = os.path.join(token_dir, &#34;.token.lock&#34;)
+                    open_flags = (
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+                        | getattr(os, &#34;O_NONBLOCK&#34;, 0)
+                    )
+                    try:
+                        fd = os.open(lock_path, open_flags, 0o600)
+                    except OSError as exc:
+                        unsafe_errnos = tuple(
+                            code
+                            for code in (
+                                getattr(errno, &#34;ELOOP&#34;, None),
+                                getattr(errno, &#34;ENXIO&#34;, None),
+                                getattr(errno, &#34;EISDIR&#34;, None),
+                            )
+                            if code is not None
+                        )
+                        if exc.errno in unsafe_errnos:
+                            raise TokenStoreSecurityError(
+                                f&#34;Unsafe .token.lock file at {lock_path}: {sanitize_log_message(str(exc))}&#34;
+                            ) from exc
+                        raise
+                    try:
+                        st = os.fstat(fd)
+                        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                            raise TokenStoreSecurityError(
+                                f&#34;Unsafe .token.lock file at {lock_path}&#34;
+                            )
+                        if (st.st_mode &amp; 0o077) != 0:
+                            os.fchmod(fd, 0o600)
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+                    except BaseException:
+                        with suppress(OSError):
+                            os.close(fd)
+                        raise
+                    self._lock_fd = fd
+                    return self
+                except BaseException:
+                    thread_lock.release()
+                    raise
+
+            def __exit__(self, *_exc: object) -&gt; None:
+                try:
+                    if self._lock_fd is not None:
+                        with suppress(OSError):
+                            fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                        with suppress(OSError):
+                            os.close(self._lock_fd)
+                        self._lock_fd = None
+                finally:
+                    thread_lock.release()
+
+        return _TokenFileLockCtx()
+
+    def _read_token_file_data(self) -&gt; tuple[dict[str, str] | None, str | None]:
+        &#34;&#34;&#34;Read and validate 0o600 .token file. Returns (tokens_dict, legacy_str).&#34;&#34;&#34;
+        if not self.token_file or not os.path.lexists(self.token_file):
+            return None, None
+
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+            | getattr(os, &#34;O_NONBLOCK&#34;, 0)
+        )
+        try:
+            fd = os.open(self.token_file, open_flags)
+        except OSError as exc:
+            raise TokenStoreSecurityError(
+                f&#34;Cannot safely open token file {self.token_file}: {sanitize_log_message(str(exc))}&#34;
+            ) from exc
+
+        fd_owned = True
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise TokenStoreSecurityError(f&#34;Token file is not a regular file: {self.token_file}&#34;)
+            if st.st_uid != os.getuid():
+                raise TokenStoreSecurityError(f&#34;Token file is not owned by current user: {self.token_file}&#34;)
+            if (st.st_mode &amp; 0o077) != 0:
+                raise TokenStoreSecurityError(
+                    f&#34;Refusing to read .token with insecure permissions ({oct(st.st_mode &amp; 0o777)}) &#34;
+                    f&#34;at {self.token_file}; run any &#39;connpy&#39; command to auto-harden or run: &#34;
+                    f&#34;chmod 600 {self.token_file} (or &#39;connpy login --save&#39;)&#34;
+                )
+            if st.st_size &gt; MAX_TOKEN_FILE_BYTES:
+                raise TokenStoreSecurityError(
+                    f&#34;Refusing oversized .token file ({st.st_size} &gt; {MAX_TOKEN_FILE_BYTES} bytes) at {self.token_file}&#34;
+                )
+            with os.fdopen(fd, &#34;rb&#34;) as fp:
+                fd_owned = False
+                raw_bytes = fp.read(MAX_TOKEN_FILE_BYTES + 1)
+            if len(raw_bytes) &gt; MAX_TOKEN_FILE_BYTES:
+                raise TokenStoreSecurityError(
+                    f&#34;Refusing oversized .token file (&gt; {MAX_TOKEN_FILE_BYTES} bytes) at {self.token_file}&#34;
+                )
+            raw = raw_bytes.decode(&#34;utf-8&#34;)
+        finally:
+            if fd_owned:
+                with suppress(OSError):
+                    os.close(fd)
+
+        stripped = raw.strip()
+        if not stripped:
+            return None, None
+        if stripped.startswith(&#34;{&#34;):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError as exc:
+                raise TokenStoreError(f&#34;Corrupt JSON token file: {exc}&#34;) from exc
+            if (
+                not isinstance(parsed, dict)
+                or parsed.get(&#34;version&#34;) != 1
+                or not isinstance(parsed.get(&#34;tokens&#34;), dict)
+            ):
+                raise TokenStoreError(&#34;Invalid JSON token store schema&#34;)
+            tokens: dict[str, str] = {}
+            for k, v in parsed[&#34;tokens&#34;].items():
+                if isinstance(k, str) and isinstance(v, str) and v.strip():
+                    tokens[k] = v.strip()
+            return tokens, None
+        return None, stripped
+
+    def _read_file_entry(self, host_port: str) -&gt; str | None:
+        tokens, legacy = self._read_token_file_data()
+        if tokens is not None:
+            return tokens.get(host_port)
+        return legacy
+
+    def _purge_file_entry(self, host_port: str | None) -&gt; bool:
+        if not self.token_file or not os.path.lexists(self.token_file):
+            return False
+
+        with self._token_file_lock():
+            if not os.path.lexists(self.token_file):
+                return False
+
+            if host_port is None:
+                os.unlink(self.token_file)
+                return True
+
+            tokens, legacy = self._read_token_file_data()
+            if tokens is not None:
+                if host_port not in tokens:
+                    return False
+                remaining = {k: v for k, v in tokens.items() if k != host_port}
+                if not remaining:
+                    os.unlink(self.token_file)
+                else:
+                    payload = json.dumps({&#34;version&#34;: 1, &#34;tokens&#34;: remaining}, sort_keys=True)
+                    _atomic_write_0600(self.token_file, payload)
+                return True
+
+            if legacy is not None or os.path.lexists(self.token_file):
+                os.unlink(self.token_file)
+                return True
+            return False
+
+    @staticmethod
+    def _lookup_cache_or_breaker_locked(
+        cache_key: tuple[str, str],
+        now: float,
+    ) -&gt; tuple[bool, str | None, str | None]:
+        &#34;&#34;&#34;Strictly enforce 3-tier precedence: positive _RAM_CACHE -&gt; _BREAKER_UNTIL -&gt; negative/error _RAM_CACHE.&#34;&#34;&#34;
+        cached = _RAM_CACHE.get(cache_key)
+        if cached is not None and now &lt; cached.expires_monotonic and cached.token is not None:
+            return True, cached.token, cached.source
+
+        breaker_until = _BREAKER_UNTIL.get(cache_key)
+        if breaker_until is not None:
+            if now &lt; breaker_until:
+                raise TokenStoreError(&#34;OS keyring lookup timed out&#34;)
+            _BREAKER_UNTIL.pop(cache_key, None)
+
+        if cached is not None:
+            if now &lt; cached.expires_monotonic:
+                if cached.error_msg is not None:
+                    raise TokenStoreError(cached.error_msg)
+                return True, None, None
+            _RAM_CACHE.pop(cache_key, None)
+
+        return False, None, None
+
+    @staticmethod
+    def _record_timeout_breaker_locked(cache_key: tuple[str, str], now: float) -&gt; None:
+        _BREAKER_UNTIL[cache_key] = now + KEYRING_CIRCUIT_BREAKER_SECONDS
+        existing = _RAM_CACHE.get(cache_key)
+        if existing is not None and existing.token is None:
+            _RAM_CACHE.pop(cache_key, None)
+
+    def _resolve_keyring_singleflight(
+        self,
+        kr: Any,
+        scope_uri: str,
+        cache_key: tuple[str, str],
+        *,
+        keyring_timeout: float | None = None,
+    ) -&gt; str | None:
+        if keyring_timeout is None:
+            eff_timeout = KEYRING_RESOLVE_TIMEOUT_SECONDS
+        else:
+            if isinstance(keyring_timeout, bool) or not isinstance(keyring_timeout, (int, float)):
+                raise TokenStoreError(
+                    f&#34;Invalid keyring_timeout: expected finite number &gt; 0, got {keyring_timeout!r}&#34;
+                )
+            raw_timeout = float(keyring_timeout)
+            if not math.isfinite(raw_timeout) or raw_timeout &lt;= 0 or raw_timeout &gt; 86400.0:
+                raise TokenStoreError(
+                    f&#34;Invalid keyring_timeout: expected finite number in (0, 86400], got {keyring_timeout!r}&#34;
+                )
+            eff_timeout = max(0.001, raw_timeout)
+        inflight_key = (KEYRING_SERVICE_NAME, scope_uri)
+        for _attempt in range(8):
+            with _RAM_LOCK:
+                now = time.monotonic()
+                hit, hit_tok, _hit_src = self._lookup_cache_or_breaker_locked(cache_key, now)
+                if hit:
+                    return hit_tok
+
+                start_epoch = _current_scope_epoch_locked(scope_uri)
+                inflight = _INFLIGHT.get(inflight_key)
+                if inflight is not None:
+                    if inflight.timed_out and not inflight.event.is_set():
+                        self._record_timeout_breaker_locked(cache_key, now)
+                        raise TokenStoreError(&#34;OS keyring lookup timed out&#34;)
+                else:
+                    inflight = _InflightCall(epoch=start_epoch)
+                    _INFLIGHT[inflight_key] = inflight
+
+                    def _worker(cur_inflight: _InflightCall = inflight) -&gt; None:
+                        try:
+                            res = kr.get_password(KEYRING_SERVICE_NAME, scope_uri)
+                            cur_inflight.result = (
+                                res.strip() if isinstance(res, str) and res.strip() else None
+                            )
+                        except BaseException as exc:  # noqa: BLE001
+                            cur_inflight.error = exc
+                        finally:
+                            with _RAM_LOCK:
+                                if _INFLIGHT.get(inflight_key) is cur_inflight:
+                                    _INFLIGHT.pop(inflight_key, None)
+                                epoch_matches = (
+                                    _current_scope_epoch_locked(scope_uri) == cur_inflight.epoch
+                                )
+                                if (
+                                    epoch_matches
+                                    and not cur_inflight.timed_out
+                                    and not cur_inflight.invalidated
+                                ):
+                                    mono_done = time.monotonic()
+                                    if cur_inflight.error is not None:
+                                        err_msg = (
+                                            &#34;OS keyring lookup failed: &#34;
+                                            f&#34;{sanitize_log_message(str(cur_inflight.error))}&#34;
+                                        )
+                                        _RAM_CACHE[cache_key] = _CacheEntry(
+                                            token=None,
+                                            source=None,
+                                            expires_monotonic=mono_done + KEYRING_CIRCUIT_BREAKER_SECONDS,
+                                            error_msg=err_msg,
+                                        )
+                                    elif cur_inflight.result is not None:
+                                        _RAM_CACHE[cache_key] = _CacheEntry(
+                                            token=cur_inflight.result,
+                                            source=&#34;OS keyring&#34;,
+                                            expires_monotonic=mono_done + POSITIVE_CACHE_TTL_SECONDS,
+                                        )
+                                cur_inflight.event.set()
+
+                    threading.Thread(target=_worker, daemon=True).start()
+
+            finished = inflight.event.wait(timeout=eff_timeout)
+            with _RAM_LOCK:
+                if not finished and not inflight.event.is_set():
+                    inflight.timed_out = True
+                    self._record_timeout_breaker_locked(cache_key, time.monotonic())
+                    raise TokenStoreError(&#34;OS keyring lookup timed out&#34;)
+
+                cur_epoch = _current_scope_epoch_locked(scope_uri)
+                if inflight.invalidated or cur_epoch != inflight.epoch:
+                    continue
+                if inflight.error is not None:
+                    raise TokenStoreError(
+                        f&#34;OS keyring lookup failed: {sanitize_log_message(str(inflight.error))}&#34;
+                    )
+                return inflight.result
+
+        with _RAM_LOCK:
+            hit, hit_tok, _ = self._lookup_cache_or_breaker_locked(cache_key, time.monotonic())
+            if hit:
+                return hit_tok
+        return None
+
+    def resolve_token_with_source(
+        self,
+        remote_host: str | None = None,
+        *,
+        allow_persisted_store: bool = True,
+        include_env: bool = True,
+        keyring_timeout: float | None = None,
+    ) -&gt; tuple[str | None, str | None]:
+        &#34;&#34;&#34;Resolve bearer token and its source string.&#34;&#34;&#34;
+        if include_env:
+            env_token = os.environ.get(&#34;CONNPY_TOKEN&#34;)
+            if isinstance(env_token, str) and env_token.strip():
+                return env_token.strip(), &#34;CONNPY_TOKEN env var&#34;
+
+        if not allow_persisted_store:
+            return None, None
+
+        scope_uri, host_port = canonicalize_token_scope(remote_host)
+        cache_key = (self._cache_dir_key, scope_uri)
+        now = time.monotonic()
+
+        with _RAM_LOCK:
+            hit, hit_tok, hit_src = self._lookup_cache_or_breaker_locked(cache_key, now)
+            if hit:
+                return hit_tok, hit_src
+
+        kr = self._get_secure_keyring_backend()
+        if kr is not None:
+            kr_tok = self._resolve_keyring_singleflight(
+                kr,
+                scope_uri,
+                cache_key,
+                keyring_timeout=keyring_timeout,
+            )
+            if kr_tok is not None:
+                return kr_tok, &#34;OS keyring&#34;
+
+        with _RAM_LOCK:
+            pre_file_epoch = _current_scope_epoch_locked(scope_uri)
+        file_tok = self._read_file_entry(host_port)
+        now_after = time.monotonic()
+        with _RAM_LOCK:
+            if _current_scope_epoch_locked(scope_uri) == pre_file_epoch:
+                if file_tok is not None:
+                    _RAM_CACHE[cache_key] = _CacheEntry(
+                        token=file_tok,
+                        source=self.token_file,
+                        expires_monotonic=now_after + POSITIVE_CACHE_TTL_SECONDS,
+                    )
+                    return file_tok, self.token_file
+                _RAM_CACHE[cache_key] = _CacheEntry(
+                    token=None,
+                    source=None,
+                    expires_monotonic=now_after + NEGATIVE_CACHE_TTL_SECONDS,
+                )
+            return file_tok, (self.token_file if file_tok is not None else None)
+
+    def resolve_token(
+        self,
+        remote_host: str | None = None,
+        *,
+        allow_persisted_store: bool = True,
+        include_env: bool = True,
+        keyring_timeout: float | None = None,
+    ) -&gt; str | None:
+        &#34;&#34;&#34;Resolve bearer token using CONNPY_TOKEN -&gt; keyring -&gt; 0o600 .token.&#34;&#34;&#34;
+        token, _ = self.resolve_token_with_source(
+            remote_host,
+            allow_persisted_store=allow_persisted_store,
+            include_env=include_env,
+            keyring_timeout=keyring_timeout,
+        )
+        return token
+
+    def get_token(self, remote_host: str | None = None) -&gt; str | None:
+        &#34;&#34;&#34;Alias for resolve_token(remote_host).&#34;&#34;&#34;
+        return self.resolve_token(remote_host)
+
+    def preflight_save_target(self, *, allow_file_store: bool = False) -&gt; str:
+        &#34;&#34;&#34;Return &#39;keyring&#39; or &#39;file&#39;, or raise InsecureKeyringError if file store disallowed.&#34;&#34;&#34;
+        if self._get_secure_keyring_backend() is not None:
+            return &#34;keyring&#34;
+        if allow_file_store:
+            return &#34;file&#34;
+        raise InsecureKeyringError(
+            &#34;No secure OS keyring backend is available. Re-run with &#39;--allow-file-store&#39; to store the token in a 0o600 .token file.&#34;
+        )
+
+    def save_token(
+        self,
+        token: str,
+        remote_host: str | None = None,
+        *,
+        allow_file_store: bool = False,
+        force_backend: Literal[&#34;keyring&#34;, &#34;file&#34;] | None = None,
+    ) -&gt; str:
+        &#34;&#34;&#34;Persist token atomically to keyring (purging .token after) or 0o600 .token.&#34;&#34;&#34;
+        if not isinstance(token, str) or not token.strip() or _CONTROL_CHAR_RE.search(token):
+            raise TokenStoreError(&#34;Token must be a non-empty string without control characters&#34;)
+        clean_token = token.strip()
+        scope_uri, host_port = canonicalize_token_scope(remote_host)
+        cache_key = (self._cache_dir_key, scope_uri)
+        if force_backend is None:
+            target = self.preflight_save_target(allow_file_store=allow_file_store)
+        elif force_backend == &#34;keyring&#34;:
+            if self._get_secure_keyring_backend() is None:
+                raise InsecureKeyringError(
+                    &#34;No secure OS keyring backend is available for keyring storage.&#34;
+                )
+            target = &#34;keyring&#34;
+        elif force_backend == &#34;file&#34;:
+            target = &#34;file&#34;
+        else:
+            raise TokenStoreError(f&#34;Unsupported force_backend: {force_backend!r}&#34;)
+
+        if target == &#34;keyring&#34;:
+            kr = self._get_secure_keyring_backend()
+            if kr is None:
+                raise InsecureKeyringError(&#34;Secure OS keyring backend became unavailable&#34;)
+
+            write_lock = _get_scope_write_lock(scope_uri)
+            if not write_lock.acquire(timeout=KEYRING_RESOLVE_TIMEOUT_SECONDS):
+                raise TokenStoreError(&#34;Timed out waiting for OS keyring write lock&#34;)
+            try:
+                with _RAM_LOCK:
+                    _SCOPE_EPOCHS[scope_uri] = _SCOPE_EPOCHS.get(scope_uri, 0) + 1
+                    write_epoch = _current_scope_epoch_locked(scope_uri)
+                    write_clear_epoch = _current_clear_epoch_locked(scope_uri)
+                    _evict_scope_cache_locked(scope_uri)
+                    inf = _INFLIGHT.get((KEYRING_SERVICE_NAME, scope_uri))
+                    if inf is not None:
+                        inf.invalidated = True
+
+                def _on_timeout_locked(state: dict[str, Any]) -&gt; None:
+                    _PENDING_SET_COUNT[scope_uri] = _PENDING_SET_COUNT.get(scope_uri, 0) + 1
+                    _SCOPE_EPOCHS[scope_uri] = _SCOPE_EPOCHS.get(scope_uri, 0) + 1
+                    state[&#34;cleanup_epoch&#34;] = _current_scope_epoch_locked(scope_uri)
+                    state[&#34;cleanup_clear_epoch&#34;] = _current_clear_epoch_locked(scope_uri)
+                    _evict_scope_cache_locked(scope_uri)
+                    _BREAKER_UNTIL[cache_key] = time.monotonic() + KEYRING_CIRCUIT_BREAKER_SECONDS
+
+                def _on_late_complete(state: dict[str, Any], box: dict[str, Any]) -&gt; None:
+                    cleanup_epoch = state[&#34;cleanup_epoch&#34;]
+                    succeeded = &#34;error&#34; not in box
+                    with write_lock:
+                        with _RAM_LOCK:
+                            pending = _PENDING_SET_COUNT.get(scope_uri, 0)
+                            if pending &lt;= 1:
+                                _PENDING_SET_COUNT.pop(scope_uri, None)
+                            else:
+                                _PENDING_SET_COUNT[scope_uri] = pending - 1
+                            cur_clear_ep = _current_clear_epoch_locked(scope_uri)
+                            last_write = _LAST_CONFIRMED_WRITE.get(scope_uri)
+                            if _PENDING_SET_COUNT.get(scope_uri, 0) == 0:
+                                _LAST_CONFIRMED_WRITE.pop(scope_uri, None)
+
+                        if not succeeded:
+                            return
+
+                        if (
+                            last_write is not None
+                            and last_write[0] &gt; cleanup_epoch
+                            and last_write[1] == cur_clear_ep
+                        ):
+                            with suppress(Exception):
+                                TokenStore._call_keyring_with_timeout(
+                                    kr.set_password,
+                                    KEYRING_SERVICE_NAME,
+                                    scope_uri,
+                                    last_write[2],
+                                    write_scope_uri=scope_uri,
+                                )
+                            with _RAM_LOCK:
+                                if (
+                                    _current_scope_epoch_locked(scope_uri) == last_write[0]
+                                    and _current_clear_epoch_locked(scope_uri) == last_write[1]
+                                ):
+                                    _BREAKER_UNTIL.pop(cache_key, None)
+                                    _RAM_CACHE[cache_key] = _CacheEntry(
+                                        token=last_write[2],
+                                        source=&#34;OS keyring&#34;,
+                                        expires_monotonic=time.monotonic() + POSITIVE_CACHE_TTL_SECONDS,
+                                    )
+                        else:
+                            with suppress(Exception):
+                                TokenStore._call_keyring_with_timeout(
+                                    kr.delete_password,
+                                    KEYRING_SERVICE_NAME,
+                                    scope_uri,
+                                    write_scope_uri=scope_uri,
+                                )
+
+                try:
+                    self._call_keyring_with_timeout(
+                        kr.set_password,
+                        KEYRING_SERVICE_NAME,
+                        scope_uri,
+                        clean_token,
+                        write_scope_uri=scope_uri,
+                        cache_key=cache_key,
+                        on_timeout_locked=_on_timeout_locked,
+                        on_late_complete=_on_late_complete,
+                    )
+                except TokenStoreError as exc:
+                    if &#34;timed out&#34; in str(exc).lower():
+                        printer.warning(
+                            &#34;OS keyring write timed out; session may require &#39;connpy logout&#39; if keyring completes asynchronously.&#34;
+                        )
+                    raise
+                except Exception as exc:
+                    raise TokenStoreError(
+                        f&#34;Failed to store token in OS keyring: {sanitize_log_message(str(exc))}&#34;
+                    ) from exc
+
+                with _RAM_LOCK:
+                    if (
+                        _current_scope_epoch_locked(scope_uri) == write_epoch
+                        and _current_clear_epoch_locked(scope_uri) == write_clear_epoch
+                    ):
+                        _BREAKER_UNTIL.pop(cache_key, None)
+                        _RAM_CACHE[cache_key] = _CacheEntry(
+                            token=clean_token,
+                            source=&#34;OS keyring&#34;,
+                            expires_monotonic=time.monotonic() + POSITIVE_CACHE_TTL_SECONDS,
+                        )
+                    if (
+                        _PENDING_SET_COUNT.get(scope_uri, 0) &gt; 0
+                        and _current_clear_epoch_locked(scope_uri) == write_clear_epoch
+                    ):
+                        _LAST_CONFIRMED_WRITE[scope_uri] = (
+                            write_epoch,
+                            write_clear_epoch,
+                            clean_token,
+                        )
+            finally:
+                write_lock.release()
+
+            try:
+                self._purge_file_entry(host_port)
+            except (OSError, TokenStoreError) as exc:
+                printer.warning(
+                    &#34;Token saved in OS keyring, but failed to purge legacy .token entry &#34;
+                    f&#34;({sanitize_log_message(str(exc))}). Run &#39;connpy logout&#39; or delete it manually.&#34;
+                )
+            return &#34;keyring&#34;
+
+        if not self.token_file:
+            raise TokenStoreError(&#34;Cannot store file-backed token without a config directory&#34;)
+        with self._token_file_lock():
+            with _RAM_LOCK:
+                _SCOPE_EPOCHS[scope_uri] = _SCOPE_EPOCHS.get(scope_uri, 0) + 1
+                write_epoch = _current_scope_epoch_locked(scope_uri)
+                _evict_scope_cache_locked(scope_uri)
+                inf = _INFLIGHT.get((KEYRING_SERVICE_NAME, scope_uri))
+                if inf is not None:
+                    inf.invalidated = True
+            tokens_map: dict[str, str] = {}
+            if os.path.lexists(self.token_file):
+                existing_tokens, _ = self._read_token_file_data()
+                if existing_tokens is not None:
+                    tokens_map.update(existing_tokens)
+            tokens_map[host_port] = clean_token
+            payload = json.dumps({&#34;version&#34;: 1, &#34;tokens&#34;: tokens_map}, sort_keys=True)
+            _atomic_write_0600(self.token_file, payload)
+
+        with _RAM_LOCK:
+            if _current_scope_epoch_locked(scope_uri) == write_epoch:
+                _RAM_CACHE[cache_key] = _CacheEntry(
+                    token=clean_token,
+                    source=self.token_file,
+                    expires_monotonic=time.monotonic() + POSITIVE_CACHE_TTL_SECONDS,
+                )
+        return &#34;file&#34;
+
+    def clear_credentials(self, remote_host: str | None = None) -&gt; dict[str, bool]:
+        &#34;&#34;&#34;Clear RAM cache, keyring entry, and .token entry independently; raise if any store failed.&#34;&#34;&#34;
+        scope_uri, host_port = canonicalize_token_scope(remote_host)
+        cache_key = (self._cache_dir_key, scope_uri)
+        write_lock = _get_scope_write_lock(scope_uri)
+
+        deleted_keyring = False
+        deleted_file = False
+        errors: list[str] = []
+
+        if write_lock.acquire(timeout=KEYRING_RESOLVE_TIMEOUT_SECONDS):
+            try:
+                self.invalidate(remote_host)
+                with _RAM_LOCK:
+                    _CLEAR_EPOCHS[scope_uri] = _CLEAR_EPOCHS.get(scope_uri, 0) + 1
+                    _LAST_CONFIRMED_WRITE.pop(scope_uri, None)
+                    if remote_host is None:
+                        for s in list(_SCOPE_EPOCHS):
+                            _CLEAR_EPOCHS[s] = _CLEAR_EPOCHS.get(s, 0) + 1
+                        _LAST_CONFIRMED_WRITE.clear()
+
+                kr = self._get_secure_keyring_backend()
+                if kr is not None:
+                    def _on_clear_timeout(_state: dict[str, Any]) -&gt; None:
+                        _BREAKER_UNTIL[cache_key] = time.monotonic() + KEYRING_CIRCUIT_BREAKER_SECONDS
+                        existing = _RAM_CACHE.get(cache_key)
+                        if existing is not None and existing.token is None:
+                            _RAM_CACHE.pop(cache_key, None)
+
+                    try:
+                        self._call_keyring_with_timeout(
+                            kr.delete_password,
+                            KEYRING_SERVICE_NAME,
+                            scope_uri,
+                            write_scope_uri=scope_uri,
+                            cache_key=cache_key,
+                            on_timeout_locked=_on_clear_timeout,
+                        )
+                        deleted_keyring = True
+                    except Exception as exc:  # noqa: BLE001
+                        if type(exc).__name__ != &#34;PasswordDeleteError&#34;:
+                            errors.append(f&#34;keyring: {sanitize_log_message(str(exc))}&#34;)
+            finally:
+                write_lock.release()
+        else:
+            self.invalidate(remote_host)
+            with _RAM_LOCK:
+                _CLEAR_EPOCHS[scope_uri] = _CLEAR_EPOCHS.get(scope_uri, 0) + 1
+                _LAST_CONFIRMED_WRITE.pop(scope_uri, None)
+            errors.append(&#34;keyring: OS keyring write lock timed out&#34;)
+
+        try:
+            deleted_file = self._purge_file_entry(host_port if remote_host is not None else None)
+        except (OSError, TokenStoreError) as exc:
+            errors.append(f&#34;file: {sanitize_log_message(str(exc))}&#34;)
+
+        if errors:
+            raise TokenStoreError(f&#34;Failed to clear credentials ({&#39;; &#39;.join(errors)})&#34;)
+
+        return {&#34;keyring&#34;: deleted_keyring, &#34;file&#34;: deleted_file}</code></pre>
+</details>
+<div class="desc"><p>Unified credential store backed by OS keyring with single-flight, circuit-breaker, and 0o600 .token.</p></div>
+<h3>Static methods</h3>
+<dl>
+<dt id="connpy.auth_token_store.TokenStore.clear_ram_cache"><code class="name flex">
+<span>def <span class="ident">clear_ram_cache</span></span>(<span>) ‑> None</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">@staticmethod
+def clear_ram_cache() -&gt; None:
+    &#34;&#34;&#34;Clear process-wide positive, negative, and circuit-breaker RAM caches.&#34;&#34;&#34;
+    global _GLOBAL_EPOCH
+    with _RAM_LOCK:
+        _GLOBAL_EPOCH += 1
+        for inf in _INFLIGHT.values():
+            inf.invalidated = True
+        _RAM_CACHE.clear()
+        _BREAKER_UNTIL.clear()
+        for scope_key in list(_LAST_CONFIRMED_WRITE):
+            if _PENDING_SET_COUNT.get(scope_key, 0) &lt;= 0:
+                _LAST_CONFIRMED_WRITE.pop(scope_key, None)</code></pre>
+</details>
+<div class="desc"><p>Clear process-wide positive, negative, and circuit-breaker RAM caches.</p></div>
+</dd>
+<dt id="connpy.auth_token_store.TokenStore.for_config"><code class="name flex">
+<span>def <span class="ident">for_config</span></span>(<span>config: Any) ‑> <a title="connpy.auth_token_store.TokenStore" href="#connpy.auth_token_store.TokenStore">TokenStore</a></span>
+</code></dt>
+<dd>
+<div class="desc"><p>Create a TokenStore from a config object, guarding against MagicMock.</p></div>
+</dd>
+</dl>
+<h3>Methods</h3>
+<dl>
+<dt id="connpy.auth_token_store.TokenStore.clear_credentials"><code class="name flex">
+<span>def <span class="ident">clear_credentials</span></span>(<span>self, remote_host: str | None = None) ‑> dict[str, bool]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def clear_credentials(self, remote_host: str | None = None) -&gt; dict[str, bool]:
+    &#34;&#34;&#34;Clear RAM cache, keyring entry, and .token entry independently; raise if any store failed.&#34;&#34;&#34;
+    scope_uri, host_port = canonicalize_token_scope(remote_host)
+    cache_key = (self._cache_dir_key, scope_uri)
+    write_lock = _get_scope_write_lock(scope_uri)
+
+    deleted_keyring = False
+    deleted_file = False
+    errors: list[str] = []
+
+    if write_lock.acquire(timeout=KEYRING_RESOLVE_TIMEOUT_SECONDS):
+        try:
+            self.invalidate(remote_host)
+            with _RAM_LOCK:
+                _CLEAR_EPOCHS[scope_uri] = _CLEAR_EPOCHS.get(scope_uri, 0) + 1
+                _LAST_CONFIRMED_WRITE.pop(scope_uri, None)
+                if remote_host is None:
+                    for s in list(_SCOPE_EPOCHS):
+                        _CLEAR_EPOCHS[s] = _CLEAR_EPOCHS.get(s, 0) + 1
+                    _LAST_CONFIRMED_WRITE.clear()
+
+            kr = self._get_secure_keyring_backend()
+            if kr is not None:
+                def _on_clear_timeout(_state: dict[str, Any]) -&gt; None:
+                    _BREAKER_UNTIL[cache_key] = time.monotonic() + KEYRING_CIRCUIT_BREAKER_SECONDS
+                    existing = _RAM_CACHE.get(cache_key)
+                    if existing is not None and existing.token is None:
+                        _RAM_CACHE.pop(cache_key, None)
+
+                try:
+                    self._call_keyring_with_timeout(
+                        kr.delete_password,
+                        KEYRING_SERVICE_NAME,
+                        scope_uri,
+                        write_scope_uri=scope_uri,
+                        cache_key=cache_key,
+                        on_timeout_locked=_on_clear_timeout,
+                    )
+                    deleted_keyring = True
+                except Exception as exc:  # noqa: BLE001
+                    if type(exc).__name__ != &#34;PasswordDeleteError&#34;:
+                        errors.append(f&#34;keyring: {sanitize_log_message(str(exc))}&#34;)
+        finally:
+            write_lock.release()
+    else:
+        self.invalidate(remote_host)
+        with _RAM_LOCK:
+            _CLEAR_EPOCHS[scope_uri] = _CLEAR_EPOCHS.get(scope_uri, 0) + 1
+            _LAST_CONFIRMED_WRITE.pop(scope_uri, None)
+        errors.append(&#34;keyring: OS keyring write lock timed out&#34;)
+
+    try:
+        deleted_file = self._purge_file_entry(host_port if remote_host is not None else None)
+    except (OSError, TokenStoreError) as exc:
+        errors.append(f&#34;file: {sanitize_log_message(str(exc))}&#34;)
+
+    if errors:
+        raise TokenStoreError(f&#34;Failed to clear credentials ({&#39;; &#39;.join(errors)})&#34;)
+
+    return {&#34;keyring&#34;: deleted_keyring, &#34;file&#34;: deleted_file}</code></pre>
+</details>
+<div class="desc"><p>Clear RAM cache, keyring entry, and .token entry independently; raise if any store failed.</p></div>
+</dd>
+<dt id="connpy.auth_token_store.TokenStore.get_token"><code class="name flex">
+<span>def <span class="ident">get_token</span></span>(<span>self, remote_host: str | None = None) ‑> str | None</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def get_token(self, remote_host: str | None = None) -&gt; str | None:
+    &#34;&#34;&#34;Alias for resolve_token(remote_host).&#34;&#34;&#34;
+    return self.resolve_token(remote_host)</code></pre>
+</details>
+<div class="desc"><p>Alias for resolve_token(remote_host).</p></div>
+</dd>
+<dt id="connpy.auth_token_store.TokenStore.invalidate"><code class="name flex">
+<span>def <span class="ident">invalidate</span></span>(<span>self, remote_host: str | None = None) ‑> None</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def invalidate(self, remote_host: str | None = None) -&gt; None:
+    &#34;&#34;&#34;Invalidate RAM cache entries for remote_host (or all entries for this store).&#34;&#34;&#34;
+    global _GLOBAL_EPOCH
+    with _RAM_LOCK:
+        if remote_host is None:
+            _GLOBAL_EPOCH += 1
+            for inf in _INFLIGHT.values():
+                inf.invalidated = True
+            keys = [k for k in _RAM_CACHE if k[0] == self._cache_dir_key]
+            for k in keys:
+                _RAM_CACHE.pop(k, None)
+            b_keys = [k for k in _BREAKER_UNTIL if k[0] == self._cache_dir_key]
+            for k in b_keys:
+                _BREAKER_UNTIL.pop(k, None)
+            return
+        scope_uri, _ = canonicalize_token_scope(remote_host)
+        _SCOPE_EPOCHS[scope_uri] = _SCOPE_EPOCHS.get(scope_uri, 0) + 1
+        cache_key = (self._cache_dir_key, scope_uri)
+        _RAM_CACHE.pop(cache_key, None)
+        _BREAKER_UNTIL.pop(cache_key, None)
+        inf = _INFLIGHT.get((KEYRING_SERVICE_NAME, scope_uri))
+        if inf is not None:
+            inf.invalidated = True</code></pre>
+</details>
+<div class="desc"><p>Invalidate RAM cache entries for remote_host (or all entries for this store).</p></div>
+</dd>
+<dt id="connpy.auth_token_store.TokenStore.preflight_save_target"><code class="name flex">
+<span>def <span class="ident">preflight_save_target</span></span>(<span>self, *, allow_file_store: bool = False) ‑> str</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def preflight_save_target(self, *, allow_file_store: bool = False) -&gt; str:
+    &#34;&#34;&#34;Return &#39;keyring&#39; or &#39;file&#39;, or raise InsecureKeyringError if file store disallowed.&#34;&#34;&#34;
+    if self._get_secure_keyring_backend() is not None:
+        return &#34;keyring&#34;
+    if allow_file_store:
+        return &#34;file&#34;
+    raise InsecureKeyringError(
+        &#34;No secure OS keyring backend is available. Re-run with &#39;--allow-file-store&#39; to store the token in a 0o600 .token file.&#34;
+    )</code></pre>
+</details>
+<div class="desc"><p>Return 'keyring' or 'file', or raise InsecureKeyringError if file store disallowed.</p></div>
+</dd>
+<dt id="connpy.auth_token_store.TokenStore.resolve_token"><code class="name flex">
+<span>def <span class="ident">resolve_token</span></span>(<span>self,<br>remote_host: str | None = None,<br>*,<br>allow_persisted_store: bool = True,<br>include_env: bool = True,<br>keyring_timeout: float | None = None) ‑> str | None</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def resolve_token(
+    self,
+    remote_host: str | None = None,
+    *,
+    allow_persisted_store: bool = True,
+    include_env: bool = True,
+    keyring_timeout: float | None = None,
+) -&gt; str | None:
+    &#34;&#34;&#34;Resolve bearer token using CONNPY_TOKEN -&gt; keyring -&gt; 0o600 .token.&#34;&#34;&#34;
+    token, _ = self.resolve_token_with_source(
+        remote_host,
+        allow_persisted_store=allow_persisted_store,
+        include_env=include_env,
+        keyring_timeout=keyring_timeout,
+    )
+    return token</code></pre>
+</details>
+<div class="desc"><p>Resolve bearer token using CONNPY_TOKEN -&gt; keyring -&gt; 0o600 .token.</p></div>
+</dd>
+<dt id="connpy.auth_token_store.TokenStore.resolve_token_with_source"><code class="name flex">
+<span>def <span class="ident">resolve_token_with_source</span></span>(<span>self,<br>remote_host: str | None = None,<br>*,<br>allow_persisted_store: bool = True,<br>include_env: bool = True,<br>keyring_timeout: float | None = None) ‑> tuple[str | None, str | None]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def resolve_token_with_source(
+    self,
+    remote_host: str | None = None,
+    *,
+    allow_persisted_store: bool = True,
+    include_env: bool = True,
+    keyring_timeout: float | None = None,
+) -&gt; tuple[str | None, str | None]:
+    &#34;&#34;&#34;Resolve bearer token and its source string.&#34;&#34;&#34;
+    if include_env:
+        env_token = os.environ.get(&#34;CONNPY_TOKEN&#34;)
+        if isinstance(env_token, str) and env_token.strip():
+            return env_token.strip(), &#34;CONNPY_TOKEN env var&#34;
+
+    if not allow_persisted_store:
+        return None, None
+
+    scope_uri, host_port = canonicalize_token_scope(remote_host)
+    cache_key = (self._cache_dir_key, scope_uri)
+    now = time.monotonic()
+
+    with _RAM_LOCK:
+        hit, hit_tok, hit_src = self._lookup_cache_or_breaker_locked(cache_key, now)
+        if hit:
+            return hit_tok, hit_src
+
+    kr = self._get_secure_keyring_backend()
+    if kr is not None:
+        kr_tok = self._resolve_keyring_singleflight(
+            kr,
+            scope_uri,
+            cache_key,
+            keyring_timeout=keyring_timeout,
+        )
+        if kr_tok is not None:
+            return kr_tok, &#34;OS keyring&#34;
+
+    with _RAM_LOCK:
+        pre_file_epoch = _current_scope_epoch_locked(scope_uri)
+    file_tok = self._read_file_entry(host_port)
+    now_after = time.monotonic()
+    with _RAM_LOCK:
+        if _current_scope_epoch_locked(scope_uri) == pre_file_epoch:
+            if file_tok is not None:
+                _RAM_CACHE[cache_key] = _CacheEntry(
+                    token=file_tok,
+                    source=self.token_file,
+                    expires_monotonic=now_after + POSITIVE_CACHE_TTL_SECONDS,
+                )
+                return file_tok, self.token_file
+            _RAM_CACHE[cache_key] = _CacheEntry(
+                token=None,
+                source=None,
+                expires_monotonic=now_after + NEGATIVE_CACHE_TTL_SECONDS,
+            )
+        return file_tok, (self.token_file if file_tok is not None else None)</code></pre>
+</details>
+<div class="desc"><p>Resolve bearer token and its source string.</p></div>
+</dd>
+<dt id="connpy.auth_token_store.TokenStore.save_token"><code class="name flex">
+<span>def <span class="ident">save_token</span></span>(<span>self,<br>token: str,<br>remote_host: str | None = None,<br>*,<br>allow_file_store: bool = False,<br>force_backend: "Literal['keyring', 'file'] | None" = None) ‑> str</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def save_token(
+    self,
+    token: str,
+    remote_host: str | None = None,
+    *,
+    allow_file_store: bool = False,
+    force_backend: Literal[&#34;keyring&#34;, &#34;file&#34;] | None = None,
+) -&gt; str:
+    &#34;&#34;&#34;Persist token atomically to keyring (purging .token after) or 0o600 .token.&#34;&#34;&#34;
+    if not isinstance(token, str) or not token.strip() or _CONTROL_CHAR_RE.search(token):
+        raise TokenStoreError(&#34;Token must be a non-empty string without control characters&#34;)
+    clean_token = token.strip()
+    scope_uri, host_port = canonicalize_token_scope(remote_host)
+    cache_key = (self._cache_dir_key, scope_uri)
+    if force_backend is None:
+        target = self.preflight_save_target(allow_file_store=allow_file_store)
+    elif force_backend == &#34;keyring&#34;:
+        if self._get_secure_keyring_backend() is None:
+            raise InsecureKeyringError(
+                &#34;No secure OS keyring backend is available for keyring storage.&#34;
+            )
+        target = &#34;keyring&#34;
+    elif force_backend == &#34;file&#34;:
+        target = &#34;file&#34;
+    else:
+        raise TokenStoreError(f&#34;Unsupported force_backend: {force_backend!r}&#34;)
+
+    if target == &#34;keyring&#34;:
+        kr = self._get_secure_keyring_backend()
+        if kr is None:
+            raise InsecureKeyringError(&#34;Secure OS keyring backend became unavailable&#34;)
+
+        write_lock = _get_scope_write_lock(scope_uri)
+        if not write_lock.acquire(timeout=KEYRING_RESOLVE_TIMEOUT_SECONDS):
+            raise TokenStoreError(&#34;Timed out waiting for OS keyring write lock&#34;)
+        try:
+            with _RAM_LOCK:
+                _SCOPE_EPOCHS[scope_uri] = _SCOPE_EPOCHS.get(scope_uri, 0) + 1
+                write_epoch = _current_scope_epoch_locked(scope_uri)
+                write_clear_epoch = _current_clear_epoch_locked(scope_uri)
+                _evict_scope_cache_locked(scope_uri)
+                inf = _INFLIGHT.get((KEYRING_SERVICE_NAME, scope_uri))
+                if inf is not None:
+                    inf.invalidated = True
+
+            def _on_timeout_locked(state: dict[str, Any]) -&gt; None:
+                _PENDING_SET_COUNT[scope_uri] = _PENDING_SET_COUNT.get(scope_uri, 0) + 1
+                _SCOPE_EPOCHS[scope_uri] = _SCOPE_EPOCHS.get(scope_uri, 0) + 1
+                state[&#34;cleanup_epoch&#34;] = _current_scope_epoch_locked(scope_uri)
+                state[&#34;cleanup_clear_epoch&#34;] = _current_clear_epoch_locked(scope_uri)
+                _evict_scope_cache_locked(scope_uri)
+                _BREAKER_UNTIL[cache_key] = time.monotonic() + KEYRING_CIRCUIT_BREAKER_SECONDS
+
+            def _on_late_complete(state: dict[str, Any], box: dict[str, Any]) -&gt; None:
+                cleanup_epoch = state[&#34;cleanup_epoch&#34;]
+                succeeded = &#34;error&#34; not in box
+                with write_lock:
+                    with _RAM_LOCK:
+                        pending = _PENDING_SET_COUNT.get(scope_uri, 0)
+                        if pending &lt;= 1:
+                            _PENDING_SET_COUNT.pop(scope_uri, None)
+                        else:
+                            _PENDING_SET_COUNT[scope_uri] = pending - 1
+                        cur_clear_ep = _current_clear_epoch_locked(scope_uri)
+                        last_write = _LAST_CONFIRMED_WRITE.get(scope_uri)
+                        if _PENDING_SET_COUNT.get(scope_uri, 0) == 0:
+                            _LAST_CONFIRMED_WRITE.pop(scope_uri, None)
+
+                    if not succeeded:
+                        return
+
+                    if (
+                        last_write is not None
+                        and last_write[0] &gt; cleanup_epoch
+                        and last_write[1] == cur_clear_ep
+                    ):
+                        with suppress(Exception):
+                            TokenStore._call_keyring_with_timeout(
+                                kr.set_password,
+                                KEYRING_SERVICE_NAME,
+                                scope_uri,
+                                last_write[2],
+                                write_scope_uri=scope_uri,
+                            )
+                        with _RAM_LOCK:
+                            if (
+                                _current_scope_epoch_locked(scope_uri) == last_write[0]
+                                and _current_clear_epoch_locked(scope_uri) == last_write[1]
+                            ):
+                                _BREAKER_UNTIL.pop(cache_key, None)
+                                _RAM_CACHE[cache_key] = _CacheEntry(
+                                    token=last_write[2],
+                                    source=&#34;OS keyring&#34;,
+                                    expires_monotonic=time.monotonic() + POSITIVE_CACHE_TTL_SECONDS,
+                                )
+                    else:
+                        with suppress(Exception):
+                            TokenStore._call_keyring_with_timeout(
+                                kr.delete_password,
+                                KEYRING_SERVICE_NAME,
+                                scope_uri,
+                                write_scope_uri=scope_uri,
+                            )
+
+            try:
+                self._call_keyring_with_timeout(
+                    kr.set_password,
+                    KEYRING_SERVICE_NAME,
+                    scope_uri,
+                    clean_token,
+                    write_scope_uri=scope_uri,
+                    cache_key=cache_key,
+                    on_timeout_locked=_on_timeout_locked,
+                    on_late_complete=_on_late_complete,
+                )
+            except TokenStoreError as exc:
+                if &#34;timed out&#34; in str(exc).lower():
+                    printer.warning(
+                        &#34;OS keyring write timed out; session may require &#39;connpy logout&#39; if keyring completes asynchronously.&#34;
+                    )
+                raise
+            except Exception as exc:
+                raise TokenStoreError(
+                    f&#34;Failed to store token in OS keyring: {sanitize_log_message(str(exc))}&#34;
+                ) from exc
+
+            with _RAM_LOCK:
+                if (
+                    _current_scope_epoch_locked(scope_uri) == write_epoch
+                    and _current_clear_epoch_locked(scope_uri) == write_clear_epoch
+                ):
+                    _BREAKER_UNTIL.pop(cache_key, None)
+                    _RAM_CACHE[cache_key] = _CacheEntry(
+                        token=clean_token,
+                        source=&#34;OS keyring&#34;,
+                        expires_monotonic=time.monotonic() + POSITIVE_CACHE_TTL_SECONDS,
+                    )
+                if (
+                    _PENDING_SET_COUNT.get(scope_uri, 0) &gt; 0
+                    and _current_clear_epoch_locked(scope_uri) == write_clear_epoch
+                ):
+                    _LAST_CONFIRMED_WRITE[scope_uri] = (
+                        write_epoch,
+                        write_clear_epoch,
+                        clean_token,
+                    )
+        finally:
+            write_lock.release()
+
+        try:
+            self._purge_file_entry(host_port)
+        except (OSError, TokenStoreError) as exc:
+            printer.warning(
+                &#34;Token saved in OS keyring, but failed to purge legacy .token entry &#34;
+                f&#34;({sanitize_log_message(str(exc))}). Run &#39;connpy logout&#39; or delete it manually.&#34;
+            )
+        return &#34;keyring&#34;
+
+    if not self.token_file:
+        raise TokenStoreError(&#34;Cannot store file-backed token without a config directory&#34;)
+    with self._token_file_lock():
+        with _RAM_LOCK:
+            _SCOPE_EPOCHS[scope_uri] = _SCOPE_EPOCHS.get(scope_uri, 0) + 1
+            write_epoch = _current_scope_epoch_locked(scope_uri)
+            _evict_scope_cache_locked(scope_uri)
+            inf = _INFLIGHT.get((KEYRING_SERVICE_NAME, scope_uri))
+            if inf is not None:
+                inf.invalidated = True
+        tokens_map: dict[str, str] = {}
+        if os.path.lexists(self.token_file):
+            existing_tokens, _ = self._read_token_file_data()
+            if existing_tokens is not None:
+                tokens_map.update(existing_tokens)
+        tokens_map[host_port] = clean_token
+        payload = json.dumps({&#34;version&#34;: 1, &#34;tokens&#34;: tokens_map}, sort_keys=True)
+        _atomic_write_0600(self.token_file, payload)
+
+    with _RAM_LOCK:
+        if _current_scope_epoch_locked(scope_uri) == write_epoch:
+            _RAM_CACHE[cache_key] = _CacheEntry(
+                token=clean_token,
+                source=self.token_file,
+                expires_monotonic=time.monotonic() + POSITIVE_CACHE_TTL_SECONDS,
+            )
+    return &#34;file&#34;</code></pre>
+</details>
+<div class="desc"><p>Persist token atomically to keyring (purging .token after) or 0o600 .token.</p></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.auth_token_store.TokenStoreError"><code class="flex name class">
+<span>class <span class="ident">TokenStoreError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class TokenStoreError(ConnpyError):
+    &#34;&#34;&#34;Base error raised by TokenStore operations.&#34;&#34;&#34;</code></pre>
+</details>
+<div class="desc"><p>Base error raised by TokenStore operations.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.ConnpyError" href="services/exceptions.html#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+<h3>Subclasses</h3>
+<ul class="hlist">
+<li><a title="connpy.auth_token_store.InsecureKeyringError" href="#connpy.auth_token_store.InsecureKeyringError">InsecureKeyringError</a></li>
+<li><a title="connpy.auth_token_store.TokenStoreSecurityError" href="#connpy.auth_token_store.TokenStoreSecurityError">TokenStoreSecurityError</a></li>
+</ul>
+</dd>
+<dt id="connpy.auth_token_store.TokenStoreSecurityError"><code class="flex name class">
+<span>class <span class="ident">TokenStoreSecurityError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class TokenStoreSecurityError(TokenStoreError):
+    &#34;&#34;&#34;Raised when on-disk token or pointer storage fails security validation.&#34;&#34;&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised when on-disk token or pointer storage fails security validation.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.auth_token_store.TokenStoreError" href="#connpy.auth_token_store.TokenStoreError">TokenStoreError</a></li>
+<li><a title="connpy.services.exceptions.ConnpyError" href="services/exceptions.html#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+</dd>
+</dl>
+</section>
+</article>
+<nav id="sidebar">
+<div class="toc">
+<ul></ul>
+</div>
+<ul id="index">
+<li><h3>Super-module</h3>
+<ul>
+<li><code><a title="connpy" href="index.html">connpy</a></code></li>
+</ul>
+</li>
+<li><h3><a href="#header-functions">Functions</a></h3>
+<ul class="">
+<li><code><a title="connpy.auth_token_store.canonicalize_token_scope" href="#connpy.auth_token_store.canonicalize_token_scope">canonicalize_token_scope</a></code></li>
+<li><code><a title="connpy.auth_token_store.format_host_port" href="#connpy.auth_token_store.format_host_port">format_host_port</a></code></li>
+<li><code><a title="connpy.auth_token_store.is_strict_loopback_host" href="#connpy.auth_token_store.is_strict_loopback_host">is_strict_loopback_host</a></code></li>
+<li><code><a title="connpy.auth_token_store.mask_cli_display_data" href="#connpy.auth_token_store.mask_cli_display_data">mask_cli_display_data</a></code></li>
+<li><code><a title="connpy.auth_token_store.normalize_endpoint_host" href="#connpy.auth_token_store.normalize_endpoint_host">normalize_endpoint_host</a></code></li>
+<li><code><a title="connpy.auth_token_store.read_safe_folder_pointer" href="#connpy.auth_token_store.read_safe_folder_pointer">read_safe_folder_pointer</a></code></li>
+<li><code><a title="connpy.auth_token_store.resolve_allow_insecure_legacy" href="#connpy.auth_token_store.resolve_allow_insecure_legacy">resolve_allow_insecure_legacy</a></code></li>
+<li><code><a title="connpy.auth_token_store.scrub_child_environ" href="#connpy.auth_token_store.scrub_child_environ">scrub_child_environ</a></code></li>
+<li><code><a title="connpy.auth_token_store.split_endpoint_raw" href="#connpy.auth_token_store.split_endpoint_raw">split_endpoint_raw</a></code></li>
+<li><code><a title="connpy.auth_token_store.write_safe_folder_pointer" href="#connpy.auth_token_store.write_safe_folder_pointer">write_safe_folder_pointer</a></code></li>
+</ul>
+</li>
+<li><h3><a href="#header-classes">Classes</a></h3>
+<ul>
+<li>
+<h4><code><a title="connpy.auth_token_store.InsecureKeyringError" href="#connpy.auth_token_store.InsecureKeyringError">InsecureKeyringError</a></code></h4>
+</li>
+<li>
+<h4><code><a title="connpy.auth_token_store.TokenStore" href="#connpy.auth_token_store.TokenStore">TokenStore</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.auth_token_store.TokenStore.clear_credentials" href="#connpy.auth_token_store.TokenStore.clear_credentials">clear_credentials</a></code></li>
+<li><code><a title="connpy.auth_token_store.TokenStore.clear_ram_cache" href="#connpy.auth_token_store.TokenStore.clear_ram_cache">clear_ram_cache</a></code></li>
+<li><code><a title="connpy.auth_token_store.TokenStore.for_config" href="#connpy.auth_token_store.TokenStore.for_config">for_config</a></code></li>
+<li><code><a title="connpy.auth_token_store.TokenStore.get_token" href="#connpy.auth_token_store.TokenStore.get_token">get_token</a></code></li>
+<li><code><a title="connpy.auth_token_store.TokenStore.invalidate" href="#connpy.auth_token_store.TokenStore.invalidate">invalidate</a></code></li>
+<li><code><a title="connpy.auth_token_store.TokenStore.preflight_save_target" href="#connpy.auth_token_store.TokenStore.preflight_save_target">preflight_save_target</a></code></li>
+<li><code><a title="connpy.auth_token_store.TokenStore.resolve_token" href="#connpy.auth_token_store.TokenStore.resolve_token">resolve_token</a></code></li>
+<li><code><a title="connpy.auth_token_store.TokenStore.resolve_token_with_source" href="#connpy.auth_token_store.TokenStore.resolve_token_with_source">resolve_token_with_source</a></code></li>
+<li><code><a title="connpy.auth_token_store.TokenStore.save_token" href="#connpy.auth_token_store.TokenStore.save_token">save_token</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.auth_token_store.TokenStoreError" href="#connpy.auth_token_store.TokenStoreError">TokenStoreError</a></code></h4>
+</li>
+<li>
+<h4><code><a title="connpy.auth_token_store.TokenStoreSecurityError" href="#connpy.auth_token_store.TokenStoreSecurityError">TokenStoreSecurityError</a></code></h4>
+</li>
+</ul>
+</li>
+</ul>
+</nav>
+</main>
+<footer id="footer">
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
+</footer>
+</body>
+</html>

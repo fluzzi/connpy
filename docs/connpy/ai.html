@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.ai API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -131,16 +131,43 @@ el.replaceWith(d);
         self.console = console or printer.console
         self.interrupted = False
         
-        # Load AI configuration
-        if hasattr(self.config, &#34;get_effective_setting&#34;):
+        # Load AI configuration with provenance
+        from .auth_token_store import _is_mock_obj
+        pb_prov = None
+        prov_fn = None if _is_mock_obj(self.config) else getattr(self.config, &#34;get_effective_ai_with_provenance&#34;, None)
+        if callable(prov_fn) and not _is_mock_obj(prov_fn):
+            aiconfig, pb_prov = prov_fn()
+        elif hasattr(self.config, &#34;get_effective_setting&#34;):
             aiconfig = self.config.get_effective_setting(&#34;ai&#34;, {})
         else:
             aiconfig = self.config.config.get(&#34;ai&#34;, {}) if hasattr(self.config, &#34;config&#34;) else {}
+        if not isinstance(aiconfig, dict):
+            aiconfig = {}
 
         # Default model for technical tasks
         self.model = kwargs.get(&#34;engineer_model&#34;) or aiconfig.get(&#34;engineer_model&#34;) or &#34;gemini/gemini-3.1-flash-lite&#34;
-        self.key = kwargs.get(&#34;engineer_api_key&#34;) or aiconfig.get(&#34;engineer_api_key&#34;)
-        self.auth = kwargs.get(&#34;engineer_auth&#34;) or aiconfig.get(&#34;engineer_auth&#34;) or {}
+        raw_pb_key = kwargs.get(&#34;engineer_api_key&#34;) or aiconfig.get(&#34;engineer_api_key&#34;)
+        self.key = (
+            raw_pb_key
+            if kwargs.get(&#34;engineer_api_key&#34;)
+            else _decrypt_ai_secret_jit(
+                self.config,
+                raw_pb_key,
+                field_group=&#34;engineer&#34;,
+                field_type=&#34;ai.engineer.api_key&#34;,
+                provenance=pb_prov,
+            )
+        )
+        src_pb_auth = kwargs.get(&#34;engineer_auth&#34;) or aiconfig.get(&#34;engineer_auth&#34;) or {}
+        self.auth = dict(src_pb_auth) if isinstance(src_pb_auth, dict) else {}
+        if not kwargs.get(&#34;engineer_auth&#34;) and isinstance(self.auth.get(&#34;api_key&#34;), str):
+            self.auth[&#34;api_key&#34;] = _decrypt_ai_secret_jit(
+                self.config,
+                self.auth[&#34;api_key&#34;],
+                field_group=&#34;engineer&#34;,
+                field_type=&#34;ai.engineer.api_key&#34;,
+                provenance=pb_prov,
+            )
         if self.key and &#34;api_key&#34; not in self.auth:
             self.auth = self.auth.copy()
             self.auth[&#34;api_key&#34;] = self.key
@@ -189,8 +216,8 @@ el.replaceWith(d);
                         return {&#34;valid&#34;: False, &#34;error&#34;: f&#34;Task &#39;{name}&#39; (index {idx}) &#39;nodes&#39; list contains a non-string value at index {n_idx}: {node_item}&#34;}
 
             action = task[&#34;action&#34;]
-            if action not in [&#34;run&#34;, &#34;test&#34;]:
-                return {&#34;valid&#34;: False, &#34;error&#34;: f&#34;Task &#39;{name}&#39; (index {idx}) has invalid action &#39;{action}&#39;. Choices are: &#39;run&#39;, &#39;test&#39;.&#34;}
+            if action not in [&#34;run&#34;, &#34;test&#34;, &#34;configure&#34;]:
+                return {&#34;valid&#34;: False, &#34;error&#34;: f&#34;Task &#39;{name}&#39; (index {idx}) has invalid action &#39;{action}&#39;. Choices are: &#39;run&#39;, &#39;test&#39;, &#39;configure&#39;.&#34;}
 
             if action == &#34;test&#34; and &#34;expected&#34; not in task:
                 return {&#34;valid&#34;: False, &#34;error&#34;: f&#34;Task &#39;{name}&#39; (index {idx}) has action &#39;test&#39; but is missing the mandatory &#39;expected&#39; key.&#34;}
@@ -512,8 +539,8 @@ el.replaceWith(d);
                     return {&#34;valid&#34;: False, &#34;error&#34;: f&#34;Task &#39;{name}&#39; (index {idx}) &#39;nodes&#39; list contains a non-string value at index {n_idx}: {node_item}&#34;}
 
         action = task[&#34;action&#34;]
-        if action not in [&#34;run&#34;, &#34;test&#34;]:
-            return {&#34;valid&#34;: False, &#34;error&#34;: f&#34;Task &#39;{name}&#39; (index {idx}) has invalid action &#39;{action}&#39;. Choices are: &#39;run&#39;, &#39;test&#39;.&#34;}
+        if action not in [&#34;run&#34;, &#34;test&#34;, &#34;configure&#34;]:
+            return {&#34;valid&#34;: False, &#34;error&#34;: f&#34;Task &#39;{name}&#39; (index {idx}) has invalid action &#39;{action}&#39;. Choices are: &#39;run&#39;, &#39;test&#39;, &#39;configure&#39;.&#34;}
 
         if action == &#34;test&#34; and &#34;expected&#34; not in task:
             return {&#34;valid&#34;: False, &#34;error&#34;: f&#34;Task &#39;{name}&#39; (index {idx}) has action &#39;test&#39; but is missing the mandatory &#39;expected&#39; key.&#34;}
@@ -557,32 +584,71 @@ class ai:
         self.one_shot = kwargs.get(&#34;one_shot&#34;, False)
 
         
-        # 1. Load generic configuration with global inheritance/merge
-        if hasattr(self.config, &#34;get_effective_setting&#34;):
+        # 1. Load generic configuration with global inheritance/merge and provenance
+        from .auth_token_store import _is_mock_obj
+        ai_prov = None
+        prov_fn = None if _is_mock_obj(self.config) else getattr(self.config, &#34;get_effective_ai_with_provenance&#34;, None)
+        if callable(prov_fn) and not _is_mock_obj(prov_fn):
+            aiconfig, ai_prov = prov_fn()
+        elif hasattr(self.config, &#34;get_effective_setting&#34;):
             aiconfig = self.config.get_effective_setting(&#34;ai&#34;, {})
         else:
             aiconfig = self.config.config.get(&#34;ai&#34;, {}) if hasattr(self.config, &#34;config&#34;) else {}
+        if not isinstance(aiconfig, dict):
+            aiconfig = {}
         
         # Modelos (Prioridad: Argumento -&gt; Config -&gt; Default)
         self.engineer_model = engineer_model or aiconfig.get(&#34;engineer_model&#34;) or &#34;gemini/gemini-3.1-flash-lite&#34;
         self.architect_model = architect_model or aiconfig.get(&#34;architect_model&#34;) or &#34;anthropic/claude-sonnet-4-6&#34;
         
-        # API Keys (Prioridad: Argumento -&gt; Config)
-        self.engineer_key = engineer_api_key or aiconfig.get(&#34;engineer_api_key&#34;)
-        self.architect_key = architect_api_key or aiconfig.get(&#34;architect_api_key&#34;)
+        # API Keys (Prioridad: Argumento -&gt; Config), decrypting enc:v2 JIT without mutating config.config
+        raw_eng_key = engineer_api_key or aiconfig.get(&#34;engineer_api_key&#34;)
+        raw_arch_key = architect_api_key or aiconfig.get(&#34;architect_api_key&#34;)
+        self.engineer_key = (
+            raw_eng_key
+            if engineer_api_key
+            else _decrypt_ai_secret_jit(
+                self.config,
+                raw_eng_key,
+                field_group=&#34;engineer&#34;,
+                field_type=&#34;ai.engineer.api_key&#34;,
+                provenance=ai_prov,
+            )
+        )
+        self.architect_key = (
+            raw_arch_key
+            if architect_api_key
+            else _decrypt_ai_secret_jit(
+                self.config,
+                raw_arch_key,
+                field_group=&#34;architect&#34;,
+                field_type=&#34;ai.architect.api_key&#34;,
+                provenance=ai_prov,
+            )
+        )
 
-        # Auth configurations (Prioridad: Argumento -&gt; Config)
-        self.engineer_auth = engineer_auth if engineer_auth is not None else aiconfig.get(&#34;engineer_auth&#34;)
-        if self.engineer_auth is None:
-            self.engineer_auth = {}
-        elif not isinstance(self.engineer_auth, dict):
-            self.engineer_auth = {}
+        # Auth configurations (Prioridad: Argumento -&gt; Config) on isolated copy
+        src_eng_auth = engineer_auth if engineer_auth is not None else aiconfig.get(&#34;engineer_auth&#34;)
+        self.engineer_auth = dict(src_eng_auth) if isinstance(src_eng_auth, dict) else {}
+        if engineer_auth is None and isinstance(self.engineer_auth.get(&#34;api_key&#34;), str):
+            self.engineer_auth[&#34;api_key&#34;] = _decrypt_ai_secret_jit(
+                self.config,
+                self.engineer_auth[&#34;api_key&#34;],
+                field_group=&#34;engineer&#34;,
+                field_type=&#34;ai.engineer.api_key&#34;,
+                provenance=ai_prov,
+            )
 
-        self.architect_auth = architect_auth if architect_auth is not None else aiconfig.get(&#34;architect_auth&#34;)
-        if self.architect_auth is None:
-            self.architect_auth = {}
-        elif not isinstance(self.architect_auth, dict):
-            self.architect_auth = {}
+        src_arch_auth = architect_auth if architect_auth is not None else aiconfig.get(&#34;architect_auth&#34;)
+        self.architect_auth = dict(src_arch_auth) if isinstance(src_arch_auth, dict) else {}
+        if architect_auth is None and isinstance(self.architect_auth.get(&#34;api_key&#34;), str):
+            self.architect_auth[&#34;api_key&#34;] = _decrypt_ai_secret_jit(
+                self.config,
+                self.architect_auth[&#34;api_key&#34;],
+                field_group=&#34;architect&#34;,
+                field_type=&#34;ai.architect.api_key&#34;,
+                provenance=ai_prov,
+            )
 
         # Backward compatibility fallbacks: only inject api_key if the auth dict is empty/not configured
         if self.engineer_key and not self.engineer_auth:
@@ -1826,11 +1892,13 @@ class ai:
         vendor_reference = &#34;&#34;
         if os_info and os_info != &#34;unknown&#34;:
             try:
-                os_filename = os_info.lower().replace(&#34; &#34;, &#34;_&#34;)
-                ref_path = os.path.join(self.config.defaultdir, &#34;ai_references&#34;, f&#34;{os_filename}.md&#34;)
-                if os.path.exists(ref_path):
-                    with open(ref_path, &#34;r&#34;) as f:
-                        vendor_reference = f.read().strip()
+                os_filename = str(os_info).lower().replace(&#34; &#34;, &#34;_&#34;)
+                if re.fullmatch(r&#34;[a-z0-9._-]+&#34;, os_filename) and &#34;..&#34; not in os_filename:
+                    ref_dir = os.path.realpath(os.path.join(self.config.defaultdir, &#34;ai_references&#34;))
+                    ref_path = os.path.realpath(os.path.join(ref_dir, f&#34;{os_filename}.md&#34;))
+                    if os.path.commonpath([ref_dir, ref_path]) == ref_dir and os.path.isfile(ref_path):
+                        with open(ref_path, &#34;r&#34;) as f:
+                            vendor_reference = f.read().strip()
             except Exception:
                 pass
         
@@ -2188,11 +2256,13 @@ def engineer_system_prompt(self):
         vendor_reference = &#34;&#34;
         if os_info and os_info != &#34;unknown&#34;:
             try:
-                os_filename = os_info.lower().replace(&#34; &#34;, &#34;_&#34;)
-                ref_path = os.path.join(self.config.defaultdir, &#34;ai_references&#34;, f&#34;{os_filename}.md&#34;)
-                if os.path.exists(ref_path):
-                    with open(ref_path, &#34;r&#34;) as f:
-                        vendor_reference = f.read().strip()
+                os_filename = str(os_info).lower().replace(&#34; &#34;, &#34;_&#34;)
+                if re.fullmatch(r&#34;[a-z0-9._-]+&#34;, os_filename) and &#34;..&#34; not in os_filename:
+                    ref_dir = os.path.realpath(os.path.join(self.config.defaultdir, &#34;ai_references&#34;))
+                    ref_path = os.path.realpath(os.path.join(ref_dir, f&#34;{os_filename}.md&#34;))
+                    if os.path.commonpath([ref_dir, ref_path]) == ref_dir and os.path.isfile(ref_path):
+                        with open(ref_path, &#34;r&#34;) as f:
+                            vendor_reference = f.read().strip()
             except Exception:
                 pass
         
@@ -3039,8 +3109,9 @@ def confirm(self, user_input): return True</code></pre>
         self.tool_status_formatters[name] = status_formatter</code></pre>
 </details>
 <div class="desc"><p>Register an external tool for the AI system.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>tool_definition</code></strong> :&ensp;<code>dict</code></dt>
 <dd>OpenAI-compatible tool definition.</dd>
 <dt><strong><code>handler</code></strong> :&ensp;<code>callable</code></dt>
@@ -3249,7 +3320,7 @@ def confirm(self, user_input): return True</code></pre>
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

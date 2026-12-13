@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.services.context_service API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -92,10 +92,29 @@ el.replaceWith(d);
             })
         return result
 
+    def _supports_tx(self) -&gt; bool:
+        cfg = self.config
+        return (
+            cfg is not None
+            and not hasattr(cfg, &#34;assert_called&#34;)
+            and callable(getattr(cfg, &#34;transactional_update&#34;, None))
+        )
+
     def add_context(self, name: str, regexes: list[str]):
         if not name.isalnum():
             raise ValueError(&#34;Context name must be alphanumeric&#34;)
         self._validate_regexes(regexes)
+
+        if self._supports_tx():
+            def _mut(cfg):
+                ctxs = dict(cfg.config.get(&#34;contexts&#34;, {&#34;all&#34;: [&#34;.*&#34;]}))
+                if name in ctxs:
+                    raise ValueError(f&#34;Context &#39;{name}&#39; already exists&#34;)
+                ctxs[name] = list(regexes)
+                cfg.config[&#34;contexts&#34;] = ctxs
+
+            self.config.transactional_update(_mut)
+            return
 
         ctxs = self.contexts
         if name in ctxs:
@@ -110,6 +129,17 @@ el.replaceWith(d);
             raise ValueError(&#34;Cannot modify default context &#39;all&#39;&#34;)
         self._validate_regexes(regexes)
 
+        if self._supports_tx():
+            def _mut(cfg):
+                ctxs = dict(cfg.config.get(&#34;contexts&#34;, {&#34;all&#34;: [&#34;.*&#34;]}))
+                if name not in ctxs:
+                    raise ValueError(f&#34;Context &#39;{name}&#39; does not exist&#34;)
+                ctxs[name] = list(regexes)
+                cfg.config[&#34;contexts&#34;] = ctxs
+
+            self.config.transactional_update(_mut)
+            return
+
         ctxs = self.contexts
         if name not in ctxs:
             raise ValueError(f&#34;Context &#39;{name}&#39; does not exist&#34;)
@@ -121,6 +151,20 @@ el.replaceWith(d);
     def delete_context(self, name: str):
         if name == &#34;all&#34;:
             raise ValueError(&#34;Cannot delete default context &#39;all&#39;&#34;)
+        if self._supports_tx():
+            def _mut(cfg):
+                cur_ctx = cfg.config.get(&#34;current_context&#34;, &#34;all&#34;)
+                if name == cur_ctx:
+                    raise ValueError(f&#34;Cannot delete active context &#39;{name}&#39;&#34;)
+                ctxs = dict(cfg.config.get(&#34;contexts&#34;, {&#34;all&#34;: [&#34;.*&#34;]}))
+                if name not in ctxs:
+                    raise ValueError(f&#34;Context &#39;{name}&#39; does not exist&#34;)
+                del ctxs[name]
+                cfg.config[&#34;contexts&#34;] = ctxs
+
+            self.config.transactional_update(_mut)
+            return
+
         if name == self.current_context:
             raise ValueError(f&#34;Cannot delete active context &#39;{name}&#39;&#34;)
         
@@ -133,12 +177,23 @@ el.replaceWith(d);
         self.config._saveconfig(self.config.file)
 
     def set_active_context(self, name: str):
-        if name not in self.contexts:
-            raise ValueError(f&#34;Context &#39;{name}&#39; does not exist&#34;)
+        if self._supports_tx():
+            prev_context = self.current_context
 
-        prev_context = self.current_context
-        self.config.config[&#34;current_context&#34;] = name
-        self.config._saveconfig(self.config.file)
+            def _mut(cfg):
+                ctxs = cfg.config.get(&#34;contexts&#34;, {&#34;all&#34;: [&#34;.*&#34;]})
+                if name not in ctxs:
+                    raise ValueError(f&#34;Context &#39;{name}&#39; does not exist&#34;)
+                cfg.config[&#34;current_context&#34;] = name
+
+            self.config.transactional_update(_mut)
+        else:
+            if name not in self.contexts:
+                raise ValueError(f&#34;Context &#39;{name}&#39; does not exist&#34;)
+
+            prev_context = self.current_context
+            self.config.config[&#34;current_context&#34;] = name
+            self.config._saveconfig(self.config.file)
         can_refresh = (
             self.config._is_context_filtering_enabled_unlocked()
             if (
@@ -162,7 +217,10 @@ el.replaceWith(d);
         return match_active_context_patterns(node_name, patterns)
 
     def is_default_all_context(self) -&gt; bool:
-        return is_default_all_context_cfg(getattr(self.config, &#34;config&#34;, None))
+        raw_cfg = getattr(self.config, &#34;config&#34;, None)
+        if not isinstance(raw_cfg, dict):
+            return True
+        return is_default_all_context_cfg(raw_cfg)
 
     def matches_active_context(self, name: str) -&gt; bool:
         if self.is_default_all_context():
@@ -189,8 +247,9 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Business logic for managing and applying regex-based contexts locally.</p>
 <p>Initialize the service.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>config</code></strong></dt>
 <dd>An instance of configfile (or None to instantiate a new one/use global context).</dd>
 </dl></div>
@@ -240,6 +299,17 @@ def current_context(self) -&gt; str:
         raise ValueError(&#34;Context name must be alphanumeric&#34;)
     self._validate_regexes(regexes)
 
+    if self._supports_tx():
+        def _mut(cfg):
+            ctxs = dict(cfg.config.get(&#34;contexts&#34;, {&#34;all&#34;: [&#34;.*&#34;]}))
+            if name in ctxs:
+                raise ValueError(f&#34;Context &#39;{name}&#39; already exists&#34;)
+            ctxs[name] = list(regexes)
+            cfg.config[&#34;contexts&#34;] = ctxs
+
+        self.config.transactional_update(_mut)
+        return
+
     ctxs = self.contexts
     if name in ctxs:
         raise ValueError(f&#34;Context &#39;{name}&#39; already exists&#34;)
@@ -261,6 +331,20 @@ def current_context(self) -&gt; str:
 <pre><code class="python">def delete_context(self, name: str):
     if name == &#34;all&#34;:
         raise ValueError(&#34;Cannot delete default context &#39;all&#39;&#34;)
+    if self._supports_tx():
+        def _mut(cfg):
+            cur_ctx = cfg.config.get(&#34;current_context&#34;, &#34;all&#34;)
+            if name == cur_ctx:
+                raise ValueError(f&#34;Cannot delete active context &#39;{name}&#39;&#34;)
+            ctxs = dict(cfg.config.get(&#34;contexts&#34;, {&#34;all&#34;: [&#34;.*&#34;]}))
+            if name not in ctxs:
+                raise ValueError(f&#34;Context &#39;{name}&#39; does not exist&#34;)
+            del ctxs[name]
+            cfg.config[&#34;contexts&#34;] = ctxs
+
+        self.config.transactional_update(_mut)
+        return
+
     if name == self.current_context:
         raise ValueError(f&#34;Cannot delete active context &#39;{name}&#39;&#34;)
     
@@ -324,7 +408,10 @@ def current_context(self) -&gt; str:
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def is_default_all_context(self) -&gt; bool:
-    return is_default_all_context_cfg(getattr(self.config, &#34;config&#34;, None))</code></pre>
+    raw_cfg = getattr(self.config, &#34;config&#34;, None)
+    if not isinstance(raw_cfg, dict):
+        return True
+    return is_default_all_context_cfg(raw_cfg)</code></pre>
 </details>
 <div class="desc"></div>
 </dd>
@@ -374,12 +461,23 @@ def current_context(self) -&gt; str:
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def set_active_context(self, name: str):
-    if name not in self.contexts:
-        raise ValueError(f&#34;Context &#39;{name}&#39; does not exist&#34;)
+    if self._supports_tx():
+        prev_context = self.current_context
 
-    prev_context = self.current_context
-    self.config.config[&#34;current_context&#34;] = name
-    self.config._saveconfig(self.config.file)
+        def _mut(cfg):
+            ctxs = cfg.config.get(&#34;contexts&#34;, {&#34;all&#34;: [&#34;.*&#34;]})
+            if name not in ctxs:
+                raise ValueError(f&#34;Context &#39;{name}&#39; does not exist&#34;)
+            cfg.config[&#34;current_context&#34;] = name
+
+        self.config.transactional_update(_mut)
+    else:
+        if name not in self.contexts:
+            raise ValueError(f&#34;Context &#39;{name}&#39; does not exist&#34;)
+
+        prev_context = self.current_context
+        self.config.config[&#34;current_context&#34;] = name
+        self.config._saveconfig(self.config.file)
     can_refresh = (
         self.config._is_context_filtering_enabled_unlocked()
         if (
@@ -410,6 +508,17 @@ def current_context(self) -&gt; str:
     if name == &#34;all&#34;:
         raise ValueError(&#34;Cannot modify default context &#39;all&#39;&#34;)
     self._validate_regexes(regexes)
+
+    if self._supports_tx():
+        def _mut(cfg):
+            ctxs = dict(cfg.config.get(&#34;contexts&#34;, {&#34;all&#34;: [&#34;.*&#34;]}))
+            if name not in ctxs:
+                raise ValueError(f&#34;Context &#39;{name}&#39; does not exist&#34;)
+            ctxs[name] = list(regexes)
+            cfg.config[&#34;contexts&#34;] = ctxs
+
+        self.config.transactional_update(_mut)
+        return
 
     ctxs = self.contexts
     if name not in ctxs:
@@ -487,7 +596,7 @@ def current_context(self) -&gt; str:
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

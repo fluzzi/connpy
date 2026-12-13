@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.auth_utils API documentation</title>
 <meta name="description" content="Pure authentication, composition, masking, sanitization, and rate-limit helpers.">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -288,6 +288,20 @@ el.replaceWith(d);
 </details>
 <div class="desc"><p>Return True when config uses the default unrestricted 'all' context.</p></div>
 </dd>
+<dt id="connpy.auth_utils.is_enc_v2_blob"><code class="name flex">
+<span>def <span class="ident">is_enc_v2_blob</span></span>(<span>value: Any) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def is_enc_v2_blob(value: Any) -&gt; bool:
+    &#34;&#34;&#34;Return True if value looks like an enc:v2 envelope token.&#34;&#34;&#34;
+    return isinstance(value, str) and value.startswith(&#34;enc:v2:&#34;)</code></pre>
+</details>
+<div class="desc"><p>Return True if value looks like an enc:v2 envelope token.</p></div>
+</dd>
 <dt id="connpy.auth_utils.is_rsa_blob"><code class="name flex">
 <span>def <span class="ident">is_rsa_blob</span></span>(<span>value: Any) ‑> bool</span>
 </code></dt>
@@ -368,6 +382,9 @@ el.replaceWith(d);
                 )
             finally:
                 visiting.discard(obj_id)
+
+        if isinstance(val, str) and is_enc_v2_blob(val):
+            return &#34;***&#34;
 
         return val
 
@@ -710,7 +727,15 @@ el.replaceWith(d);
         and cfg[&#34;disable_fallback_on_insecure_hostkey&#34;] is not None
         and not isinstance(cfg[&#34;disable_fallback_on_insecure_hostkey&#34;], bool)
     ):
-        raise ValueError(&#34;Invalid config.disable_fallback_on_insecure_hostkey: expected boolean&#34;)</code></pre>
+        raise ValueError(&#34;Invalid config.disable_fallback_on_insecure_hostkey: expected boolean&#34;)
+    if &#34;unlock_ttl_seconds&#34; in cfg and cfg[&#34;unlock_ttl_seconds&#34;] is not None:
+        _secret_store_module().parse_unlock_ttl(cfg[&#34;unlock_ttl_seconds&#34;])
+    if (
+        &#34;auto_cache_interactive_unlock&#34; in cfg
+        and cfg[&#34;auto_cache_interactive_unlock&#34;] is not None
+        and not isinstance(cfg[&#34;auto_cache_interactive_unlock&#34;], bool)
+    ):
+        raise ValueError(&#34;Invalid config.auto_cache_interactive_unlock: expected boolean&#34;)</code></pre>
 </details>
 <div class="desc"><p>Validate global config auth budget and policy keys.</p></div>
 </dd>
@@ -733,7 +758,7 @@ el.replaceWith(d);
 
     parsed = raw_fallback
     if isinstance(raw_fallback, str):
-        stripped = raw_fallback.strip()
+        stripped = _preserve_scoped_strip(raw_fallback)
         if not stripped:
             return []
         if stripped.startswith((&#34;[&#34;, &#34;{&#34;)):
@@ -1436,7 +1461,7 @@ class AuthCandidate:
     label: str = &#34;&#34;</code></pre>
 </details>
 <div class="desc"><p>Immutable credential candidate entry for primary or backup authentication.</p></div>
-<h3>Class variables</h3>
+<h3>Instance variables</h3>
 <dl>
 <dt id="connpy.auth_utils.AuthCandidate.is_fallback"><code class="name">var <span class="ident">is_fallback</span> : bool</code></dt>
 <dd>
@@ -1476,7 +1501,7 @@ class RuntimeAuthCandidate:
     label: str = &#34;&#34;</code></pre>
 </details>
 <div class="desc"><p>Per-call resolved credential candidate with decrypted secret.</p></div>
-<h3>Class variables</h3>
+<h3>Instance variables</h3>
 <dl>
 <dt id="connpy.auth_utils.RuntimeAuthCandidate.has_password"><code class="name">var <span class="ident">has_password</span> : bool</code></dt>
 <dd>
@@ -1565,6 +1590,7 @@ class RuntimeAuthCandidate:
 <li><code><a title="connpy.auth_utils.host_exact_re" href="#connpy.auth_utils.host_exact_re">host_exact_re</a></code></li>
 <li><code><a title="connpy.auth_utils.is_compose_expression" href="#connpy.auth_utils.is_compose_expression">is_compose_expression</a></code></li>
 <li><code><a title="connpy.auth_utils.is_default_all_context_cfg" href="#connpy.auth_utils.is_default_all_context_cfg">is_default_all_context_cfg</a></code></li>
+<li><code><a title="connpy.auth_utils.is_enc_v2_blob" href="#connpy.auth_utils.is_enc_v2_blob">is_enc_v2_blob</a></code></li>
 <li><code><a title="connpy.auth_utils.is_rsa_blob" href="#connpy.auth_utils.is_rsa_blob">is_rsa_blob</a></code></li>
 <li><code><a title="connpy.auth_utils.mask_node_secrets" href="#connpy.auth_utils.mask_node_secrets">mask_node_secrets</a></code></li>
 <li><code><a title="connpy.auth_utils.match_active_context_patterns" href="#connpy.auth_utils.match_active_context_patterns">match_active_context_patterns</a></code></li>
@@ -1630,7 +1656,7 @@ class RuntimeAuthCandidate:
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

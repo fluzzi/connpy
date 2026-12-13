@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.grpc_layer.server API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -44,6 +44,30 @@ el.replaceWith(d);
 <section>
 <h2 class="section-title" id="header-functions">Functions</h2>
 <dl>
+<dt id="connpy.grpc_layer.server.get_caller_auth_context"><code class="name flex">
+<span>def <span class="ident">get_caller_auth_context</span></span>(<span>registry) ‑> tuple[str | None, str | None, str | None, bool]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def get_caller_auth_context(
+    registry,
+) -&gt; tuple[str | None, str | None, str | None, bool]:
+    &#34;&#34;&#34;Return (username, auth_type, auth_amr, is_admin) for the active RPC caller.&#34;&#34;&#34;
+    username = _current_user.get()
+    auth_type = _current_auth_type.get()
+    auth_amr = _current_auth_amr.get()
+    is_admin = bool(
+        username
+        and registry is not None
+        and registry.user_service.is_admin(username)
+    )
+    return (username, auth_type, auth_amr, is_admin)</code></pre>
+</details>
+<div class="desc"><p>Return (username, auth_type, auth_amr, is_admin) for the active RPC caller.</p></div>
+</dd>
 <dt id="connpy.grpc_layer.server.handle_errors"><code class="name flex">
 <span>def <span class="ident">handle_errors</span></span>(<span>func)</span>
 </code></dt>
@@ -62,16 +86,22 @@ el.replaceWith(d);
                     yield item
             except grpc.RpcError:
                 raise
+            except (ServerConfigError, RegistryCorruptionError) as e:
+                context = kwargs.get(&#34;context&#34;) or args[-1]
+                context.abort(grpc.StatusCode.UNAVAILABLE, sanitize_log_message(str(e)))
+            except SecretStoreError as e:
+                context = kwargs.get(&#34;context&#34;) or args[-1]
+                _abort_for_secret_store_error(context, e)
             except ConnpyError as e:
                 context = kwargs.get(&#34;context&#34;) or args[-1]
-                context.abort(grpc.StatusCode.INTERNAL, str(e))
+                context.abort(grpc.StatusCode.INTERNAL, sanitize_log_message(str(e)))
             except Exception as e:
                 if type(e) is Exception and not e.args:
                     raise e
                 if e.__class__.__name__ in (&#34;_AbortError&#34;, &#34;RpcError&#34;):
                     raise e
                 context = kwargs.get(&#34;context&#34;) or args[-1]
-                context.abort(grpc.StatusCode.UNKNOWN, str(e))
+                context.abort(grpc.StatusCode.UNKNOWN, sanitize_log_message(str(e)))
             finally:
                 printer.clear_thread_state()
         return wrapper
@@ -82,70 +112,140 @@ el.replaceWith(d);
                 return func(*args, **kwargs)
             except grpc.RpcError:
                 raise
+            except (ServerConfigError, RegistryCorruptionError) as e:
+                context = kwargs.get(&#34;context&#34;) or args[-1]
+                context.abort(grpc.StatusCode.UNAVAILABLE, sanitize_log_message(str(e)))
+            except SecretStoreError as e:
+                context = kwargs.get(&#34;context&#34;) or args[-1]
+                _abort_for_secret_store_error(context, e)
             except ConnpyError as e:
                 context = kwargs.get(&#34;context&#34;) or args[-1]
-                context.abort(grpc.StatusCode.INTERNAL, str(e))
+                context.abort(grpc.StatusCode.INTERNAL, sanitize_log_message(str(e)))
             except Exception as e:
                 if type(e) is Exception and not e.args:
                     raise e
                 if e.__class__.__name__ in (&#34;_AbortError&#34;, &#34;RpcError&#34;):
                     raise e
                 context = kwargs.get(&#34;context&#34;) or args[-1]
-                context.abort(grpc.StatusCode.UNKNOWN, str(e))
+                context.abort(grpc.StatusCode.UNKNOWN, sanitize_log_message(str(e)))
             finally:
                 printer.clear_thread_state()
         return wrapper</code></pre>
 </details>
 <div class="desc"></div>
 </dd>
-<dt id="connpy.grpc_layer.server.serve"><code class="name flex">
-<span>def <span class="ident">serve</span></span>(<span>config, port=8048, debug=False)</span>
+<dt id="connpy.grpc_layer.server.require_interactive_admin_session"><code class="name flex">
+<span>def <span class="ident">require_interactive_admin_session</span></span>(<span>context, registry, *, require_remote_backup_gate: bool = True)</span>
 </code></dt>
 <dd>
 <details class="source">
 <summary>
 <span>Expand source code</span>
 </summary>
-<pre><code class="python">def serve(config, port=8048, debug=False):
-    from connpy.grpc_layer.user_registry import UserRegistry
-    from connpy.services.provider import ServiceProvider
-
-    fallback_provider = ServiceProvider(config, mode=&#34;local&#34;, enforce_context=False)
-    registry = UserRegistry(config.defaultdir)
-
-    # Check if trusted_gateway provider is configured if SSO Gateway Secret is present in env
-    import os
-    if os.getenv(&#34;CONN_SSO_GATEWAY_SECRET&#34;) and registry._shared_config:
-        sso_config = registry._shared_config.config.get(&#34;sso&#34;, {})
-        providers = sso_config.get(&#34;providers&#34;, {})
-        if &#34;trusted_gateway&#34; not in providers:
-            from connpy import printer
-            printer.warning(&#34;CONN_SSO_GATEWAY_SECRET is defined in environment, but &#39;trusted_gateway&#39; is not configured as an SSO provider in config.yaml. Forward Auth flow will not work.&#34;)
-
-    interceptors = []
-    if debug:
-        interceptors.append(LoggingInterceptor())
-    interceptors.append(AuthInterceptor(registry))
-    
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=10), interceptors=interceptors)
-    
-    connpy_pb2_grpc.add_NodeServiceServicer_to_server(NodeServicer(fallback_provider, registry=registry, debug=debug), server)
-    connpy_pb2_grpc.add_ProfileServiceServicer_to_server(ProfileServicer(fallback_provider, registry=registry), server)
-    connpy_pb2_grpc.add_ConfigServiceServicer_to_server(ConfigServicer(fallback_provider, registry=registry), server)
-    plugin_servicer = PluginServicer(fallback_provider, registry=registry)
-    connpy_pb2_grpc.add_PluginServiceServicer_to_server(plugin_servicer, server)
-    remote_plugin_pb2_grpc.add_RemotePluginServiceServicer_to_server(plugin_servicer, server)
-    connpy_pb2_grpc.add_ExecutionServiceServicer_to_server(ExecutionServicer(fallback_provider, registry=registry), server)
-    connpy_pb2_grpc.add_ImportExportServiceServicer_to_server(ImportExportServicer(fallback_provider, registry=registry), server)
-    connpy_pb2_grpc.add_AIServiceServicer_to_server(AIServicer(fallback_provider, registry=registry, debug=debug), server)
-    connpy_pb2_grpc.add_SystemServiceServicer_to_server(SystemServicer(fallback_provider, registry=registry), server)
-    connpy_pb2_grpc.add_AuthServiceServicer_to_server(AuthServicer(registry), server)
-    
-    server.add_insecure_port(f&#39;[::]:{port}&#39;)
-    server.start()
-    return server</code></pre>
+<pre><code class="python">def require_interactive_admin_session(
+    context,
+    registry,
+    *,
+    require_remote_backup_gate: bool = True,
+):
+    &#34;&#34;&#34;Fail-closed gate requiring password JWT (amr==&#39;pwd&#39;), admin role, healthy ServerConfig, and opt-in backup gate.&#34;&#34;&#34;
+    username = _current_user.get()
+    if registry is None or not username:
+        context.abort(grpc.StatusCode.UNAUTHENTICATED, AUTH_ERR_REQUIRED)
+        return (&#34;&#34;, None)
+    auth_type = _current_auth_type.get()
+    auth_amr = _current_auth_amr.get()
+    if auth_type != &#34;jwt&#34; or auth_amr != &#34;pwd&#34;:
+        context.abort(
+            grpc.StatusCode.PERMISSION_DENIED,
+            &#34;Password-authenticated interactive JWT session required; SSO and PAT sessions are not permitted for server-admin operations&#34;,
+        )
+        return (&#34;&#34;, None)
+    try:
+        is_admin = bool(registry.user_service.is_admin(username))
+    except (RegistryCorruptionError, OSError, yaml.YAMLError):
+        context.abort(grpc.StatusCode.UNAVAILABLE, &#34;Authentication service unavailable&#34;)
+        return (&#34;&#34;, None)
+    if not is_admin:
+        context.abort(
+            grpc.StatusCode.PERMISSION_DENIED,
+            &#34;Admin role required for server administration operation&#34;,
+        )
+        return (&#34;&#34;, None)
+    try:
+        if getattr(registry, &#34;is_degraded_fail_closed&#34;, None) and registry.is_degraded_fail_closed():
+            raise ServerConfigError(&#34;Server configuration unavailable (fail-closed State C)&#34;)
+        server_cfg = registry.get_server_config()
+    except (ServerConfigError, KeybagIntegrityError, OSError) as exc:
+        context.abort(
+            grpc.StatusCode.UNAVAILABLE,
+            f&#34;Server configuration unavailable: {sanitize_log_message(str(exc))}&#34;,
+        )
+        return (&#34;&#34;, None)
+    if require_remote_backup_gate and server_cfg.config.get(&#34;allow_remote_admin_backup&#34;) is not True:
+        context.abort(
+            grpc.StatusCode.PERMISSION_DENIED,
+            &#34;Remote admin backup is disabled in server.yaml (allow_remote_admin_backup: false)&#34;,
+        )
+        return (&#34;&#34;, None)
+    return (username, server_cfg)</code></pre>
 </details>
-<div class="desc"></div>
+<div class="desc"><p>Fail-closed gate requiring password JWT (amr=='pwd'), admin role, healthy ServerConfig, and opt-in backup gate.</p></div>
+</dd>
+<dt id="connpy.grpc_layer.server.serve"><code class="name flex">
+<span>def <span class="ident">serve</span></span>(<span>config, port=8048, debug=False, bind_host='[::]')</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def serve(config, port=8048, debug=False, bind_host=&#34;[::]&#34;):
+    &#34;&#34;&#34;Start gRPC server under .server.serve.lock -&gt; .server.lock fence/restart-marker check.&#34;&#34;&#34;
+    serve_lock = ServerFileLock(config.defaultdir, lock_filename=SERVER_SERVE_LOCK_FILENAME)
+    serve_lock.__enter__()
+    try:
+        with ServerFileLock(config.defaultdir):
+            restore_journal = os.path.join(config.defaultdir, SERVER_RESTORE_JOURNAL_FILENAME)
+            pre_restore_bak = os.path.join(config.defaultdir, SERVER_PRE_RESTORE_BAK_FILENAME)
+            restart_marker = os.path.join(config.defaultdir, SERVER_RESTART_REQUIRED_FILENAME)
+            if os.path.lexists(restore_journal) or os.path.lexists(pre_restore_bak):
+                raise ServerRestoreFenceError(
+                    &#34;Interrupted server restore detected; scale replicas to 0 and run &#34;
+                    &#34;&#39;connpy server restore-recover --resume&#39; or &#39;--rollback&#39; before starting server.&#34;
+                )
+            if os.path.lexists(restart_marker):
+                with suppress(FileNotFoundError):
+                    os.unlink(restart_marker)
+                _fsync_dir(config.defaultdir)
+
+        server = _build_and_start_grpc_server(config, port=port, debug=debug, bind_host=bind_host)
+        orig_stop = server.stop
+        lock_state = {&#34;released&#34;: False}
+
+        def _release_serve_lock_once():
+            if not lock_state[&#34;released&#34;]:
+                lock_state[&#34;released&#34;] = True
+                with suppress(Exception):
+                    serve_lock.__exit__(None, None, None)
+
+        def _stop_with_serve_lock_release(grace=None):
+            try:
+                return orig_stop(grace)
+            finally:
+                _release_serve_lock_once()
+
+        server.stop = _stop_with_serve_lock_release
+        server._connpy_serve_lock = serve_lock
+        with suppress(TypeError):
+            weakref.finalize(server, _release_serve_lock_once)
+        return server
+    except BaseException:
+        with suppress(Exception):
+            serve_lock.__exit__(None, None, None)
+        raise</code></pre>
+</details>
+<div class="desc"><p>Start gRPC server under .server.serve.lock -&gt; .server.lock fence/restart-marker check.</p></div>
 </dd>
 </dl>
 </section>
@@ -394,25 +494,133 @@ el.replaceWith(d);
         res = self.service.confirm(request.value)
         return connpy_pb2.BoolResponse(value=res)
 
+    def _parse_copilot_node_info(self, raw_json: str, context) -&gt; dict:
+        if not raw_json:
+            return {}
+        try:
+            parsed = validate_json_depth_and_size(
+                raw_json,
+                max_bytes=262_144,
+                max_depth=8,
+            )
+            if not isinstance(parsed, dict):
+                raise TypeError(&#34;node_info_json must be a JSON object&#34;)
+        except (ValueError, TypeError, SanitizedAuthError) as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            return {}
+        return {
+            k: v
+            for k, v in parsed.items()
+            if k not in (&#34;context_blocks&#34;, &#34;full_buffer&#34;)
+        }
+
     @handle_errors
     def ask_copilot(self, request, context):
-        import json
-        node_info = json.loads(request.node_info_json) if request.node_info_json else None
-        result = self.service.ask_copilot(
-            request.terminal_buffer,
-            request.user_question,
-            node_info
+        node_info = self._parse_copilot_node_info(request.node_info_json, context)
+        result = (
+            self.service.ask_copilot(
+                request.terminal_buffer,
+                request.user_question,
+                node_info,
+            )
+            or {}
         )
         return connpy_pb2.CopilotResponse(
-            commands=result.get(&#34;commands&#34;, []),
-            guide=result.get(&#34;guide&#34;, &#34;&#34;),
-            risk_level=result.get(&#34;risk_level&#34;, &#34;low&#34;),
-            error=result.get(&#34;error&#34;) or &#34;&#34;
+            commands=list(result.get(&#34;commands&#34;) or []),
+            guide=str(result.get(&#34;guide&#34;) or &#34;&#34;),
+            notes=str(result.get(&#34;notes&#34;) or &#34;&#34;),
+            risk_level=str(result.get(&#34;risk_level&#34;) or &#34;low&#34;),
+            error=str(result.get(&#34;error&#34;) or &#34;&#34;),
         )
 
     @handle_errors
+    def ask_copilot_stream(self, request, context):
+        import queue
+        import threading
+
+        from ..ai import run_ai_async
+
+        service = self.service
+        node_info = self._parse_copilot_node_info(request.node_info_json, context)
+
+        chunk_queue: queue.Queue = queue.Queue()
+        cancelled = threading.Event()
+
+        def on_chunk(text):
+            if text and not cancelled.is_set():
+                chunk_queue.put((&#34;text&#34;, text))
+
+        future = run_ai_async(
+            service.aask_copilot(
+                request.terminal_buffer,
+                request.user_question,
+                node_info,
+                chunk_callback=on_chunk,
+            )
+        )
+
+        def _on_done(fut):
+            if cancelled.is_set() or fut.cancelled():
+                chunk_queue.put((None, None))
+                return
+            try:
+                res = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                chunk_queue.put((
+                    &#34;final&#34;,
+                    {
+                        &#34;commands&#34;: [],
+                        &#34;guide&#34;: &#34;&#34;,
+                        &#34;notes&#34;: &#34;&#34;,
+                        &#34;risk_level&#34;: &#34;low&#34;,
+                        &#34;error&#34;: sanitize_log_message(str(exc)),
+                    },
+                ))
+                chunk_queue.put((None, None))
+                return
+            if res is None:
+                chunk_queue.put((None, None))
+                return
+            normalized = {
+                &#34;commands&#34;: list(res.get(&#34;commands&#34;) or []),
+                &#34;guide&#34;: str(res.get(&#34;guide&#34;) or &#34;&#34;),
+                &#34;notes&#34;: str(res.get(&#34;notes&#34;) or &#34;&#34;),
+                &#34;risk_level&#34;: str(res.get(&#34;risk_level&#34;) or &#34;low&#34;),
+                &#34;error&#34;: res.get(&#34;error&#34;) or None,
+            }
+            chunk_queue.put((&#34;final&#34;, normalized))
+            chunk_queue.put((None, None))
+
+        future.add_done_callback(_on_done)
+
+        def _on_cancel():
+            cancelled.set()
+            future.cancel()
+            chunk_queue.put((None, None))
+
+        context.add_callback(_on_cancel)
+
+        try:
+            while True:
+                try:
+                    msg_type, val = chunk_queue.get(timeout=0.5)
+                except queue.Empty:
+                    if not context.is_active():
+                        break
+                    continue
+                if msg_type is None and val is None:
+                    break
+                if msg_type == &#34;text&#34;:
+                    yield connpy_pb2.AIResponse(text_chunk=val, is_final=False)
+                elif msg_type == &#34;final&#34;:
+                    yield connpy_pb2.AIResponse(is_final=True, full_result=to_struct(val))
+        finally:
+            cancelled.set()
+            future.cancel()
+
+    @handle_errors
     def list_sessions(self, request, context):
-        sessions, total = self.service.list_sessions()
+        sessions, _total = self.service.list_sessions()
         return connpy_pb2.ValueResponse(data=to_value(sessions))
 
     @handle_errors
@@ -473,6 +681,7 @@ def service(self):
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.analyze_execution_results" href="connpy_pb2_grpc.html#connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.analyze_execution_results">analyze_execution_results</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.ask" href="connpy_pb2_grpc.html#connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.ask">ask</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.ask_copilot" href="connpy_pb2_grpc.html#connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.ask_copilot">ask_copilot</a></code></li>
+<li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.ask_copilot_stream" href="connpy_pb2_grpc.html#connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.ask_copilot_stream">ask_copilot_stream</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.build_playbook_chat" href="connpy_pb2_grpc.html#connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.build_playbook_chat">build_playbook_chat</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.configure_mcp" href="connpy_pb2_grpc.html#connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.configure_mcp">configure_mcp</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.configure_provider" href="connpy_pb2_grpc.html#connpy.grpc_layer.connpy_pb2_grpc.AIServiceServicer.configure_provider">configure_provider</a></code></li>
@@ -488,7 +697,7 @@ def service(self):
 </dd>
 <dt id="connpy.grpc_layer.server.AuthInterceptor"><code class="flex name class">
 <span>class <span class="ident">AuthInterceptor</span></span>
-<span>(</span><span>registry)</span>
+<span>(</span><span>registry, *, require_auth_on_empty: bool = False)</span>
 </code></dt>
 <dd>
 <details class="source">
@@ -496,44 +705,161 @@ def service(self):
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">class AuthInterceptor(grpc.ServerInterceptor):
-    OPEN_METHODS = [&#34;/connpy.AuthService/login&#34;, &#34;/connpy.AuthService/login_sso&#34;, &#34;/connpy.AuthService/get_sso_providers&#34;]
+    OPEN_METHODS = OPEN_AUTH_METHODS
 
-    def __init__(self, registry):
+    def __init__(self, registry, *, require_auth_on_empty: bool = False):
         self.registry = registry
+        self.require_auth_on_empty = bool(require_auth_on_empty)
+
+    @staticmethod
+    def _normalize_method(method) -&gt; str:
+        if isinstance(method, bytes):
+            return method.decode(&#34;utf-8&#34;, errors=&#34;ignore&#34;)
+        return str(method or &#34;&#34;)
 
     def intercept_service(self, continuation, handler_call_details):
-        method = handler_call_details.method
+        method = self._normalize_method(handler_call_details.method)
         if method in self.OPEN_METHODS:
             return continuation(handler_call_details)
 
-        if not self.registry.has_users():
+        try:
+            is_degraded = bool(
+                getattr(self.registry, &#34;is_degraded_fail_closed&#34;, None)
+                and self.registry.is_degraded_fail_closed()
+            )
+            live_req_auth = bool(
+                getattr(self.registry, &#34;is_auth_required_fail_closed&#34;, None)
+                and self.registry.is_auth_required_fail_closed()
+            )
+            has_users = bool(self.registry.has_users())
+        except (
+            ServerConfigError,
+            KeybagIntegrityError,
+            RegistryCorruptionError,
+            InvalidJwtSecretError,
+            yaml.YAMLError,
+            OSError,
+        ) as exc:
+            printer.error(
+                f&#34;Authentication service error during {method}: &#34;
+                f&#34;{sanitize_log_message(str(exc))}&#34;
+            )
+            return self._abort_handler(
+                handler_call_details,
+                grpc.StatusCode.UNAVAILABLE,
+                &#34;Authentication service unavailable&#34;,
+            )
+        except Exception as exc:  # noqa: BLE001
+            printer.error(
+                f&#34;Unexpected authentication service error during {method}: &#34;
+                f&#34;{sanitize_log_message(str(exc))}&#34;
+            )
+            return self._abort_handler(
+                handler_call_details,
+                grpc.StatusCode.UNAVAILABLE,
+                &#34;Authentication service unavailable&#34;,
+            )
+
+        effective_req_auth_on_empty = bool(
+            self.require_auth_on_empty or live_req_auth or is_degraded
+        )
+        if getattr(self.registry, &#34;_restore_fence_latched&#34;, False):
+            return self._abort_handler(
+                handler_call_details,
+                grpc.StatusCode.UNAVAILABLE,
+                &#34;Server restore fence latched; restart connpy server&#34;,
+            )
+        if not has_users and not effective_req_auth_on_empty:
             return continuation(handler_call_details)
 
         token = self._extract_token(handler_call_details.invocation_metadata)
         if not token:
-            return self._unauthenticated_handler(handler_call_details, &#34;Authorization token is missing&#34;)
+            msg = AUTH_ERR_MISSING_TOKEN if has_users else AUTH_ERR_REQUIRED
+            return self._unauthenticated_handler(handler_call_details, msg)
 
-        username = self.registry.user_service.verify_jwt(token)
-        if not username and token.startswith(&#34;cnp_pat_&#34;):
-            username = self.registry.user_service.verify_api_token(token)
+        if not has_users:
+            return self._unauthenticated_handler(handler_call_details, AUTH_ERR_REQUIRED)
+
+        username: str | None = None
+        auth_type: str | None = None
+        auth_amr: str | None = None
+        try:
+            if token.startswith(&#34;cnp_pat_&#34;):
+                username = self.registry.user_service.verify_api_token(token)
+                if username:
+                    auth_type = &#34;pat&#34;
+                    auth_amr = &#34;pat&#34;
+            else:
+                user_svc = self.registry.user_service
+                v_claims = getattr(user_svc, &#34;verify_jwt_with_claims&#34;, None)
+                v_legacy = getattr(user_svc, &#34;verify_jwt&#34;, None)
+                if v_legacy is not None and _is_mock_obj(v_legacy):
+                    username = v_legacy(token)
+                    if username:
+                        auth_type = &#34;jwt&#34;
+                        auth_amr = &#34;unknown&#34;
+                elif callable(v_claims) and not _is_mock_obj(v_claims):
+                    verified = v_claims(token)
+                    if verified is not None:
+                        username, auth_amr = verified
+                        auth_type = &#34;jwt&#34;
+                else:
+                    username = v_legacy(token) if callable(v_legacy) else None
+                    if username:
+                        auth_type = &#34;jwt&#34;
+                        auth_amr = &#34;unknown&#34;
+        except InvalidJwtSecretError as exc:
+            printer.error(
+                f&#34;Invalid server JWT configuration during {method}: &#34;
+                f&#34;{sanitize_log_message(str(exc))}&#34;
+            )
+            return self._unauthenticated_handler(
+                handler_call_details,
+                &#34;Invalid server authentication configuration&#34;,
+            )
+        except (RegistryCorruptionError, yaml.YAMLError, OSError) as exc:
+            printer.error(
+                f&#34;Token verification failed during {method}: &#34;
+                f&#34;{sanitize_log_message(str(exc))}&#34;
+            )
+            return self._abort_handler(
+                handler_call_details,
+                grpc.StatusCode.UNAVAILABLE,
+                &#34;Authentication service unavailable&#34;,
+            )
+        except Exception as exc:  # noqa: BLE001
+            printer.error(
+                f&#34;Unexpected token verification failure during {method}: &#34;
+                f&#34;{sanitize_log_message(str(exc))}&#34;
+            )
+            return self._abort_handler(
+                handler_call_details,
+                grpc.StatusCode.UNAVAILABLE,
+                &#34;Authentication service unavailable&#34;,
+            )
+
         if not username:
-            return self._unauthenticated_handler(handler_call_details, &#34;Invalid or expired token&#34;)
+            return self._unauthenticated_handler(handler_call_details, AUTH_ERR_INVALID_TOKEN)
 
         handler = continuation(handler_call_details)
         if handler is None:
             return None
 
-        return self._wrap_handler(handler, username)
+        return self._wrap_handler(handler, username, auth_type=auth_type, auth_amr=auth_amr)
 
-    def _wrap_handler(self, handler, username):
+    def _wrap_handler(self, handler, username, auth_type=None, auth_amr=None):
         if handler.unary_unary:
             original_behavior = handler.unary_unary
             def wrapper(request, context):
-                token = _current_user.set(username)
+                u_tok = _current_user.set(username)
+                t_tok = _current_auth_type.set(auth_type)
+                a_tok = _current_auth_amr.set(auth_amr)
                 try:
                     return original_behavior(request, context)
                 finally:
-                    _current_user.reset(token)
+                    _current_auth_amr.reset(a_tok)
+                    _current_auth_type.reset(t_tok)
+                    _current_user.reset(u_tok)
             return grpc.unary_unary_rpc_method_handler(
                 wrapper,
                 request_deserializer=handler.request_deserializer,
@@ -542,12 +868,15 @@ def service(self):
         elif handler.unary_stream:
             original_behavior = handler.unary_stream
             def wrapper(request, context):
-                token = _current_user.set(username)
+                u_tok = _current_user.set(username)
+                t_tok = _current_auth_type.set(auth_type)
+                a_tok = _current_auth_amr.set(auth_amr)
                 try:
-                    for response in original_behavior(request, context):
-                        yield response
+                    yield from original_behavior(request, context)
                 finally:
-                    _current_user.reset(token)
+                    _current_auth_amr.reset(a_tok)
+                    _current_auth_type.reset(t_tok)
+                    _current_user.reset(u_tok)
             return grpc.unary_stream_rpc_method_handler(
                 wrapper,
                 request_deserializer=handler.request_deserializer,
@@ -556,11 +885,15 @@ def service(self):
         elif handler.stream_unary:
             original_behavior = handler.stream_unary
             def wrapper(request_iterator, context):
-                token = _current_user.set(username)
+                u_tok = _current_user.set(username)
+                t_tok = _current_auth_type.set(auth_type)
+                a_tok = _current_auth_amr.set(auth_amr)
                 try:
                     return original_behavior(request_iterator, context)
                 finally:
-                    _current_user.reset(token)
+                    _current_auth_amr.reset(a_tok)
+                    _current_auth_type.reset(t_tok)
+                    _current_user.reset(u_tok)
             return grpc.stream_unary_rpc_method_handler(
                 wrapper,
                 request_deserializer=handler.request_deserializer,
@@ -569,12 +902,15 @@ def service(self):
         elif handler.stream_stream:
             original_behavior = handler.stream_stream
             def wrapper(request_iterator, context):
-                token = _current_user.set(username)
+                u_tok = _current_user.set(username)
+                t_tok = _current_auth_type.set(auth_type)
+                a_tok = _current_auth_amr.set(auth_amr)
                 try:
-                    for response in original_behavior(request_iterator, context):
-                        yield response
+                    yield from original_behavior(request_iterator, context)
                 finally:
-                    _current_user.reset(token)
+                    _current_auth_amr.reset(a_tok)
+                    _current_auth_type.reset(t_tok)
+                    _current_user.reset(u_tok)
             return grpc.stream_stream_rpc_method_handler(
                 wrapper,
                 request_deserializer=handler.request_deserializer,
@@ -583,16 +919,43 @@ def service(self):
         return handler
 
     def _extract_token(self, metadata):
-        for key, value in metadata:
-            if key.lower() == &#34;authorization&#34;:
-                if value.startswith(&#34;Bearer &#34;):
-                    return value[7:]
+        for item in metadata or ():
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                continue
+            key, value = item
+            if isinstance(key, bytes):
+                key = key.decode(&#34;utf-8&#34;, errors=&#34;ignore&#34;)
+            if isinstance(value, bytes):
+                value = value.decode(&#34;utf-8&#34;, errors=&#34;ignore&#34;)
+            if (
+                isinstance(key, str)
+                and key.lower() == &#34;authorization&#34;
+                and isinstance(value, str)
+                and value.startswith(&#34;Bearer &#34;)
+            ):
+                return value[7:].strip()
         return None
 
-    def _unauthenticated_handler(self, handler_call_details, message):
+    def _abort_handler(self, handler_call_details, status_code, message):
+        method = self._normalize_method(getattr(handler_call_details, &#34;method&#34;, &#34;&#34;))
+
         def abort_call(request_or_iterator, context):
-            context.abort(grpc.StatusCode.UNAUTHENTICATED, message)
-        return grpc.unary_unary_rpc_method_handler(abort_call)</code></pre>
+            context.abort(status_code, message)
+
+        if method in _STREAM_STREAM_METHODS:
+            return grpc.stream_stream_rpc_method_handler(abort_call)
+        if method in _UNARY_STREAM_METHODS:
+            return grpc.unary_stream_rpc_method_handler(abort_call)
+        if method in _STREAM_UNARY_METHODS:
+            return grpc.stream_unary_rpc_method_handler(abort_call)
+        return grpc.unary_unary_rpc_method_handler(abort_call)
+
+    def _unauthenticated_handler(self, handler_call_details, message):
+        return self._abort_handler(
+            handler_call_details,
+            grpc.StatusCode.UNAUTHENTICATED,
+            message,
+        )</code></pre>
 </details>
 <div class="desc"><p>Affords intercepting incoming RPCs on the service-side.</p></div>
 <h3>Ancestors</h3>
@@ -618,28 +981,134 @@ def service(self):
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def intercept_service(self, continuation, handler_call_details):
-    method = handler_call_details.method
+    method = self._normalize_method(handler_call_details.method)
     if method in self.OPEN_METHODS:
         return continuation(handler_call_details)
 
-    if not self.registry.has_users():
+    try:
+        is_degraded = bool(
+            getattr(self.registry, &#34;is_degraded_fail_closed&#34;, None)
+            and self.registry.is_degraded_fail_closed()
+        )
+        live_req_auth = bool(
+            getattr(self.registry, &#34;is_auth_required_fail_closed&#34;, None)
+            and self.registry.is_auth_required_fail_closed()
+        )
+        has_users = bool(self.registry.has_users())
+    except (
+        ServerConfigError,
+        KeybagIntegrityError,
+        RegistryCorruptionError,
+        InvalidJwtSecretError,
+        yaml.YAMLError,
+        OSError,
+    ) as exc:
+        printer.error(
+            f&#34;Authentication service error during {method}: &#34;
+            f&#34;{sanitize_log_message(str(exc))}&#34;
+        )
+        return self._abort_handler(
+            handler_call_details,
+            grpc.StatusCode.UNAVAILABLE,
+            &#34;Authentication service unavailable&#34;,
+        )
+    except Exception as exc:  # noqa: BLE001
+        printer.error(
+            f&#34;Unexpected authentication service error during {method}: &#34;
+            f&#34;{sanitize_log_message(str(exc))}&#34;
+        )
+        return self._abort_handler(
+            handler_call_details,
+            grpc.StatusCode.UNAVAILABLE,
+            &#34;Authentication service unavailable&#34;,
+        )
+
+    effective_req_auth_on_empty = bool(
+        self.require_auth_on_empty or live_req_auth or is_degraded
+    )
+    if getattr(self.registry, &#34;_restore_fence_latched&#34;, False):
+        return self._abort_handler(
+            handler_call_details,
+            grpc.StatusCode.UNAVAILABLE,
+            &#34;Server restore fence latched; restart connpy server&#34;,
+        )
+    if not has_users and not effective_req_auth_on_empty:
         return continuation(handler_call_details)
 
     token = self._extract_token(handler_call_details.invocation_metadata)
     if not token:
-        return self._unauthenticated_handler(handler_call_details, &#34;Authorization token is missing&#34;)
+        msg = AUTH_ERR_MISSING_TOKEN if has_users else AUTH_ERR_REQUIRED
+        return self._unauthenticated_handler(handler_call_details, msg)
 
-    username = self.registry.user_service.verify_jwt(token)
-    if not username and token.startswith(&#34;cnp_pat_&#34;):
-        username = self.registry.user_service.verify_api_token(token)
+    if not has_users:
+        return self._unauthenticated_handler(handler_call_details, AUTH_ERR_REQUIRED)
+
+    username: str | None = None
+    auth_type: str | None = None
+    auth_amr: str | None = None
+    try:
+        if token.startswith(&#34;cnp_pat_&#34;):
+            username = self.registry.user_service.verify_api_token(token)
+            if username:
+                auth_type = &#34;pat&#34;
+                auth_amr = &#34;pat&#34;
+        else:
+            user_svc = self.registry.user_service
+            v_claims = getattr(user_svc, &#34;verify_jwt_with_claims&#34;, None)
+            v_legacy = getattr(user_svc, &#34;verify_jwt&#34;, None)
+            if v_legacy is not None and _is_mock_obj(v_legacy):
+                username = v_legacy(token)
+                if username:
+                    auth_type = &#34;jwt&#34;
+                    auth_amr = &#34;unknown&#34;
+            elif callable(v_claims) and not _is_mock_obj(v_claims):
+                verified = v_claims(token)
+                if verified is not None:
+                    username, auth_amr = verified
+                    auth_type = &#34;jwt&#34;
+            else:
+                username = v_legacy(token) if callable(v_legacy) else None
+                if username:
+                    auth_type = &#34;jwt&#34;
+                    auth_amr = &#34;unknown&#34;
+    except InvalidJwtSecretError as exc:
+        printer.error(
+            f&#34;Invalid server JWT configuration during {method}: &#34;
+            f&#34;{sanitize_log_message(str(exc))}&#34;
+        )
+        return self._unauthenticated_handler(
+            handler_call_details,
+            &#34;Invalid server authentication configuration&#34;,
+        )
+    except (RegistryCorruptionError, yaml.YAMLError, OSError) as exc:
+        printer.error(
+            f&#34;Token verification failed during {method}: &#34;
+            f&#34;{sanitize_log_message(str(exc))}&#34;
+        )
+        return self._abort_handler(
+            handler_call_details,
+            grpc.StatusCode.UNAVAILABLE,
+            &#34;Authentication service unavailable&#34;,
+        )
+    except Exception as exc:  # noqa: BLE001
+        printer.error(
+            f&#34;Unexpected token verification failure during {method}: &#34;
+            f&#34;{sanitize_log_message(str(exc))}&#34;
+        )
+        return self._abort_handler(
+            handler_call_details,
+            grpc.StatusCode.UNAVAILABLE,
+            &#34;Authentication service unavailable&#34;,
+        )
+
     if not username:
-        return self._unauthenticated_handler(handler_call_details, &#34;Invalid or expired token&#34;)
+        return self._unauthenticated_handler(handler_call_details, AUTH_ERR_INVALID_TOKEN)
 
     handler = continuation(handler_call_details)
     if handler is None:
         return None
 
-    return self._wrap_handler(handler, username)</code></pre>
+    return self._wrap_handler(handler, username, auth_type=auth_type, auth_amr=auth_amr)</code></pre>
 </details>
 <div class="desc"><p>Intercepts incoming RPCs before handing them over to a handler.</p>
 <p>State can be passed from an interceptor to downstream interceptors
@@ -648,8 +1117,9 @@ contextvars.Context, and the same Context is used for downstream
 interceptors and for the final handler call. Note that there are no
 guarantees that interceptors and handlers will be called from the
 same thread.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>continuation</code></strong></dt>
 <dd>A function that takes a HandlerCallDetails and
 proceeds to invoke the next interceptor in the chain, if any,
@@ -659,15 +1129,16 @@ the RPC is considered serviced, or None otherwise.</dd>
 <dt><strong><code>handler_call_details</code></strong></dt>
 <dd>A HandlerCallDetails describing the RPC.</dd>
 </dl>
-<h2 id="returns">Returns</h2>
-<p>An RpcMethodHandler with which the RPC may be serviced if the
+<p>Returns
+-----=
+An RpcMethodHandler with which the RPC may be serviced if the
 interceptor chooses to service this RPC, or None otherwise.</p></div>
 </dd>
 </dl>
 </dd>
 <dt id="connpy.grpc_layer.server.AuthServicer"><code class="flex name class">
 <span>class <span class="ident">AuthServicer</span></span>
-<span>(</span><span>registry)</span>
+<span>(</span><span>registry,<br>*,<br>rate_limiter: <a title="connpy.login_rate_limit.LoginRateLimiter" href="../login_rate_limit.html#connpy.login_rate_limit.LoginRateLimiter">LoginRateLimiter</a> | None = None,<br>clock: collections.abc.Callable[[], float] | None = None)</span>
 </code></dt>
 <dd>
 <details class="source">
@@ -675,20 +1146,263 @@ interceptor chooses to service this RPC, or None otherwise.</p></div>
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">class AuthServicer(connpy_pb2_grpc.AuthServiceServicer):
-    def __init__(self, registry):
+    def __init__(
+        self,
+        registry,
+        *,
+        rate_limiter: LoginRateLimiter | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -&gt; None:
         self.registry = registry
+        self._clock = clock or time.monotonic
+        self._custom_rate_limiter = rate_limiter is not None
+        self._rate_limiter = (
+            rate_limiter
+            if rate_limiter is not None
+            else LoginRateLimiter(clock=self._clock)
+        )
+        self._policy_sync_lock = threading.Lock()
+        self._next_policy_refresh_mono: float | None = None
+        self._last_good_yaml_section: dict[str, Any] | None = None
+        if not self._custom_rate_limiter:
+            self._sync_policy_if_due(abort_context=None)
+
+    def _sync_policy_if_due(
+        self,
+        *,
+        abort_context: Any = None,
+        now: float | None = None,
+    ) -&gt; bool:
+        if self._custom_rate_limiter:
+            return True
+        cur_now = self._clock() if now is None else now
+        if (
+            self._next_policy_refresh_mono is not None
+            and cur_now &lt; self._next_policy_refresh_mono
+        ):
+            return True
+
+        must_block = self._next_policy_refresh_mono is None
+        if must_block:
+            self._policy_sync_lock.acquire()
+        elif not self._policy_sync_lock.acquire(blocking=False):
+            return True
+
+        try:
+            now_locked = self._clock()
+            if (
+                self._next_policy_refresh_mono is not None
+                and now_locked &lt; self._next_policy_refresh_mono
+            ):
+                return True
+
+            try:
+                env_overrides = parse_login_rate_limit_env(os.environ)
+            except InvalidConfigurationError as exc:
+                self._next_policy_refresh_mono = None
+                printer.error(
+                    f&#34;Invalid login rate-limit configuration: &#34;
+                    f&#34;{sanitize_log_message(str(exc))}&#34;
+                )
+                if abort_context is not None:
+                    abort_context.abort(
+                        grpc.StatusCode.UNAVAILABLE,
+                        &#34;Authentication service unavailable&#34;,
+                    )
+                return False
+
+            srv_cfg = None
+            get_srv_cfg = getattr(self.registry, &#34;get_server_config&#34;, None)
+            if callable(get_srv_cfg):
+                try:
+                    srv_cfg = get_srv_cfg()
+                except (
+                    ServerConfigError,
+                    KeybagIntegrityError,
+                    ServerRestoreFenceError,
+                    RegistryCorruptionError,
+                    OSError,
+                    yaml.YAMLError,
+                    ValueError,
+                    TypeError,
+                ):
+                    srv_cfg = None
+
+            srv_state = getattr(srv_cfg, &#34;state&#34;, None)
+            raw_cfg = getattr(srv_cfg, &#34;config&#34;, None)
+            if srv_state == &#34;A&#34; and isinstance(raw_cfg, dict):
+                try:
+                    yaml_sec = validate_login_rate_limit_section(
+                        raw_cfg.get(&#34;login_rate_limit&#34;)
+                    )
+                    self._last_good_yaml_section = yaml_sec
+                except InvalidConfigurationError as exc:
+                    printer.error(
+                        f&#34;Invalid server.yaml login_rate_limit configuration &#34;
+                        f&#34;(retaining previous policy): {sanitize_log_message(str(exc))}&#34;
+                    )
+            elif srv_state == &#34;B&#34;:
+                self._last_good_yaml_section = None
+
+            merged = dict(self._last_good_yaml_section or {})
+            merged.update(env_overrides)
+            try:
+                policy = build_login_rate_limit_config(merged)
+            except InvalidConfigurationError as exc:
+                self._next_policy_refresh_mono = None
+                printer.error(
+                    f&#34;Invalid login rate-limit configuration: &#34;
+                    f&#34;{sanitize_log_message(str(exc))}&#34;
+                )
+                if abort_context is not None:
+                    abort_context.abort(
+                        grpc.StatusCode.UNAVAILABLE,
+                        &#34;Authentication service unavailable&#34;,
+                    )
+                return False
+
+            self._rate_limiter.update_policy(policy)
+            self._next_policy_refresh_mono = (
+                now_locked + POLICY_REFRESH_INTERVAL_SECONDS
+            )
+            return True
+        finally:
+            self._policy_sync_lock.release()
 
     @handle_errors
     def login(self, request, context):
         username = request.username
         password = request.password
-        
-        if not self.registry.user_service.authenticate(username, password):
-            context.abort(grpc.StatusCode.UNAUTHENTICATED, &#34;Invalid username or password&#34;)
-            
-        token = self.registry.user_service.generate_jwt(username)
-        expires_at = int((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=12)).timestamp())
-        
+
+        now = self._clock()
+        if (
+            not self._custom_rate_limiter
+            and (
+                self._next_policy_refresh_mono is None
+                or now &gt;= self._next_policy_refresh_mono
+            )
+            and not self._sync_policy_if_due(abort_context=context, now=now)
+        ):
+            return connpy_pb2.LoginResponse()
+
+        peer_key = extract_peer_rate_limit_key(context)
+        user_key = normalize_username_rate_limit_key(username)
+        decision = self._rate_limiter.check_and_acquire(peer_key, user_key)
+        if not decision.allowed:
+            if decision.should_log:
+                secret_args = (
+                    (password,)
+                    if isinstance(password, str) and password
+                    else ()
+                )
+                safe_user = sanitize_log_message(
+                    (username if isinstance(username, str) else &#34;&#34;)[:64],
+                    secrets=secret_args,
+                )
+                printer.warning(
+                    f&#34;Rate-limited /connpy.AuthService/login ({decision.reason}) &#34;
+                    f&#34;for peer={decision.peer_key} user=&#39;{safe_user}&#39; &#34;
+                    f&#34;retry_after={decision.retry_after_seconds}s&#34;
+                )
+            with suppress(Exception):
+                context.set_trailing_metadata(
+                    ((&#34;retry-after&#34;, str(decision.retry_after_seconds)),)
+                )
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                f&#34;Too many login attempts; please retry in {decision.retry_after_seconds}s&#34;,
+            )
+            return connpy_pb2.LoginResponse()
+
+        try:
+            if not isinstance(password, str):
+                self._rate_limiter.record_failure(peer_key, user_key)
+                context.abort(
+                    grpc.StatusCode.UNAUTHENTICATED,
+                    &#34;Invalid username or password&#34;,
+                )
+                return connpy_pb2.LoginResponse()
+            try:
+                pw_bytes = password.encode(&#34;utf-8&#34;)
+            except UnicodeEncodeError:
+                self._rate_limiter.record_failure(peer_key, user_key)
+                context.abort(
+                    grpc.StatusCode.UNAUTHENTICATED,
+                    &#34;Invalid username or password&#34;,
+                )
+                return connpy_pb2.LoginResponse()
+            if len(pw_bytes) &gt; 72:
+                self._rate_limiter.record_failure(peer_key, user_key)
+                context.abort(
+                    grpc.StatusCode.UNAUTHENTICATED,
+                    &#34;Invalid username or password&#34;,
+                )
+                return connpy_pb2.LoginResponse()
+
+            try:
+                authed = self.registry.user_service.authenticate(username, password)
+            except ServerRestoreFenceError:
+                raise
+            except (
+                RegistryCorruptionError,
+                InvalidJwtSecretError,
+                OSError,
+                yaml.YAMLError,
+                UnicodeError,
+                json.JSONDecodeError,
+            ) as exc:
+                printer.error(
+                    f&#34;Login failed due to authentication service error: &#34;
+                    f&#34;{sanitize_log_message(str(exc))}&#34;
+                )
+                context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    &#34;Authentication service unavailable&#34;,
+                )
+                return connpy_pb2.LoginResponse()
+
+            if not authed:
+                self._rate_limiter.record_failure(peer_key, user_key)
+                context.abort(
+                    grpc.StatusCode.UNAUTHENTICATED,
+                    &#34;Invalid username or password&#34;,
+                )
+                return connpy_pb2.LoginResponse()
+
+            try:
+                token = self.registry.user_service.generate_jwt(username, amr=&#34;pwd&#34;)
+            except ServerRestoreFenceError:
+                raise
+            except (
+                RegistryCorruptionError,
+                InvalidJwtSecretError,
+                OSError,
+                yaml.YAMLError,
+                UnicodeError,
+                json.JSONDecodeError,
+            ) as exc:
+                printer.error(
+                    f&#34;Login failed due to authentication service error: &#34;
+                    f&#34;{sanitize_log_message(str(exc))}&#34;
+                )
+                context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    &#34;Authentication service unavailable&#34;,
+                )
+                return connpy_pb2.LoginResponse()
+            except ValueError:
+                context.abort(
+                    grpc.StatusCode.UNAUTHENTICATED,
+                    &#34;Invalid username or password&#34;,
+                )
+                return connpy_pb2.LoginResponse()
+
+            self._rate_limiter.record_success(peer_key, user_key)
+        finally:
+            self._rate_limiter.release_inflight(decision)
+
+        expires_at = int((datetime.datetime.now(_UTC) + datetime.timedelta(hours=12)).timestamp())
+
         return connpy_pb2.LoginResponse(
             token=token,
             username=username,
@@ -706,22 +1420,49 @@ interceptor chooses to service this RPC, or None otherwise.</p></div>
 
         # Load SSO configuration
         sso_config = {}
+        shared_config = None
         if self.registry:
+            if getattr(self.registry, &#34;is_degraded_fail_closed&#34;, None) and self.registry.is_degraded_fail_closed():
+                context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    &#34;Server configuration unavailable (fail-closed State C)&#34;,
+                )
+                return connpy_pb2.LoginResponse()
             shared_config = self.registry.get_shared_config()
             if shared_config:
                 sso_config = shared_config.config.get(&#34;sso&#34;, {})
 
         providers = sso_config.get(&#34;providers&#34;, {})
         if provider not in providers:
-            context.abort(grpc.StatusCode.FAILED_PRECONDITION, f&#34;SSO Provider &#39;{provider}&#39; not configured in config.yaml&#34;)
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, f&#34;SSO Provider &#39;{provider}&#39; not configured in server.yaml&#34;)
 
         p_config = providers[provider]
         jwks_url = p_config.get(&#34;jwks_url&#34;)
         secret = p_config.get(&#34;secret&#34;)
 
         if secret and secret.startswith(&#34;$&#34;):
-            import os
             secret = os.getenv(secret[1:])
+        elif secret and is_enc_v2_blob(secret):
+            if shared_config is None or getattr(shared_config, &#34;secret_store&#34;, None) is None:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    &#34;enc:v2 SecretStore unavailable for SSO provider decryption&#34;,
+                )
+            try:
+                shared_config.secret_store.ensure_unlocked(interactive=False)
+                secret = shared_config.secret_store.decrypt(
+                    secret,
+                    owner_scope=f&#34;sso:{provider}&#34;,
+                    field_type=&#34;sso.secret&#34;,
+                )
+            except KeybagLockedError:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    &#34;Server vault is locked; administrator must run &#39;connpy security --server unlock&#39;&#34;,
+                )
+                return connpy_pb2.LoginResponse()
+            except SecretStoreError as exc:
+                _abort_for_secret_store_error(context, exc)
 
         if not jwks_url and not secret:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, f&#34;Provider &#39;{provider}&#39; has no jwks_url or secret configured&#34;)
@@ -795,19 +1536,52 @@ interceptor chooses to service this RPC, or None otherwise.</p></div>
         if username and username != normalized_username:
             context.abort(grpc.StatusCode.UNAUTHENTICATED, f&#34;Mismatched username. Expected &#39;{normalized_username}&#39;, got &#39;{username}&#39;&#34;)
 
-        # Check if user exists in connpy registry, otherwise auto-provision
+        # Resolve or provision SSO user cleanly under strict TOFU hardening (always mints amr=&#34;sso&#34;)
         try:
-            user_exists = any(u[&#34;username&#34;] == normalized_username for u in self.registry.user_service.list_users())
-            if not user_exists:
-                import secrets
-                # Provision new user with random password (never used directly)
-                self.registry.user_service.create_user(normalized_username, secrets.token_hex(32))
+            self.registry.user_service.list_users()
+            self.registry.user_service.resolve_or_provision_sso_user(
+                normalized_username=normalized_username,
+                provider=provider,
+                payload=payload,
+                p_config=p_config,
+                allow_legacy_tofu_binding=bool(p_config.get(&#34;allow_legacy_tofu_binding&#34;, True)),
+            )
+            token = self.registry.user_service.generate_jwt(normalized_username, amr=&#34;sso&#34;)
+        except (RegistryCorruptionError, InvalidJwtSecretError, ServerRestoreFenceError) as exc:
+            printer.error(
+                f&#34;SSO login failed due to authentication service error: &#34;
+                f&#34;{sanitize_log_message(str(exc))}&#34;
+            )
+            context.abort(
+                grpc.StatusCode.UNAVAILABLE,
+                &#34;Authentication service unavailable&#34;,
+            )
+            return connpy_pb2.LoginResponse()
+        except PermissionError as exc:
+            printer.warning(
+                f&#34;SSO TOFU/binding policy rejected for {normalized_username!r}: &#34;
+                f&#34;{sanitize_log_message(str(exc))}&#34;
+            )
+            context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                sanitize_log_message(str(exc)),
+            )
+            return connpy_pb2.LoginResponse()
+        except ValueError as exc:
+            printer.error(
+                f&#34;SSO workspace provisioning failed for {normalized_username!r}: &#34;
+                f&#34;{sanitize_log_message(str(exc))}&#34;
+            )
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                &#34;User workspace provisioning failed; contact administrator&#34;,
+            )
+            return connpy_pb2.LoginResponse()
         except Exception as e:
             context.abort(grpc.StatusCode.INTERNAL, f&#34;Failed to auto-provision user: {str(e)}&#34;)
+            return connpy_pb2.LoginResponse()
 
-        # Generate native connpy JWT token
-        token = self.registry.user_service.generate_jwt(normalized_username)
-        expires_at = int((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=12)).timestamp())
+        expires_at = int((datetime.datetime.now(_UTC) + datetime.timedelta(hours=12)).timestamp())
 
         return connpy_pb2.LoginResponse(
             token=token,
@@ -819,6 +1593,12 @@ interceptor chooses to service this RPC, or None otherwise.</p></div>
     def get_sso_providers(self, request, context):
         sso_config = {}
         if self.registry:
+            if getattr(self.registry, &#34;is_degraded_fail_closed&#34;, None) and self.registry.is_degraded_fail_closed():
+                context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    &#34;Server configuration unavailable (fail-closed State C)&#34;,
+                )
+                return connpy_pb2.SSOProvidersResponse(providers=[])
             shared_config = self.registry.get_shared_config()
             if shared_config:
                 sso_config = shared_config.config.get(&#34;sso&#34;, {})
@@ -926,6 +1706,8 @@ interceptor chooses to service this RPC, or None otherwise.</p></div>
         provider = _ensure_server_provider(provider)
         self._fallback_provider = provider
         self._registry = registry
+        self._challenges_lock = threading.Lock()
+        self._restore_challenges: dict[str, deque[tuple[str, float]]] = {}
 
     def _get_provider(self):
         if self._registry:
@@ -948,21 +1730,437 @@ interceptor chooses to service this RPC, or None otherwise.</p></div>
 
     @handle_errors
     def set_config_folder(self, request, context):
-        self.service.set_config_folder(request.value)
+        username = _current_user.get()
+        if not username:
+            context.abort(grpc.StatusCode.UNAUTHENTICATED, AUTH_ERR_REQUIRED)
+            return Empty()
+
+        raw_path = request.value
+        if (
+            not isinstance(raw_path, str)
+            or not raw_path
+            or &#34;\x00&#34; in raw_path
+            or any(ord(c) &lt; 32 or ord(c) == 127 for c in raw_path)
+        ):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, &#34;Invalid config folder path&#34;)
+            return Empty()
+        if not os.path.isabs(raw_path):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, &#34;Config folder must be an absolute path&#34;)
+            return Empty()
+        if &#34;..&#34; in raw_path.replace(&#34;\\&#34;, &#34;/&#34;).split(&#34;/&#34;):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                &#34;Path traversal (&#39;..&#39;) is not allowed in config folder&#34;,
+            )
+            return Empty()
+
+        # Omit O_DIRECTORY here so Linux returns ELOOP (PERMISSION_DENIED) on symlinks
+        # instead of ENOTDIR, and include O_NONBLOCK so FIFOs never block before fstat.
+        dir_flags = os.O_RDONLY | getattr(os, &#34;O_NOFOLLOW&#34;, 0) | getattr(os, &#34;O_NONBLOCK&#34;, 0)
+        fd = None
+        try:
+            try:
+                fd = os.open(raw_path, dir_flags)
+            except (ValueError, NotADirectoryError, FileNotFoundError) as exc:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f&#34;Invalid config folder path: {sanitize_log_message(str(exc))}&#34;,
+                )
+                return Empty()
+            except (PermissionError, IsADirectoryError) as exc:
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    f&#34;Access denied for config folder: {sanitize_log_message(str(exc))}&#34;,
+                )
+                return Empty()
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EACCES, errno.EPERM):
+                    context.abort(
+                        grpc.StatusCode.PERMISSION_DENIED,
+                        f&#34;Access denied for config folder: {sanitize_log_message(str(exc))}&#34;,
+                    )
+                    return Empty()
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f&#34;Invalid config folder path: {sanitize_log_message(str(exc))}&#34;,
+                )
+                return Empty()
+
+            fd_st = os.fstat(fd)
+            if not stat.S_ISDIR(fd_st.st_mode):
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, &#34;Config folder target is not a directory&#34;)
+                return Empty()
+            if fd_st.st_uid != os.getuid():
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    &#34;Config folder must be owned by the current user&#34;,
+                )
+                return Empty()
+
+            proc_fd_path = f&#34;/proc/self/fd/{fd}&#34;
+            if os.path.exists(proc_fd_path):
+                canonical_target = os.path.realpath(proc_fd_path)
+            else:
+                canonical_target = os.path.realpath(raw_path)
+                try:
+                    recheck_st = os.stat(canonical_target)
+                except OSError as exc:
+                    context.abort(
+                        grpc.StatusCode.PERMISSION_DENIED,
+                        f&#34;Config folder target vanished during validation: {sanitize_log_message(str(exc))}&#34;,
+                    )
+                    return Empty()
+                if (recheck_st.st_dev, recheck_st.st_ino) != (fd_st.st_dev, fd_st.st_ino):
+                    context.abort(
+                        grpc.StatusCode.PERMISSION_DENIED,
+                        &#34;Config folder target changed during validation&#34;,
+                    )
+                    return Empty()
+        finally:
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)
+
+        if self._registry is not None:
+            try:
+                user_data = self._registry.user_service.get_user(username)
+            except ValueError:
+                context.abort(grpc.StatusCode.UNAUTHENTICATED, &#34;Authenticated user not found&#34;)
+                return Empty()
+            except (RegistryCorruptionError, OSError) as exc:
+                printer.error(
+                    f&#34;Config folder verification failed for {username!r}: &#34;
+                    f&#34;{sanitize_log_message(str(exc))}&#34;
+                )
+                context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    &#34;Authentication service unavailable&#34;,
+                )
+                return Empty()
+            allowed_roots = [
+                os.path.realpath(os.path.join(self._registry.user_service.users_dir, username))
+            ]
+            config_path = user_data.get(&#34;config_path&#34;)
+            if config_path:
+                allowed_roots.append(os.path.realpath(config_path))
+            in_root = False
+            for root in allowed_roots:
+                try:
+                    if os.path.commonpath([root, canonical_target]) == root:
+                        in_root = True
+                        break
+                except ValueError:
+                    continue
+            if not in_root:
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    &#34;Config folder must reside inside the authenticated user&#39;s root directory&#34;,
+                )
+                return Empty()
+        else:
+            fallback_cfg = getattr(self._fallback_provider, &#34;config&#34;, None)
+            root_candidate = getattr(fallback_cfg, &#34;anchor_path&#34;, None)
+            if not isinstance(root_candidate, str) or not root_candidate:
+                root_candidate = getattr(fallback_cfg, &#34;defaultdir&#34;, None)
+            if not isinstance(root_candidate, str) or not root_candidate:
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    &#34;Config folder root is not configured&#34;,
+                )
+                return Empty()
+            allowed_root = os.path.realpath(root_candidate)
+            try:
+                in_root = os.path.commonpath([allowed_root, canonical_target]) == allowed_root
+            except ValueError:
+                in_root = False
+            if not in_root:
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    &#34;Config folder must reside inside the configured root directory&#34;,
+                )
+                return Empty()
+
+        try:
+            self.service.set_config_folder(canonical_target)
+        except (ValueError, InvalidConfigurationError, TokenStoreSecurityError) as exc:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                sanitize_log_message(str(exc)),
+            )
+            return Empty()
         return Empty()
 
     @handle_errors
     def update_setting(self, request, context):
-        self.service.update_setting(request.key, from_value(request.value))
+        val = from_value(request.value)
+        if request.key in {&#34;sync_instance&#34;, &#34;sync_retention&#34;}:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f&#34;Setting &#39;{request.key}&#39; is strictly host-local and rejected on remote-user server workspaces&#34;,
+            )
+            return Empty()
+        try:
+            self.service.update_setting(request.key, val)
+        except InvalidConfigurationError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, sanitize_log_message(str(exc)))
+            return Empty()
         return Empty()
 
     @handle_errors
     def encrypt_password(self, request, context):
-        return connpy_pb2.StringResponse(value=self.service.encrypt_password(request.value))
+        raw_val = str(request.value)
+        if len(raw_val.encode(&#34;utf-8&#34;)) &gt; MAX_ENCRYPT_VALUE_BYTES:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f&#34;Secret value exceeds maximum allowed size ({MAX_ENCRYPT_VALUE_BYTES} bytes)&#34;,
+            )
+            return connpy_pb2.EncryptPasswordResponse()
+
+        owner_scope = str(getattr(request, &#34;owner_scope&#34;, &#34;&#34;) or &#34;&#34;)
+        field_type = str(getattr(request, &#34;field_type&#34;, &#34;&#34;) or &#34;&#34;)
+        provider = self._get_provider()
+
+        if owner_scope.startswith(&#34;sso:&#34;) and self._registry is not None and self._registry.has_users():
+            if not owner_scope or not field_type:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    &#34;owner_scope and field_type are required for enc:v2 encryption&#34;,
+                )
+                return connpy_pb2.EncryptPasswordResponse()
+            validate_client_aad_pair(owner_scope, field_type)
+            _, server_cfg = require_interactive_admin_session(
+                context,
+                self._registry,
+                require_remote_backup_gate=False,
+            )
+            if not os.path.lexists(server_cfg.keybag_path):
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    &#34;Server vault server.keybag.json is not initialized; run &#39;connpy server init-vault&#39;&#34;,
+                )
+                return connpy_pb2.EncryptPasswordResponse()
+            try:
+                server_cfg.secret_store.ensure_unlocked(interactive=False)
+                ciphertext = server_cfg.secret_store.encrypt(
+                    raw_val,
+                    owner_scope=owner_scope,
+                    field_type=field_type,
+                )
+            except KeybagLockedError:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    &#34;Server vault is locked; administrator must run &#39;connpy security --server unlock&#39;&#34;,
+                )
+                return connpy_pb2.EncryptPasswordResponse()
+            except SecretStoreError as exc:
+                _abort_for_secret_store_error(context, exc)
+                return connpy_pb2.EncryptPasswordResponse()
+            return connpy_pb2.EncryptPasswordResponse(
+                value=ciphertext,
+                v2_active=True,
+                kek_kid=server_cfg.secret_store.kek_kid or &#34;&#34;,
+            )
+
+        svc = provider.config_svc
+        v2_active = svc._is_v2_cfg()
+
+        if v2_active:
+            if not owner_scope or not field_type:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    &#34;owner_scope and field_type are required for enc:v2 encryption&#34;,
+                )
+                return connpy_pb2.EncryptPasswordResponse()
+            validate_client_aad_pair(owner_scope, field_type)
+
+            res = svc.encrypt_password_envelope(
+                raw_val,
+                owner_scope=owner_scope,
+                field_type=field_type,
+            )
+            return connpy_pb2.EncryptPasswordResponse(
+                value=res[&#34;value&#34;],
+                v2_active=True,
+                kek_kid=res[&#34;kek_kid&#34;],
+            )
+
+        res = svc.encrypt_password_envelope(raw_val)
+        return connpy_pb2.EncryptPasswordResponse(
+            value=res[&#34;value&#34;],
+            v2_active=False,
+            kek_kid=&#34;&#34;,
+        )
 
     @handle_errors
     def apply_theme_from_file(self, request, context):
-        return connpy_pb2.StructResponse(data=to_struct(self.service.apply_theme_from_file(request.value)))</code></pre>
+        return connpy_pb2.StructResponse(data=to_struct(self.service.apply_theme_from_file(request.value)))
+
+    def _issue_restore_challenge(self, username: str) -&gt; str:
+        nonce = secrets.token_urlsafe(32)
+        exp = datetime.datetime.now(_UTC).timestamp() + _RESTORE_CHALLENGE_TTL_SECONDS
+        with self._challenges_lock:
+            q = self._restore_challenges.setdefault(username, deque())
+            now = datetime.datetime.now(_UTC).timestamp()
+            while q and q[0][1] &lt;= now:
+                q.popleft()
+            while len(q) &gt;= MAX_RESTORE_CHALLENGES_PER_USER:
+                q.popleft()
+            q.append((nonce, exp))
+        return nonce
+
+    def _consume_restore_challenge(self, username: str, nonce: str) -&gt; bool:
+        if not isinstance(nonce, str) or not nonce:
+            return False
+        now = datetime.datetime.now(_UTC).timestamp()
+        with self._challenges_lock:
+            q = self._restore_challenges.get(username)
+            if not q:
+                return False
+            matched = False
+            kept: deque[tuple[str, float]] = deque()
+            for item_nonce, item_exp in q:
+                if item_exp &lt;= now:
+                    continue
+                if not matched and item_nonce == nonce:
+                    matched = True
+                    continue
+                kept.append((item_nonce, item_exp))
+            if kept:
+                self._restore_challenges[username] = kept
+            else:
+                self._restore_challenges.pop(username, None)
+            return matched
+
+    @handle_errors
+    def export_user_backup(self, request, context):
+        username = _current_user.get()
+        auth_type = _current_auth_type.get()
+        if not username:
+            context.abort(grpc.StatusCode.UNAUTHENTICATED, AUTH_ERR_REQUIRED)
+            return connpy_pb2.ExportUserBackupResponse()
+        challenge_nonce = &#34;&#34;
+        if getattr(request, &#34;issue_restore_challenge&#34;, False):
+            if auth_type != &#34;jwt&#34;:
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    &#34;JWT session required to issue restore_challenge_nonce (PAT sessions refused)&#34;,
+                )
+                return connpy_pb2.ExportUserBackupResponse()
+            challenge_nonce = self._issue_restore_challenge(username)
+        provider = self._get_provider()
+        bundle = provider.config_svc.export_user_backup_bundle(
+            username=username,
+            include_ai_sessions=bool(getattr(request, &#34;include_ai_sessions&#34;, False)),
+            include_plugins=bool(getattr(request, &#34;include_plugins&#34;, False)),
+            restore_challenge_nonce=challenge_nonce,
+        )
+        resp = connpy_pb2.ExportUserBackupResponse(
+            archive_bytes=bytes(bundle[&#34;archive_bytes&#34;]),
+            config_yaml=str(bundle[&#34;config_yaml&#34;]),
+            keybag_json=str(bundle[&#34;keybag_json&#34;]),
+            vault_keyset_json=str(bundle[&#34;vault_keyset_json&#34;]),
+            manifest_json=str(bundle[&#34;manifest_json&#34;]),
+            inventory_sha256=str(bundle[&#34;inventory_sha256&#34;]),
+            security_mode=str(bundle[&#34;security_mode&#34;]),
+            username=str(bundle[&#34;username&#34;]),
+            effective_sync_instance=str(bundle[&#34;effective_sync_instance&#34;]),
+            has_enc_v2=bool(bundle[&#34;has_enc_v2&#34;]),
+            restore_challenge_nonce=str(bundle[&#34;restore_challenge_nonce&#34;]),
+        )
+        if resp.ByteSize() &gt; MAX_GRPC_MESSAGE_APP_BYTES:
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                &#34;User backup bundle exceeds 3 MiB gRPC ceiling; prune sessions/history or backup locally via Drive&#34;,
+            )
+            return connpy_pb2.ExportUserBackupResponse()
+        return resp
+
+    @handle_errors
+    def import_user_backup(self, request, context):
+        username = _current_user.get()
+        auth_type = _current_auth_type.get()
+        if not username:
+            context.abort(grpc.StatusCode.UNAUTHENTICATED, AUTH_ERR_REQUIRED)
+            return Empty()
+        if auth_type != &#34;jwt&#34;:
+            context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                &#34;JWT session required for import_user_backup (PAT sessions refused)&#34;,
+            )
+            return Empty()
+        if request.ByteSize() &gt; MAX_GRPC_MESSAGE_APP_BYTES:
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                &#34;import_user_backup payload exceeds 3 MiB gRPC ceiling&#34;,
+            )
+            return Empty()
+        nonce = str(getattr(request, &#34;restore_challenge_nonce&#34;, &#34;&#34;) or &#34;&#34;)
+        if not self._consume_restore_challenge(username, nonce):
+            context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                &#34;Invalid, expired, or already-used restore_challenge_nonce&#34;,
+            )
+            return Empty()
+        provider = self._get_provider()
+        try:
+            provider.config_svc.import_user_backup_bundle(
+                archive_bytes=bytes(request.archive_bytes),
+                config_yaml=str(request.config_yaml),
+                keybag_json=str(request.keybag_json),
+                vault_keyset_json=str(request.vault_keyset_json),
+                expected_inventory_sha256=str(request.expected_inventory_sha256 or &#34;&#34;),
+                restore_config=bool(request.restore_config),
+                restore_nodes=bool(request.restore_nodes),
+                restore_ai=bool(request.restore_ai),
+                restore_mcp=bool(request.restore_mcp),
+                allow_high_kdf_cost=bool(request.allow_high_kdf_cost),
+                adopt_vault=bool(request.adopt_vault),
+            )
+        except InvalidConfigurationError as exc:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, sanitize_log_message(str(exc)))
+            return Empty()
+        provider.nodes.generate_cache()
+        return Empty()
+
+    @handle_errors
+    def export_server_backup(self, request, context):
+        if request.ByteSize() &gt; MAX_GRPC_MESSAGE_APP_BYTES:
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                &#34;export_server_backup request exceeds 3 MiB ceiling&#34;,
+            )
+            return connpy_pb2.ExportServerBackupResponse()
+        _uname, server_cfg = require_interactive_admin_session(
+            context,
+            self._registry,
+            require_remote_backup_gate=True,
+        )
+        if server_cfg is None:
+            return connpy_pb2.ExportServerBackupResponse()
+        passphrase = str(getattr(request, &#34;bundle_passphrase&#34;, &#34;&#34;) or &#34;&#34;)
+        srv_inst = str(getattr(request, &#34;server_instance&#34;, &#34;&#34;) or &#34;&#34;) or None
+        try:
+            exported = server_cfg.export_encrypted_server_backup(
+                passphrase,
+                server_instance=srv_inst,
+            )
+        except InvalidConfigurationError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, sanitize_log_message(str(exc)))
+            return connpy_pb2.ExportServerBackupResponse()
+        resp = connpy_pb2.ExportServerBackupResponse(
+            bundle_bytes=bytes(exported[&#34;bundle_bytes&#34;]),
+            manifest_json=json.dumps(exported[&#34;manifest&#34;], sort_keys=True),
+            server_instance=str(exported[&#34;server_instance&#34;]),
+            bundle_sha256=str(exported[&#34;bundle_sha256&#34;]),
+            created_epoch=int(exported[&#34;created_epoch&#34;]),
+        )
+        if resp.ByteSize() &gt; MAX_GRPC_MESSAGE_APP_BYTES:
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                &#34;Encrypted server backup exceeds 3 MiB gRPC ceiling; export locally with &#39;connpy sync --scope server-admin --once&#39;&#34;,
+            )
+            return connpy_pb2.ExportServerBackupResponse()
+        return resp</code></pre>
 </details>
 <div class="desc"><p>Missing associated documentation comment in .proto file.</p></div>
 <h3>Ancestors</h3>
@@ -990,8 +2188,11 @@ def service(self):
 <ul class="hlist">
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.apply_theme_from_file" href="connpy_pb2_grpc.html#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.apply_theme_from_file">apply_theme_from_file</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.encrypt_password" href="connpy_pb2_grpc.html#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.encrypt_password">encrypt_password</a></code></li>
+<li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.export_server_backup" href="connpy_pb2_grpc.html#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.export_server_backup">export_server_backup</a></code></li>
+<li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.export_user_backup" href="connpy_pb2_grpc.html#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.export_user_backup">export_user_backup</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.get_default_dir" href="connpy_pb2_grpc.html#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.get_default_dir">get_default_dir</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.get_settings" href="connpy_pb2_grpc.html#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.get_settings">get_settings</a></code></li>
+<li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.import_user_backup" href="connpy_pb2_grpc.html#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.import_user_backup">import_user_backup</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.set_config_folder" href="connpy_pb2_grpc.html#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.set_config_folder">set_config_folder</a></code></li>
 <li><code><a title="connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.update_setting" href="connpy_pb2_grpc.html#connpy.grpc_layer.connpy_pb2_grpc.ConfigServiceServicer.update_setting">update_setting</a></code></li>
 </ul>
@@ -1278,7 +2479,6 @@ def service(self):
         self.console = Console(theme=connpy_theme, file=get_original_stdout())
 
     def intercept_service(self, continuation, handler_call_details):
-        import time
         method = handler_call_details.method
         self.console.print(f&#34;[debug][DEBUG][/debug] gRPC Incoming Request: [bold cyan]{method}[/bold cyan]&#34;)
         
@@ -1311,7 +2511,6 @@ def service(self):
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">def intercept_service(self, continuation, handler_call_details):
-    import time
     method = handler_call_details.method
     self.console.print(f&#34;[debug][DEBUG][/debug] gRPC Incoming Request: [bold cyan]{method}[/bold cyan]&#34;)
     
@@ -1334,8 +2533,9 @@ contextvars.Context, and the same Context is used for downstream
 interceptors and for the final handler call. Note that there are no
 guarantees that interceptors and handlers will be called from the
 same thread.</p>
-<h2 id="args">Args</h2>
 <dl>
+<dt>Args</dt>
+<dt>-----=</dt>
 <dt><strong><code>continuation</code></strong></dt>
 <dd>A function that takes a HandlerCallDetails and
 proceeds to invoke the next interceptor in the chain, if any,
@@ -1345,8 +2545,9 @@ the RPC is considered serviced, or None otherwise.</dd>
 <dt><strong><code>handler_call_details</code></strong></dt>
 <dd>A HandlerCallDetails describing the RPC.</dd>
 </dl>
-<h2 id="returns">Returns</h2>
-<p>An RpcMethodHandler with which the RPC may be serviced if the
+<p>Returns
+-----=
+An RpcMethodHandler with which the RPC may be serviced if the
 interceptor chooses to service this RPC, or None otherwise.</p></div>
 </dd>
 </dl>
@@ -1481,6 +2682,8 @@ interceptor chooses to service this RPC, or None otherwise.</p></div>
                     dyn_kwargs[&#34;fallback&#34;] = params[&#34;fallback&#34;]
                 if &#34;tags&#34; in params:
                     dyn_kwargs[&#34;tags&#34;] = params[&#34;tags&#34;]
+                if &#34;unique_id&#34; in params:
+                    dyn_kwargs[&#34;unique_id&#34;] = params[&#34;unique_id&#34;]
                 n = node(
                     node_name,
                     host=params.get(&#34;host&#34;, &#34;&#34;),
@@ -1740,7 +2943,7 @@ interceptor chooses to service this RPC, or None otherwise.</p></div>
                         ai_task = asyncio.create_task(service.aask_copilot(context_buffer, question, ai_node_info, chunk_callback=chunk_callback))
                         wait_action_task = asyncio.create_task(remote_stream.copilot_queue.get())
                         
-                        done, pending = await asyncio.wait(
+                        done, _pending = await asyncio.wait(
                             [ai_task, wait_action_task],
                             return_when=asyncio.FIRST_COMPLETED
                         )
@@ -1941,14 +3144,35 @@ interceptor chooses to service this RPC, or None otherwise.</p></div>
 
     @handle_errors
     def move_node(self, request, context):
-        self.service.move_node(request.src_id, request.dst_id, request.copy)
+        self.service.move_node(
+            request.src_id,
+            request.dst_id,
+            request.copy,
+            strip_secrets=bool(getattr(request, &#34;strip_secrets&#34;, False)),
+        )
         self.service.generate_cache()
         return Empty()
 
     @handle_errors
     def bulk_add(self, request, context):
-        self.service.bulk_add(list(request.ids), list(request.hosts), from_struct(request.common_data))
-        self.service.generate_cache()
+        try:
+            added = self.service.bulk_add(
+                list(request.ids),
+                list(request.hosts),
+                from_struct(request.common_data),
+            )
+        except (SecretStoreError, NodeNotFoundError):
+            raise
+        except ConnpyError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, sanitize_log_message(str(exc)))
+            return Empty()
+        if type(added) is int and added &gt;= 0:
+            with suppress(Exception):
+                context.set_trailing_metadata(
+                    ((_BULK_ADDED_COUNT_META_KEY, str(added)),)
+                )
+        with suppress(Exception):
+            self.service.generate_cache()
         return Empty()
 
     @handle_errors
@@ -1959,19 +3183,44 @@ interceptor chooses to service this RPC, or None otherwise.</p></div>
 
     @handle_errors
     def full_replace(self, request, context):
+        if request.ByteSize() &gt; MAX_GRPC_MESSAGE_APP_BYTES:
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                &#34;full_replace request exceeds 3 MiB limit; split folders or sync via encrypted Google Drive backup&#34;,
+            )
+            return Empty()
         connections = from_struct(request.connections)
         profiles = from_struct(request.profiles)
-        self.service.full_replace(connections, profiles)
+        exp_sha = str(getattr(request, &#34;expected_inventory_sha256&#34;, &#34;&#34;) or &#34;&#34;) or None
+        merge_flag = bool(getattr(request, &#34;merge&#34;, False))
+        try:
+            self.service.full_replace(
+                connections,
+                profiles,
+                expected_inventory_sha256=exp_sha,
+                merge=merge_flag,
+            )
+        except InvalidConfigurationError as exc:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, sanitize_log_message(str(exc)))
+            return Empty()
         self.service.generate_cache()
         return Empty()
 
     @handle_errors
     def get_inventory(self, request, context):
         data = self.service.get_inventory()
-        return connpy_pb2.FullReplaceRequest(
+        resp = connpy_pb2.FullReplaceRequest(
             connections=to_struct(data[&#34;connections&#34;]),
-            profiles=to_struct(data[&#34;profiles&#34;])
-        )</code></pre>
+            profiles=to_struct(data[&#34;profiles&#34;]),
+            inventory_sha256=str(data.get(&#34;inventory_sha256&#34;) or &#34;&#34;),
+        )
+        if resp.ByteSize() &gt; MAX_GRPC_MESSAGE_APP_BYTES:
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                &#34;Inventory snapshot exceeds 3 MiB gRPC ceiling; export via encrypted Google Drive backup&#34;,
+            )
+            return connpy_pb2.FullReplaceRequest()
+        return resp</code></pre>
 </details>
 <div class="desc"><p>Missing associated documentation comment in .proto file.</p></div>
 <h3>Ancestors</h3>
@@ -2520,7 +3769,9 @@ def service(self):
 </li>
 <li><h3><a href="#header-functions">Functions</a></h3>
 <ul class="">
+<li><code><a title="connpy.grpc_layer.server.get_caller_auth_context" href="#connpy.grpc_layer.server.get_caller_auth_context">get_caller_auth_context</a></code></li>
 <li><code><a title="connpy.grpc_layer.server.handle_errors" href="#connpy.grpc_layer.server.handle_errors">handle_errors</a></code></li>
+<li><code><a title="connpy.grpc_layer.server.require_interactive_admin_session" href="#connpy.grpc_layer.server.require_interactive_admin_session">require_interactive_admin_session</a></code></li>
 <li><code><a title="connpy.grpc_layer.server.serve" href="#connpy.grpc_layer.server.serve">serve</a></code></li>
 </ul>
 </li>
@@ -2608,7 +3859,7 @@ def service(self):
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

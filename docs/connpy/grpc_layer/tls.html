@@ -1,0 +1,1073 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
+<meta name="generator" content="pdoc3 0.11.6">
+<title>connpy.grpc_layer.tls API documentation</title>
+<meta name="description" content="Direct gRPC TLS (&gt;=1.2, 1.3 preferred), Auto-PKI lifecycle, live rotation, and channel credentials.">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/typography.min.css" integrity="sha512-Y1DYSb995BAfxobCkKepB1BqJJTPrOp3zPL74AWFugHHmmdcvO+C48WLrUOlhGMc0QG7AE3f7gmvvcrmX2fDoA==" crossorigin>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/default.min.css" crossorigin>
+<style>:root{--highlight-color:#fe9}.flex{display:flex !important}body{line-height:1.5em}#content{padding:20px}#sidebar{padding:1.5em;overflow:hidden}#sidebar > *:last-child{margin-bottom:2cm}.http-server-breadcrumbs{font-size:130%;margin:0 0 15px 0}#footer{font-size:.75em;padding:5px 30px;border-top:1px solid #ddd;text-align:right}#footer p{margin:0 0 0 1em;display:inline-block}#footer p:last-child{margin-right:30px}h1,h2,h3,h4,h5{font-weight:300}h1{font-size:2.5em;line-height:1.1em}h2{font-size:1.75em;margin:2em 0 .50em 0}h3{font-size:1.4em;margin:1.6em 0 .7em 0}h4{margin:0;font-size:105%}h1:target,h2:target,h3:target,h4:target,h5:target,h6:target{background:var(--highlight-color);padding:.2em 0}a{color:#058;text-decoration:none;transition:color .2s ease-in-out}a:visited{color:#503}a:hover{color:#b62}.title code{font-weight:bold}h2[id^="header-"]{margin-top:2em}.ident{color:#900;font-weight:bold}pre code{font-size:.8em;line-height:1.4em;padding:1em;display:block}code{background:#f3f3f3;font-family:"DejaVu Sans Mono",monospace;padding:1px 4px;overflow-wrap:break-word}h1 code{background:transparent}pre{border-top:1px solid #ccc;border-bottom:1px solid #ccc;margin:1em 0}#http-server-module-list{display:flex;flex-flow:column}#http-server-module-list div{display:flex}#http-server-module-list dt{min-width:10%}#http-server-module-list p{margin-top:0}.toc ul,#index{list-style-type:none;margin:0;padding:0}#index code{background:transparent}#index h3{border-bottom:1px solid #ddd}#index ul{padding:0}#index h4{margin-top:.6em;font-weight:bold}@media (min-width:200ex){#index .two-column{column-count:2}}@media (min-width:300ex){#index .two-column{column-count:3}}dl{margin-bottom:2em}dl dl:last-child{margin-bottom:4em}dd{margin:0 0 1em 3em}#header-classes + dl > dd{margin-bottom:3em}dd dd{margin-left:2em}dd p{margin:10px 0}.name{background:#eee;font-size:.85em;padding:5px 10px;display:inline-block;min-width:40%}.name:hover{background:#e0e0e0}dt:target .name{background:var(--highlight-color)}.name > span:first-child{white-space:nowrap}.name.class > span:nth-child(2){margin-left:.4em}.inherited{color:#999;border-left:5px solid #eee;padding-left:1em}.inheritance em{font-style:normal;font-weight:bold}.desc h2{font-weight:400;font-size:1.25em}.desc h3{font-size:1em}.desc dt code{background:inherit}.source > summary,.git-link-div{color:#666;text-align:right;font-weight:400;font-size:.8em;text-transform:uppercase}.source summary > *{white-space:nowrap;cursor:pointer}.git-link{color:inherit;margin-left:1em}.source pre{max-height:500px;overflow:auto;margin:0}.source pre code{font-size:12px;overflow:visible;min-width:max-content}.hlist{list-style:none}.hlist li{display:inline}.hlist li:after{content:',\2002'}.hlist li:last-child:after{content:none}.hlist .hlist{display:inline;padding-left:1em}img{max-width:100%}td{padding:0 .5em}.admonition{padding:.1em 1em;margin:1em 0}.admonition-title{font-weight:bold}.admonition.note,.admonition.info,.admonition.important{background:#aef}.admonition.todo,.admonition.versionadded,.admonition.tip,.admonition.hint{background:#dfd}.admonition.warning,.admonition.versionchanged,.admonition.deprecated{background:#fd4}.admonition.error,.admonition.danger,.admonition.caution{background:lightpink}</style>
+<style media="screen and (min-width: 700px)">@media screen and (min-width:700px){#sidebar{width:30%;height:100vh;overflow:auto;position:sticky;top:0}#content{width:70%;max-width:100ch;padding:3em 4em;border-left:1px solid #ddd}pre code{font-size:1em}.name{font-size:1em}main{display:flex;flex-direction:row-reverse;justify-content:flex-end}.toc ul ul,#index ul ul{padding-left:1em}.toc > ul > li{margin-top:.5em}}</style>
+<style media="print">@media print{#sidebar h1{page-break-before:always}.source{display:none}}@media print{*{background:transparent !important;color:#000 !important;box-shadow:none !important;text-shadow:none !important}a[href]:after{content:" (" attr(href) ")";font-size:90%}a[href][title]:after{content:none}abbr[title]:after{content:" (" attr(title) ")"}.ir a:after,a[href^="javascript:"]:after,a[href^="#"]:after{content:""}pre,blockquote{border:1px solid #999;page-break-inside:avoid}thead{display:table-header-group}tr,img{page-break-inside:avoid}img{max-width:100% !important}@page{margin:0.5cm}p,h2,h3{orphans:3;widows:3}h1,h2,h3,h4,h5,h6{page-break-after:avoid}}</style>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha512-D9gUyxqja7hBtkWpPWGt9wfbfaMGVt9gnyCvYa+jojwwPHLCzUm5i8rpk7vD7wNee9bA35eYIjobYPaQuKS1MQ==" crossorigin></script>
+<script>window.addEventListener('DOMContentLoaded', () => {
+hljs.configure({languages: ['bash', 'css', 'diff', 'graphql', 'ini', 'javascript', 'json', 'plaintext', 'python', 'python-repl', 'rust', 'shell', 'sql', 'typescript', 'xml', 'yaml']});
+hljs.highlightAll();
+/* Collapse source docstrings */
+setTimeout(() => {
+[...document.querySelectorAll('.hljs.language-python > .hljs-string')]
+.filter(el => el.innerHTML.length > 200 && ['"""', "'''"].includes(el.innerHTML.substring(0, 3)))
+.forEach(el => {
+let d = document.createElement('details');
+d.classList.add('hljs-string');
+d.innerHTML = '<summary>"""</summary>' + el.innerHTML.substring(3);
+el.replaceWith(d);
+});
+}, 100);
+})</script>
+</head>
+<body>
+<main>
+<article id="content">
+<header>
+<h1 class="title">Module <code>connpy.grpc_layer.tls</code></h1>
+</header>
+<section id="section-intro">
+<p>Direct gRPC TLS (&gt;=1.2, 1.3 preferred), Auto-PKI lifecycle, live rotation, and channel credentials.</p>
+</section>
+<section>
+</section>
+<section>
+</section>
+<section>
+<h2 class="section-title" id="header-functions">Functions</h2>
+<dl>
+<dt id="connpy.grpc_layer.tls.build_client_channel"><code class="name flex">
+<span>def <span class="ident">build_client_channel</span></span>(<span>remote_host: str,<br>*,<br>config: Any = None,<br>token_provider: Callable[[], str | None] | None = None,<br>token_store: TokenStore | None = None,<br>allow_insecure_legacy: bool = False,<br>ca_cert_override: str | None = None) ‑> tuple[grpc.Channel, grpc.Channel, <a title="connpy.grpc_layer.tls.GrpcEndpoint" href="#connpy.grpc_layer.tls.GrpcEndpoint">GrpcEndpoint</a>]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def build_client_channel(
+    remote_host: str,
+    *,
+    config: Any = None,
+    token_provider: Callable[[], str | None] | None = None,
+    token_store: TokenStore | None = None,
+    allow_insecure_legacy: bool = False,
+    ca_cert_override: str | None = None,
+) -&gt; tuple[grpc.Channel, grpc.Channel, GrpcEndpoint]:
+    &#34;&#34;&#34;Construct a TLS (or loopback/legacy plaintext) gRPC channel with bearer auth and cache invalidation.&#34;&#34;&#34;
+    endpoint = parse_grpc_endpoint(
+        remote_host,
+        allow_insecure_legacy=allow_insecure_legacy,
+    )
+    tls_dict, _ = _extract_tls_dict_and_defaultdir(config)
+
+    allow_persisted = not (endpoint.scheme == &#34;grpc&#34; and not endpoint.is_loopback)
+    if token_provider is not None:
+        effective_token_provider = token_provider
+    elif token_store is not None:
+        def _resolve_from_store() -&gt; str | None:
+            return token_store.resolve_token(
+                endpoint.target,
+                allow_persisted_store=allow_persisted,
+            )
+
+        effective_token_provider = _resolve_from_store
+    else:
+        effective_token_provider = None
+
+    options: list[tuple[str, Any]] = [
+        (
+            &#34;grpc.enable_http_proxy&#34;,
+            1 if os.environ.get(&#34;CONNPY_GRPC_HTTP_PROXY&#34;, &#34;&#34;).strip() == &#34;1&#34; else 0,
+        )
+    ]
+    server_name = (os.environ.get(&#34;CONNPY_TLS_SERVER_NAME&#34;) or &#34;&#34;).strip() or tls_dict.get(&#34;server_name&#34;)
+    if isinstance(server_name, str) and server_name.strip():
+        if _CONTROL_CHAR_RE.search(server_name):
+            raise InvalidConfigurationError(&#34;Invalid control characters in server_name&#34;)
+        options.append((&#34;grpc.ssl_target_name_override&#34;, server_name.strip()))
+
+    if endpoint.scheme == &#34;grpc&#34; and not endpoint.is_loopback:
+        with _PLAINTEXT_WARN_LOCK:
+            should_warn = endpoint.target not in _PLAINTEXT_WARNED_TARGETS
+            if should_warn:
+                _PLAINTEXT_WARNED_TARGETS.add(endpoint.target)
+        if should_warn:
+            printer.warning(
+                f&#34;Using insecure non-loopback plaintext endpoint &#39;{endpoint.target}&#39; &#34;
+                &#34;(--allow-insecure-legacy); persisted keyring/.token credentials are withheld.&#34;
+            )
+
+    if endpoint.scheme in (&#34;grpcs&#34;, &#34;mtls&#34;):
+        root_certs = _resolve_client_ca_bundle(
+            endpoint,
+            config,
+            ca_cert_override=ca_cert_override,
+        )
+        client_cert_path = (os.environ.get(&#34;CONNPY_TLS_CLIENT_CERT&#34;) or &#34;&#34;).strip() or tls_dict.get(&#34;client_cert&#34;)
+        client_key_path = (os.environ.get(&#34;CONNPY_TLS_CLIENT_KEY&#34;) or &#34;&#34;).strip() or tls_dict.get(&#34;client_key&#34;)
+
+        if endpoint.scheme == &#34;mtls&#34; and (not client_cert_path or not client_key_path):
+            raise InvalidConfigurationError(
+                &#34;mTLS endpoint requires both tls.client_cert (CONNPY_TLS_CLIENT_CERT) &#34;
+                &#34;and tls.client_key (CONNPY_TLS_CLIENT_KEY)&#34;
+            )
+        if bool(client_cert_path) ^ bool(client_key_path):
+            raise InvalidConfigurationError(
+                &#34;Both tls.client_cert and tls.client_key must be configured together&#34;
+            )
+
+        client_cert_pem: bytes | None = None
+        client_key_pem: bytes | None = None
+        if client_cert_path and client_key_path:
+            client_key_pem = _read_pem_file_follow_symlinks(
+                str(client_key_path), label=&#34;tls.client_key&#34;, is_private_key=True
+            )
+            client_cert_pem = _read_pem_file_follow_symlinks(
+                str(client_cert_path), label=&#34;tls.client_cert&#34;, is_private_key=False
+            )
+            _validate_cert_and_key_pair(
+                client_cert_pem,
+                client_key_pem,
+                cert_label=&#34;tls.client_cert&#34;,
+                key_label=&#34;tls.client_key&#34;,
+            )
+
+        ssl_creds = grpc.ssl_channel_credentials(
+            root_certificates=root_certs,
+            private_key=client_key_pem,
+            certificate_chain=client_cert_pem,
+        )
+        plugin_provider = None if token_store is not None else effective_token_provider
+        call_creds = grpc.metadata_call_credentials(_BearerMetadataPlugin(plugin_provider))
+        composite_creds = grpc.composite_channel_credentials(ssl_creds, call_creds)
+        raw_channel = grpc.secure_channel(endpoint.target, composite_creds, options=options)
+
+        if token_store is not None and effective_token_provider is not None:
+            interceptor = _UnauthCacheInvalidationInterceptor(
+                token_store=token_store,
+                remote_host=endpoint.target,
+                token_provider=effective_token_provider,
+                use_call_credentials=True,
+            )
+            channel = grpc.intercept_channel(raw_channel, interceptor)
+        else:
+            channel = raw_channel
+        return channel, raw_channel, endpoint
+
+    raw_channel = grpc.insecure_channel(endpoint.target, options=options)
+    if effective_token_provider is not None:
+        interceptor = _UnauthCacheInvalidationInterceptor(
+            token_store=token_store,
+            remote_host=endpoint.target,
+            token_provider=effective_token_provider,
+            use_call_credentials=False,
+        )
+        channel = grpc.intercept_channel(raw_channel, interceptor)
+    else:
+        channel = raw_channel
+    return channel, raw_channel, endpoint</code></pre>
+</details>
+<div class="desc"><p>Construct a TLS (or loopback/legacy plaintext) gRPC channel with bearer auth and cache invalidation.</p></div>
+</dd>
+<dt id="connpy.grpc_layer.tls.build_server_credentials"><code class="name flex">
+<span>def <span class="ident">build_server_credentials</span></span>(<span>config: Any,<br>*,<br>server_config: Any = None,<br>check_interval_sec: float = 30.0,<br>clock: Callable[[], datetime.datetime] | None = None,<br>mono_clock: Callable[[], float] | None = None) ‑> grpc.ServerCredentials</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def build_server_credentials(
+    config: Any,
+    *,
+    server_config: Any = None,
+    check_interval_sec: float = DEFAULT_CERT_CHECK_INTERVAL_SECONDS,
+    clock: Callable[[], datetime.datetime] | None = None,
+    mono_clock: Callable[[], float] | None = None,
+) -&gt; grpc.ServerCredentials:
+    &#34;&#34;&#34;Build dynamic live-reloading TLS ServerCredentials (explicit PEMs or Auto-PKI).&#34;&#34;&#34;
+    tls_dict, defaultdir = _extract_tls_dict_and_defaultdir(config, server_config=server_config)
+    now_fn = clock or (lambda: datetime.datetime.now(_UTC))
+    mono_fn = mono_clock or time.monotonic
+
+    cert_path = (os.environ.get(&#34;CONNPY_TLS_CERT&#34;) or &#34;&#34;).strip() or tls_dict.get(&#34;cert&#34;)
+    key_path = (os.environ.get(&#34;CONNPY_TLS_KEY&#34;) or &#34;&#34;).strip() or tls_dict.get(&#34;key&#34;)
+    client_ca_path = (
+        os.environ.get(&#34;CONNPY_TLS_CLIENT_CA_CERT&#34;) or &#34;&#34;
+    ).strip() or tls_dict.get(&#34;client_ca_cert&#34;)
+
+    raw_env_req = os.environ.get(&#34;CONNPY_TLS_REQUIRE_CLIENT_CERT&#34;)
+    if isinstance(raw_env_req, str) and raw_env_req.strip():
+        env_req_client = raw_env_req.strip().lower()
+        if env_req_client in (&#34;1&#34;, &#34;true&#34;, &#34;yes&#34;):
+            require_client_cert = True
+        elif env_req_client in (&#34;0&#34;, &#34;false&#34;, &#34;no&#34;):
+            require_client_cert = False
+        else:
+            raise InvalidConfigurationError(
+                f&#34;Invalid boolean value for CONNPY_TLS_REQUIRE_CLIENT_CERT: {raw_env_req!r}&#34;
+            )
+    elif &#34;require_client_cert&#34; in tls_dict:
+        raw_cfg_req = tls_dict.get(&#34;require_client_cert&#34;)
+        if not isinstance(raw_cfg_req, bool):
+            raise InvalidConfigurationError(&#34;tls.require_client_cert must be a boolean&#34;)
+        require_client_cert = raw_cfg_req
+    else:
+        require_client_cert = bool(client_ca_path)
+
+    if require_client_cert and not client_ca_path:
+        raise InvalidConfigurationError(
+            &#34;require_client_cert is enabled, but no client_ca_cert / CONNPY_TLS_CLIENT_CA_CERT is configured&#34;
+        )
+
+    if bool(cert_path) ^ bool(key_path):
+        raise InvalidConfigurationError(
+            &#34;Both tls.cert (CONNPY_TLS_CERT) and tls.key (CONNPY_TLS_KEY) must be configured together&#34;
+        )
+
+    client_ca_pem: bytes | None = None
+    if client_ca_path:
+        client_ca_pem = _read_pem_file_follow_symlinks(
+            str(client_ca_path),
+            label=&#34;client_ca_cert&#34;,
+            is_private_key=False,
+        )
+        _parse_pem_certificates(client_ca_pem, label=&#34;client_ca_cert&#34;)
+
+    explicit_mode = bool(cert_path and key_path)
+    certs_dir: str | None = None
+
+    if explicit_mode:
+        cert_path_str = str(cert_path)
+        key_path_str = str(key_path)
+        client_ca_str = str(client_ca_path) if client_ca_path else None
+        init_key_pem = _read_pem_file_follow_symlinks(
+            key_path_str, label=&#34;tls.key&#34;, is_private_key=True
+        )
+        init_cert_pem = _read_pem_file_follow_symlinks(
+            cert_path_str, label=&#34;tls.cert&#34;, is_private_key=False
+        )
+        _validate_cert_and_key_pair(
+            init_cert_pem,
+            init_key_pem,
+            cert_label=&#34;tls.cert&#34;,
+            key_label=&#34;tls.key&#34;,
+        )
+        last_stats = (
+            _stat_tuple_follow(key_path_str),
+            _stat_tuple_follow(cert_path_str),
+            _stat_tuple_follow(client_ca_str),
+        )
+    else:
+        if not defaultdir:
+            raise InvalidConfigurationError(
+                &#34;Auto-PKI requires a valid config.defaultdir when CONNPY_TLS_CERT/CONNPY_TLS_KEY are not set&#34;
+            )
+        certs_dir = os.path.join(defaultdir, &#34;certs&#34;)
+        init_key_pem, init_cert_pem, _ = ensure_local_server_pki(
+            certs_dir,
+            now_fn=now_fn,
+            nonblocking_lock=False,
+        )
+        last_stats = None
+
+    def _bundle_digest(k_pem: bytes, c_pem: bytes, ca_pem: bytes | None) -&gt; str:
+        h = hashlib.sha256()
+        h.update(k_pem)
+        h.update(b&#34;\x00&#34;)
+        h.update(c_pem)
+        h.update(b&#34;\x00&#34;)
+        if ca_pem:
+            h.update(ca_pem)
+        return h.hexdigest()
+
+    active_digest = _bundle_digest(init_key_pem, init_cert_pem, client_ca_pem)
+    initial_cfg = grpc.ssl_server_certificate_configuration(
+        [(init_key_pem, init_cert_pem)],
+        root_certificates=client_ca_pem,
+    )
+
+    fetch_lock = threading.Lock()
+    last_check_mono = mono_fn()
+
+    def cert_config_fetcher() -&gt; grpc.ServerCertificateConfiguration | None:
+        nonlocal last_check_mono, active_digest, last_stats
+        try:
+            if not fetch_lock.acquire(blocking=False):
+                return None
+            try:
+                mono_now = mono_fn()
+                if (mono_now - last_check_mono) &lt; check_interval_sec:
+                    return None
+                last_check_mono = mono_now
+
+                new_ca_pem = client_ca_pem
+                if explicit_mode:
+                    assert cert_path is not None and key_path is not None
+                    c_str = str(cert_path)
+                    k_str = str(key_path)
+                    ca_str = str(client_ca_path) if client_ca_path else None
+                    cur_stats = (
+                        _stat_tuple_follow(k_str),
+                        _stat_tuple_follow(c_str),
+                        _stat_tuple_follow(ca_str),
+                    )
+                    if cur_stats == last_stats:
+                        return None
+                    new_key_pem = _read_pem_file_follow_symlinks(
+                        k_str, label=&#34;tls.key&#34;, is_private_key=True
+                    )
+                    new_cert_pem = _read_pem_file_follow_symlinks(
+                        c_str, label=&#34;tls.cert&#34;, is_private_key=False
+                    )
+                    _validate_cert_and_key_pair(
+                        new_cert_pem,
+                        new_key_pem,
+                        cert_label=&#34;tls.cert&#34;,
+                        key_label=&#34;tls.key&#34;,
+                    )
+                    if ca_str:
+                        new_ca_pem = _read_pem_file_follow_symlinks(
+                            ca_str, label=&#34;client_ca_cert&#34;, is_private_key=False
+                        )
+                        _parse_pem_certificates(new_ca_pem, label=&#34;client_ca_cert&#34;)
+                    last_stats = cur_stats
+                else:
+                    assert certs_dir is not None
+                    new_key_pem, new_cert_pem, _ = ensure_local_server_pki(
+                        certs_dir,
+                        now_fn=now_fn,
+                        nonblocking_lock=True,
+                    )
+
+                new_digest = _bundle_digest(new_key_pem, new_cert_pem, new_ca_pem)
+                if new_digest == active_digest:
+                    return None
+
+                new_cfg = grpc.ssl_server_certificate_configuration(
+                    [(new_key_pem, new_cert_pem)],
+                    root_certificates=new_ca_pem,
+                )
+                active_digest = new_digest
+                return new_cfg
+            finally:
+                fetch_lock.release()
+        except BaseException as exc:  # noqa: BLE001
+            printer.warning(
+                f&#34;Live TLS certificate check skipped; keeping active certificate: {sanitize_log_message(str(exc))}&#34;
+            )
+            return None
+
+    return grpc.dynamic_ssl_server_credentials(
+        initial_cfg,
+        cert_config_fetcher,
+        require_client_authentication=require_client_cert,
+    )</code></pre>
+</details>
+<div class="desc"><p>Build dynamic live-reloading TLS ServerCredentials (explicit PEMs or Auto-PKI).</p></div>
+</dd>
+<dt id="connpy.grpc_layer.tls.ensure_local_server_pki"><code class="name flex">
+<span>def <span class="ident">ensure_local_server_pki</span></span>(<span>certs_dir: str,<br>*,<br>now_fn: Callable[[], datetime.datetime] | None = None,<br>nonblocking_lock: bool = False) ‑> tuple[bytes, bytes, bytes]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def ensure_local_server_pki(
+    certs_dir: str,
+    *,
+    now_fn: Callable[[], datetime.datetime] | None = None,
+    nonblocking_lock: bool = False,
+) -&gt; tuple[bytes, bytes, bytes]:
+    &#34;&#34;&#34;Ensure Auto-PKI CA + leaf server certs exist, are valid (&gt;30d), and return PEM bytes.&#34;&#34;&#34;
+    clock = now_fn or (lambda: datetime.datetime.now(_UTC))
+    abs_certs_dir = os.path.abspath(certs_dir)
+    if os.path.lexists(abs_certs_dir):
+        d_st = os.lstat(abs_certs_dir)
+        if (
+            stat.S_ISLNK(d_st.st_mode)
+            or not stat.S_ISDIR(d_st.st_mode)
+            or d_st.st_uid != os.getuid()
+        ):
+            raise InvalidConfigurationError(f&#34;Unsafe Auto-PKI certs directory: {abs_certs_dir}&#34;)
+    else:
+        os.makedirs(abs_certs_dir, mode=0o700, exist_ok=True)
+        os.chmod(abs_certs_dir, 0o700)
+
+    lock_path = os.path.join(abs_certs_dir, &#34;.pki.lock&#34;)
+    lock_flags = os.O_WRONLY | os.O_CREAT | getattr(os, &#34;O_NOFOLLOW&#34;, 0)
+    lock_fd = os.open(lock_path, lock_flags, 0o600)
+    try:
+        l_st = os.fstat(lock_fd)
+        if not stat.S_ISREG(l_st.st_mode) or l_st.st_uid != os.getuid():
+            raise InvalidConfigurationError(f&#34;Unsafe Auto-PKI lock file: {lock_path}&#34;)
+        lock_mode = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking_lock else 0)
+        fcntl.flock(lock_fd, lock_mode)
+    except BaseException:
+        with suppress(OSError):
+            os.close(lock_fd)
+        raise
+
+    try:
+        now = clock()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=_UTC)
+        else:
+            now = now.astimezone(_UTC)
+        renew_cutoff = now + RENEW_WINDOW
+
+        expected_sans = _expected_auto_pki_sans()
+        expected_san_set = set(expected_sans)
+
+        ca_key_path = os.path.join(abs_certs_dir, &#34;ca.key&#34;)
+        ca_crt_path = os.path.join(abs_certs_dir, &#34;ca.crt&#34;)
+        srv_key_path = os.path.join(abs_certs_dir, &#34;server.key&#34;)
+        srv_crt_path = os.path.join(abs_certs_dir, &#34;server.crt&#34;)
+
+        had_prior_ca = any(os.path.lexists(p) for p in (ca_key_path, ca_crt_path))
+        ca_key_obj = None
+        ca_crt_obj = None
+        if os.path.lexists(ca_key_path) and os.path.lexists(ca_crt_path):
+            try:
+                ca_key_pem = _read_regular_nofollow(ca_key_path, label=&#34;ca.key&#34;, is_private_key=True)
+                ca_crt_pem = _read_regular_nofollow(ca_crt_path, label=&#34;ca.crt&#34;, is_private_key=False)
+                ca_crt_obj, ca_key_obj = _validate_cert_and_key_pair(
+                    ca_crt_pem,
+                    ca_key_pem,
+                    cert_label=&#34;ca.crt&#34;,
+                    key_label=&#34;ca.key&#34;,
+                )
+                bc_ext = ca_crt_obj.extensions.get_extension_for_class(x509.BasicConstraints)
+                if not bc_ext.value.ca:
+                    raise InvalidConfigurationError(&#34;ca.crt lacks CA=true BasicConstraints&#34;)
+                if not (
+                    _cert_valid_from(ca_crt_obj) &lt;= now
+                    and _cert_valid_until(ca_crt_obj) &gt; renew_cutoff
+                ):
+                    ca_key_obj = None
+                    ca_crt_obj = None
+            except Exception:  # noqa: BLE001
+                ca_key_obj = None
+                ca_crt_obj = None
+
+        if ca_key_obj is None or ca_crt_obj is None:
+            # Tier 2: generate new CA + leaf server cert
+            ca_key_obj, ca_crt_obj = _build_ca_cert(now)
+            srv_key_obj, srv_crt_obj = _build_server_cert(ca_key_obj, ca_crt_obj, expected_sans, now)
+
+            ca_key_bytes = ca_key_obj.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+            ca_crt_bytes = ca_crt_obj.public_bytes(serialization.Encoding.PEM)
+            srv_key_bytes = srv_key_obj.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+            srv_crt_bytes = srv_crt_obj.public_bytes(serialization.Encoding.PEM)
+
+            _atomic_write_bytes_pki(ca_key_path, ca_key_bytes, 0o600)
+            _atomic_write_bytes_pki(ca_crt_path, ca_crt_bytes, 0o644)
+            _atomic_write_bytes_pki(srv_key_path, srv_key_bytes, 0o600)
+            _atomic_write_bytes_pki(srv_crt_path, srv_crt_bytes, 0o644)
+            _fsync_dir_nonfatal(abs_certs_dir)
+
+            ca_sha256 = hashlib.sha256(
+                ca_crt_obj.public_bytes(serialization.Encoding.DER)
+            ).hexdigest()
+            if had_prior_ca:
+                printer.warning(
+                    f&#34;Auto-PKI regenerated Root CA at {ca_crt_path} (SHA-256: {ca_sha256}). &#34;
+                    &#34;Remote clients pinning the old CA must trust the new ca.crt.&#34;
+                )
+            else:
+                printer.info(
+                    f&#34;Auto-PKI initialized Root CA at {ca_crt_path} (SHA-256: {ca_sha256}). &#34;
+                    &#34;Copy ca.crt to remote clients and set CONNPY_TLS_CA_CERT or tls.ca_cert.&#34;
+                )
+        else:
+            # Tier 1: verify leaf server.key + server.crt against valid CA
+            leaf_valid = False
+            if os.path.lexists(srv_key_path) and os.path.lexists(srv_crt_path):
+                try:
+                    srv_key_pem = _read_regular_nofollow(
+                        srv_key_path, label=&#34;server.key&#34;, is_private_key=True
+                    )
+                    srv_crt_pem = _read_regular_nofollow(
+                        srv_crt_path, label=&#34;server.crt&#34;, is_private_key=False
+                    )
+                    srv_crt_obj, _ = _validate_cert_and_key_pair(
+                        srv_crt_pem,
+                        srv_key_pem,
+                        cert_label=&#34;server.crt&#34;,
+                        key_label=&#34;server.key&#34;,
+                    )
+                    if (
+                        _verify_cert_signed_by_ca(srv_crt_obj, ca_crt_obj)
+                        and _cert_valid_from(srv_crt_obj) &lt;= now
+                        and _cert_valid_until(srv_crt_obj) &gt; renew_cutoff
+                        and _extract_san_set(srv_crt_obj) == expected_san_set
+                    ):
+                        leaf_valid = True
+                except Exception:  # noqa: BLE001
+                    leaf_valid = False
+
+            if not leaf_valid:
+                srv_key_obj, srv_crt_obj = _build_server_cert(
+                    ca_key_obj, ca_crt_obj, expected_sans, now
+                )
+                srv_key_bytes = srv_key_obj.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                )
+                srv_crt_bytes = srv_crt_obj.public_bytes(serialization.Encoding.PEM)
+                _atomic_write_bytes_pki(srv_key_path, srv_key_bytes, 0o600)
+                _atomic_write_bytes_pki(srv_crt_path, srv_crt_bytes, 0o644)
+                _fsync_dir_nonfatal(abs_certs_dir)
+
+        final_srv_key = _read_regular_nofollow(srv_key_path, label=&#34;server.key&#34;, is_private_key=True)
+        final_srv_crt = _read_regular_nofollow(srv_crt_path, label=&#34;server.crt&#34;, is_private_key=False)
+        final_ca_crt = _read_regular_nofollow(ca_crt_path, label=&#34;ca.crt&#34;, is_private_key=False)
+        return final_srv_key, final_srv_crt, final_ca_crt
+    finally:
+        with suppress(OSError):
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        with suppress(OSError):
+            os.close(lock_fd)</code></pre>
+</details>
+<div class="desc"><p>Ensure Auto-PKI CA + leaf server certs exist, are valid (&gt;30d), and return PEM bytes.</p></div>
+</dd>
+<dt id="connpy.grpc_layer.tls.format_tls_error_hint"><code class="name flex">
+<span>def <span class="ident">format_tls_error_hint</span></span>(<span>message: str,<br>endpoint: <a title="connpy.grpc_layer.tls.GrpcEndpoint" href="#connpy.grpc_layer.tls.GrpcEndpoint">GrpcEndpoint</a> | None) ‑> str</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def format_tls_error_hint(message: str, endpoint: GrpcEndpoint | None) -&gt; str:
+    &#34;&#34;&#34;Append actionable diagnostics for TLS handshake, CA trust, or scheme mismatches.&#34;&#34;&#34;
+    text = sanitize_log_message(message or &#34;&#34;)
+    lower = text.lower()
+    if endpoint is None:
+        return text
+
+    if endpoint.scheme in (&#34;grpcs&#34;, &#34;mtls&#34;):
+        if any(
+            marker in lower
+            for marker in (
+                &#34;wrong_version_number&#34;,
+                &#34;wrong version number&#34;,
+                &#34;first record does not look like a tls handshake&#34;,
+                &#34;packet length too long&#34;,
+            )
+        ):
+            return (
+                f&#34;{text} — Hint: server at {endpoint.target} appears to speak plaintext gRPC &#34;
+                &#34;while client attempted TLS (&#39;grpcs://&#39;). Upgrade the server to TLS, or use &#34;
+                f&#34;&#39;grpc://{endpoint.target}&#39; with --allow-insecure-legacy during cutover.&#34;
+            )
+        if any(
+            marker in lower
+            for marker in (
+                &#34;certificate_verify_failed&#34;,
+                &#34;certificate verify failed&#34;,
+                &#34;ssl handshake failed&#34;,
+                &#34;no match found for server name&#34;,
+                &#34;self-signed certificate&#34;,
+                &#34;self signed certificate&#34;,
+                &#34;unable to get local issuer certificate&#34;,
+                &#34;hostname mismatch&#34;,
+                &#34;handshake failed&#34;,
+            )
+        ):
+            return (
+                f&#34;{text} — Hint: TLS verification failed for {endpoint.target}. &#34;
+                &#34;Copy the server&#39;s &lt;defaultdir&gt;/certs/ca.crt, verify its SHA-256 fingerprint &#34;
+                &#34;(openssl x509 -in ca.crt -noout -fingerprint -sha256), and configure &#34;
+                &#34;CONNPY_TLS_CA_CERT=/path/to/ca.crt (or tls.ca_cert in config.yaml). &#34;
+                &#34;If connecting via an extra IP/DNS SAN, set CONNPY_TLS_EXTRA_SANS on the server.&#34;
+            )
+    elif endpoint.scheme == &#34;grpc&#34; and any(
+        marker in lower
+        for marker in (
+            &#34;http1.x&#34;,
+            &#34;invalid frame&#34;,
+            &#34;unknown frame&#34;,
+            &#34;protocol error&#34;,
+            &#34;connection reset&#34;,
+            &#34;socket closed&#34;,
+            &#34;failed to connect to all addresses&#34;,
+            &#34;eof&#34;,
+        )
+    ):
+        return (
+            f&#34;{text} — Hint: plaintext &#39;grpc://&#39; client could not complete HTTP/2 RPC with &#34;
+            f&#34;{endpoint.target}. If the server uses TLS, switch to &#39;grpcs://{endpoint.target}&#39;.&#34;
+        )
+
+    return text</code></pre>
+</details>
+<div class="desc"><p>Append actionable diagnostics for TLS handshake, CA trust, or scheme mismatches.</p></div>
+</dd>
+<dt id="connpy.grpc_layer.tls.parse_extra_sans"><code class="name flex">
+<span>def <span class="ident">parse_extra_sans</span></span>(<span>raw_env: str | None) ‑> list[tuple[str, str]]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def parse_extra_sans(raw_env: str | None) -&gt; list[tuple[str, str]]:
+    &#34;&#34;&#34;Parse and strictly validate CONNPY_TLS_EXTRA_SANS into (&#39;DNS&#39;|&#39;IP&#39;, canonical_value) tuples.&#34;&#34;&#34;
+    if raw_env is None:
+        return []
+    if not isinstance(raw_env, str):
+        raise InvalidConfigurationError(&#34;CONNPY_TLS_EXTRA_SANS must be a string&#34;)
+    text = raw_env.strip()
+    if not text:
+        return []
+
+    raw_items = [item.strip() for item in text.split(&#34;,&#34;)]
+    if any(not item for item in raw_items):
+        raise InvalidConfigurationError(&#34;CONNPY_TLS_EXTRA_SANS contains empty SAN entry&#34;)
+    if len(raw_items) &gt; MAX_EXTRA_SANS:
+        raise InvalidConfigurationError(
+            f&#34;CONNPY_TLS_EXTRA_SANS exceeds maximum of {MAX_EXTRA_SANS} entries&#34;
+        )
+
+    parsed: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in raw_items:
+        if any(ch.isspace() for ch in item) or &#34;://&#34; in item:
+            raise InvalidConfigurationError(f&#34;Invalid SAN entry in CONNPY_TLS_EXTRA_SANS: {item!r}&#34;)
+
+        upper = item.upper()
+        if upper.startswith(&#34;IP:&#34;):
+            val = item[3:]
+            canonical = normalize_endpoint_host(val)
+            try:
+                ip_obj = ipaddress.ip_address(canonical)
+            except ValueError:
+                raise InvalidConfigurationError(
+                    f&#34;Invalid IP SAN in CONNPY_TLS_EXTRA_SANS: {item!r}&#34;
+                ) from None
+            entry = (&#34;IP&#34;, ip_obj.compressed)
+        elif upper.startswith(&#34;DNS:&#34;):
+            val = item[4:]
+            if &#34;:&#34; in val:
+                raise InvalidConfigurationError(
+                    f&#34;Invalid DNS SAN in CONNPY_TLS_EXTRA_SANS: {item!r}&#34;
+                )
+            canonical = normalize_endpoint_host(val)
+            try:
+                ipaddress.ip_address(canonical)
+            except ValueError:
+                entry = (&#34;DNS&#34;, canonical)
+            else:
+                raise InvalidConfigurationError(
+                    f&#34;DNS: SAN must not be an IP address in CONNPY_TLS_EXTRA_SANS: {item!r}&#34;
+                )
+        else:
+            canonical = normalize_endpoint_host(item)
+            try:
+                ip_obj = ipaddress.ip_address(canonical)
+            except ValueError:
+                entry = (&#34;DNS&#34;, canonical)
+            else:
+                entry = (&#34;IP&#34;, ip_obj.compressed)
+
+        if entry not in seen:
+            seen.add(entry)
+            parsed.append(entry)
+    return parsed</code></pre>
+</details>
+<div class="desc"><p>Parse and strictly validate CONNPY_TLS_EXTRA_SANS into ('DNS'|'IP', canonical_value) tuples.</p></div>
+</dd>
+<dt id="connpy.grpc_layer.tls.parse_grpc_endpoint"><code class="name flex">
+<span>def <span class="ident">parse_grpc_endpoint</span></span>(<span>raw_endpoint: str,<br>*,<br>default_port: int = 8048,<br>allow_insecure_legacy: bool = False) ‑> <a title="connpy.grpc_layer.tls.GrpcEndpoint" href="#connpy.grpc_layer.tls.GrpcEndpoint">GrpcEndpoint</a></span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def parse_grpc_endpoint(
+    raw_endpoint: str,
+    *,
+    default_port: int = DEFAULT_GRPC_PORT,
+    allow_insecure_legacy: bool = False,
+) -&gt; GrpcEndpoint:
+    &#34;&#34;&#34;Parse and validate a gRPC endpoint URL or host[:port] specification.&#34;&#34;&#34;
+    raw_scheme, canonical_host, port = split_endpoint_raw(
+        raw_endpoint,
+        default_port=default_port,
+    )
+    scheme = &#34;grpcs&#34; if raw_scheme is None else raw_scheme
+    if scheme == &#34;grpc&#34; and not (is_strict_loopback_host(canonical_host) or allow_insecure_legacy):
+        raise InvalidConfigurationError(
+            f&#34;Insecure &#39;grpc://&#39; endpoint {raw_endpoint!r} is restricted to loopback (127.0.0.1 / ::1). &#34;
+            &#34;Use &#39;grpcs://&#39; (or &#39;mtls://&#39;), or pass --allow-insecure-legacy during migration.&#34;
+        )
+    return GrpcEndpoint(scheme=scheme, host=canonical_host, port=port, raw=raw_endpoint)</code></pre>
+</details>
+<div class="desc"><p>Parse and validate a gRPC endpoint URL or host[:port] specification.</p></div>
+</dd>
+<dt id="connpy.grpc_layer.tls.probe_tls_handshake"><code class="name flex">
+<span>def <span class="ident">probe_tls_handshake</span></span>(<span>endpoint: <a title="connpy.grpc_layer.tls.GrpcEndpoint" href="#connpy.grpc_layer.tls.GrpcEndpoint">GrpcEndpoint</a>,<br>*,<br>config: Any = None,<br>ca_cert_override: str | None = None,<br>timeout: float = 5.0) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def probe_tls_handshake(
+    endpoint: GrpcEndpoint,
+    *,
+    config: Any = None,
+    ca_cert_override: str | None = None,
+    timeout: float = 5.0,
+) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Perform a live TLS handshake probe (or TCP reachability for grpc://) and inspect peer cert metadata.&#34;&#34;&#34;
+    if endpoint.scheme == &#34;grpc&#34;:
+        try:
+            with socket.create_connection((endpoint.host, endpoint.port), timeout=timeout):
+                pass
+        except OSError as exc:
+            raise InvalidConfigurationError(format_tls_error_hint(str(exc), endpoint)) from None
+        return {
+            &#34;tls_enabled&#34;: False,
+            &#34;scheme&#34;: endpoint.scheme,
+            &#34;host&#34;: endpoint.host,
+            &#34;port&#34;: endpoint.port,
+            &#34;tls_version&#34;: &#34;plaintext&#34;,
+            &#34;server_cn&#34;: None,
+            &#34;server_sans&#34;: [],
+            &#34;cert_not_after&#34;: None,
+            &#34;cert_days_remaining&#34;: None,
+            &#34;ca_source&#34;: None,
+        }
+
+    tls_dict, _ = _extract_tls_dict_and_defaultdir(config)
+    ca_bundle = _resolve_client_ca_bundle(endpoint, config, ca_cert_override=ca_cert_override)
+    if ca_cert_override is not None:
+        ov = str(ca_cert_override).strip()
+        if ov.lower() not in (&#34;none&#34;, &#34;clear&#34;, &#34;&#34;):
+            ca_source = &#34;--ca-cert&#34;
+        elif ca_bundle is not None:
+            ca_source = &#34;auto-pki&#34;
+        else:
+            ca_source = &#34;system&#34;
+    elif (os.environ.get(&#34;CONNPY_TLS_CA_CERT&#34;) or &#34;&#34;).strip():
+        ca_source = &#34;CONNPY_TLS_CA_CERT&#34;
+    elif tls_dict.get(&#34;ca_cert&#34;):
+        ca_source = &#34;tls.ca_cert&#34;
+    elif ca_bundle is not None:
+        ca_source = &#34;auto-pki&#34;
+    else:
+        ca_source = &#34;system&#34;
+
+    client_cert_path = (os.environ.get(&#34;CONNPY_TLS_CLIENT_CERT&#34;) or &#34;&#34;).strip() or tls_dict.get(&#34;client_cert&#34;)
+    client_key_path = (os.environ.get(&#34;CONNPY_TLS_CLIENT_KEY&#34;) or &#34;&#34;).strip() or tls_dict.get(&#34;client_key&#34;)
+    if endpoint.scheme == &#34;mtls&#34; and (not client_cert_path or not client_key_path):
+        raise InvalidConfigurationError(
+            &#34;mTLS endpoint requires both tls.client_cert (CONNPY_TLS_CLIENT_CERT) &#34;
+            &#34;and tls.client_key (CONNPY_TLS_CLIENT_KEY)&#34;
+        )
+    if bool(client_cert_path) ^ bool(client_key_path):
+        raise InvalidConfigurationError(
+            &#34;Both tls.client_cert and tls.client_key must be configured together&#34;
+        )
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    if ca_bundle is not None:
+        try:
+            ctx.load_verify_locations(cadata=ca_bundle.decode(&#34;utf-8&#34;))
+        except (ssl.SSLError, UnicodeDecodeError, ValueError) as exc:
+            raise InvalidConfigurationError(f&#34;Invalid CA bundle for TLS probe: {exc}&#34;) from None
+    else:
+        ctx.load_default_certs()
+
+    if client_cert_path and client_key_path:
+        client_key_pem = _read_pem_file_follow_symlinks(
+            str(client_key_path), label=&#34;tls.client_key&#34;, is_private_key=True
+        )
+        client_cert_pem = _read_pem_file_follow_symlinks(
+            str(client_cert_path), label=&#34;tls.client_cert&#34;, is_private_key=False
+        )
+        _validate_cert_and_key_pair(
+            client_cert_pem,
+            client_key_pem,
+            cert_label=&#34;tls.client_cert&#34;,
+            key_label=&#34;tls.client_key&#34;,
+        )
+        ctx.load_cert_chain(certfile=str(client_cert_path), keyfile=str(client_key_path))
+
+    raw_sname = (os.environ.get(&#34;CONNPY_TLS_SERVER_NAME&#34;) or &#34;&#34;).strip() or tls_dict.get(&#34;server_name&#34;)
+    if isinstance(raw_sname, str) and raw_sname.strip():
+        if _CONTROL_CHAR_RE.search(raw_sname):
+            raise InvalidConfigurationError(&#34;Invalid control characters in server_name&#34;)
+        server_hostname = raw_sname.strip()
+    else:
+        server_hostname = endpoint.host
+
+    try:
+        with socket.create_connection((endpoint.host, endpoint.port), timeout=timeout) as raw_sock:
+            raw_sock.settimeout(timeout)
+            with ctx.wrap_socket(raw_sock, server_hostname=server_hostname) as ssock:
+                tls_version = ssock.version() or &#34;TLS&#34;
+                der_cert = ssock.getpeercert(binary_form=True)
+    except (ssl.SSLError, OSError) as exc:
+        raise InvalidConfigurationError(format_tls_error_hint(str(exc), endpoint)) from None
+
+    server_cn: str | None = None
+    server_sans: list[str] = []
+    cert_not_after: str | None = None
+    cert_days_remaining: float | None = None
+    if der_cert:
+        cert = x509.load_der_x509_certificate(der_cert)
+        cn_attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        if cn_attrs:
+            server_cn = sanitize_log_message(str(cn_attrs[0].value))
+        server_sans = sorted(
+            f&#34;{kind}:{sanitize_log_message(val)}&#34; for kind, val in _extract_san_set(cert)
+        )
+        not_after_dt = _cert_valid_until(cert)
+        cert_not_after = not_after_dt.strftime(&#34;%Y-%m-%d %H:%M:%S UTC&#34;)
+        cert_days_remaining = (not_after_dt - datetime.datetime.now(_UTC)).total_seconds() / 86400.0
+
+    return {
+        &#34;tls_enabled&#34;: True,
+        &#34;scheme&#34;: endpoint.scheme,
+        &#34;host&#34;: endpoint.host,
+        &#34;port&#34;: endpoint.port,
+        &#34;tls_version&#34;: tls_version,
+        &#34;server_cn&#34;: server_cn,
+        &#34;server_sans&#34;: server_sans,
+        &#34;cert_not_after&#34;: cert_not_after,
+        &#34;cert_days_remaining&#34;: cert_days_remaining,
+        &#34;ca_source&#34;: ca_source,
+    }</code></pre>
+</details>
+<div class="desc"><p>Perform a live TLS handshake probe (or TCP reachability for grpc://) and inspect peer cert metadata.</p></div>
+</dd>
+<dt id="connpy.grpc_layer.tls.validate_client_ca_cert_file"><code class="name flex">
+<span>def <span class="ident">validate_client_ca_cert_file</span></span>(<span>ca_path: str) ‑> dict[str, typing.Any]</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def validate_client_ca_cert_file(ca_path: str) -&gt; dict[str, Any]:
+    &#34;&#34;&#34;Read and validate a client CA certificate PEM file (rejecting private keys and invalid PEMs).&#34;&#34;&#34;
+    if not isinstance(ca_path, str) or not ca_path.strip():
+        raise InvalidConfigurationError(&#34;Invalid ca_cert path&#34;)
+    abs_path = os.path.abspath(os.path.expanduser(ca_path.strip()))
+    pem_bytes = _read_pem_file_follow_symlinks(
+        abs_path,
+        label=&#34;ca_cert&#34;,
+        is_private_key=False,
+    )
+    if _PRIVATE_KEY_PEM_RE.search(pem_bytes):
+        raise InvalidConfigurationError(
+            &#34;Refusing private key PEM as tls.ca_cert; pass the public CA certificate PEM.&#34;
+        )
+    certs = _parse_pem_certificates(pem_bytes, label=&#34;ca_cert&#34;)
+    now = datetime.datetime.now(_UTC)
+    is_time_valid = any(
+        _cert_valid_from(cert) &lt;= now &lt;= _cert_valid_until(cert) for cert in certs
+    )
+    is_expired = all(_cert_valid_until(cert) &lt; now for cert in certs)
+    is_not_yet_valid = (not is_time_valid) and all(_cert_valid_from(cert) &gt; now for cert in certs)
+    best_until = max(_cert_valid_until(cert) for cert in certs)
+    days_remaining = (best_until - now).total_seconds() / 86400.0
+    has_ca_bc = False
+    for cert in certs:
+        try:
+            bc = cert.extensions.get_extension_for_class(x509.BasicConstraints)
+            if bc.value.ca:
+                has_ca_bc = True
+                break
+        except x509.ExtensionNotFound:
+            continue
+    sha256_hex = hashlib.sha256(certs[0].public_bytes(serialization.Encoding.DER)).hexdigest()
+    subject_str = sanitize_log_message(certs[0].subject.rfc4514_string())
+    return {
+        &#34;path&#34;: abs_path,
+        &#34;pem_bytes&#34;: pem_bytes,
+        &#34;cert_count&#34;: len(certs),
+        &#34;is_time_valid&#34;: is_time_valid,
+        &#34;is_expired&#34;: is_expired,
+        &#34;is_not_yet_valid&#34;: is_not_yet_valid,
+        &#34;days_remaining&#34;: days_remaining,
+        &#34;has_ca_basic_constraints&#34;: has_ca_bc,
+        &#34;sha256&#34;: sha256_hex,
+        &#34;subject&#34;: subject_str,
+    }</code></pre>
+</details>
+<div class="desc"><p>Read and validate a client CA certificate PEM file (rejecting private keys and invalid PEMs).</p></div>
+</dd>
+</dl>
+</section>
+<section>
+<h2 class="section-title" id="header-classes">Classes</h2>
+<dl>
+<dt id="connpy.grpc_layer.tls.GrpcEndpoint"><code class="flex name class">
+<span>class <span class="ident">GrpcEndpoint</span></span>
+<span>(</span><span>scheme: str, host: str, port: int, raw: str = '')</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">@dataclass(frozen=True)
+class GrpcEndpoint:
+    &#34;&#34;&#34;Validated canonical gRPC endpoint representation.&#34;&#34;&#34;
+
+    scheme: str
+    host: str
+    port: int
+    raw: str = &#34;&#34;
+
+    @property
+    def target(self) -&gt; str:
+        &#34;&#34;&#34;Return host:port target suitable for gRPC channel creation.&#34;&#34;&#34;
+        return format_host_port(self.host, self.port)
+
+    @property
+    def normalized_config_value(self) -&gt; str:
+        &#34;&#34;&#34;Return canonical scheme://host:port string for config persistence.&#34;&#34;&#34;
+        return f&#34;{self.scheme}://{self.target}&#34;
+
+    @property
+    def is_loopback(self) -&gt; bool:
+        &#34;&#34;&#34;Return True strictly for 127.0.0.1 or ::1.&#34;&#34;&#34;
+        return is_strict_loopback_host(self.host)</code></pre>
+</details>
+<div class="desc"><p>Validated canonical gRPC endpoint representation.</p></div>
+<h3>Instance variables</h3>
+<dl>
+<dt id="connpy.grpc_layer.tls.GrpcEndpoint.host"><code class="name">var <span class="ident">host</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.grpc_layer.tls.GrpcEndpoint.is_loopback"><code class="name">prop <span class="ident">is_loopback</span> : bool</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">@property
+def is_loopback(self) -&gt; bool:
+    &#34;&#34;&#34;Return True strictly for 127.0.0.1 or ::1.&#34;&#34;&#34;
+    return is_strict_loopback_host(self.host)</code></pre>
+</details>
+<div class="desc"><p>Return True strictly for 127.0.0.1 or ::1.</p></div>
+</dd>
+<dt id="connpy.grpc_layer.tls.GrpcEndpoint.normalized_config_value"><code class="name">prop <span class="ident">normalized_config_value</span> : str</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">@property
+def normalized_config_value(self) -&gt; str:
+    &#34;&#34;&#34;Return canonical scheme://host:port string for config persistence.&#34;&#34;&#34;
+    return f&#34;{self.scheme}://{self.target}&#34;</code></pre>
+</details>
+<div class="desc"><p>Return canonical scheme://host:port string for config persistence.</p></div>
+</dd>
+<dt id="connpy.grpc_layer.tls.GrpcEndpoint.port"><code class="name">var <span class="ident">port</span> : int</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.grpc_layer.tls.GrpcEndpoint.raw"><code class="name">var <span class="ident">raw</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.grpc_layer.tls.GrpcEndpoint.scheme"><code class="name">var <span class="ident">scheme</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+<dt id="connpy.grpc_layer.tls.GrpcEndpoint.target"><code class="name">prop <span class="ident">target</span> : str</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">@property
+def target(self) -&gt; str:
+    &#34;&#34;&#34;Return host:port target suitable for gRPC channel creation.&#34;&#34;&#34;
+    return format_host_port(self.host, self.port)</code></pre>
+</details>
+<div class="desc"><p>Return host:port target suitable for gRPC channel creation.</p></div>
+</dd>
+</dl>
+</dd>
+</dl>
+</section>
+</article>
+<nav id="sidebar">
+<div class="toc">
+<ul></ul>
+</div>
+<ul id="index">
+<li><h3>Super-module</h3>
+<ul>
+<li><code><a title="connpy.grpc_layer" href="index.html">connpy.grpc_layer</a></code></li>
+</ul>
+</li>
+<li><h3><a href="#header-functions">Functions</a></h3>
+<ul class="">
+<li><code><a title="connpy.grpc_layer.tls.build_client_channel" href="#connpy.grpc_layer.tls.build_client_channel">build_client_channel</a></code></li>
+<li><code><a title="connpy.grpc_layer.tls.build_server_credentials" href="#connpy.grpc_layer.tls.build_server_credentials">build_server_credentials</a></code></li>
+<li><code><a title="connpy.grpc_layer.tls.ensure_local_server_pki" href="#connpy.grpc_layer.tls.ensure_local_server_pki">ensure_local_server_pki</a></code></li>
+<li><code><a title="connpy.grpc_layer.tls.format_tls_error_hint" href="#connpy.grpc_layer.tls.format_tls_error_hint">format_tls_error_hint</a></code></li>
+<li><code><a title="connpy.grpc_layer.tls.parse_extra_sans" href="#connpy.grpc_layer.tls.parse_extra_sans">parse_extra_sans</a></code></li>
+<li><code><a title="connpy.grpc_layer.tls.parse_grpc_endpoint" href="#connpy.grpc_layer.tls.parse_grpc_endpoint">parse_grpc_endpoint</a></code></li>
+<li><code><a title="connpy.grpc_layer.tls.probe_tls_handshake" href="#connpy.grpc_layer.tls.probe_tls_handshake">probe_tls_handshake</a></code></li>
+<li><code><a title="connpy.grpc_layer.tls.validate_client_ca_cert_file" href="#connpy.grpc_layer.tls.validate_client_ca_cert_file">validate_client_ca_cert_file</a></code></li>
+</ul>
+</li>
+<li><h3><a href="#header-classes">Classes</a></h3>
+<ul>
+<li>
+<h4><code><a title="connpy.grpc_layer.tls.GrpcEndpoint" href="#connpy.grpc_layer.tls.GrpcEndpoint">GrpcEndpoint</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.grpc_layer.tls.GrpcEndpoint.host" href="#connpy.grpc_layer.tls.GrpcEndpoint.host">host</a></code></li>
+<li><code><a title="connpy.grpc_layer.tls.GrpcEndpoint.is_loopback" href="#connpy.grpc_layer.tls.GrpcEndpoint.is_loopback">is_loopback</a></code></li>
+<li><code><a title="connpy.grpc_layer.tls.GrpcEndpoint.normalized_config_value" href="#connpy.grpc_layer.tls.GrpcEndpoint.normalized_config_value">normalized_config_value</a></code></li>
+<li><code><a title="connpy.grpc_layer.tls.GrpcEndpoint.port" href="#connpy.grpc_layer.tls.GrpcEndpoint.port">port</a></code></li>
+<li><code><a title="connpy.grpc_layer.tls.GrpcEndpoint.raw" href="#connpy.grpc_layer.tls.GrpcEndpoint.raw">raw</a></code></li>
+<li><code><a title="connpy.grpc_layer.tls.GrpcEndpoint.scheme" href="#connpy.grpc_layer.tls.GrpcEndpoint.scheme">scheme</a></code></li>
+<li><code><a title="connpy.grpc_layer.tls.GrpcEndpoint.target" href="#connpy.grpc_layer.tls.GrpcEndpoint.target">target</a></code></li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</nav>
+</main>
+<footer id="footer">
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
+</footer>
+</body>
+</html>

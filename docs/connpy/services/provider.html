@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.services.provider API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -65,7 +65,7 @@ el.replaceWith(d);
 </dd>
 <dt id="connpy.services.provider.ServiceProvider"><code class="flex name class">
 <span>class <span class="ident">ServiceProvider</span></span>
-<span>(</span><span>config, mode='local', remote_host=None, enforce_context: bool = True)</span>
+<span>(</span><span>config,<br>mode='local',<br>remote_host=None,<br>enforce_context: bool = True,<br>*,<br>allow_insecure_legacy: bool = False,<br>is_remote_user_workspace: bool = False)</span>
 </code></dt>
 <dd>
 <details class="source">
@@ -75,13 +75,28 @@ el.replaceWith(d);
 <pre><code class="python">class ServiceProvider:
     &#34;&#34;&#34;Dynamic service backend. Transparently provides local or remote services.&#34;&#34;&#34;
 
-    def __init__(self, config, mode=&#34;local&#34;, remote_host=None, enforce_context: bool = True):
+    def __init__(
+        self,
+        config,
+        mode=&#34;local&#34;,
+        remote_host=None,
+        enforce_context: bool = True,
+        *,
+        allow_insecure_legacy: bool = False,
+        is_remote_user_workspace: bool = False,
+    ):
         from ..auth_utils import AuthAttemptTracker
 
         self.mode = mode
         self.config = config
         self.remote_host = remote_host
         self.enforce_context = bool(enforce_context)
+        self.is_remote_user_workspace = bool(is_remote_user_workspace)
+        from ..auth_token_store import resolve_allow_insecure_legacy
+
+        self.allow_insecure_legacy = bool(
+            allow_insecure_legacy or resolve_allow_insecure_legacy(config=config)
+        )
         self.auth_tracker = AuthAttemptTracker()
         self.nodes = None
         self._system = None
@@ -90,6 +105,11 @@ el.replaceWith(d);
         self._sync = None
         self._users = None
         self._ai = None
+        self._channel = None
+        self._raw_channel = None
+        self._endpoint = None
+        self._token_store = None
+        self._on_remote_mutation = None
         self.set_enforce_context(self.enforce_context)
 
         if mode == &#34;local&#34;:
@@ -120,7 +140,10 @@ el.replaceWith(d);
 
         self.nodes = NodeService(self.config, enforce_context=self.enforce_context)
         self.profiles = ProfileService(self.config)
-        self.config_svc = ConfigService(self.config)
+        self.config_svc = ConfigService(
+            self.config,
+            is_remote_user_workspace=self.is_remote_user_workspace,
+        )
         self.plugins = PluginService(self.config)
         self.context = ContextService(self.config)
 
@@ -135,13 +158,10 @@ el.replaceWith(d);
         if not self.remote_host:
             raise InvalidConfigurationError(&#34;Remote host must be specified in remote mode&#34;)
 
-        import os
-
-        import grpc
-
+        from ..auth_token_store import TokenStore
+        from ..grpc_layer import tls
         from ..grpc_layer.stubs import (
             AIStub,
-            AuthClientInterceptor,
             AuthStub,
             ConfigStub,
             ExecutionStub,
@@ -152,27 +172,40 @@ el.replaceWith(d);
             SystemStub,
         )
 
-        def get_token():
-            env_token = os.environ.get(&#34;CONNPY_TOKEN&#34;)
-            if env_token:
-                return env_token
-            token_path = os.path.join(self.config.defaultdir, &#34;.token&#34;)
-            if os.path.exists(token_path):
-                with suppress(OSError, UnicodeDecodeError), open(token_path) as f:
-                    return f.read().strip()
-            return None
-
-        channel = grpc.insecure_channel(self.remote_host)
-        interceptor = AuthClientInterceptor(get_token)
-        channel = grpc.intercept_channel(channel, interceptor)
+        store = TokenStore.for_config(self.config)
+        self._token_store = store
+        channel, raw_channel, endpoint = tls.build_client_channel(
+            self.remote_host,
+            config=self.config,
+            token_store=store,
+            allow_insecure_legacy=self.allow_insecure_legacy,
+        )
+        self._channel = channel
+        self._raw_channel = raw_channel
+        self._endpoint = endpoint
         
         # Surgical fix: Keep ConfigService local for mode/theme management, 
         # but delegate encryption to the server stub.
-        config_remote = ConfigStub(channel, remote_host=self.remote_host)
+        config_remote = ConfigStub(
+            channel,
+            remote_host=self.remote_host,
+            on_remote_mutation=self._on_remote_mutation,
+        )
+        self.config_remote = config_remote
         self.config_svc.encrypt_password = config_remote.encrypt_password
 
-        self.nodes = NodeStub(channel, remote_host=self.remote_host, config=self.config)
-        self.profiles = ProfileStub(channel, remote_host=self.remote_host, node_stub=self.nodes)
+        self.nodes = NodeStub(
+            channel,
+            remote_host=self.remote_host,
+            config=self.config,
+            on_remote_mutation=self._on_remote_mutation,
+        )
+        self.profiles = ProfileStub(
+            channel,
+            remote_host=self.remote_host,
+            node_stub=self.nodes,
+            on_remote_mutation=self._on_remote_mutation,
+        )
         self.plugins = PluginStub(channel, remote_host=self.remote_host)
         self.ai = AIStub(channel, remote_host=self.remote_host)
         self.system = SystemStub(channel, remote_host=self.remote_host)
@@ -182,8 +215,20 @@ el.replaceWith(d);
             config=self.config,
             node_stub=self.nodes,
         )
-        self.import_export = ImportExportStub(channel, remote_host=self.remote_host)
+        self.import_export = ImportExportStub(
+            channel,
+            remote_host=self.remote_host,
+            on_remote_mutation=self._on_remote_mutation,
+        )
         self.auth = AuthStub(channel, remote_host=self.remote_host)
+
+    def set_remote_mutation_callback(self, callback) -&gt; None:
+        &#34;&#34;&#34;Attach or clear the post-mutation callback across remote gRPC stubs.&#34;&#34;&#34;
+        self._on_remote_mutation = callback
+        for stub_attr in (&#34;nodes&#34;, &#34;profiles&#34;, &#34;import_export&#34;, &#34;config_remote&#34;):
+            stub_obj = getattr(self, stub_attr, None)
+            if stub_obj is not None and hasattr(stub_obj, &#34;_on_remote_mutation&#34;):
+                stub_obj._on_remote_mutation = callback
 
     @property
     def system(self):
@@ -261,7 +306,18 @@ el.replaceWith(d);
 
     @ai.setter
     def ai(self, value):
-        self._ai = value</code></pre>
+        self._ai = value
+
+    def close(self) -&gt; None:
+        &#34;&#34;&#34;Close any underlying gRPC channel held by this provider.&#34;&#34;&#34;
+        if self._raw_channel is not None:
+            with suppress(Exception):
+                self._raw_channel.close()
+            self._raw_channel = None
+        self._channel = None
+        if self._execution is not None and hasattr(self._execution, &#34;close&#34;):
+            with suppress(Exception):
+                self._execution.close()</code></pre>
 </details>
 <div class="desc"><p>Dynamic service backend. Transparently provides local or remote services.</p></div>
 <h3>Instance variables</h3>
@@ -371,6 +427,27 @@ def users(self):
 </dl>
 <h3>Methods</h3>
 <dl>
+<dt id="connpy.services.provider.ServiceProvider.close"><code class="name flex">
+<span>def <span class="ident">close</span></span>(<span>self) ‑> None</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def close(self) -&gt; None:
+    &#34;&#34;&#34;Close any underlying gRPC channel held by this provider.&#34;&#34;&#34;
+    if self._raw_channel is not None:
+        with suppress(Exception):
+            self._raw_channel.close()
+        self._raw_channel = None
+    self._channel = None
+    if self._execution is not None and hasattr(self._execution, &#34;close&#34;):
+        with suppress(Exception):
+            self._execution.close()</code></pre>
+</details>
+<div class="desc"><p>Close any underlying gRPC channel held by this provider.</p></div>
+</dd>
 <dt id="connpy.services.provider.ServiceProvider.set_enforce_context"><code class="name flex">
 <span>def <span class="ident">set_enforce_context</span></span>(<span>self, enforce_context: bool) ‑> None</span>
 </code></dt>
@@ -392,6 +469,24 @@ def users(self):
             svc.enforce_context = self.enforce_context</code></pre>
 </details>
 <div class="desc"></div>
+</dd>
+<dt id="connpy.services.provider.ServiceProvider.set_remote_mutation_callback"><code class="name flex">
+<span>def <span class="ident">set_remote_mutation_callback</span></span>(<span>self, callback) ‑> None</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def set_remote_mutation_callback(self, callback) -&gt; None:
+    &#34;&#34;&#34;Attach or clear the post-mutation callback across remote gRPC stubs.&#34;&#34;&#34;
+    self._on_remote_mutation = callback
+    for stub_attr in (&#34;nodes&#34;, &#34;profiles&#34;, &#34;import_export&#34;, &#34;config_remote&#34;):
+        stub_obj = getattr(self, stub_attr, None)
+        if stub_obj is not None and hasattr(stub_obj, &#34;_on_remote_mutation&#34;):
+            stub_obj._on_remote_mutation = callback</code></pre>
+</details>
+<div class="desc"><p>Attach or clear the post-mutation callback across remote gRPC stubs.</p></div>
 </dd>
 </dl>
 </dd>
@@ -415,11 +510,13 @@ def users(self):
 </li>
 <li>
 <h4><code><a title="connpy.services.provider.ServiceProvider" href="#connpy.services.provider.ServiceProvider">ServiceProvider</a></code></h4>
-<ul class="two-column">
+<ul class="">
 <li><code><a title="connpy.services.provider.ServiceProvider.ai" href="#connpy.services.provider.ServiceProvider.ai">ai</a></code></li>
+<li><code><a title="connpy.services.provider.ServiceProvider.close" href="#connpy.services.provider.ServiceProvider.close">close</a></code></li>
 <li><code><a title="connpy.services.provider.ServiceProvider.execution" href="#connpy.services.provider.ServiceProvider.execution">execution</a></code></li>
 <li><code><a title="connpy.services.provider.ServiceProvider.import_export" href="#connpy.services.provider.ServiceProvider.import_export">import_export</a></code></li>
 <li><code><a title="connpy.services.provider.ServiceProvider.set_enforce_context" href="#connpy.services.provider.ServiceProvider.set_enforce_context">set_enforce_context</a></code></li>
+<li><code><a title="connpy.services.provider.ServiceProvider.set_remote_mutation_callback" href="#connpy.services.provider.ServiceProvider.set_remote_mutation_callback">set_remote_mutation_callback</a></code></li>
 <li><code><a title="connpy.services.provider.ServiceProvider.sync" href="#connpy.services.provider.ServiceProvider.sync">sync</a></code></li>
 <li><code><a title="connpy.services.provider.ServiceProvider.system" href="#connpy.services.provider.ServiceProvider.system">system</a></code></li>
 <li><code><a title="connpy.services.provider.ServiceProvider.users" href="#connpy.services.provider.ServiceProvider.users">users</a></code></li>
@@ -431,7 +528,7 @@ def users(self):
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

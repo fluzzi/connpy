@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.grpc_layer.user_registry API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -56,114 +56,268 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">class UserRegistry:
-    &#34;&#34;&#34;Holds per-user ServiceProviders in memory, thread-safe with hot-reloading.&#34;&#34;&#34;
+    &#34;&#34;&#34;Holds per-user ServiceProviders in memory with live bidirectional ServerConfig refresh.&#34;&#34;&#34;
+
     def __init__(self, server_config_dir):
         self.server_config_dir = os.path.abspath(server_config_dir)
         self.user_service = UserService(self.server_config_dir)
-        self._providers = {}   # username → ServiceProvider
-        self._mtimes = {}      # username → last loaded mtime (float)
+        self._providers = {}   # username -&gt; ServiceProvider
+        self._mtimes = {}      # username -&gt; last loaded _vault_dir_stamp
         self._lock = threading.Lock()
-        
-        # Load shared/global config
-        self._shared_conf_file = os.path.join(self.server_config_dir, &#34;config.yaml&#34;)
-        if os.path.exists(self._shared_conf_file):
-            self._shared_config = configfile(conf=self._shared_conf_file)
-            self._shared_mtime = os.path.getmtime(self._shared_conf_file)
-        else:
-            self._shared_config = None
-            self._shared_mtime = 0.0
+        self._degraded_fail_closed: bool = False
+        self._restore_fence_latched: bool = False
+        self._last_degraded_error: str | None = None
 
-    def _refresh_shared(self):
-        &#34;&#34;&#34;Hot-reload shared config if the file changed on disk.&#34;&#34;&#34;
-        if not os.path.exists(self._shared_conf_file):
-            return
-        current_mtime = os.path.getmtime(self._shared_conf_file)
-        if current_mtime &gt; self._shared_mtime:
+        has_mode_b, reg_fp = self.user_service.get_mode_b_status_and_fp(self.server_config_dir)
+        try:
+            check_server_restore_fence_locked(self.server_config_dir)
+        except ServerRestoreFenceError as fence_exc:
+            self._restore_fence_latched = True
+            self._degraded_fail_closed = True
+            self._last_degraded_error = str(fence_exc)
+        self.server_config = ServerConfig(
+            self.server_config_dir,
+            has_mode_b_at_root=has_mode_b,
+            raise_on_error=not self._restore_fence_latched,
+        )
+        self._shared_config = self.server_config
+        self._ever_loaded_state_a: bool = bool(self.server_config._ever_loaded_state_a)
+        self._last_registry_fp: tuple[int, int, int, int] | None = reg_fp
+        self._last_server_fp: tuple[Any, ...] = self._stat_server_artifacts()
+
+    @staticmethod
+    def _artifact_fp_or_none(path: str) -&gt; tuple[int, int, int, int, int, int, int] | None:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return None
+        return (
+            int(st.st_dev),
+            int(st.st_ino),
+            int(st.st_size),
+            int(st.st_mtime_ns),
+            int(st.st_ctime_ns),
+            int(stat.S_IMODE(st.st_mode)),
+            int(st.st_uid),
+        )
+
+    def _stat_server_artifacts(self) -&gt; tuple[Any, ...]:
+        root = self.server_config_dir
+        return (
+            self._artifact_fp_or_none(os.path.join(root, SERVER_CONFIG_FILENAME)),
+            os.path.lexists(os.path.join(root, SERVER_CONFIG_FILENAME)),
+            os.path.lexists(os.path.join(root, SERVER_MIGRATED_FILENAME)),
+            self._artifact_fp_or_none(os.path.join(root, SERVER_KEYBAG_FILENAME)),
+            self._artifact_fp_or_none(os.path.join(root, SERVER_VAULT_KEYSET_FILENAME)),
+            os.path.lexists(os.path.join(root, SERVER_MIGRATE_JOURNAL_FILENAME)),
+            os.path.lexists(os.path.join(root, SERVER_RESTORE_JOURNAL_FILENAME)),
+            os.path.lexists(os.path.join(root, SERVER_PRE_RESTORE_BAK_FILENAME)),
+            os.path.lexists(os.path.join(root, SERVER_RESTART_REQUIRED_FILENAME)),
+            os.path.lexists(os.path.join(root, SHARED_PLUGINS_DIRNAME)),
+            self._artifact_fp_or_none(os.path.join(root, PERSONAL_CONFIG_FILENAME)),
+        )
+
+    def _evict_all_providers_locked(self) -&gt; None:
+        for provider in list(self._providers.values()):
+            if hasattr(provider, &#34;close&#34;):
+                with suppress(Exception):
+                    provider.close()
+        self._providers.clear()
+        self._mtimes.clear()
+
+    def _ensure_shared_fresh(self) -&gt; None:
+        &#34;&#34;&#34;Bidirectionally refresh ServerConfig on registry.yaml or server artifact changes (0ms wake-up).&#34;&#34;&#34;
+        live_reg_fp = _stat_fp_or_none(self.user_service.registry_file)
+        live_srv_fp = self._stat_server_artifacts()
+        with self._lock:
+            if self._restore_fence_latched:
+                self._degraded_fail_closed = True
+                return
+            if (
+                not self._degraded_fail_closed
+                and self.server_config.state != &#34;C&#34;
+                and live_reg_fp == self._last_registry_fp
+                and live_srv_fp == self._last_server_fp
+            ):
+                return
+
+        for attempt in range(3):
+            reg_corrupt = False
+            reg_err_msg: str | None = None
+            pre_reg_fp: tuple[int, int, int, int] | None = None
             try:
-                self._shared_config = configfile(conf=self._shared_conf_file)
-                self._shared_mtime = current_mtime
-                # Clear all user providers so they pick up the new shared config
-                self._providers.clear()
-                self._mtimes.clear()
-            except Exception as e:
-                from connpy import printer
-                printer.warning(f&#34;Failed to reload shared config: {e}&#34;)
-    
+                has_mode_b, pre_reg_fp = self.user_service.get_mode_b_status_and_fp(
+                    self.server_config_dir
+                )
+            except (RegistryCorruptionError, OSError) as exc:
+                has_mode_b = True
+                reg_corrupt = True
+                reg_err_msg = str(exc)
+
+            with self._lock:
+                self.server_config._ever_loaded_state_a = bool(
+                    self.server_config._ever_loaded_state_a or self._ever_loaded_state_a
+                )
+                cur_reg_fp = _stat_fp_or_none(self.user_service.registry_file)
+                if not reg_corrupt and cur_reg_fp != pre_reg_fp:
+                    if attempt &lt; 2:
+                        continue
+                    has_mode_b = True
+                    reg_corrupt = True
+                    reg_err_msg = &#34;Concurrent modification of user registry during refresh check&#34;
+
+                prev_mode_b = self.server_config.has_mode_b_at_root
+                prev_reg_fp = self._last_registry_fp
+                try:
+                    check_server_restore_fence_locked(self.server_config_dir)
+                    srv_changed = self.server_config.refresh_if_needed(
+                        has_mode_b_at_root=has_mode_b
+                    )
+                except (ServerRestoreFenceError, ServerConfigError, KeybagIntegrityError, OSError) as exc:
+                    if isinstance(exc, ServerRestoreFenceError):
+                        self._restore_fence_latched = True
+                    self.server_config.has_mode_b_at_root = bool(has_mode_b)
+                    with suppress(Exception):
+                        self.server_config.secret_store.lock(local_only=True)
+                    self._degraded_fail_closed = True
+                    self._last_degraded_error = str(exc)
+                    self._last_registry_fp = None if reg_corrupt else cur_reg_fp
+                    self._last_server_fp = self._stat_server_artifacts()
+                    self._evict_all_providers_locked()
+                    return
+
+                if self.server_config._ever_loaded_state_a:
+                    self._ever_loaded_state_a = True
+                self._degraded_fail_closed = bool(reg_corrupt)
+                self._last_degraded_error = reg_err_msg if reg_corrupt else None
+                self._last_registry_fp = None if reg_corrupt else cur_reg_fp
+                self._last_server_fp = self._stat_server_artifacts()
+                self._shared_config = self.server_config
+                if (
+                    srv_changed
+                    or (has_mode_b != prev_mode_b)
+                    or (not reg_corrupt and cur_reg_fp != prev_reg_fp)
+                ):
+                    self._evict_all_providers_locked()
+                return
+
     def get_provider(self, username) -&gt; ServiceProvider:
         &#34;&#34;&#34;Get, lazy-load, or hot-reload a user&#39;s full ServiceProvider.&#34;&#34;&#34;
+        self._ensure_shared_fresh()
         with self._lock:
-            # Refresh shared/global config if it has changed
-            self._refresh_shared()
-            
-            # 1. Resolve physical path of the user&#39;s config.yaml file
-            user_data = self.user_service.get_user(username)
-            config_path = user_data.get(&#34;config_path&#34;)
-            if config_path:
-                conf_file = os.path.join(config_path, &#34;config.yaml&#34;)
-            else:
-                conf_file = os.path.join(self.server_config_dir, &#34;users&#34;, username, &#34;config.yaml&#34;)
-            
-            # 2. Retrieve actual modification time in disk
-            current_mtime = os.path.getmtime(conf_file) if os.path.exists(conf_file) else 0.0
-            
-            # 3. Validate if initial load or hot-reload is required
-            if username not in self._providers or self._mtimes.get(username, 0.0) &lt; current_mtime:
+            if self._restore_fence_latched:
+                raise ServerRestoreFenceError(
+                    self._last_degraded_error
+                    or &#34;Server restore fence latched; restart &#39;connpy serve&#39;&#34;
+                )
+        validate_registry_username_security(username)
+        if self.user_service.is_quarantined(username):
+            raise InvalidConfigurationError(
+                f&#34;User &#39;{username}&#39; is quarantined; migrate with &#39;connpy server rename-legacy-user&#39;&#34;
+            )
+        validate_registry_username_safe(username, allow_legacy_reserved=False)
+        # Resolve user outside self._lock so UserService._lock stays in Branch 1 of DAG
+        user_data = self.user_service.get_user(username)
+        config_path = user_data.get(&#34;config_path&#34;)
+        if config_path:
+            conf_dir = os.path.abspath(config_path)
+            conf_file = os.path.join(conf_dir, &#34;config.yaml&#34;)
+        else:
+            conf_dir = os.path.join(self.server_config_dir, &#34;users&#34;, username)
+            os.makedirs(conf_dir, mode=0o700, exist_ok=True)
+            with suppress(OSError):
+                os.chmod(conf_dir, 0o700)
+            for sub in (&#34;plugins&#34;, &#34;ai_sessions&#34;):
+                sub_p = os.path.join(conf_dir, sub)
+                os.makedirs(sub_p, mode=0o700, exist_ok=True)
+                with suppress(OSError):
+                    os.chmod(sub_p, 0o700)
+            conf_file = os.path.join(conf_dir, &#34;config.yaml&#34;)
+
+        with self._lock:
+            current_stamp = _vault_dir_stamp(conf_file)
+            if username not in self._providers or self._mtimes.get(username) != current_stamp:
                 old_provider = self._providers.get(username)
-                
+                shared_arg = None if self._degraded_fail_closed else self.server_config
                 try:
-                    # Attempt a fresh configuration load
-                    config = configfile(conf=conf_file, shared_config=self._shared_config)
-                    new_provider = ServiceProvider(config, mode=&#34;local&#34;, enforce_context=False)
-                    
-                    # Successfully loaded, clean up the old provider
+                    config = configfile(conf=conf_file, shared_config=shared_arg)
+                    new_provider = ServiceProvider(
+                        config,
+                        mode=&#34;local&#34;,
+                        enforce_context=False,
+                        is_remote_user_workspace=True,
+                    )
                     if old_provider:
                         self._providers.pop(username, None)
                         if hasattr(old_provider, &#34;close&#34;):
-                            try:
+                            with suppress(Exception):
                                 old_provider.close()
-                            except Exception:
-                                pass
-                                
                     self._providers[username] = new_provider
-                    self._mtimes[username] = current_mtime
-                    
+                    self._mtimes[username] = current_stamp
                 except Exception as e:
-                    # Log warning but fallback to the old stable provider in memory if available
                     from connpy import printer
-                    printer.warning(f&#34;Failed to hot-reload config for user &#39;{username}&#39; (file may be corrupt/incomplete): {e}&#34;)
+                    printer.warning(
+                        f&#34;Failed to hot-reload config for user &#39;{username}&#39; (file may be corrupt/incomplete): {e}&#34;
+                    )
                     if old_provider:
-                        # Keep serving with the old cached instance to ensure service continuity
-                        self._mtimes[username] = current_mtime
+                        self._mtimes[username] = current_stamp
                     else:
-                        # No fallback exists, propagate the exception
-                        raise e
-                    
+                        raise
             return self._providers[username]
-    
+
     def has_users(self) -&gt; bool:
         &#34;&#34;&#34;Check if any users are registered (enables auth enforcement).&#34;&#34;&#34;
-        return bool(self.user_service.list_users())
+        return bool(self.user_service.has_users())
 
-    def get_shared_config(self):
-        &#34;&#34;&#34;Thread-safe access to the hot-reloaded shared configuration.&#34;&#34;&#34;
+    def get_server_config(self) -&gt; ServerConfig:
+        &#34;&#34;&#34;Thread-safe access to refreshed ServerConfig (raises ServerConfigError on degraded State C).&#34;&#34;&#34;
+        self._ensure_shared_fresh()
         with self._lock:
-            self._refresh_shared()
-            return self._shared_config
-    
+            if self._degraded_fail_closed:
+                raise ServerConfigError(
+                    self._last_degraded_error or &#34;Server configuration is in fail-closed degraded State C&#34;
+                )
+            return self.server_config
+
+    def get_shared_config(self) -&gt; ServerConfig:
+        &#34;&#34;&#34;Alias returning refreshed ServerConfig (fails closed if degraded).&#34;&#34;&#34;
+        return self.get_server_config()
+
+    def is_degraded_fail_closed(self) -&gt; bool:
+        &#34;&#34;&#34;Return True iff ServerConfig or user registry is in fail-closed degraded State C.&#34;&#34;&#34;
+        self._ensure_shared_fresh()
+        with self._lock:
+            return self._degraded_fail_closed
+
+    def is_auth_required_fail_closed(self) -&gt; bool:
+        &#34;&#34;&#34;Return fail-closed require_auth state after evaluating live ServerConfig &amp; State C.&#34;&#34;&#34;
+        self._ensure_shared_fresh()
+        with self._lock:
+            if self._degraded_fail_closed:
+                return True
+            return bool(self.server_config.config.get(&#34;require_auth&#34;, False))
+
+    def get_user_role(self, username: str) -&gt; str:
+        &#34;&#34;&#34;Return configured user role from registry.yaml fail-closed.&#34;&#34;&#34;
+        try:
+            user_data = self.user_service.get_user(username)
+            role = user_data.get(&#34;role&#34;)
+            if isinstance(role, str) and role:
+                return role
+        except ValueError:
+            return DEFAULT_USER_ROLE
+        return DEFAULT_USER_ROLE
+
     def evict(self, username):
         &#34;&#34;&#34;Remove and cleanly shut down cached provider (after delete or password change).&#34;&#34;&#34;
         with self._lock:
             provider = self._providers.pop(username, None)
             self._mtimes.pop(username, None)
-            if provider:
-                # Explicit cleanup of user-scoped resources if custom close/cleanup exists
-                if hasattr(provider, &#34;close&#34;):
-                    try:
-                        provider.close()
-                    except Exception:
-                        pass</code></pre>
+            if provider and hasattr(provider, &#34;close&#34;):
+                with suppress(Exception):
+                    provider.close()</code></pre>
 </details>
-<div class="desc"><p>Holds per-user ServiceProviders in memory, thread-safe with hot-reloading.</p></div>
+<div class="desc"><p>Holds per-user ServiceProviders in memory with live bidirectional ServerConfig refresh.</p></div>
 <h3>Methods</h3>
 <dl>
 <dt id="connpy.grpc_layer.user_registry.UserRegistry.evict"><code class="name flex">
@@ -179,13 +333,9 @@ el.replaceWith(d);
     with self._lock:
         provider = self._providers.pop(username, None)
         self._mtimes.pop(username, None)
-        if provider:
-            # Explicit cleanup of user-scoped resources if custom close/cleanup exists
-            if hasattr(provider, &#34;close&#34;):
-                try:
-                    provider.close()
-                except Exception:
-                    pass</code></pre>
+        if provider and hasattr(provider, &#34;close&#34;):
+            with suppress(Exception):
+                provider.close()</code></pre>
 </details>
 <div class="desc"><p>Remove and cleanly shut down cached provider (after delete or password change).</p></div>
 </dd>
@@ -199,72 +349,124 @@ el.replaceWith(d);
 </summary>
 <pre><code class="python">def get_provider(self, username) -&gt; ServiceProvider:
     &#34;&#34;&#34;Get, lazy-load, or hot-reload a user&#39;s full ServiceProvider.&#34;&#34;&#34;
+    self._ensure_shared_fresh()
     with self._lock:
-        # Refresh shared/global config if it has changed
-        self._refresh_shared()
-        
-        # 1. Resolve physical path of the user&#39;s config.yaml file
-        user_data = self.user_service.get_user(username)
-        config_path = user_data.get(&#34;config_path&#34;)
-        if config_path:
-            conf_file = os.path.join(config_path, &#34;config.yaml&#34;)
-        else:
-            conf_file = os.path.join(self.server_config_dir, &#34;users&#34;, username, &#34;config.yaml&#34;)
-        
-        # 2. Retrieve actual modification time in disk
-        current_mtime = os.path.getmtime(conf_file) if os.path.exists(conf_file) else 0.0
-        
-        # 3. Validate if initial load or hot-reload is required
-        if username not in self._providers or self._mtimes.get(username, 0.0) &lt; current_mtime:
+        if self._restore_fence_latched:
+            raise ServerRestoreFenceError(
+                self._last_degraded_error
+                or &#34;Server restore fence latched; restart &#39;connpy serve&#39;&#34;
+            )
+    validate_registry_username_security(username)
+    if self.user_service.is_quarantined(username):
+        raise InvalidConfigurationError(
+            f&#34;User &#39;{username}&#39; is quarantined; migrate with &#39;connpy server rename-legacy-user&#39;&#34;
+        )
+    validate_registry_username_safe(username, allow_legacy_reserved=False)
+    # Resolve user outside self._lock so UserService._lock stays in Branch 1 of DAG
+    user_data = self.user_service.get_user(username)
+    config_path = user_data.get(&#34;config_path&#34;)
+    if config_path:
+        conf_dir = os.path.abspath(config_path)
+        conf_file = os.path.join(conf_dir, &#34;config.yaml&#34;)
+    else:
+        conf_dir = os.path.join(self.server_config_dir, &#34;users&#34;, username)
+        os.makedirs(conf_dir, mode=0o700, exist_ok=True)
+        with suppress(OSError):
+            os.chmod(conf_dir, 0o700)
+        for sub in (&#34;plugins&#34;, &#34;ai_sessions&#34;):
+            sub_p = os.path.join(conf_dir, sub)
+            os.makedirs(sub_p, mode=0o700, exist_ok=True)
+            with suppress(OSError):
+                os.chmod(sub_p, 0o700)
+        conf_file = os.path.join(conf_dir, &#34;config.yaml&#34;)
+
+    with self._lock:
+        current_stamp = _vault_dir_stamp(conf_file)
+        if username not in self._providers or self._mtimes.get(username) != current_stamp:
             old_provider = self._providers.get(username)
-            
+            shared_arg = None if self._degraded_fail_closed else self.server_config
             try:
-                # Attempt a fresh configuration load
-                config = configfile(conf=conf_file, shared_config=self._shared_config)
-                new_provider = ServiceProvider(config, mode=&#34;local&#34;, enforce_context=False)
-                
-                # Successfully loaded, clean up the old provider
+                config = configfile(conf=conf_file, shared_config=shared_arg)
+                new_provider = ServiceProvider(
+                    config,
+                    mode=&#34;local&#34;,
+                    enforce_context=False,
+                    is_remote_user_workspace=True,
+                )
                 if old_provider:
                     self._providers.pop(username, None)
                     if hasattr(old_provider, &#34;close&#34;):
-                        try:
+                        with suppress(Exception):
                             old_provider.close()
-                        except Exception:
-                            pass
-                            
                 self._providers[username] = new_provider
-                self._mtimes[username] = current_mtime
-                
+                self._mtimes[username] = current_stamp
             except Exception as e:
-                # Log warning but fallback to the old stable provider in memory if available
                 from connpy import printer
-                printer.warning(f&#34;Failed to hot-reload config for user &#39;{username}&#39; (file may be corrupt/incomplete): {e}&#34;)
+                printer.warning(
+                    f&#34;Failed to hot-reload config for user &#39;{username}&#39; (file may be corrupt/incomplete): {e}&#34;
+                )
                 if old_provider:
-                    # Keep serving with the old cached instance to ensure service continuity
-                    self._mtimes[username] = current_mtime
+                    self._mtimes[username] = current_stamp
                 else:
-                    # No fallback exists, propagate the exception
-                    raise e
-                
+                    raise
         return self._providers[username]</code></pre>
 </details>
 <div class="desc"><p>Get, lazy-load, or hot-reload a user's full ServiceProvider.</p></div>
 </dd>
-<dt id="connpy.grpc_layer.user_registry.UserRegistry.get_shared_config"><code class="name flex">
-<span>def <span class="ident">get_shared_config</span></span>(<span>self)</span>
+<dt id="connpy.grpc_layer.user_registry.UserRegistry.get_server_config"><code class="name flex">
+<span>def <span class="ident">get_server_config</span></span>(<span>self) ‑> <a title="connpy.server_config.ServerConfig" href="../server_config.html#connpy.server_config.ServerConfig">ServerConfig</a></span>
 </code></dt>
 <dd>
 <details class="source">
 <summary>
 <span>Expand source code</span>
 </summary>
-<pre><code class="python">def get_shared_config(self):
-    &#34;&#34;&#34;Thread-safe access to the hot-reloaded shared configuration.&#34;&#34;&#34;
+<pre><code class="python">def get_server_config(self) -&gt; ServerConfig:
+    &#34;&#34;&#34;Thread-safe access to refreshed ServerConfig (raises ServerConfigError on degraded State C).&#34;&#34;&#34;
+    self._ensure_shared_fresh()
     with self._lock:
-        self._refresh_shared()
-        return self._shared_config</code></pre>
+        if self._degraded_fail_closed:
+            raise ServerConfigError(
+                self._last_degraded_error or &#34;Server configuration is in fail-closed degraded State C&#34;
+            )
+        return self.server_config</code></pre>
 </details>
-<div class="desc"><p>Thread-safe access to the hot-reloaded shared configuration.</p></div>
+<div class="desc"><p>Thread-safe access to refreshed ServerConfig (raises ServerConfigError on degraded State C).</p></div>
+</dd>
+<dt id="connpy.grpc_layer.user_registry.UserRegistry.get_shared_config"><code class="name flex">
+<span>def <span class="ident">get_shared_config</span></span>(<span>self) ‑> <a title="connpy.server_config.ServerConfig" href="../server_config.html#connpy.server_config.ServerConfig">ServerConfig</a></span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def get_shared_config(self) -&gt; ServerConfig:
+    &#34;&#34;&#34;Alias returning refreshed ServerConfig (fails closed if degraded).&#34;&#34;&#34;
+    return self.get_server_config()</code></pre>
+</details>
+<div class="desc"><p>Alias returning refreshed ServerConfig (fails closed if degraded).</p></div>
+</dd>
+<dt id="connpy.grpc_layer.user_registry.UserRegistry.get_user_role"><code class="name flex">
+<span>def <span class="ident">get_user_role</span></span>(<span>self, username: str) ‑> str</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def get_user_role(self, username: str) -&gt; str:
+    &#34;&#34;&#34;Return configured user role from registry.yaml fail-closed.&#34;&#34;&#34;
+    try:
+        user_data = self.user_service.get_user(username)
+        role = user_data.get(&#34;role&#34;)
+        if isinstance(role, str) and role:
+            return role
+    except ValueError:
+        return DEFAULT_USER_ROLE
+    return DEFAULT_USER_ROLE</code></pre>
+</details>
+<div class="desc"><p>Return configured user role from registry.yaml fail-closed.</p></div>
 </dd>
 <dt id="connpy.grpc_layer.user_registry.UserRegistry.has_users"><code class="name flex">
 <span>def <span class="ident">has_users</span></span>(<span>self) ‑> bool</span>
@@ -276,9 +478,43 @@ el.replaceWith(d);
 </summary>
 <pre><code class="python">def has_users(self) -&gt; bool:
     &#34;&#34;&#34;Check if any users are registered (enables auth enforcement).&#34;&#34;&#34;
-    return bool(self.user_service.list_users())</code></pre>
+    return bool(self.user_service.has_users())</code></pre>
 </details>
 <div class="desc"><p>Check if any users are registered (enables auth enforcement).</p></div>
+</dd>
+<dt id="connpy.grpc_layer.user_registry.UserRegistry.is_auth_required_fail_closed"><code class="name flex">
+<span>def <span class="ident">is_auth_required_fail_closed</span></span>(<span>self) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def is_auth_required_fail_closed(self) -&gt; bool:
+    &#34;&#34;&#34;Return fail-closed require_auth state after evaluating live ServerConfig &amp; State C.&#34;&#34;&#34;
+    self._ensure_shared_fresh()
+    with self._lock:
+        if self._degraded_fail_closed:
+            return True
+        return bool(self.server_config.config.get(&#34;require_auth&#34;, False))</code></pre>
+</details>
+<div class="desc"><p>Return fail-closed require_auth state after evaluating live ServerConfig &amp; State C.</p></div>
+</dd>
+<dt id="connpy.grpc_layer.user_registry.UserRegistry.is_degraded_fail_closed"><code class="name flex">
+<span>def <span class="ident">is_degraded_fail_closed</span></span>(<span>self) ‑> bool</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">def is_degraded_fail_closed(self) -&gt; bool:
+    &#34;&#34;&#34;Return True iff ServerConfig or user registry is in fail-closed degraded State C.&#34;&#34;&#34;
+    self._ensure_shared_fresh()
+    with self._lock:
+        return self._degraded_fail_closed</code></pre>
+</details>
+<div class="desc"><p>Return True iff ServerConfig or user registry is in fail-closed degraded State C.</p></div>
 </dd>
 </dl>
 </dd>
@@ -302,8 +538,12 @@ el.replaceWith(d);
 <ul class="">
 <li><code><a title="connpy.grpc_layer.user_registry.UserRegistry.evict" href="#connpy.grpc_layer.user_registry.UserRegistry.evict">evict</a></code></li>
 <li><code><a title="connpy.grpc_layer.user_registry.UserRegistry.get_provider" href="#connpy.grpc_layer.user_registry.UserRegistry.get_provider">get_provider</a></code></li>
+<li><code><a title="connpy.grpc_layer.user_registry.UserRegistry.get_server_config" href="#connpy.grpc_layer.user_registry.UserRegistry.get_server_config">get_server_config</a></code></li>
 <li><code><a title="connpy.grpc_layer.user_registry.UserRegistry.get_shared_config" href="#connpy.grpc_layer.user_registry.UserRegistry.get_shared_config">get_shared_config</a></code></li>
+<li><code><a title="connpy.grpc_layer.user_registry.UserRegistry.get_user_role" href="#connpy.grpc_layer.user_registry.UserRegistry.get_user_role">get_user_role</a></code></li>
 <li><code><a title="connpy.grpc_layer.user_registry.UserRegistry.has_users" href="#connpy.grpc_layer.user_registry.UserRegistry.has_users">has_users</a></code></li>
+<li><code><a title="connpy.grpc_layer.user_registry.UserRegistry.is_auth_required_fail_closed" href="#connpy.grpc_layer.user_registry.UserRegistry.is_auth_required_fail_closed">is_auth_required_fail_closed</a></code></li>
+<li><code><a title="connpy.grpc_layer.user_registry.UserRegistry.is_degraded_fail_closed" href="#connpy.grpc_layer.user_registry.UserRegistry.is_degraded_fail_closed">is_degraded_fail_closed</a></code></li>
 </ul>
 </li>
 </ul>
@@ -312,7 +552,7 @@ el.replaceWith(d);
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

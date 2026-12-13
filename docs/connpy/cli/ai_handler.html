@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.cli.ai_handler API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -287,15 +287,22 @@ el.replaceWith(d);
                     sys.exit(2)
                 return server.run(transport=transport, host=host, port=port)
 
+            elif action == &#34;print-config&#34;:
+                return self._handle_mcp_print_config(args, list(mcp_args[1:]))
+
+            elif action == &#34;explain&#34;:
+                return self._handle_mcp_explain(args, list(mcp_args[1:]))
+
             elif action == &#34;proposals&#34;:
                 return self._handle_proposals_cli(list(mcp_args[1:]))
 
             else:
-                printer.error(f&#34;Unknown MCP action: {action}&#34;)
-                printer.info(
-                    &#34;Available actions: list, add, remove, enable, disable, serve, proposals&#34;
-                )
-                return
+                with printer.redirect_stdout_to_stderr():
+                    printer.error(f&#34;Unknown MCP action: {sanitize_log_message(action)}&#34;)
+                    printer.info(
+                        &#34;Available actions: list, add, remove, enable, disable, serve, print-config, explain, proposals&#34;
+                    )
+                sys.exit(2)
 
         # 2. Interactive Wizard Mode (if no arguments provided)
         # Import forms dynamically to avoid circular dependencies if any
@@ -408,6 +415,24 @@ el.replaceWith(d);
             )
             pol_cfg = policy_engine.config
             read_only = ns.subcommand in (&#34;list&#34;, &#34;show&#34;)
+            cfg_obj = getattr(self.app, &#34;config&#34;, None)
+            v2_active = False
+            if (
+                cfg_obj is not None
+                and not _is_mock_obj(cfg_obj)
+                and callable(getattr(cfg_obj, &#34;_is_v2_security_active&#34;, None))
+            ):
+                if getattr(cfg_obj, &#34;secret_store&#34;, None) is not None:
+                    v2_active = bool(cfg_obj._is_v2_security_active())
+                else:
+                    eff_dir = getattr(cfg_obj, &#34;defaultdir&#34;, &#34;&#34;) or &#34;&#34;
+                    if not eff_dir and getattr(cfg_obj, &#34;file&#34;, None):
+                        eff_dir = os.path.dirname(os.path.abspath(cfg_obj.file))
+                    eff_kb = getattr(cfg_obj, &#34;keybag_path&#34;, None) or (
+                        os.path.join(eff_dir, &#34;keybag.json&#34;) if eff_dir else &#34;&#34;
+                    )
+                    v2_active = bool(eff_kb and os.path.lexists(eff_kb))
+            cfg_dir_str = getattr(getattr(self.app, &#34;config&#34;, None), &#34;defaultdir&#34;, None)
             store = ProposalStore(
                 proposal_dir=str(pol_cfg.proposal_dir),
                 proposal_key_file=pol_cfg.proposal_key_file,
@@ -415,6 +440,11 @@ el.replaceWith(d);
                 max_pending_proposals=pol_cfg.max_pending_proposals,
                 create_key=False,
                 read_only=read_only,
+                config_dir=(
+                    cfg_dir_str
+                    if isinstance(cfg_dir_str, str) and not _is_mock_obj(cfg_dir_str)
+                    else None
+                ),
             )
             con = printer._get_console()
 
@@ -429,7 +459,10 @@ el.replaceWith(d);
                 return (os.path.abspath(cfg_path) if isinstance(cfg_path, str) and cfg_path else None), &#34;unavailable&#34;
 
             if ns.subcommand == &#34;list&#34;:
-                res = store.list_proposals(status=ns.status)
+                res = store.list_proposals(status=ns.status, v2_active=v2_active)
+                for _pitem in res.get(&#34;proposals&#34;, []):
+                    if isinstance(_pitem, dict):
+                        _pitem.pop(&#34;proposal_hmac&#34;, None)
                 status_counts: dict[str, int] = {}
                 for item in res[&#34;proposals&#34;]:
                     st = str(item.get(&#34;status&#34;, &#34;unknown&#34;))
@@ -490,7 +523,7 @@ el.replaceWith(d);
                 return
 
             if ns.subcommand == &#34;show&#34;:
-                rec = store.get_proposal(ns.proposal_id)
+                rec = store.get_proposal(ns.proposal_id, v2_active=v2_active)
                 if len(rec.diff) &gt; MAX_PROPOSAL_DIFF_CHARS:
                     raise ProposalValidationError(
                         f&#34;Proposal diff ({len(rec.diff)} chars) exceeds maximum allowed size ({MAX_PROPOSAL_DIFF_CHARS} chars)&#34;
@@ -505,6 +538,7 @@ el.replaceWith(d);
                     eff_status = rec.effective_status or rec.status
                     view = rec.to_dict()
                     view.pop(&#34;nonce&#34;, None)
+                    view.pop(&#34;proposal_hmac&#34;, None)
                     view[&#34;status&#34;] = eff_status
                     view[&#34;raw_status&#34;] = rec.status
                     view[&#34;effective_status&#34;] = eff_status
@@ -541,7 +575,7 @@ el.replaceWith(d);
                     raise ProposalValidationError(
                         &#34;Inventory config.yaml path is required for proposal approval&#34;
                     )
-                rec = store.get_proposal(ns.proposal_id)
+                rec = store.get_proposal(ns.proposal_id, v2_active=v2_active)
                 if len(rec.diff) &gt; MAX_PROPOSAL_DIFF_CHARS:
                     raise ProposalValidationError(
                         f&#34;Proposal diff ({len(rec.diff)} chars) exceeds maximum allowed size ({MAX_PROPOSAL_DIFF_CHARS} chars)&#34;
@@ -551,7 +585,10 @@ el.replaceWith(d);
                     raise ProposalExpiredError(
                         f&#34;Proposal &#39;{rec.proposal_id}&#39; expired at {rec.expires_at}&#34;
                     )
-                if eff_status != ProposalStatus.PENDING.value:
+                if eff_status not in (
+                    ProposalStatus.PENDING.value,
+                    ProposalStatus.PENDING_UNLOCK.value,
+                ):
                     raise ProposalReplayError(
                         f&#34;Proposal &#39;{rec.proposal_id}&#39; is already in status &#39;{eff_status}&#39; and cannot be re-executed&#34;
                     )
@@ -584,7 +621,7 @@ el.replaceWith(d);
                                     &#34;success&#34;: False,
                                     &#34;committed&#34;: False,
                                     &#34;proposal_id&#34;: rec.proposal_id,
-                                    &#34;proposal_status&#34;: ProposalStatus.PENDING.value,
+                                    &#34;proposal_status&#34;: eff_status,
                                 }
                             )
                         else:
@@ -595,6 +632,19 @@ el.replaceWith(d);
                                 soft_wrap=True,
                             )
                         return
+
+                if eff_status == ProposalStatus.PENDING_UNLOCK.value:
+                    cfg_store = getattr(self.app.config, &#34;secret_store&#34;, None)
+                    if cfg_store is None:
+                        raise KeybagLockedError(
+                            &#34;Vault SecretStore unavailable; unlock enc:v2 vault before approving pending_unlock proposal.&#34;
+                        )
+                    if cfg_store.ensure_unlocked(interactive=True) is not True:
+                        raise KeybagLockedError(
+                            &#34;Vault unlock did not succeed; proposal remains pending_unlock.&#34;
+                        )
+                    rec = store.promote_pending_unlock_locked(rec.proposal_id)
+                    eff_status = rec.effective_status or rec.status
 
                 audit_logger = AuditLogger(
                     audit_log_path=pol_cfg.audit_log_path,
@@ -611,6 +661,7 @@ el.replaceWith(d);
                     policy_engine=policy_engine,
                     audit_logger=audit_logger,
                     remote_mode=False,
+                    secret_store=getattr(self.app.config, &#34;secret_store&#34;, None),
                 )
                 result = executor.approve_proposal(rec.proposal_id, reason=ns.reason)
                 if ns.json_output:
@@ -681,6 +732,280 @@ el.replaceWith(d);
             else:
                 printer.error(err_msg)
             sys.exit(2)
+
+    def _handle_mcp_print_config(self, args, raw_tokens: list[str]) -&gt; None:
+        &#34;&#34;&#34;Validate serve/policy flags and emit a clean MCP client `mcpServers` JSON snippet.&#34;&#34;&#34;
+        if getattr(args, &#34;ask&#34;, None):
+            printer.error(&#34;Unexpected positional arguments before &#39;--mcp&#39;.&#34;)
+            sys.exit(2)
+
+        from ..mcp_core.policy import PolicyEngine
+        from ..mcp_core.proposals import ProposalError
+
+        epilog = (
+            &#34;Environment notice: active CONNPY_MCP_* variables are NOT embedded into &#34;
+            &#34;generated mcpServers JSON; pass explicit CLI flags or configure mcp.policy in config.yaml.&#34;
+        )
+        with printer.redirect_stdout_to_stderr():
+            try:
+                transport, host, port, eff_trust, policy_overrides = _parse_serve_cli_args(
+                    raw_tokens,
+                    base_trust=bool(getattr(args, &#34;trust&#34;, False)),
+                    prog=&#34;connpy ai --mcp print-config&#34;,
+                    epilog=epilog,
+                )
+                PolicyEngine.from_sources(
+                    config=self.app.config,
+                    trust=eff_trust,
+                    policy=policy_overrides or None,
+                )
+            except (ValueError, InvalidConfigurationError, ProposalError, OSError) as exc:
+                printer.error(sanitize_log_message(str(exc)))
+                sys.exit(2)
+
+            active_mcp_env = sorted(
+                k for k in os.environ
+                if k.startswith(&#34;CONNPY_MCP_&#34;) and k != &#34;CONNPY_MCP_SERVER_ACTIVE&#34;
+            )
+            if active_mcp_env:
+                safe_names = &#34;, &#34;.join(sanitize_log_message(k) for k in active_mcp_env)
+                printer.warning(
+                    f&#34;Ambient CONNPY_MCP_* environment variables detected ({safe_names}); &#34;
+                    &#34;values are never exported into print-config JSON. Pass explicit flags or persist mcp.policy in config.yaml.&#34;
+                )
+
+            serve_args, url = _build_canonical_serve_args(
+                args,
+                transport=transport,
+                host=host,
+                port=port,
+                policy_overrides=policy_overrides,
+            )
+
+        entry: dict[str, object] = {
+            &#34;command&#34;: &#34;connpy&#34;,
+            &#34;args&#34;: serve_args,
+        }
+        if transport in (&#34;sse&#34;, &#34;streamable-http&#34;) and url is not None:
+            entry[&#34;transport&#34;] = transport
+            entry[&#34;url&#34;] = url
+
+        payload = {&#34;mcpServers&#34;: {&#34;connpy&#34;: entry}}
+        out = printer.get_original_stdout()
+        out.write(json.dumps(payload, indent=2) + &#34;\n&#34;)
+        out.flush()
+
+    def _handle_mcp_explain(self, args, raw_tokens: list[str]) -&gt; None:
+        &#34;&#34;&#34;Dry-run Axis B MCP policy evaluation without threads, disk writes, or device sessions.&#34;&#34;&#34;
+        if getattr(args, &#34;ask&#34;, None):
+            printer.error(&#34;Unexpected positional arguments before &#39;--mcp&#39;.&#34;)
+            sys.exit(2)
+
+        from ..mcp_core.policy import _normalize_os_raw_with_validity
+        from ..mcp_core.proposals import ProposalError, _sanitize_cli_display
+        from ..mcp_core.redactor import collect_node_known_secrets, redact_output
+        from ..mcp_server import ConnpyMCPServer
+
+        with printer.redirect_stdout_to_stderr():
+            try:
+                ns, target_raw, cmd_raw, eff_trust, policy_overrides = _parse_explain_cli_args(
+                    raw_tokens,
+                    base_trust=bool(getattr(args, &#34;trust&#34;, False)),
+                )
+                server = ConnpyMCPServer(
+                    config=self.app.config,
+                    services=self.app.services,
+                    trust=eff_trust,
+                    policy=policy_overrides or None,
+                    dry_run=True,
+                )
+            except (ValueError, InvalidConfigurationError, ProposalError, OSError) as exc:
+                printer.error(sanitize_log_message(str(exc)))
+                sys.exit(2)
+
+            pol = server.policy_engine.config
+            policy_summary = {
+                &#34;device_mode&#34;: pol.device_mode,
+                &#34;inventory_mode&#34;: pol.inventory_mode,
+                &#34;allow_destructive&#34;: bool(pol.allow_destructive),
+                &#34;allow_folder_targets&#34;: bool(pol.allow_folder_targets),
+                &#34;allow_wildcards&#34;: bool(pol.allow_wildcards),
+                &#34;block_jumphosts&#34;: bool(pol.block_jumphosts),
+                &#34;max_target_nodes&#34;: int(pol.max_target_nodes),
+                &#34;elicit_write_folders&#34;: list(pol.elicit_write_folders),
+                &#34;trust_requested&#34;: bool(pol.trust_requested),
+            }
+            redact_on = bool(server.output_config.redact_secrets)
+
+            def _emit_explain_error(err_msg: str, cmds: list[str]) -&gt; None:
+                if ns.json_output:
+                    printer.write_json_stdout(
+                        {
+                            &#34;status&#34;: &#34;error&#34;,
+                            &#34;success&#34;: False,
+                            &#34;mode&#34;: &#34;explain&#34;,
+                            &#34;dry_run&#34;: True,
+                            &#34;target&#34;: target_raw,
+                            &#34;os_override&#34;: ns.os_override,
+                            &#34;commands&#34;: cmds,
+                            &#34;allowed&#34;: False,
+                            &#34;decision&#34;: &#34;error&#34;,
+                            &#34;requires_elicitation&#34;: False,
+                            &#34;resolved_nodes&#34;: [],
+                            &#34;tiers&#34;: [],
+                            &#34;reason&#34;: err_msg,
+                            &#34;evaluations&#34;: [],
+                            &#34;policy&#34;: policy_summary,
+                            &#34;error&#34;: err_msg,
+                        }
+                    )
+                else:
+                    printer.error(_sanitize_cli_display(err_msg, single_line=True))
+                sys.exit(1)
+
+            try:
+                parsed_cmds = server._parse_json_list_or_lines(cmd_raw, allow_empty_str=False)
+            except ValueError as exc:
+                _emit_explain_error(sanitize_log_message(str(exc)), [])
+
+            if not parsed_cmds:
+                _emit_explain_error(&#34;Parameter &#39;commands&#39; must contain at least one command&#34;, [])
+
+            redacted_cmds = [
+                redact_output(str(c), known_secrets=(), enabled=redact_on)[0]
+                for c in parsed_cmds
+            ]
+
+            if ns.os_override is not None:
+                _, os_valid = _normalize_os_raw_with_validity(ns.os_override)
+                if not os_valid:
+                    _emit_explain_error(
+                        f&#34;Invalid --os override: {ns.os_override!r}&#34;,
+                        redacted_cmds,
+                    )
+
+            raw_res = server.explain_policy(
+                nodes_filter=target_raw,
+                commands=parsed_cmds,
+                os_name=ns.os_override or &#34;&#34;,
+            )
+
+            resolved_nodes = list(raw_res.get(&#34;resolved_nodes&#34;) or [])
+            evaluations = list(raw_res.get(&#34;evaluations&#34;) or [])
+            if redact_on and resolved_nodes and self.app.config is not None:
+                known_secs: set[str] = set()
+                for nid in resolved_nodes:
+                    known_secs.update(
+                        collect_node_known_secrets(nid, self.app.config, decrypt_secrets=False)
+                    )
+                redacted_cmds = [
+                    redact_output(str(c), known_secrets=known_secs, enabled=redact_on)[0]
+                    for c in parsed_cmds
+                ]
+
+            if evaluations:
+                raw_tiers = [str(ev.get(&#34;tier&#34;) or &#34;&#34;) for ev in evaluations if ev.get(&#34;tier&#34;)]
+            else:
+                eff_os = ns.os_override or &#34;unknown&#34;
+                raw_tiers = [
+                    d.tier.value
+                    for d in server.policy_engine.evaluate_commands(parsed_cmds, os_name=eff_os)
+                ]
+            unique_tiers = list(dict.fromkeys(raw_tiers))
+
+            decision = str(raw_res.get(&#34;decision&#34;) or &#34;error&#34;)
+            if raw_res.get(&#34;error&#34;):
+                primary_reason = str(raw_res[&#34;error&#34;])
+            elif evaluations:
+                non_allow = next(
+                    (ev.get(&#34;reason&#34;) for ev in evaluations if ev.get(&#34;decision&#34;) != &#34;allowed&#34; and ev.get(&#34;reason&#34;)),
+                    None,
+                )
+                primary_reason = str(non_allow or evaluations[0].get(&#34;reason&#34;) or &#34;Policy allows execution&#34;)
+            else:
+                primary_reason = (
+                    &#34;Policy allows execution&#34;
+                    if raw_res.get(&#34;allowed&#34;)
+                    else &#34;Policy denies execution&#34;
+                )
+
+            payload = {
+                &#34;status&#34;: str(raw_res.get(&#34;status&#34;) or &#34;error&#34;),
+                &#34;success&#34;: raw_res.get(&#34;status&#34;) == &#34;success&#34;,
+                &#34;mode&#34;: &#34;explain&#34;,
+                &#34;dry_run&#34;: True,
+                &#34;target&#34;: target_raw,
+                &#34;os_override&#34;: ns.os_override,
+                &#34;commands&#34;: redacted_cmds,
+                &#34;allowed&#34;: bool(raw_res.get(&#34;allowed&#34;, False)),
+                &#34;decision&#34;: decision,
+                &#34;requires_elicitation&#34;: bool(raw_res.get(&#34;requires_elicitation&#34;, False)),
+                &#34;resolved_nodes&#34;: resolved_nodes,
+                &#34;tiers&#34;: unique_tiers,
+                &#34;reason&#34;: primary_reason,
+                &#34;evaluations&#34;: evaluations,
+                &#34;policy&#34;: policy_summary,
+                &#34;error&#34;: raw_res.get(&#34;error&#34;),
+            }
+
+        if ns.json_output:
+            printer.write_json_stdout(payload)
+            if payload[&#34;status&#34;] == &#34;error&#34;:
+                sys.exit(1)
+            return
+
+        if payload[&#34;status&#34;] == &#34;error&#34;:
+            printer.error(_sanitize_cli_display(primary_reason, single_line=True))
+            sys.exit(1)
+
+        border_style = (
+            &#34;green&#34;
+            if decision == &#34;allowed&#34;
+            else (&#34;yellow&#34; if decision == &#34;elicit_required&#34; else &#34;red&#34;)
+        )
+        nodes_preview = &#34;, &#34;.join(resolved_nodes[:10]) if resolved_nodes else &#34;-&#34;
+        if len(resolved_nodes) &gt; 10:
+            nodes_preview += f&#34; (+{len(resolved_nodes) - 10} more)&#34;
+        summary_lines = [
+            f&#34;[bold]Decision:[/bold] {_sanitize_cli_display(decision, single_line=True)}&#34;,
+            f&#34;[bold]Target:[/bold] {_sanitize_cli_display(target_raw, single_line=True)}&#34;,
+            f&#34;[bold]Resolved Nodes ({len(resolved_nodes)}):[/bold] {_sanitize_cli_display(nodes_preview, single_line=True)}&#34;,
+            f&#34;[bold]Commands:[/bold] {_sanitize_cli_display(&#39;, &#39;.join(redacted_cmds), single_line=True)}&#34;,
+            f&#34;[bold]Tiers:[/bold] {_sanitize_cli_display(&#39;, &#39;.join(unique_tiers) or &#39;-&#39;, single_line=True)}&#34;,
+            (
+                &#34;[bold]Policy:[/bold] &#34;
+                f&#34;device_mode={_sanitize_cli_display(pol.device_mode, single_line=True)}, &#34;
+                f&#34;allow_destructive={bool(pol.allow_destructive)}, &#34;
+                f&#34;allow_folder_targets={bool(pol.allow_folder_targets)}, &#34;
+                f&#34;allow_wildcards={bool(pol.allow_wildcards)}&#34;
+            ),
+            f&#34;[bold]Reason:[/bold] {_sanitize_cli_display(primary_reason, single_line=True)}&#34;,
+        ]
+        mdprint(
+            Panel(
+                &#34;\n&#34;.join(summary_lines),
+                title=&#34;MCP Policy Explain (Dry-Run)&#34;,
+                border_style=border_style,
+                expand=False,
+            )
+        )
+        if evaluations:
+            table_rows = [
+                [
+                    _sanitize_cli_display(ev.get(&#34;node&#34;) or &#34;&#34;, single_line=True),
+                    _sanitize_cli_display(ev.get(&#34;normalized_os&#34;) or &#34;&#34;, single_line=True),
+                    _sanitize_cli_display(ev.get(&#34;command&#34;) or &#34;&#34;, single_line=True),
+                    _sanitize_cli_display(ev.get(&#34;tier&#34;) or &#34;&#34;, single_line=True),
+                    _sanitize_cli_display(ev.get(&#34;decision&#34;) or &#34;&#34;, single_line=True),
+                    _sanitize_cli_display(ev.get(&#34;reason&#34;) or &#34;&#34;, single_line=True),
+                ]
+                for ev in evaluations
+            ]
+            printer.table(
+                &#34;Command Policy Evaluations&#34;,
+                [&#34;Node&#34;, &#34;OS&#34;, &#34;Command&#34;, &#34;Tier&#34;, &#34;Decision&#34;, &#34;Reason&#34;],
+                table_rows,
+            )
 
     def _parse_auth_value(self, value):
         if not value or value.lower() in [&#34;none&#34;, &#34;clear&#34;]:
@@ -809,15 +1134,22 @@ el.replaceWith(d);
                 sys.exit(2)
             return server.run(transport=transport, host=host, port=port)
 
+        elif action == &#34;print-config&#34;:
+            return self._handle_mcp_print_config(args, list(mcp_args[1:]))
+
+        elif action == &#34;explain&#34;:
+            return self._handle_mcp_explain(args, list(mcp_args[1:]))
+
         elif action == &#34;proposals&#34;:
             return self._handle_proposals_cli(list(mcp_args[1:]))
 
         else:
-            printer.error(f&#34;Unknown MCP action: {action}&#34;)
-            printer.info(
-                &#34;Available actions: list, add, remove, enable, disable, serve, proposals&#34;
-            )
-            return
+            with printer.redirect_stdout_to_stderr():
+                printer.error(f&#34;Unknown MCP action: {sanitize_log_message(action)}&#34;)
+                printer.info(
+                    &#34;Available actions: list, add, remove, enable, disable, serve, print-config, explain, proposals&#34;
+                )
+            sys.exit(2)
 
     # 2. Interactive Wizard Mode (if no arguments provided)
     # Import forms dynamically to avoid circular dependencies if any
@@ -1068,7 +1400,7 @@ el.replaceWith(d);
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>

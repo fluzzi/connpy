@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
-<meta name="generator" content="pdoc3 0.11.5">
+<meta name="generator" content="pdoc3 0.11.6">
 <title>connpy.services.exceptions API documentation</title>
 <meta name="description" content="">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/10up-sanitize.css/13.0.0/sanitize.min.css" integrity="sha512-y1dtMcuvtTMJc1yPgEqF0ZjQbhnc/bFhyvIyVNb9Zk5mIGtqVaAB1Ttl28su8AvFMOY0EwRbAe+HCLqj6W7/KA==" crossorigin>
@@ -46,6 +46,66 @@ el.replaceWith(d);
 <section>
 <h2 class="section-title" id="header-classes">Classes</h2>
 <dl>
+<dt id="connpy.services.exceptions.AADOwnerMismatchError"><code class="flex name class">
+<span>class <span class="ident">AADOwnerMismatchError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class AADOwnerMismatchError(SecretStoreError):
+    &#34;&#34;&#34;Raised when enc:v2 AEAD decryption/verification fails for the bound owner/field AAD.&#34;&#34;&#34;
+
+    error_code: str = &#34;AAD_OWNER_MISMATCH&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised when enc:v2 AEAD decryption/verification fails for the bound owner/field AAD.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.SecretStoreError" href="#connpy.services.exceptions.SecretStoreError">SecretStoreError</a></li>
+<li><a title="connpy.services.exceptions.ConnpyError" href="#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.services.exceptions.AADOwnerMismatchError.error_code"><code class="name">var <span class="ident">error_code</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.services.exceptions.ActiveKeyMismatchError"><code class="flex name class">
+<span>class <span class="ident">ActiveKeyMismatchError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class ActiveKeyMismatchError(SecretStoreError):
+    &#34;&#34;&#34;Raised when an enc:v2 token does not match the active key rotation key ID.&#34;&#34;&#34;
+
+    error_code: str = &#34;ACTIVE_KEY_MISMATCH&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised when an enc:v2 token does not match the active key rotation key ID.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.SecretStoreError" href="#connpy.services.exceptions.SecretStoreError">SecretStoreError</a></li>
+<li><a title="connpy.services.exceptions.ConnpyError" href="#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.services.exceptions.ActiveKeyMismatchError.error_code"><code class="name">var <span class="ident">error_code</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
 <dt id="connpy.services.exceptions.ConnpyError"><code class="flex name class">
 <span>class <span class="ident">ConnpyError</span></span>
 <span>(</span><span>*args, **kwargs)</span>
@@ -56,8 +116,7 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">class ConnpyError(Exception):
-    &#34;&#34;&#34;Base exception for all connpy services.&#34;&#34;&#34;
-    pass</code></pre>
+    &#34;&#34;&#34;Base exception for all connpy services.&#34;&#34;&#34;</code></pre>
 </details>
 <div class="desc"><p>Base exception for all connpy services.</p></div>
 <h3>Ancestors</h3>
@@ -67,6 +126,7 @@ el.replaceWith(d);
 </ul>
 <h3>Subclasses</h3>
 <ul class="hlist">
+<li><a title="connpy.auth_token_store.TokenStoreError" href="../auth_token_store.html#connpy.auth_token_store.TokenStoreError">TokenStoreError</a></li>
 <li><a title="connpy.auth_utils.SanitizedAuthError" href="../auth_utils.html#connpy.auth_utils.SanitizedAuthError">SanitizedAuthError</a></li>
 <li><a title="connpy.mcp_core.proposals.ProposalError" href="../mcp_core/proposals.html#connpy.mcp_core.proposals.ProposalError">ProposalError</a></li>
 <li><a title="connpy.services.exceptions.ExecutionError" href="#connpy.services.exceptions.ExecutionError">ExecutionError</a></li>
@@ -76,6 +136,9 @@ el.replaceWith(d);
 <li><a title="connpy.services.exceptions.ProfileAlreadyExistsError" href="#connpy.services.exceptions.ProfileAlreadyExistsError">ProfileAlreadyExistsError</a></li>
 <li><a title="connpy.services.exceptions.ProfileNotFoundError" href="#connpy.services.exceptions.ProfileNotFoundError">ProfileNotFoundError</a></li>
 <li><a title="connpy.services.exceptions.ReservedNameError" href="#connpy.services.exceptions.ReservedNameError">ReservedNameError</a></li>
+<li><a title="connpy.services.exceptions.SecretStoreError" href="#connpy.services.exceptions.SecretStoreError">SecretStoreError</a></li>
+<li><a title="connpy.services.user_service.InvalidJwtSecretError" href="user_service.html#connpy.services.user_service.InvalidJwtSecretError">InvalidJwtSecretError</a></li>
+<li><a title="connpy.services.user_service.RegistryCorruptionError" href="user_service.html#connpy.services.user_service.RegistryCorruptionError">RegistryCorruptionError</a></li>
 </ul>
 </dd>
 <dt id="connpy.services.exceptions.ExecutionError"><code class="flex name class">
@@ -88,8 +151,7 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">class ExecutionError(ConnpyError):
-    &#34;&#34;&#34;Raised when an execution fails or returns error.&#34;&#34;&#34;
-    pass</code></pre>
+    &#34;&#34;&#34;Raised when an execution fails or returns error.&#34;&#34;&#34;</code></pre>
 </details>
 <div class="desc"><p>Raised when an execution fails or returns error.</p></div>
 <h3>Ancestors</h3>
@@ -109,8 +171,7 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">class InvalidConfigurationError(ConnpyError):
-    &#34;&#34;&#34;Raised when data or configuration input is invalid.&#34;&#34;&#34;
-    pass</code></pre>
+    &#34;&#34;&#34;Raised when data or configuration input is invalid.&#34;&#34;&#34;</code></pre>
 </details>
 <div class="desc"><p>Raised when data or configuration input is invalid.</p></div>
 <h3>Ancestors</h3>
@@ -119,6 +180,161 @@ el.replaceWith(d);
 <li>builtins.Exception</li>
 <li>builtins.BaseException</li>
 </ul>
+<h3>Subclasses</h3>
+<ul class="hlist">
+<li>connpy.secret_store._K8sEscapeError</li>
+<li><a title="connpy.server_config.ServerConfigError" href="../server_config.html#connpy.server_config.ServerConfigError">ServerConfigError</a></li>
+</ul>
+</dd>
+<dt id="connpy.services.exceptions.KeybagIntegrityError"><code class="flex name class">
+<span>class <span class="ident">KeybagIntegrityError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class KeybagIntegrityError(SecretStoreError):
+    &#34;&#34;&#34;Raised when keybag.json, .vault.keyset, or vault state fails integrity verification.&#34;&#34;&#34;
+
+    error_code: str = &#34;KEYBAG_INTEGRITY_ERROR&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised when keybag.json, .vault.keyset, or vault state fails integrity verification.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.SecretStoreError" href="#connpy.services.exceptions.SecretStoreError">SecretStoreError</a></li>
+<li><a title="connpy.services.exceptions.ConnpyError" href="#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.services.exceptions.KeybagIntegrityError.error_code"><code class="name">var <span class="ident">error_code</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.services.exceptions.KeybagLockedError"><code class="flex name class">
+<span>class <span class="ident">KeybagLockedError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class KeybagLockedError(SecretStoreError):
+    &#34;&#34;&#34;Raised when an enc:v2 operation requires an unlocked vault DEK.&#34;&#34;&#34;
+
+    error_code: str = &#34;VAULT_LOCKED&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised when an enc:v2 operation requires an unlocked vault DEK.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.SecretStoreError" href="#connpy.services.exceptions.SecretStoreError">SecretStoreError</a></li>
+<li><a title="connpy.services.exceptions.ConnpyError" href="#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.services.exceptions.KeybagLockedError.error_code"><code class="name">var <span class="ident">error_code</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.services.exceptions.KeybagLockedError"><code class="flex name class">
+<span>class <span class="ident">VaultLockedError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class KeybagLockedError(SecretStoreError):
+    &#34;&#34;&#34;Raised when an enc:v2 operation requires an unlocked vault DEK.&#34;&#34;&#34;
+
+    error_code: str = &#34;VAULT_LOCKED&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised when an enc:v2 operation requires an unlocked vault DEK.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.SecretStoreError" href="#connpy.services.exceptions.SecretStoreError">SecretStoreError</a></li>
+<li><a title="connpy.services.exceptions.ConnpyError" href="#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.services.exceptions.KeybagLockedError.error_code"><code class="name">var <span class="ident">error_code</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.services.exceptions.KeybagSecurityFloorError"><code class="flex name class">
+<span>class <span class="ident">KeybagSecurityFloorError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class KeybagSecurityFloorError(SecretStoreError):
+    &#34;&#34;&#34;Raised when vault version downgrade or insufficient security floor is detected.&#34;&#34;&#34;
+
+    error_code: str = &#34;KEYBAG_SECURITY_FLOOR&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised when vault version downgrade or insufficient security floor is detected.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.SecretStoreError" href="#connpy.services.exceptions.SecretStoreError">SecretStoreError</a></li>
+<li><a title="connpy.services.exceptions.ConnpyError" href="#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.services.exceptions.KeybagSecurityFloorError.error_code"><code class="name">var <span class="ident">error_code</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.services.exceptions.LegacyCiphertextRejectedError"><code class="flex name class">
+<span>class <span class="ident">LegacyCiphertextRejectedError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class LegacyCiphertextRejectedError(SecretStoreError):
+    &#34;&#34;&#34;Raised when legacy RSA b&#39;...&#39; ciphertext is rejected under enc:v2 enforcement.&#34;&#34;&#34;
+
+    error_code: str = &#34;LEGACY_CIPHERTEXT_REJECTED&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised when legacy RSA b'&hellip;' ciphertext is rejected under enc:v2 enforcement.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.SecretStoreError" href="#connpy.services.exceptions.SecretStoreError">SecretStoreError</a></li>
+<li><a title="connpy.services.exceptions.ConnpyError" href="#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.services.exceptions.LegacyCiphertextRejectedError.error_code"><code class="name">var <span class="ident">error_code</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
 </dd>
 <dt id="connpy.services.exceptions.NodeAlreadyExistsError"><code class="flex name class">
 <span>class <span class="ident">NodeAlreadyExistsError</span></span>
@@ -130,8 +346,7 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">class NodeAlreadyExistsError(ConnpyError):
-    &#34;&#34;&#34;Raised when a node or folder already exists.&#34;&#34;&#34;
-    pass</code></pre>
+    &#34;&#34;&#34;Raised when a node or folder already exists.&#34;&#34;&#34;</code></pre>
 </details>
 <div class="desc"><p>Raised when a node or folder already exists.</p></div>
 <h3>Ancestors</h3>
@@ -151,8 +366,7 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">class NodeNotFoundError(ConnpyError):
-    &#34;&#34;&#34;Raised when a connection or folder is not found.&#34;&#34;&#34;
-    pass</code></pre>
+    &#34;&#34;&#34;Raised when a connection or folder is not found.&#34;&#34;&#34;</code></pre>
 </details>
 <div class="desc"><p>Raised when a connection or folder is not found.</p></div>
 <h3>Ancestors</h3>
@@ -161,6 +375,36 @@ el.replaceWith(d);
 <li>builtins.Exception</li>
 <li>builtins.BaseException</li>
 </ul>
+</dd>
+<dt id="connpy.services.exceptions.PlaintextSecretRejectedError"><code class="flex name class">
+<span>class <span class="ident">PlaintextSecretRejectedError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class PlaintextSecretRejectedError(SecretStoreError):
+    &#34;&#34;&#34;Raised when unencrypted plaintext secret material is rejected under enc:v2 policy.&#34;&#34;&#34;
+
+    error_code: str = &#34;PLAINTEXT_SECRET_REJECTED&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised when unencrypted plaintext secret material is rejected under enc:v2 policy.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.SecretStoreError" href="#connpy.services.exceptions.SecretStoreError">SecretStoreError</a></li>
+<li><a title="connpy.services.exceptions.ConnpyError" href="#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.services.exceptions.PlaintextSecretRejectedError.error_code"><code class="name">var <span class="ident">error_code</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
 </dd>
 <dt id="connpy.services.exceptions.ProfileAlreadyExistsError"><code class="flex name class">
 <span>class <span class="ident">ProfileAlreadyExistsError</span></span>
@@ -172,8 +416,7 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">class ProfileAlreadyExistsError(ConnpyError):
-    &#34;&#34;&#34;Raised when a profile with the same name already exists.&#34;&#34;&#34;
-    pass</code></pre>
+    &#34;&#34;&#34;Raised when a profile with the same name already exists.&#34;&#34;&#34;</code></pre>
 </details>
 <div class="desc"><p>Raised when a profile with the same name already exists.</p></div>
 <h3>Ancestors</h3>
@@ -193,8 +436,7 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">class ProfileNotFoundError(ConnpyError):
-    &#34;&#34;&#34;Raised when a profile is not found.&#34;&#34;&#34;
-    pass</code></pre>
+    &#34;&#34;&#34;Raised when a profile is not found.&#34;&#34;&#34;</code></pre>
 </details>
 <div class="desc"><p>Raised when a profile is not found.</p></div>
 <h3>Ancestors</h3>
@@ -214,8 +456,7 @@ el.replaceWith(d);
 <span>Expand source code</span>
 </summary>
 <pre><code class="python">class ReservedNameError(ConnpyError):
-    &#34;&#34;&#34;Raised when a node name conflicts with a reserved command.&#34;&#34;&#34;
-    pass</code></pre>
+    &#34;&#34;&#34;Raised when a node name conflicts with a reserved command.&#34;&#34;&#34;</code></pre>
 </details>
 <div class="desc"><p>Raised when a node name conflicts with a reserved command.</p></div>
 <h3>Ancestors</h3>
@@ -224,6 +465,201 @@ el.replaceWith(d);
 <li>builtins.Exception</li>
 <li>builtins.BaseException</li>
 </ul>
+</dd>
+<dt id="connpy.services.exceptions.SecretFormatSkewError"><code class="flex name class">
+<span>class <span class="ident">SecretFormatSkewError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class SecretFormatSkewError(SecretStoreError):
+    &#34;&#34;&#34;Raised when client and server disagree on v1/v2 secret format capabilities.&#34;&#34;&#34;
+
+    error_code: str = &#34;SECRET_FORMAT_SKEW&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised when client and server disagree on v1/v2 secret format capabilities.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.SecretStoreError" href="#connpy.services.exceptions.SecretStoreError">SecretStoreError</a></li>
+<li><a title="connpy.services.exceptions.ConnpyError" href="#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.services.exceptions.SecretFormatSkewError.error_code"><code class="name">var <span class="ident">error_code</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.services.exceptions.SecretKeyMismatchError"><code class="flex name class">
+<span>class <span class="ident">SecretKeyMismatchError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class SecretKeyMismatchError(SecretStoreError):
+    &#34;&#34;&#34;Raised when an enc:v2 envelope key ID does not match any key in the active keybag.&#34;&#34;&#34;
+
+    error_code: str = &#34;SECRET_KEY_MISMATCH&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised when an enc:v2 envelope key ID does not match any key in the active keybag.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.SecretStoreError" href="#connpy.services.exceptions.SecretStoreError">SecretStoreError</a></li>
+<li><a title="connpy.services.exceptions.ConnpyError" href="#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.services.exceptions.SecretKeyMismatchError.error_code"><code class="name">var <span class="ident">error_code</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.services.exceptions.SecretStoreDependencyError"><code class="flex name class">
+<span>class <span class="ident">SecretStoreDependencyError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class SecretStoreDependencyError(SecretStoreError):
+    &#34;&#34;&#34;Raised when a required cryptographic backend (e.g. Argon2id) is unavailable.&#34;&#34;&#34;
+
+    error_code: str = &#34;SECRET_STORE_DEPENDENCY&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised when a required cryptographic backend (e.g. Argon2id) is unavailable.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.SecretStoreError" href="#connpy.services.exceptions.SecretStoreError">SecretStoreError</a></li>
+<li><a title="connpy.services.exceptions.ConnpyError" href="#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.services.exceptions.SecretStoreDependencyError.error_code"><code class="name">var <span class="ident">error_code</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.services.exceptions.SecretStoreError"><code class="flex name class">
+<span>class <span class="ident">SecretStoreError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class SecretStoreError(ConnpyError):
+    &#34;&#34;&#34;Base exception for enc:v2 envelope encryption and keybag operations.&#34;&#34;&#34;
+
+    error_code: str = &#34;SECRET_STORE_ERROR&#34;</code></pre>
+</details>
+<div class="desc"><p>Base exception for enc:v2 envelope encryption and keybag operations.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.ConnpyError" href="#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+<h3>Subclasses</h3>
+<ul class="hlist">
+<li><a title="connpy.secret_store.ServerRestoreFenceError" href="../secret_store.html#connpy.secret_store.ServerRestoreFenceError">ServerRestoreFenceError</a></li>
+<li><a title="connpy.services.exceptions.AADOwnerMismatchError" href="#connpy.services.exceptions.AADOwnerMismatchError">AADOwnerMismatchError</a></li>
+<li><a title="connpy.services.exceptions.ActiveKeyMismatchError" href="#connpy.services.exceptions.ActiveKeyMismatchError">ActiveKeyMismatchError</a></li>
+<li><a title="connpy.services.exceptions.KeybagIntegrityError" href="#connpy.services.exceptions.KeybagIntegrityError">KeybagIntegrityError</a></li>
+<li><a title="connpy.services.exceptions.KeybagLockedError" href="#connpy.services.exceptions.KeybagLockedError">KeybagLockedError</a></li>
+<li><a title="connpy.services.exceptions.KeybagSecurityFloorError" href="#connpy.services.exceptions.KeybagSecurityFloorError">KeybagSecurityFloorError</a></li>
+<li><a title="connpy.services.exceptions.LegacyCiphertextRejectedError" href="#connpy.services.exceptions.LegacyCiphertextRejectedError">LegacyCiphertextRejectedError</a></li>
+<li><a title="connpy.services.exceptions.PlaintextSecretRejectedError" href="#connpy.services.exceptions.PlaintextSecretRejectedError">PlaintextSecretRejectedError</a></li>
+<li><a title="connpy.services.exceptions.SecretFormatSkewError" href="#connpy.services.exceptions.SecretFormatSkewError">SecretFormatSkewError</a></li>
+<li><a title="connpy.services.exceptions.SecretKeyMismatchError" href="#connpy.services.exceptions.SecretKeyMismatchError">SecretKeyMismatchError</a></li>
+<li><a title="connpy.services.exceptions.SecretStoreDependencyError" href="#connpy.services.exceptions.SecretStoreDependencyError">SecretStoreDependencyError</a></li>
+<li><a title="connpy.services.exceptions.UnsupportedKeySlotError" href="#connpy.services.exceptions.UnsupportedKeySlotError">UnsupportedKeySlotError</a></li>
+<li><a title="connpy.services.exceptions.VaultLockBusyError" href="#connpy.services.exceptions.VaultLockBusyError">VaultLockBusyError</a></li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.services.exceptions.SecretStoreError.error_code"><code class="name">var <span class="ident">error_code</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.services.exceptions.UnsupportedKeySlotError"><code class="flex name class">
+<span>class <span class="ident">UnsupportedKeySlotError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class UnsupportedKeySlotError(SecretStoreError):
+    &#34;&#34;&#34;Raised when a keybag slot algorithm or version is unsupported.&#34;&#34;&#34;
+
+    error_code: str = &#34;UNSUPPORTED_KEY_SLOT&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised when a keybag slot algorithm or version is unsupported.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.SecretStoreError" href="#connpy.services.exceptions.SecretStoreError">SecretStoreError</a></li>
+<li><a title="connpy.services.exceptions.ConnpyError" href="#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.services.exceptions.UnsupportedKeySlotError.error_code"><code class="name">var <span class="ident">error_code</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
+</dd>
+<dt id="connpy.services.exceptions.VaultLockBusyError"><code class="flex name class">
+<span>class <span class="ident">VaultLockBusyError</span></span>
+<span>(</span><span>*args, **kwargs)</span>
+</code></dt>
+<dd>
+<details class="source">
+<summary>
+<span>Expand source code</span>
+</summary>
+<pre><code class="python">class VaultLockBusyError(SecretStoreError):
+    &#34;&#34;&#34;Raised when the per-vault file lock cannot be acquired within the bounded timeout.&#34;&#34;&#34;
+
+    error_code: str = &#34;VAULT_LOCK_BUSY&#34;</code></pre>
+</details>
+<div class="desc"><p>Raised when the per-vault file lock cannot be acquired within the bounded timeout.</p></div>
+<h3>Ancestors</h3>
+<ul class="hlist">
+<li><a title="connpy.services.exceptions.SecretStoreError" href="#connpy.services.exceptions.SecretStoreError">SecretStoreError</a></li>
+<li><a title="connpy.services.exceptions.ConnpyError" href="#connpy.services.exceptions.ConnpyError">ConnpyError</a></li>
+<li>builtins.Exception</li>
+<li>builtins.BaseException</li>
+</ul>
+<h3>Class variables</h3>
+<dl>
+<dt id="connpy.services.exceptions.VaultLockBusyError.error_code"><code class="name">var <span class="ident">error_code</span> : str</code></dt>
+<dd>
+<div class="desc"></div>
+</dd>
+</dl>
 </dd>
 </dl>
 </section>
@@ -241,6 +677,18 @@ el.replaceWith(d);
 <li><h3><a href="#header-classes">Classes</a></h3>
 <ul>
 <li>
+<h4><code><a title="connpy.services.exceptions.AADOwnerMismatchError" href="#connpy.services.exceptions.AADOwnerMismatchError">AADOwnerMismatchError</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.services.exceptions.AADOwnerMismatchError.error_code" href="#connpy.services.exceptions.AADOwnerMismatchError.error_code">error_code</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.services.exceptions.ActiveKeyMismatchError" href="#connpy.services.exceptions.ActiveKeyMismatchError">ActiveKeyMismatchError</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.services.exceptions.ActiveKeyMismatchError.error_code" href="#connpy.services.exceptions.ActiveKeyMismatchError.error_code">error_code</a></code></li>
+</ul>
+</li>
+<li>
 <h4><code><a title="connpy.services.exceptions.ConnpyError" href="#connpy.services.exceptions.ConnpyError">ConnpyError</a></code></h4>
 </li>
 <li>
@@ -250,10 +698,46 @@ el.replaceWith(d);
 <h4><code><a title="connpy.services.exceptions.InvalidConfigurationError" href="#connpy.services.exceptions.InvalidConfigurationError">InvalidConfigurationError</a></code></h4>
 </li>
 <li>
+<h4><code><a title="connpy.services.exceptions.KeybagIntegrityError" href="#connpy.services.exceptions.KeybagIntegrityError">KeybagIntegrityError</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.services.exceptions.KeybagIntegrityError.error_code" href="#connpy.services.exceptions.KeybagIntegrityError.error_code">error_code</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.services.exceptions.KeybagLockedError" href="#connpy.services.exceptions.KeybagLockedError">KeybagLockedError</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.services.exceptions.KeybagLockedError.error_code" href="#connpy.services.exceptions.KeybagLockedError.error_code">error_code</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.services.exceptions.KeybagLockedError" href="#connpy.services.exceptions.KeybagLockedError">KeybagLockedError</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.services.exceptions.KeybagLockedError.error_code" href="#connpy.services.exceptions.KeybagLockedError.error_code">error_code</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.services.exceptions.KeybagSecurityFloorError" href="#connpy.services.exceptions.KeybagSecurityFloorError">KeybagSecurityFloorError</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.services.exceptions.KeybagSecurityFloorError.error_code" href="#connpy.services.exceptions.KeybagSecurityFloorError.error_code">error_code</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.services.exceptions.LegacyCiphertextRejectedError" href="#connpy.services.exceptions.LegacyCiphertextRejectedError">LegacyCiphertextRejectedError</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.services.exceptions.LegacyCiphertextRejectedError.error_code" href="#connpy.services.exceptions.LegacyCiphertextRejectedError.error_code">error_code</a></code></li>
+</ul>
+</li>
+<li>
 <h4><code><a title="connpy.services.exceptions.NodeAlreadyExistsError" href="#connpy.services.exceptions.NodeAlreadyExistsError">NodeAlreadyExistsError</a></code></h4>
 </li>
 <li>
 <h4><code><a title="connpy.services.exceptions.NodeNotFoundError" href="#connpy.services.exceptions.NodeNotFoundError">NodeNotFoundError</a></code></h4>
+</li>
+<li>
+<h4><code><a title="connpy.services.exceptions.PlaintextSecretRejectedError" href="#connpy.services.exceptions.PlaintextSecretRejectedError">PlaintextSecretRejectedError</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.services.exceptions.PlaintextSecretRejectedError.error_code" href="#connpy.services.exceptions.PlaintextSecretRejectedError.error_code">error_code</a></code></li>
+</ul>
 </li>
 <li>
 <h4><code><a title="connpy.services.exceptions.ProfileAlreadyExistsError" href="#connpy.services.exceptions.ProfileAlreadyExistsError">ProfileAlreadyExistsError</a></code></h4>
@@ -264,13 +748,49 @@ el.replaceWith(d);
 <li>
 <h4><code><a title="connpy.services.exceptions.ReservedNameError" href="#connpy.services.exceptions.ReservedNameError">ReservedNameError</a></code></h4>
 </li>
+<li>
+<h4><code><a title="connpy.services.exceptions.SecretFormatSkewError" href="#connpy.services.exceptions.SecretFormatSkewError">SecretFormatSkewError</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.services.exceptions.SecretFormatSkewError.error_code" href="#connpy.services.exceptions.SecretFormatSkewError.error_code">error_code</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.services.exceptions.SecretKeyMismatchError" href="#connpy.services.exceptions.SecretKeyMismatchError">SecretKeyMismatchError</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.services.exceptions.SecretKeyMismatchError.error_code" href="#connpy.services.exceptions.SecretKeyMismatchError.error_code">error_code</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.services.exceptions.SecretStoreDependencyError" href="#connpy.services.exceptions.SecretStoreDependencyError">SecretStoreDependencyError</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.services.exceptions.SecretStoreDependencyError.error_code" href="#connpy.services.exceptions.SecretStoreDependencyError.error_code">error_code</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.services.exceptions.SecretStoreError" href="#connpy.services.exceptions.SecretStoreError">SecretStoreError</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.services.exceptions.SecretStoreError.error_code" href="#connpy.services.exceptions.SecretStoreError.error_code">error_code</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.services.exceptions.UnsupportedKeySlotError" href="#connpy.services.exceptions.UnsupportedKeySlotError">UnsupportedKeySlotError</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.services.exceptions.UnsupportedKeySlotError.error_code" href="#connpy.services.exceptions.UnsupportedKeySlotError.error_code">error_code</a></code></li>
+</ul>
+</li>
+<li>
+<h4><code><a title="connpy.services.exceptions.VaultLockBusyError" href="#connpy.services.exceptions.VaultLockBusyError">VaultLockBusyError</a></code></h4>
+<ul class="">
+<li><code><a title="connpy.services.exceptions.VaultLockBusyError.error_code" href="#connpy.services.exceptions.VaultLockBusyError.error_code">error_code</a></code></li>
+</ul>
+</li>
 </ul>
 </li>
 </ul>
 </nav>
 </main>
 <footer id="footer">
-<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.5</a>.</p>
+<p>Generated by <a href="https://pdoc3.github.io/pdoc" title="pdoc: Python API documentation generator"><cite>pdoc</cite> 0.11.6</a>.</p>
 </footer>
 </body>
 </html>
