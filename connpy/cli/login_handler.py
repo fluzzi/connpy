@@ -6,12 +6,17 @@ import os
 import re
 import sys
 from contextlib import suppress
+from copy import deepcopy
+
+from rich.markup import escape
 
 from .. import printer
 from ..auth_token_store import (
     InsecureKeyringError,
     TokenStore,
     TokenStoreError,
+    TokenStoreSecurityError,
+    _is_mock_obj,
     resolve_allow_insecure_legacy,
 )
 from ..auth_utils import sanitize_log_message
@@ -414,6 +419,515 @@ class LoginHandler:
                 printer.error("--expires-days must be a positive integer.")
                 sys.exit(2)
 
+        raw_remote = getattr(args, "remote_host", None)
+        raw_ca = getattr(args, "tls_ca_cert", None)
+        switch_remote = bool(getattr(args, "switch_remote", False))
+        dry_run = bool(getattr(args, "dry_run", False))
+
+        if raw_remote is not None and not str(raw_remote).strip():
+            printer.error("--remote endpoint cannot be empty.")
+            sys.exit(2)
+        if raw_ca is not None and not str(raw_ca).strip():
+            printer.error("--ca-cert path cannot be empty.")
+            sys.exit(2)
+
+        has_onboarding = (raw_remote is not None) or (raw_ca is not None) or switch_remote or dry_run
+        if has_onboarding:
+            if has_status or has_list or has_revoke:
+                printer.error(
+                    "Onboarding flags (--remote, --ca-cert, --switch-remote, --dry-run) "
+                    "cannot be used with --status, --list-tokens, or --revoke-token."
+                )
+                sys.exit(2)
+            if dry_run and has_create:
+                printer.error("--dry-run cannot be used with --create-token.")
+                sys.exit(2)
+            if ((raw_remote is not None) or (raw_ca is not None) or switch_remote) and has_create and not save_token:
+                printer.error("--remote, --ca-cert, and --switch-remote with --create-token require --save.")
+                sys.exit(2)
+            eff_remote = str(raw_remote).strip() if raw_remote is not None else self._resolve_remote_host()
+            if (switch_remote or raw_ca is not None or dry_run) and not eff_remote:
+                printer.error("Remote host is required (--remote HOST:PORT or configured remote_host).")
+                sys.exit(2)
+            if raw_ca is not None and eff_remote:
+                ep = None
+                with suppress(InvalidConfigurationError):
+                    ep = tls.parse_grpc_endpoint(
+                        eff_remote,
+                        allow_insecure_legacy=self._allow_insecure_legacy(args),
+                    )
+                if ep is not None and ep.scheme == "grpc":
+                    printer.error(
+                        "--ca-cert cannot be used with plaintext 'grpc://' endpoints; "
+                        "use 'grpcs://' (or 'mtls://')."
+                    )
+                    sys.exit(2)
+
+    @staticmethod
+    def _handle_insecure_keyring_error(exc: InsecureKeyringError) -> None:
+        printer.error(escape(sanitize_log_message(str(exc))))
+        printer.info(
+            "Hint: Re-run with '--allow-file-store' to store credentials in a 0o600 .token file, "
+            "or export 'CONNPY_TOKEN=<token>'."
+        )
+
+    def _login_onboarding(self, args) -> None:
+        raw_remote = getattr(args, "remote_host", None)
+        raw_ca = getattr(args, "tls_ca_cert", None)
+        switch_remote = bool(getattr(args, "switch_remote", False))
+        dry_run = bool(getattr(args, "dry_run", False))
+        allow_file_store = bool(getattr(args, "allow_file_store", False))
+        allow_insecure = self._allow_insecure_legacy(args)
+        has_create = getattr(args, "create_token", None) is not None
+        has_with_token = bool(getattr(args, "with_token", False))
+
+        eff_remote_raw = str(raw_remote).strip() if raw_remote is not None else self._resolve_remote_host()
+        ca_is_clear = raw_ca is not None and str(raw_ca).strip().lower() in ("none", "clear")
+        ca_override = None if raw_ca is None else ("none" if ca_is_clear else str(raw_ca).strip())
+        abs_ca_path = (
+            os.path.abspath(os.path.expanduser(str(raw_ca).strip()))
+            if (raw_ca is not None and not ca_is_clear)
+            else None
+        )
+
+        # Step 1: Validate --ca-cert PEM (0 mutations)
+        if abs_ca_path is not None:
+            try:
+                ca_info = tls.validate_client_ca_cert_file(abs_ca_path)
+            except InvalidConfigurationError as exc:
+                printer.error(escape(sanitize_log_message(str(exc))))
+                sys.exit(1)
+            if not ca_info["is_time_valid"]:
+                printer.warning("Configured CA certificate is expired or not yet valid (proceeding with TLS verification).")
+            if not ca_info["has_ca_basic_constraints"]:
+                printer.warning("Configured certificate does not advertise BasicConstraints CA:TRUE.")
+
+        # Step 2: Validate endpoint & preflight save target (0 mutations)
+        try:
+            endpoint = tls.parse_grpc_endpoint(
+                eff_remote_raw or "",
+                allow_insecure_legacy=allow_insecure,
+            )
+        except InvalidConfigurationError as exc:
+            printer.error(escape(sanitize_log_message(str(exc))))
+            sys.exit(1)
+
+        target_scope = endpoint.normalized_config_value
+        store = TokenStore.for_config(self.app.config)
+        if not dry_run:
+            try:
+                store.preflight_save_target(allow_file_store=allow_file_store)
+            except InsecureKeyringError as exc:
+                self._handle_insecure_keyring_error(exc)
+                sys.exit(1)
+
+        # Step 3: Validate live TLS handshake (0 mutations)
+        try:
+            probe = tls.probe_tls_handshake(
+                endpoint,
+                config=self.app.config,
+                ca_cert_override=ca_override,
+                timeout=5.0,
+            )
+        except (ConnpyError, InvalidConfigurationError, Exception) as exc:  # noqa: BLE001
+            hinted = tls.format_tls_error_hint(str(exc), endpoint)
+            printer.error(
+                f"TLS handshake validation failed for {escape(sanitize_log_message(target_scope))}: "
+                f"{escape(sanitize_log_message(hinted))}"
+            )
+            sys.exit(1)
+
+        if probe.get("tls_enabled", True):
+            safe_ver = escape(sanitize_log_message(str(probe.get("tls_version") or "TLS")))
+            safe_cn = escape(sanitize_log_message(str(probe.get("server_cn") or "n/a")))
+            safe_sans = (
+                ", ".join(escape(sanitize_log_message(str(s))) for s in (probe.get("server_sans") or ()))
+                or "none"
+            )
+            safe_exp = escape(sanitize_log_message(str(probe.get("cert_not_after") or "unknown")))
+            safe_ca_src = escape(sanitize_log_message(str(probe.get("ca_source") or "system")))
+            printer.info(
+                f"TLS verified ({safe_ver}): CN={safe_cn}, SANs=[{safe_sans}], "
+                f"expires={safe_exp}, CA={safe_ca_src}"
+            )
+        else:
+            printer.info(f"Plaintext endpoint reachable: {escape(sanitize_log_message(target_scope))}")
+
+        # Step 4: --dry-run early exit (0 mutations)
+        if dry_run:
+            from google.protobuf.empty_pb2 import Empty
+
+            from ..grpc_layer import connpy_pb2_grpc
+
+            raw_dry_ch = None
+            try:
+                dry_ch, raw_dry_ch, _ = tls.build_client_channel(
+                    target_scope,
+                    config=self.app.config,
+                    allow_insecure_legacy=allow_insecure,
+                    ca_cert_override=ca_override,
+                )
+                sso_resp = connpy_pb2_grpc.AuthServiceStub(dry_ch).get_sso_providers(Empty(), timeout=5.0)
+            except Exception as exc:  # noqa: BLE001
+                hinted = tls.format_tls_error_hint(str(exc), endpoint)
+                printer.error(
+                    f"Remote reachability probe failed for {escape(sanitize_log_message(target_scope))}: "
+                    f"{escape(sanitize_log_message(hinted))}"
+                )
+                sys.exit(1)
+            finally:
+                if raw_dry_ch is not None:
+                    with suppress(Exception):
+                        raw_dry_ch.close()
+
+            providers = [
+                escape(sanitize_log_message(str(p)))
+                for p in (getattr(sso_resp, "providers", None) or ())
+            ]
+            printer.success(
+                f"Dry-run ready: endpoint={escape(sanitize_log_message(target_scope))}, "
+                f"switch_remote={switch_remote}, sso_providers=[{', '.join(providers) or 'none'}]"
+            )
+            return
+
+        # Step 5: 3-state prior credential snapshot (absent | present | unreadable) BEFORE auth / PAT creation
+        try:
+            prior_tok, prior_src = store.resolve_token_with_source(
+                target_scope,
+                include_env=False,
+            )
+        except (TokenStoreError, TokenStoreSecurityError) as snap_exc:
+            safe_err = escape(sanitize_log_message(str(snap_exc)))
+            printer.error(
+                f"Cannot safely read existing credentials for {escape(sanitize_log_message(target_scope))}: "
+                f"{safe_err}"
+            )
+            if isinstance(snap_exc, TokenStoreSecurityError) and store.token_file:
+                printer.info(
+                    f"Hint: Repair permissions via: chmod 600 {escape(sanitize_log_message(store.token_file))}"
+                )
+            else:
+                printer.info(
+                    "Hint: Check your OS keyring daemon or export 'CONNPY_TOKEN=<token>'."
+                )
+            sys.exit(1)
+
+        if prior_tok is None:
+            prior_state: tuple[str, str | None, str | None] = ("absent", None, None)
+        else:
+            prior_backend = "keyring" if prior_src == "OS keyring" else "file"
+            prior_state = ("present", prior_tok, prior_backend)
+
+        from ..grpc_layer.stubs import AuthStub
+
+        new_token: str | None = None
+        created_token_id: str | None = None
+        expires_days = 0
+        owned_channel = None
+        cand_auth_stub = None
+        username = getattr(args, "username", None)
+        tok_name = str(getattr(args, "create_token", "") or "")
+
+        try:
+            if has_with_token:
+                raw_stdin = sys.stdin.read()
+                new_token = raw_stdin.strip() if isinstance(raw_stdin, str) else ""
+                if not new_token or any(ord(ch) < 32 or ord(ch) == 127 for ch in new_token):
+                    printer.error("Invalid or empty token provided on stdin.")
+                    sys.exit(1)
+                safe_p = self._mask_pat_prefix(new_token) if new_token.startswith("cnp_pat_") else "***"
+                try:
+                    ch, owned_channel, _ = tls.build_client_channel(
+                        target_scope,
+                        config=self.app.config,
+                        token_provider=lambda: new_token,
+                        allow_insecure_legacy=allow_insecure,
+                        ca_cert_override=ca_override,
+                    )
+                    cand_auth_stub = AuthStub(ch, remote_host=target_scope)
+                    try:
+                        cand_auth_stub.list_api_tokens(timeout=5.0)
+                    except TypeError as te:
+                        if "timeout" in str(te) and "unexpected keyword" in str(te):
+                            cand_auth_stub.list_api_tokens()
+                        else:
+                            raise
+                except Exception as exc:  # noqa: BLE001
+                    hinted = tls.format_tls_error_hint(str(exc), endpoint)
+                    safe_err = escape(self._sanitize_pat_error(hinted, new_token, safe_p))
+                    printer.error(f"Token verification failed: {safe_err}")
+                    sys.exit(1)
+            elif has_create:
+                permanent = bool(getattr(args, "permanent", False))
+                raw_expires = getattr(args, "expires_days", None)
+                expires_days = 0 if permanent else (raw_expires if raw_expires is not None else 90)
+                env_tok = (os.environ.get("CONNPY_TOKEN") or "").strip()
+                auth_tok = env_tok or (prior_state[1] if prior_state[0] == "present" else None)
+                if not auth_tok:
+                    printer.error("No active session. Please log in first using 'connpy login'.")
+                    sys.exit(1)
+                try:
+                    ch, owned_channel, _ = tls.build_client_channel(
+                        target_scope,
+                        config=self.app.config,
+                        token_provider=lambda: auth_tok,
+                        allow_insecure_legacy=allow_insecure,
+                        ca_cert_override=ca_override,
+                    )
+                    cand_auth_stub = AuthStub(ch, remote_host=target_scope)
+                    res = cand_auth_stub.create_api_token(tok_name, expires_in_days=expires_days)
+                    new_token = res["raw_token"]
+                    created_token_id = res["token_id"]
+                except Exception as exc:  # noqa: BLE001
+                    hinted = tls.format_tls_error_hint(str(exc), endpoint)
+                    printer.error(
+                        f"Failed to create token: {escape(sanitize_log_message(hinted, secrets=(auth_tok,)))}"
+                    )
+                    sys.exit(1)
+            else:
+                if not username:
+                    try:
+                        username = input("Username: ").strip()
+                        if not username:
+                            printer.error("Username cannot be empty.")
+                            sys.exit(1)
+                    except (KeyboardInterrupt, EOFError):
+                        printer.warning("\nOperation cancelled.")
+                        sys.exit(130)
+                try:
+                    password = getpass.getpass("Password: ")
+                    if not password:
+                        printer.error("Password cannot be empty.")
+                        sys.exit(1)
+                except (KeyboardInterrupt, EOFError):
+                    printer.warning("\nOperation cancelled.")
+                    sys.exit(130)
+                try:
+                    ch, owned_channel, _ = tls.build_client_channel(
+                        target_scope,
+                        config=self.app.config,
+                        allow_insecure_legacy=allow_insecure,
+                        ca_cert_override=ca_override,
+                    )
+                    cand_auth_stub = AuthStub(ch, remote_host=target_scope)
+                    res = cand_auth_stub.login(username, password)
+                    new_token = res["token"]
+                except Exception as exc:  # noqa: BLE001
+                    hinted = tls.format_tls_error_hint(str(exc), endpoint)
+                    printer.error(f"Login failed: {escape(sanitize_log_message(hinted))}")
+                    sys.exit(1)
+
+            assert new_token is not None
+            try:
+                save_target = store.save_token(
+                    new_token,
+                    target_scope,
+                    allow_file_store=allow_file_store,
+                )
+            except InsecureKeyringError as exc:
+                if created_token_id is not None and cand_auth_stub is not None:
+                    with suppress(Exception):
+                        cand_auth_stub.revoke_api_token(created_token_id)
+                self._handle_insecure_keyring_error(exc)
+                sys.exit(1)
+            except Exception as save_exc:  # noqa: BLE001
+                safe_save_err = escape(sanitize_log_message(str(save_exc), secrets=(new_token,)))
+                if created_token_id is not None and cand_auth_stub is not None:
+                    try:
+                        cand_auth_stub.revoke_api_token(created_token_id)
+                    except Exception as rev_exc:  # noqa: BLE001
+                        safe_rev = escape(sanitize_log_message(str(rev_exc), secrets=(new_token,)))
+                        printer.error(
+                            f"Failed to save token locally ({safe_save_err}) AND failed to revoke token "
+                            f"'{escape(sanitize_log_message(created_token_id))}' on server ({safe_rev}). "
+                            f"Revoke '{escape(sanitize_log_message(created_token_id))}' manually."
+                        )
+                        sys.exit(1)
+                    printer.error(
+                        f"Failed to save token locally ({safe_save_err}); token "
+                        f"'{escape(sanitize_log_message(created_token_id))}' was rolled back and revoked."
+                    )
+                    sys.exit(1)
+                printer.error(f"Failed to store token: {safe_save_err}")
+                sys.exit(1)
+
+            # Step 6: Single atomic transactional_update with KeyboardInterrupt-safe exact-backend rollback
+            cfg_obj = getattr(self.app, "config", None)
+            secrets_to_scrub = tuple(s for s in (new_token, prior_state[1]) if s)
+
+            def _apply_onboarding_mutations(cfg_target) -> None:
+                cfg_map = cfg_target.config
+                if raw_ca is not None:
+                    cur_tls = cfg_map.get("tls")
+                    updated_tls = dict(cur_tls) if isinstance(cur_tls, dict) else {}
+                    if ca_is_clear:
+                        updated_tls.pop("ca_cert", None)
+                        if updated_tls:
+                            cfg_map["tls"] = updated_tls
+                        else:
+                            cfg_map.pop("tls", None)
+                    else:
+                        updated_tls["ca_cert"] = abs_ca_path
+                        cfg_map["tls"] = updated_tls
+                if raw_remote is not None or switch_remote:
+                    cfg_map["remote_host"] = target_scope
+                if switch_remote:
+                    cfg_map["service_mode"] = "remote"
+
+            def _run_shielded(fn) -> tuple[bool, BaseException | None]:
+                for attempt in range(2):
+                    try:
+                        fn()
+                        return True, None
+                    except KeyboardInterrupt:
+                        if attempt == 0:
+                            continue
+                        return False, KeyboardInterrupt()
+                    except Exception as exc:  # noqa: BLE001
+                        return False, exc
+                return False, None
+
+            def _rollback_onboarding_credentials() -> None:
+                if created_token_id is not None and cand_auth_stub is not None:
+                    ok_rev, rev_err = _run_shielded(
+                        lambda: cand_auth_stub.revoke_api_token(created_token_id)
+                    )
+                    if not ok_rev:
+                        safe_rev = escape(sanitize_log_message(str(rev_err), secrets=secrets_to_scrub))
+                        printer.warning(
+                            f"Rollback warning: failed to revoke token "
+                            f"'{escape(sanitize_log_message(created_token_id))}' on server ({safe_rev})."
+                        )
+
+                ok_clr, clr_err = _run_shielded(lambda: store.clear_credentials(target_scope))
+                if not ok_clr:
+                    safe_clr = escape(sanitize_log_message(str(clr_err), secrets=secrets_to_scrub))
+                    printer.warning(f"Rollback warning: failed to clear staged credentials ({safe_clr}).")
+
+                if prior_state[0] == "present":
+                    _, prior_tok, prior_backend = prior_state
+                    assert prior_tok is not None and prior_backend in ("keyring", "file")
+                    ok_rest, rest_err = _run_shielded(
+                        lambda: store.save_token(
+                            prior_tok,
+                            target_scope,
+                            allow_file_store=(prior_backend == "file"),
+                            force_backend=prior_backend,
+                        )
+                    )
+                    if not ok_rest:
+                        safe_rest = escape(sanitize_log_message(str(rest_err), secrets=secrets_to_scrub))
+                        printer.warning(f"Rollback warning: failed to restore prior credential ({safe_rest}).")
+
+                _run_shielded(lambda: store.invalidate(target_scope))
+
+            try:
+                if (
+                    cfg_obj is not None
+                    and not _is_mock_obj(cfg_obj)
+                    and callable(getattr(cfg_obj, "transactional_update", None))
+                ):
+                    cfg_obj.transactional_update(_apply_onboarding_mutations)
+                else:
+                    snap_cfg = deepcopy(getattr(cfg_obj, "config", {})) if cfg_obj is not None else {}
+                    config_svc = getattr(getattr(self.app, "services", None), "config_svc", None)
+                    try:
+                        if cfg_obj is not None:
+                            _apply_onboarding_mutations(cfg_obj)
+                            if config_svc is not None and callable(getattr(config_svc, "update_setting", None)):
+                                if raw_ca is not None and isinstance(cfg_obj.config, dict) and "tls" in cfg_obj.config:
+                                    config_svc.update_setting("tls", cfg_obj.config["tls"])
+                                if raw_remote is not None or switch_remote:
+                                    config_svc.update_setting("remote_host", target_scope)
+                                if switch_remote:
+                                    config_svc.update_setting("service_mode", "remote")
+                    except BaseException:
+                        if cfg_obj is not None and isinstance(getattr(cfg_obj, "config", None), dict):
+                            cfg_obj.config.clear()
+                            cfg_obj.config.update(snap_cfg)
+                        raise
+            except BaseException as tx_exc:  # noqa: BLE001
+                _rollback_onboarding_credentials()
+                if isinstance(tx_exc, KeyboardInterrupt):
+                    printer.warning("\nOperation cancelled by user; onboarding changes rolled back.")
+                    sys.exit(130)
+                safe_tx = escape(sanitize_log_message(str(tx_exc), secrets=secrets_to_scrub))
+                printer.error(f"Failed to persist configuration ({safe_tx}); credentials rolled back.")
+                sys.exit(1)
+
+            # Non-fatal fzf cache refresh strictly AFTER transactional_update succeeds
+            eff_mode = (
+                cfg_obj.config.get("service_mode", "local")
+                if isinstance(getattr(cfg_obj, "config", None), dict)
+                else getattr(getattr(self.app, "services", None), "mode", "local")
+            )
+            if (
+                (switch_remote or eff_mode == "remote")
+                and cfg_obj is not None
+                and not _is_mock_obj(cfg_obj)
+                and not getattr(cfg_obj, "_recovery_readonly", False)
+            ):
+                from ..services.provider import ServiceProvider
+
+                cache_sp = None
+                try:
+                    cache_sp = ServiceProvider(
+                        cfg_obj,
+                        mode="remote",
+                        remote_host=target_scope,
+                        allow_insecure_legacy=allow_insecure,
+                    )
+                    nodes = cache_sp.nodes.list_nodes()
+                    folders = cache_sp.nodes.list_folders()
+                    profiles = cache_sp.profiles.list_profiles()
+                    cache_sp.nodes.generate_cache(nodes=nodes, folders=folders, profiles=profiles)
+                except Exception as cache_exc:  # noqa: BLE001
+                    printer.warning(
+                        f"Note: Could not synchronize fzf cache: "
+                        f"{escape(sanitize_log_message(str(cache_exc), secrets=secrets_to_scrub))}"
+                    )
+                finally:
+                    if cache_sp is not None and hasattr(cache_sp, "close"):
+                        with suppress(Exception):
+                            cache_sp.close()
+
+            if has_create:
+                printer.success(
+                    f"API token '{escape(sanitize_log_message(tok_name))}' created successfully."
+                )
+                if getattr(args, "print_token", False):
+                    printer.warning("⚠  Copy this token now. It will NOT be shown again:")
+                    printer.data("Token", new_token)
+                else:
+                    printer.info(
+                        f"Token saved securely to {escape(sanitize_log_message(save_target))} "
+                        "(suppressed from output; pass --print to display)."
+                    )
+                printer.info(f"Token ID: {escape(sanitize_log_message(str(created_token_id)))}")
+                if expires_days > 0:
+                    printer.info(f"Expires in: {expires_days} days")
+                else:
+                    printer.info("Expires: Never (permanent)")
+            elif has_with_token:
+                printer.success(f"Token saved to {escape(sanitize_log_message(save_target))}.")
+            else:
+                printer.success(
+                    f"Logged in successfully as '{escape(sanitize_log_message(str(username)))}'. "
+                    "Session expires in 12 hours."
+                )
+            printer.info(
+                f"Configured endpoint: {escape(sanitize_log_message(target_scope))} "
+                f"(service_mode={escape(sanitize_log_message(str(eff_mode)))})"
+            )
+            if (os.environ.get("CONNPY_TOKEN") or "").strip():
+                printer.warning(
+                    "Note: CONNPY_TOKEN environment variable is set and takes precedence over persisted credentials."
+                )
+        finally:
+            if owned_channel is not None:
+                with suppress(Exception):
+                    owned_channel.close()
+
     def _login_with_stdin_token(self, args) -> None:
         allow_file_store = bool(getattr(args, "allow_file_store", False))
         remote_host = self._resolve_remote_host()
@@ -422,7 +936,7 @@ class LoginHandler:
         try:
             store.preflight_save_target(allow_file_store=allow_file_store)
         except InsecureKeyringError as exc:
-            printer.error(str(exc))
+            self._handle_insecure_keyring_error(exc)
             sys.exit(1)
 
         raw_stdin = sys.stdin.read()
@@ -445,6 +959,14 @@ class LoginHandler:
 
     def login(self, args):
         self._validate_login_args(args)
+
+        if (
+            getattr(args, "remote_host", None) is not None
+            or getattr(args, "tls_ca_cert", None) is not None
+            or bool(getattr(args, "switch_remote", False))
+            or bool(getattr(args, "dry_run", False))
+        ):
+            return self._login_onboarding(args)
 
         if getattr(args, "create_token", None) is not None:
             return self.create_token(args)
@@ -469,7 +991,7 @@ class LoginHandler:
         try:
             store.preflight_save_target(allow_file_store=allow_file_store)
         except InsecureKeyringError as exc:
-            printer.error(str(exc))
+            self._handle_insecure_keyring_error(exc)
             sys.exit(1)
 
         username = getattr(args, "username", None)
@@ -642,7 +1164,7 @@ class LoginHandler:
             try:
                 store.preflight_save_target(allow_file_store=allow_file_store)
             except InsecureKeyringError as exc:
-                printer.error(str(exc))
+                self._handle_insecure_keyring_error(exc)
                 sys.exit(1)
 
         auth_service = self._get_auth_service(args=args)

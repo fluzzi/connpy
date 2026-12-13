@@ -546,15 +546,16 @@ def resolve_effective_unlock_ttl(config_dict: dict[str, Any] | None = None, *, c
     return DEFAULT_UNLOCK_TTL_SECONDS
 
 
-def parse_cli_bootstrap_args(
+def parse_cli_bootstrap_args_ex(
     argv: list[str] | tuple[str, ...] | None = None,
-) -> tuple[str | None, bool]:
-    """Extract global --config-dir and detect security recovery mode before configfile() init."""
+) -> tuple[str | None, bool, bool]:
+    """Extract global --config-dir, recovery_mode, and read_only before configfile() init."""
     if argv is None or argv is sys.argv:
         tokens = list(sys.argv[1:])
     else:
         tokens = list(argv)
         if tokens and os.path.basename(str(tokens[0])) in (
+            "conn",
             "connpy",
             "python",
             "python3",
@@ -563,6 +564,7 @@ def parse_cli_bootstrap_args(
             tokens = tokens[1:]
     config_dir: str | None = None
     positional: list[str] = []
+    status_after_double_dash = False
     has_restore_flag = False
     has_resume_flag = False
     has_rollback_flag = False
@@ -603,6 +605,8 @@ def parse_cli_bootstrap_args(
         "--kek-dir",
         "--sync-instance",
         "--sync-retention",
+        "--ca-cert",
+        "--keep",
         "--server-instance",
         "--from-user",
         "--from-instance",
@@ -620,6 +624,8 @@ def parse_cli_bootstrap_args(
     while i < len(tokens):
         tok = str(tokens[i])
         if tok == "--":
+            if not positional:
+                status_after_double_dash = True
             positional.extend(str(x) for x in tokens[i + 1 :])
             break
         if tok == "--restore" or tok.startswith("--restore=") or tok == "restore":
@@ -693,12 +699,21 @@ def parse_cli_bootstrap_args(
             and (has_resume_flag or has_rollback_flag)
         )
     )
+    read_only = bool(positional and positional[0] == "status" and not status_after_double_dash)
     recovery_mode = bool(
         (is_sec and (len(positional) < 2 or positional[1] in sec_recovery_subcommands))
         or (positional and positional[0] == "sync" and has_restore_flag)
         or srv_recovery
+        or read_only
     )
-    return conf_path, recovery_mode
+    return conf_path, recovery_mode, read_only
+
+
+def parse_cli_bootstrap_args(
+    argv: list[str] | tuple[str, ...] | None = None,
+) -> tuple[str | None, bool]:
+    """Extract global --config-dir and detect security recovery mode before configfile() init."""
+    return parse_cli_bootstrap_args_ex(argv)[:2]
 
 
 def _load_libargon2():
@@ -984,6 +999,48 @@ def _read_keyutils_dek(
             if 0 < nbytes <= size:
                 return bytes(out_buf[:nbytes])
             return None
+        if err in (errno.ENOSYS, errno.EPERM, errno.EACCES):
+            return None
+    return None
+
+
+def query_keyutils_remaining_ttl(
+    config_dir: str,
+    keyset_public_id: str,
+    *,
+    vault_domain: str = "user",
+) -> str | None:
+    """Read remaining kernel session keyring TTL string via keyctl_search + /proc/keys (0 writes)."""
+    _validate_vault_domain(vault_domain)
+    if not keyset_public_id:
+        return None
+    lib = _load_libkeyutils()
+    if lib is None:
+        return None
+    dir_hash16 = (
+        config_dir
+        if (len(config_dir) == 16 and re.fullmatch(r"[0-9a-f]{16}", config_dir))
+        else compute_dir_hash16(config_dir)
+    )
+    desc = _keyutils_desc(dir_hash16, keyset_public_id, vault_domain=vault_domain)
+    for keyring_id in (KEY_SPEC_SESSION_KEYRING, KEY_SPEC_USER_SESSION_KEYRING):
+        ctypes.set_errno(0)
+        kid = int(lib.keyctl_search(ctypes.c_int32(keyring_id), b"user", desc, 0))
+        err = ctypes.get_errno()
+        if kid > 0:
+            serial_hex = f"{kid & 0xFFFFFFFF:08x}"
+            try:
+                with open("/proc/keys", encoding="utf-8", errors="replace") as fp:
+                    for line in fp:
+                        parts = line.split()
+                        if len(parts) >= 4 and parts[0].lower() == serial_hex:
+                            ttl_col = parts[3].strip()
+                            if ttl_col == "expd":
+                                return None
+                            return ttl_col or "cached"
+                return "cached"
+            except OSError:
+                return "cached"
         if err in (errno.ENOSYS, errno.EPERM, errno.EACCES):
             return None
     return None
@@ -1847,15 +1904,24 @@ def _read_pending_marker_raw(config_dir: str) -> tuple[str | None, dict[str, Any
     if st.st_size > 16384:
         return "present_malformed", None
     try:
-        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(pending_path, open_flags)
     except OSError:
         return "present_malformed", None
+    fd_owned = True
     try:
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode) or st_fd.st_uid != os.getuid() or st_fd.st_size > 16384:
+            return "present_malformed", None
         with os.fdopen(fd, "r", encoding="utf-8") as fp:
+            fd_owned = False
             raw = fp.read(16385)
     except (OSError, UnicodeDecodeError):
         return "present_malformed", None
+    finally:
+        if fd_owned:
+            with suppress(OSError):
+                os.close(fd)
     try:
         obj = json.loads(raw)
     except ValueError:
@@ -2171,15 +2237,24 @@ def _read_remote_pending_marker_raw(
     if st.st_size > 16384:
         return "present_malformed", None
     try:
-        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(pending_path, open_flags)
     except OSError:
         return "present_malformed", None
+    fd_owned = True
     try:
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode) or st_fd.st_uid != os.getuid() or st_fd.st_size > 16384:
+            return "present_malformed", None
         with os.fdopen(fd, "r", encoding="utf-8") as fp:
+            fd_owned = False
             raw = fp.read(16385)
     except (OSError, UnicodeDecodeError):
         return "present_malformed", None
+    finally:
+        if fd_owned:
+            with suppress(OSError):
+                os.close(fd)
     try:
         obj = json.loads(raw)
     except ValueError:
@@ -4187,6 +4262,7 @@ class SecretStore:
         auto_cache: bool | None = None,
         passphrase_provider: Callable[[str], str] | None = None,
         merge_sidecar: bool = True,
+        allow_keyring: bool = True,
     ) -> bool:
         """Ensure DEK is unlocked via RAM -> libkeyutils -> s_k8s -> s_keyring -> optional TTY."""
         unlocked_ok = False
@@ -4199,7 +4275,7 @@ class SecretStore:
                 unlocked_ok = bool(
                     self._try_libkeyutils_unlock_locked(hdr)
                     or self._try_k8s_unlock_locked(hdr)
-                    or self._try_keyring_unlock_locked(hdr)
+                    or (allow_keyring and self._try_keyring_unlock_locked(hdr))
                 )
 
         if not unlocked_ok and interactive:
@@ -5149,7 +5225,12 @@ class SecretStore:
         )
         return res
 
-    def get_status(self, *, repair_keyset: bool = False) -> dict[str, Any]:
+    def get_status(
+        self,
+        *,
+        repair_keyset: bool = False,
+        allow_keyring: bool = True,
+    ) -> dict[str, Any]:
         """Return non-secret vault security status, optionally self-repairing vault keyset marker."""
         mig_name = (
             SERVER_MIGRATE_JOURNAL_FILENAME
@@ -5171,6 +5252,8 @@ class SecretStore:
                 "restore_journal_present": has_restore_journal,
                 "pending_sidecar_present": has_sidecar,
                 "unlocked": False,
+                "unlock_source": None,
+                "keyutils_ttl_remaining": None,
                 "slots": [],
                 "vault_keyset_repaired": False,
             }
@@ -5193,11 +5276,23 @@ class SecretStore:
         unlocked = False
         unlock_source: str | None = None
         try:
-            unlocked = self.ensure_unlocked(interactive=False, merge_sidecar=False)
+            unlocked = self.ensure_unlocked(
+                interactive=False,
+                merge_sidecar=False,
+                allow_keyring=allow_keyring,
+            )
             with self._state_lock:
                 unlock_source = self._unlock_source
         except KeybagLockedError:
             unlocked = False
+
+        keyutils_ttl_remaining: str | None = None
+        if unlocked and unlock_source == "libkeyutils":
+            keyutils_ttl_remaining = query_keyutils_remaining_ttl(
+                self.config_dir,
+                hdr["keyset_public_id"],
+                vault_domain=self.vault_domain,
+            )
 
         return {
             "v2_active": True,
@@ -5215,6 +5310,7 @@ class SecretStore:
             "slots": [s.get("type") for s in hdr["slots"]],
             "unlocked": unlocked,
             "unlock_source": unlock_source,
+            "keyutils_ttl_remaining": keyutils_ttl_remaining,
             "vault_keyset_consistent": consistency["consistent"],
             "vault_keyset_repaired": repaired,
         }

@@ -21,6 +21,7 @@ from .secret_store import (
 from .services.exceptions import ConnpyError, KeybagIntegrityError, VaultLockBusyError
 
 _UTC = datetime.timezone.utc  # noqa: UP017
+_TREE_META_KEYS = frozenset({"__extra__", "__takes_value__", "__alias_groups__", "__exclude_used__"})
 
 
 def _get_rich_help_formatter(styles: dict | None = None):
@@ -155,6 +156,7 @@ class connapp:
         '''
         self.config = config
         self.recovery_mode = bool(recovery_mode)
+        self._status_invocation = self._is_status_argv(sys.argv[1:])
         self.allow_insecure_legacy = _argv_has_allow_insecure_legacy(sys.argv[1:])
         if not hasattr(self.config, "assert_called"):
             self.config._allow_insecure_legacy = self.allow_insecure_legacy
@@ -167,16 +169,19 @@ class connapp:
         sp_kwargs = {"mode": mode, "remote_host": remote_host}
         if self.allow_insecure_legacy:
             sp_kwargs["allow_insecure_legacy"] = True
-        try:
-            self.services = ServiceProvider(self.config, **sp_kwargs)
-        except ConnpyError as e:
-            if mode == "remote" and (self.recovery_mode or self._is_recovery_argv(sys.argv[1:])):
-                self.services = ServiceProvider(self.config, mode="local")
-                self._deferred_remote_init_error = str(e)
-                printer.warning(f"Remote mode initialization deferred: {e}")
-            else:
-                printer.error(f"Initialization error: {e}")
-                sys.exit(1)
+        if self._status_invocation:
+            self.services = ServiceProvider(self.config, mode="local")
+        else:
+            try:
+                self.services = ServiceProvider(self.config, **sp_kwargs)
+            except ConnpyError as e:
+                if mode == "remote" and (self.recovery_mode or self._is_recovery_argv(sys.argv[1:])):
+                    self.services = ServiceProvider(self.config, mode="local")
+                    self._deferred_remote_init_error = str(e)
+                    printer.warning(f"Remote mode initialization deferred: {e}")
+                else:
+                    printer.error(f"Initialization error: {e}")
+                    sys.exit(1)
 
         from .api import debug_api, start_api, stop_api
 
@@ -195,7 +200,7 @@ class connapp:
         self._apply_app_theme(user_theme)
 
         # Populate data via services
-        if not self.recovery_mode:
+        if not self.recovery_mode and not self._status_invocation:
             self._populate_initial_inventory(mode)
         else:
             self.nodes_list = []
@@ -221,6 +226,7 @@ class connapp:
         from .cli.server_handler import ServerHandler
         from .cli.shell_handler import ShellHandler
         from .cli.sso_handler import SSOHandler
+        from .cli.status_handler import StatusHandler
         from .cli.sync_handler import SyncHandler
         from .cli.user_handler import UserHandler
         
@@ -235,6 +241,7 @@ class connapp:
         self._context = ContextHandler(self)
         self._import_export = ImportExportHandler(self)
         self._shell = ShellHandler(self)
+        self._status = StatusHandler(self)
         self._sync = SyncHandler(self)
         self._user = UserHandler(self)
         self._login = LoginHandler(self)
@@ -267,8 +274,14 @@ class connapp:
             )
 
     @staticmethod
+    def _is_status_argv(argv_list) -> bool:
+        from .cli.status_handler import _scan_leading_status_prefix
+
+        return _scan_leading_status_prefix([str(tok) for tok in (argv_list or ())]) is not None
+
+    @staticmethod
     def _is_recovery_argv(argv_list) -> bool:
-        recovery = {"config", "login", "logout", "sync", "security", "server", "sso", "user", "-h", "--help", "-v", "--version"}
+        recovery = {"config", "login", "logout", "status", "sync", "security", "server", "sso", "user", "-h", "--help", "-v", "--version"}
         tokens = []
         skip_next = False
         after_double_dash = False
@@ -755,7 +768,18 @@ class connapp:
         loginparser.add_argument("--save", dest="save_token", action="store_true", default=False, help="Save created API token locally (with --create-token)")
         loginparser.add_argument("--print", dest="print_token", action="store_true", default=False, help="Print created API token even when --save is set")
         loginparser.add_argument("--allow-file-store", dest="allow_file_store", action="store_true", default=False, help="Allow 0o600 .token fallback when no secure OS keyring is available")
+        loginparser.add_argument("--remote", dest="remote_host", default=None, metavar="HOST:PORT", help="Target remote connpy server endpoint (grpcs://HOST:PORT or HOST:PORT)")
+        loginparser.add_argument("--ca-cert", dest="tls_ca_cert", default=None, metavar="FILE", help="Client TLS CA certificate PEM path (or 'none'/'clear' to unset)")
+        loginparser.add_argument("--switch-remote", dest="switch_remote", action="store_true", default=False, help="Persist service_mode='remote' and remote_host after successful onboarding")
+        loginparser.add_argument("--dry-run", dest="dry_run", action="store_true", default=False, help="Validate CA certificate, endpoint, TLS handshake, and reachability without persisting changes")
         loginparser.set_defaults(func=self._login.dispatch, action="login")
+
+        #STATUSPARSER
+        statusparser = subparsers.add_parser("status", help="Show consolidated diagnostic status across vault, auth/TLS, sync, and MCP", description="Show consolidated diagnostic status across vault, auth/TLS, sync, and MCP", formatter_class=RichHelpFormatter)
+        statusparser.error = self._custom_error
+        statusparser.add_argument("--check", dest="check", action="store_true", default=False, help="Verify remote auth/TLS and exit non-zero on FAIL")
+        statusparser.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output diagnostic report as single-line UTF-8 JSON")
+        statusparser.set_defaults(func=self._status.dispatch)
 
         #LOGOUTPARSER
         logoutparser = subparsers.add_parser("logout", help="Logout from remote connpy server", description="Logout from remote connpy server", formatter_class=RichHelpFormatter)
@@ -866,7 +890,7 @@ class connapp:
             except (ConnpyError, OSError, ImportError, SyntaxError, AttributeError) as e:
                 printer.warning(e)
             
-        if remote_enabled:
+        if remote_enabled and not getattr(self, "_status_invocation", False):
             cache_dir = os.path.join(self.services.config_svc.get_default_dir(), "remote_plugins")
             try:
                 self.plugins._import_remote_plugins_to_argparse(
@@ -884,16 +908,19 @@ class connapp:
 
         # Update internal state and force cache generation after all preloads (skip when recovery read-only)
         try:
-            self.nodes_list = self.services.nodes.list_nodes()
-            self.folders = self.services.nodes.list_folders()
-            self.profiles = self.services.profiles.list_profiles()
-            if not (self.recovery_mode or getattr(self.config, "_recovery_readonly", False)):
-                self.services.nodes.generate_cache(nodes=self.nodes_list, folders=self.folders, profiles=self.profiles)
+            if not getattr(self, "_status_invocation", False):
+                self.nodes_list = self.services.nodes.list_nodes()
+                self.folders = self.services.nodes.list_folders()
+                self.profiles = self.services.profiles.list_profiles()
+                if not (self.recovery_mode or getattr(self.config, "_recovery_readonly", False)):
+                    self.services.nodes.generate_cache(nodes=self.nodes_list, folders=self.folders, profiles=self.profiles)
 
-            #Manage sys arguments
-            self.commands = list(subparsers.choices.keys())
-            self.services.nodes.set_reserved_names(self.commands)
-            self.services.import_export.set_reserved_names(self.commands)
+                #Manage sys arguments
+                self.commands = list(subparsers.choices.keys())
+                self.services.nodes.set_reserved_names(self.commands)
+                self.services.import_export.set_reserved_names(self.commands)
+            else:
+                self.commands = list(subparsers.choices.keys())
         except (NotImplementedError, ConnpyError, Exception):
             self.commands = list(subparsers.choices.keys())
 
@@ -935,6 +962,7 @@ class connapp:
         if argv is None:
             argv = sys.argv[1:]
         argv = list(argv)
+        self._status_invocation = self._is_status_argv(argv)
 
         if _argv_has_allow_insecure_legacy(argv) and not self.allow_insecure_legacy:
             self.allow_insecure_legacy = True
@@ -942,7 +970,7 @@ class connapp:
                 self.config._allow_insecure_legacy = True
             mode = self.config.config.get("service_mode", "local")
             remote_host = self.config.config.get("remote_host", None)
-            if mode == "remote":
+            if mode == "remote" and not self._status_invocation:
                 from .services.provider import ServiceProvider
 
                 old_svc = getattr(self, "services", None)
@@ -994,7 +1022,7 @@ class connapp:
         if self._deferred_remote_init_error:
             subcmd = getattr(args, "subcommand", None)
             action = getattr(args, "action", None)
-            if subcmd not in ("config", "login", "logout", "sync") and action != "version":
+            if subcmd not in ("config", "login", "logout", "status", "sync") and action != "version":
                 printer.error(f"Initialization error: {self._deferred_remote_init_error}")
                 sys.exit(1)
 
@@ -1008,7 +1036,7 @@ class connapp:
                 or (isinstance(mcp_arg, (list, tuple)) and len(mcp_arg) > 0 and mcp_arg[0] == "serve")
             )
             drain_excluded_cmd = (
-                subcmd in ("shell", "login", "logout", "api")
+                subcmd in ("shell", "login", "logout", "status", "api")
                 or is_mcp_serve
                 or action == "version"
             )
@@ -1153,6 +1181,10 @@ class connapp:
         if arg_value == None:
             printer.error("Missing argument node")
             sys.exit(3)
+
+        if arg_value in _TREE_META_KEYS:
+            printer.error(f"Argument error: '{arg_value}' is a reserved name")
+            sys.exit(2)
         
         # Check against reserved CLI commands
         if hasattr(self, "commands") and arg_value in self.commands:

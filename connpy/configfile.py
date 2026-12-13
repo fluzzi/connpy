@@ -416,7 +416,10 @@ class configfile:
                               passwords.
         '''
 
-    def __init__(self, conf = None, key = None, shared_config = None, *, recovery_mode = False):
+    def __init__(self, conf = None, key = None, shared_config = None, *, recovery_mode = False, read_only: bool = False):
+        read_only = bool(read_only)
+        if read_only:
+            recovery_mode = True
         self._mutation_lock = _TrackedRLock()
         self._cache_dirty = False
         self._enforce_context = True
@@ -464,7 +467,7 @@ class configfile:
             self.profiles_cachefile = configdir + '/.profiles_cache.txt'
 
             # Initialize security state and verify crash journal BEFORE any legacy/config writes
-            self._init_security_state(recovery_mode=recovery_mode)
+            self._init_security_state(recovery_mode=recovery_mode, read_only=read_only)
 
             # Ensure redirected directories exist
             if not recovery_mode:
@@ -531,7 +534,7 @@ class configfile:
             self.fzf_cachefile = configdir + '/.fzf_nodes_cache.txt'
             self.folders_cachefile = configdir + '/.folders_cache.txt'
             self.profiles_cachefile = configdir + '/.profiles_cache.txt'
-            self._init_security_state(recovery_mode=recovery_mode)
+            self._init_security_state(recovery_mode=recovery_mode, read_only=read_only)
 
         # Upgrade migration: tighten legacy 0o775/0o755 dirs to 0o700 and 0o644 files to 0o600 first
         if not getattr(self, "_recovery_mode", False) and not getattr(self, "_readonly_snapshot", False):
@@ -551,9 +554,11 @@ class configfile:
                         loaded = parsed_rec
                     else:
                         self._recovery_readonly = True
+                        self._recovery_parse_failed = True
                 except (OSError, UnicodeDecodeError, yaml.YAMLError, InvalidConfigurationError):
                     loaded = None
                     self._recovery_readonly = True
+                    self._recovery_parse_failed = True
             else:
                 self._recovery_readonly = True
             config = loaded or {
@@ -602,12 +607,13 @@ class configfile:
         ):
             self._generate_nodes_cache()
 
-    def _init_security_state(self, *, recovery_mode: bool = False):
+    def _init_security_state(self, *, recovery_mode: bool = False, read_only: bool = False):
         """Initialize shared v2 security, UID index, and crash-journal guards."""
         if "_mutation_lock" not in self.__dict__:
             self._mutation_lock = _TrackedRLock()
-        self._recovery_mode = bool(recovery_mode)
-        self._recovery_readonly = False
+        self._recovery_mode = bool(recovery_mode or read_only)
+        self._recovery_readonly = bool(read_only)
+        self._recovery_parse_failed = False
         self._allow_recovery_write = False
         self._recovery_write_scope = None
         self._diagnostic_duplicate_uids = []

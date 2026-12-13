@@ -420,7 +420,7 @@ class TestArgparseCompletionParity:
     def test_subcommand_alias_and_short_flag_parity(self, populated_config, tmp_path, monkeypatch):
         builtins, sec, srv, parsers, tree = _parser_ctx(populated_config, tmp_path, monkeypatch)
         rc, aliases = resolve_completion, {"mv", "cp", "ls"}
-        assert len(set(builtins) - aliases) == 22
+        assert len(set(builtins) - aliases) == 23
         root_c = rc([""], tree)
         assert set(builtins) - aliases <= set(root_c) and all(a in tree and a not in root_c for a in aliases)
         assert len(sec.choices) == 12 and len(srv.choices) == 6

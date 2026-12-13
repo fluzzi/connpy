@@ -412,7 +412,7 @@ def test_completion_security_counterexamples_and_folder_warnings(
     def _fake_stat_with_uid0(path_or_fd):
         st = real_fstat(path_or_fd) if isinstance(path_or_fd, int) else real_lstat(path_or_fd)
         return os.stat_result(
-            (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime)
+            (st.st_mode & ~0o022, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime)
         )
 
     with (

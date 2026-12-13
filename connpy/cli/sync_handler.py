@@ -229,7 +229,8 @@ class SyncHandler:
                 with SyncPendingLock(config_dir, non_blocking=True):
                     tok, obj = _read_pending_marker_raw(config_dir)
             except (VaultLockBusyError, KeybagIntegrityError, OSError) as exc:
-                printer.warning(f"Pending Sync Marker: Unavailable ({exc})")
+                safe_exc = escape(sanitize_log_message(str(exc)))
+                printer.warning(f"Pending Sync Marker: Unavailable ({safe_exc})")
             else:
                 if tok is None:
                     printer.info("Pending Sync Marker: None")
@@ -242,6 +243,7 @@ class SyncHandler:
                     reason = obj.get("reason") if isinstance(obj, dict) else None
                     retryable = obj.get("retryable") if isinstance(obj, dict) else None
                     safe_tok = escape(sanitize_log_message(str(tok[:8])))
+                    safe_retry = escape(sanitize_log_message(str(retryable)))
                     safe_reason = (
                         escape(sanitize_log_message(str(reason)))
                         if reason is not None
@@ -249,14 +251,15 @@ class SyncHandler:
                     )
                     printer.info(
                         f"Pending Sync Marker: Present (token={safe_tok}..., "
-                        f"retryable={retryable}, reason={safe_reason})"
+                        f"retryable={safe_retry}, reason={safe_reason})"
                     )
 
             try:
                 with RemoteSyncPendingLock(config_dir, non_blocking=True):
                     r_seq, r_obj = _read_remote_pending_marker_raw(config_dir)
             except (VaultLockBusyError, KeybagIntegrityError, OSError) as exc:
-                printer.warning(f"Remote Pending Sync Marker: Unavailable ({exc})")
+                safe_exc = escape(sanitize_log_message(str(exc)))
+                printer.warning(f"Remote Pending Sync Marker: Unavailable ({safe_exc})")
             else:
                 if r_seq is None:
                     printer.info("Remote Pending Sync Marker: None")
@@ -269,14 +272,17 @@ class SyncHandler:
                     r_reason = r_obj.get("reason") if isinstance(r_obj, dict) else None
                     r_retry = r_obj.get("retryable") if isinstance(r_obj, dict) else None
                     r_paused = r_obj.get("auth_paused") if isinstance(r_obj, dict) else None
+                    safe_r_seq = escape(sanitize_log_message(str(r_seq)))
+                    safe_r_retry = escape(sanitize_log_message(str(r_retry)))
+                    safe_r_paused = escape(sanitize_log_message(str(r_paused)))
                     safe_r_reason = (
                         escape(sanitize_log_message(str(r_reason)))
                         if r_reason is not None
                         else "None"
                     )
                     printer.info(
-                        f"Remote Pending Sync Marker: Present (seq={r_seq}, retryable={r_retry}, "
-                        f"auth_paused={r_paused}, reason={safe_r_reason})"
+                        f"Remote Pending Sync Marker: Present (seq={safe_r_seq}, retryable={safe_r_retry}, "
+                        f"auth_paused={safe_r_paused}, reason={safe_r_reason})"
                     )
 
     def list_backups(self, args):

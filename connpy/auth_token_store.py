@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import errno
 import fcntl
 import ipaddress
 import json
@@ -16,7 +17,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from . import printer
 from .auth_utils import (
@@ -36,6 +37,7 @@ KEYRING_RESOLVE_TIMEOUT_SECONDS = 5.0
 KEYRING_CIRCUIT_BREAKER_SECONDS = 15.0
 DEFAULT_GRPC_PORT = 8048
 MAX_INFLIGHT_WRITES_PER_SCOPE = 2
+MAX_TOKEN_FILE_BYTES = 64 * 1024
 
 OPEN_AUTH_METHODS: tuple[str, ...] = (
     "/connpy.AuthService/login",
@@ -89,6 +91,7 @@ class _InflightCall:
 
 _RAM_LOCK = threading.RLock()
 _RAM_CACHE: dict[tuple[str, str], _CacheEntry] = {}
+_BREAKER_UNTIL: dict[tuple[str, str], float] = {}
 _INFLIGHT: dict[tuple[str, str], _InflightCall] = {}
 _GLOBAL_EPOCH: int = 0
 _SCOPE_EPOCHS: dict[str, int] = {}
@@ -601,6 +604,7 @@ class TokenStore:
             for inf in _INFLIGHT.values():
                 inf.invalidated = True
             _RAM_CACHE.clear()
+            _BREAKER_UNTIL.clear()
             for scope_key in list(_LAST_CONFIRMED_WRITE):
                 if _PENDING_SET_COUNT.get(scope_key, 0) <= 0:
                     _LAST_CONFIRMED_WRITE.pop(scope_key, None)
@@ -616,10 +620,15 @@ class TokenStore:
                 keys = [k for k in _RAM_CACHE if k[0] == self._cache_dir_key]
                 for k in keys:
                     _RAM_CACHE.pop(k, None)
+                b_keys = [k for k in _BREAKER_UNTIL if k[0] == self._cache_dir_key]
+                for k in b_keys:
+                    _BREAKER_UNTIL.pop(k, None)
                 return
             scope_uri, _ = canonicalize_token_scope(remote_host)
             _SCOPE_EPOCHS[scope_uri] = _SCOPE_EPOCHS.get(scope_uri, 0) + 1
-            _RAM_CACHE.pop((self._cache_dir_key, scope_uri), None)
+            cache_key = (self._cache_dir_key, scope_uri)
+            _RAM_CACHE.pop(cache_key, None)
+            _BREAKER_UNTIL.pop(cache_key, None)
             inf = _INFLIGHT.get((KEYRING_SERVICE_NAME, scope_uri))
             if inf is not None:
                 inf.invalidated = True
@@ -748,8 +757,29 @@ class TokenStore:
                 try:
                     os.makedirs(token_dir, mode=0o700, exist_ok=True)
                     lock_path = os.path.join(token_dir, ".token.lock")
-                    open_flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-                    fd = os.open(lock_path, open_flags, 0o600)
+                    open_flags = (
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_NONBLOCK", 0)
+                    )
+                    try:
+                        fd = os.open(lock_path, open_flags, 0o600)
+                    except OSError as exc:
+                        unsafe_errnos = tuple(
+                            code
+                            for code in (
+                                getattr(errno, "ELOOP", None),
+                                getattr(errno, "ENXIO", None),
+                                getattr(errno, "EISDIR", None),
+                            )
+                            if code is not None
+                        )
+                        if exc.errno in unsafe_errnos:
+                            raise TokenStoreSecurityError(
+                                f"Unsafe .token.lock file at {lock_path}: {sanitize_log_message(str(exc))}"
+                            ) from exc
+                        raise
                     try:
                         st = os.fstat(fd)
                         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
@@ -812,9 +842,18 @@ class TokenStore:
                     f"at {self.token_file}; run any 'connpy' command to auto-harden or run: "
                     f"chmod 600 {self.token_file} (or 'connpy login --save')"
                 )
-            with os.fdopen(fd, "r", encoding="utf-8") as fp:
+            if st.st_size > MAX_TOKEN_FILE_BYTES:
+                raise TokenStoreSecurityError(
+                    f"Refusing oversized .token file ({st.st_size} > {MAX_TOKEN_FILE_BYTES} bytes) at {self.token_file}"
+                )
+            with os.fdopen(fd, "rb") as fp:
                 fd_owned = False
-                raw = fp.read()
+                raw_bytes = fp.read(MAX_TOKEN_FILE_BYTES + 1)
+            if len(raw_bytes) > MAX_TOKEN_FILE_BYTES:
+                raise TokenStoreSecurityError(
+                    f"Refusing oversized .token file (> {MAX_TOKEN_FILE_BYTES} bytes) at {self.token_file}"
+                )
+            raw = raw_bytes.decode("utf-8")
         finally:
             if fd_owned:
                 with suppress(OSError):
@@ -876,39 +915,60 @@ class TokenStore:
                 return True
             return False
 
+    @staticmethod
+    def _lookup_cache_or_breaker_locked(
+        cache_key: tuple[str, str],
+        now: float,
+    ) -> tuple[bool, str | None, str | None]:
+        """Strictly enforce 3-tier precedence: positive _RAM_CACHE -> _BREAKER_UNTIL -> negative/error _RAM_CACHE."""
+        cached = _RAM_CACHE.get(cache_key)
+        if cached is not None and now < cached.expires_monotonic and cached.token is not None:
+            return True, cached.token, cached.source
+
+        if now < _BREAKER_UNTIL.get(cache_key, 0.0):
+            raise TokenStoreError("OS keyring lookup timed out")
+
+        if cached is not None and now < cached.expires_monotonic:
+            if cached.error_msg is not None:
+                raise TokenStoreError(cached.error_msg)
+            return True, None, None
+
+        return False, None, None
+
+    @staticmethod
+    def _record_timeout_breaker_locked(cache_key: tuple[str, str], now: float) -> None:
+        _BREAKER_UNTIL[cache_key] = now + KEYRING_CIRCUIT_BREAKER_SECONDS
+        existing = _RAM_CACHE.get(cache_key)
+        if existing is not None and existing.token is None:
+            _RAM_CACHE.pop(cache_key, None)
+
     def _resolve_keyring_singleflight(
         self,
         kr: Any,
         scope_uri: str,
         cache_key: tuple[str, str],
+        *,
+        keyring_timeout: float | None = None,
     ) -> str | None:
+        eff_timeout = (
+            KEYRING_RESOLVE_TIMEOUT_SECONDS
+            if keyring_timeout is None
+            else max(0.001, float(keyring_timeout))
+        )
         inflight_key = (KEYRING_SERVICE_NAME, scope_uri)
         for _attempt in range(8):
             with _RAM_LOCK:
-                cached = _RAM_CACHE.get(cache_key)
                 now = time.monotonic()
-                if cached is not None and now < cached.expires_monotonic:
-                    if cached.error_msg is not None:
-                        raise TokenStoreError(cached.error_msg)
-                    return cached.token
+                hit, hit_tok, _hit_src = self._lookup_cache_or_breaker_locked(cache_key, now)
+                if hit:
+                    return hit_tok
 
                 start_epoch = _current_scope_epoch_locked(scope_uri)
                 inflight = _INFLIGHT.get(inflight_key)
                 if inflight is not None:
-                    if (
-                        inflight.timed_out
-                        and not inflight.event.is_set()
-                        and not inflight.invalidated
-                        and inflight.epoch == start_epoch
-                    ):
-                        err_msg = "OS keyring lookup timed out"
-                        _RAM_CACHE[cache_key] = _CacheEntry(
-                            token=None,
-                            source=None,
-                            expires_monotonic=now + KEYRING_CIRCUIT_BREAKER_SECONDS,
-                            error_msg=err_msg,
-                        )
-                        raise TokenStoreError(err_msg)
+                    if inflight.timed_out and not inflight.event.is_set():
+                        self._record_timeout_breaker_locked(cache_key, now)
+                        raise TokenStoreError("OS keyring lookup timed out")
                 else:
                     inflight = _InflightCall(epoch=start_epoch)
                     _INFLIGHT[inflight_key] = inflight
@@ -955,22 +1015,12 @@ class TokenStore:
 
                     threading.Thread(target=_worker, daemon=True).start()
 
-            finished = inflight.event.wait(timeout=KEYRING_RESOLVE_TIMEOUT_SECONDS)
+            finished = inflight.event.wait(timeout=eff_timeout)
             with _RAM_LOCK:
                 if not finished and not inflight.event.is_set():
                     inflight.timed_out = True
-                    err_msg = "OS keyring lookup timed out"
-                    if (
-                        not inflight.invalidated
-                        and _current_scope_epoch_locked(scope_uri) == inflight.epoch
-                    ):
-                        _RAM_CACHE[cache_key] = _CacheEntry(
-                            token=None,
-                            source=None,
-                            expires_monotonic=time.monotonic() + KEYRING_CIRCUIT_BREAKER_SECONDS,
-                            error_msg=err_msg,
-                        )
-                    raise TokenStoreError(err_msg)
+                    self._record_timeout_breaker_locked(cache_key, time.monotonic())
+                    raise TokenStoreError("OS keyring lookup timed out")
 
                 cur_epoch = _current_scope_epoch_locked(scope_uri)
                 if inflight.invalidated or cur_epoch != inflight.epoch:
@@ -982,12 +1032,9 @@ class TokenStore:
                 return inflight.result
 
         with _RAM_LOCK:
-            cached = _RAM_CACHE.get(cache_key)
-            now = time.monotonic()
-            if cached is not None and now < cached.expires_monotonic:
-                if cached.error_msg is not None:
-                    raise TokenStoreError(cached.error_msg)
-                return cached.token
+            hit, hit_tok, _ = self._lookup_cache_or_breaker_locked(cache_key, time.monotonic())
+            if hit:
+                return hit_tok
         return None
 
     def resolve_token_with_source(
@@ -995,11 +1042,14 @@ class TokenStore:
         remote_host: str | None = None,
         *,
         allow_persisted_store: bool = True,
+        include_env: bool = True,
+        keyring_timeout: float | None = None,
     ) -> tuple[str | None, str | None]:
         """Resolve bearer token and its source string."""
-        env_token = os.environ.get("CONNPY_TOKEN")
-        if isinstance(env_token, str) and env_token.strip():
-            return env_token.strip(), "CONNPY_TOKEN env var"
+        if include_env:
+            env_token = os.environ.get("CONNPY_TOKEN")
+            if isinstance(env_token, str) and env_token.strip():
+                return env_token.strip(), "CONNPY_TOKEN env var"
 
         if not allow_persisted_store:
             return None, None
@@ -1009,15 +1059,18 @@ class TokenStore:
         now = time.monotonic()
 
         with _RAM_LOCK:
-            cached = _RAM_CACHE.get(cache_key)
-            if cached is not None and now < cached.expires_monotonic:
-                if cached.error_msg is not None:
-                    raise TokenStoreError(cached.error_msg)
-                return cached.token, cached.source
+            hit, hit_tok, hit_src = self._lookup_cache_or_breaker_locked(cache_key, now)
+            if hit:
+                return hit_tok, hit_src
 
         kr = self._get_secure_keyring_backend()
         if kr is not None:
-            kr_tok = self._resolve_keyring_singleflight(kr, scope_uri, cache_key)
+            kr_tok = self._resolve_keyring_singleflight(
+                kr,
+                scope_uri,
+                cache_key,
+                keyring_timeout=keyring_timeout,
+            )
             if kr_tok is not None:
                 return kr_tok, "OS keyring"
 
@@ -1046,11 +1099,15 @@ class TokenStore:
         remote_host: str | None = None,
         *,
         allow_persisted_store: bool = True,
+        include_env: bool = True,
+        keyring_timeout: float | None = None,
     ) -> str | None:
         """Resolve bearer token using CONNPY_TOKEN -> keyring -> 0o600 .token."""
         token, _ = self.resolve_token_with_source(
             remote_host,
             allow_persisted_store=allow_persisted_store,
+            include_env=include_env,
+            keyring_timeout=keyring_timeout,
         )
         return token
 
@@ -1065,7 +1122,7 @@ class TokenStore:
         if allow_file_store:
             return "file"
         raise InsecureKeyringError(
-            "No secure OS keyring backend is available. Re-run with --allow-file-store to store the token in a 0o600 .token file."
+            "No secure OS keyring backend is available. Re-run with '--allow-file-store' to store the token in a 0o600 .token file."
         )
 
     def save_token(
@@ -1074,6 +1131,7 @@ class TokenStore:
         remote_host: str | None = None,
         *,
         allow_file_store: bool = False,
+        force_backend: Literal["keyring", "file"] | None = None,
     ) -> str:
         """Persist token atomically to keyring (purging .token after) or 0o600 .token."""
         if not isinstance(token, str) or not token.strip() or _CONTROL_CHAR_RE.search(token):
@@ -1081,7 +1139,18 @@ class TokenStore:
         clean_token = token.strip()
         scope_uri, host_port = canonicalize_token_scope(remote_host)
         cache_key = (self._cache_dir_key, scope_uri)
-        target = self.preflight_save_target(allow_file_store=allow_file_store)
+        if force_backend is None:
+            target = self.preflight_save_target(allow_file_store=allow_file_store)
+        elif force_backend == "keyring":
+            if self._get_secure_keyring_backend() is None:
+                raise InsecureKeyringError(
+                    "No secure OS keyring backend is available for keyring storage."
+                )
+            target = "keyring"
+        elif force_backend == "file":
+            target = "file"
+        else:
+            raise TokenStoreError(f"Unsupported force_backend: {force_backend!r}")
 
         if target == "keyring":
             kr = self._get_secure_keyring_backend()
@@ -1107,12 +1176,7 @@ class TokenStore:
                     state["cleanup_epoch"] = _current_scope_epoch_locked(scope_uri)
                     state["cleanup_clear_epoch"] = _current_clear_epoch_locked(scope_uri)
                     _evict_scope_cache_locked(scope_uri)
-                    _RAM_CACHE[cache_key] = _CacheEntry(
-                        token=None,
-                        source=None,
-                        expires_monotonic=time.monotonic() + KEYRING_CIRCUIT_BREAKER_SECONDS,
-                        error_msg="OS keyring operation timed out",
-                    )
+                    _BREAKER_UNTIL[cache_key] = time.monotonic() + KEYRING_CIRCUIT_BREAKER_SECONDS
 
                 def _on_late_complete(state: dict[str, Any], box: dict[str, Any]) -> None:
                     cleanup_epoch = state["cleanup_epoch"]
@@ -1150,6 +1214,7 @@ class TokenStore:
                                     _current_scope_epoch_locked(scope_uri) == last_write[0]
                                     and _current_clear_epoch_locked(scope_uri) == last_write[1]
                                 ):
+                                    _BREAKER_UNTIL.pop(cache_key, None)
                                     _RAM_CACHE[cache_key] = _CacheEntry(
                                         token=last_write[2],
                                         source="OS keyring",
@@ -1191,6 +1256,7 @@ class TokenStore:
                         _current_scope_epoch_locked(scope_uri) == write_epoch
                         and _current_clear_epoch_locked(scope_uri) == write_clear_epoch
                     ):
+                        _BREAKER_UNTIL.pop(cache_key, None)
                         _RAM_CACHE[cache_key] = _CacheEntry(
                             token=clean_token,
                             source="OS keyring",
@@ -1269,12 +1335,10 @@ class TokenStore:
                 kr = self._get_secure_keyring_backend()
                 if kr is not None:
                     def _on_clear_timeout(_state: dict[str, Any]) -> None:
-                        _RAM_CACHE[cache_key] = _CacheEntry(
-                            token=None,
-                            source=None,
-                            expires_monotonic=time.monotonic() + KEYRING_CIRCUIT_BREAKER_SECONDS,
-                            error_msg="OS keyring operation timed out",
-                        )
+                        _BREAKER_UNTIL[cache_key] = time.monotonic() + KEYRING_CIRCUIT_BREAKER_SECONDS
+                        existing = _RAM_CACHE.get(cache_key)
+                        if existing is not None and existing.token is None:
+                            _RAM_CACHE.pop(cache_key, None)
 
                     try:
                         self._call_keyring_with_timeout(

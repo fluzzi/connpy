@@ -10,6 +10,7 @@ import types
 from contextlib import suppress
 
 _UTC = datetime.timezone.utc  # noqa: UP017
+_TREE_META_KEYS = frozenset({"__extra__", "__takes_value__", "__alias_groups__", "__exclude_used__"})
 
 
 def _is_unsafe_non_owner_writable(st: os.stat_result) -> bool:
@@ -579,13 +580,17 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
 
     def _login_node(after=None):
         d = _loop([("--status", "-s")])
-        _bl(d, "--status", "-s", "--with-token", "--list-tokens", "--permanent", "--save", "--print", "--allow-file-store")
-        _vl(d, "--create-token", "--revoke-token", "--expires-days")
+        _bl(d, "--status", "-s", "--with-token", "--list-tokens", "--permanent", "--save", "--print", "--allow-file-store", "--switch-remote", "--dry-run")
+        _vl(d, "--create-token", "--revoke-token", "--expires-days", "--remote")
+        _dl(d, "--ca-cert")
         if after is not None:
             d["*"] = after
         return d
 
     login_dict = _login_node(_login_node())
+
+    status_dict = _loop()
+    _bl(status_dict, "--check", "--json")
 
     sync_dict = _loop([("--status", "status")])
     _bl(sync_dict, "--login", "--logout", "--status", "status", "--list", "--once", "--restore", "--prune", "--remote-to-local", "--local-to-remote", "--start", "--stop", "--clear-pending", "--force-rekey", "--nodes", "--config", "--ai", "--mcp", "--allow-high-kdf-cost", "--dry-run", "--adopt-vault", "--replace", "--merge", "--yes")
@@ -676,6 +681,7 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
         "sso": sso_dict,
         "login": login_dict,
         "logout": {"--help": None, "-h": None},
+        "status": status_dict,
         "config": config_dict,
         "shell": shell_dict,
         "sync": sync_dict,
@@ -707,7 +713,12 @@ def resolve_completion(words, tree):
 
     current = tree
     for word in words[:-1]:
-        if not isinstance(current, dict) or not isinstance(word, str) or word.startswith("__"):
+        if (
+            not isinstance(current, dict)
+            or not isinstance(word, str)
+            or word in _TREE_META_KEYS
+            or (word.startswith("__") and word in current)
+        ):
             return []
         if word in current and not word.startswith("__") and word != "*":
             current = current[word]

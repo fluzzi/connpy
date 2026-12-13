@@ -14,6 +14,7 @@ from copy import deepcopy
 from typing import Any
 
 import yaml
+from rich.markup import escape
 
 from .. import printer
 from ..auth_token_store import TokenStore, _is_mock_obj
@@ -289,7 +290,7 @@ class SecurityHandler:
                 "migration_journal_present": has_mig,
                 "unlocked": False,
                 "vault_keyset_repaired": False,
-                "keybag_error": str(exc),
+                "keybag_error": sanitize_log_message(str(exc)),
             }
         st = dict(st)
         st["vault_domain"] = "server"
@@ -297,7 +298,7 @@ class SecurityHandler:
         if json_output:
             printer.write_json_stdout(st)
         else:
-            printer.info(json.dumps(st, indent=2))
+            printer.info(escape(json.dumps(st, indent=2)))
         return st
 
     def server_verify(
@@ -1638,7 +1639,7 @@ class SecurityHandler:
                 "restore_journal_present": os.path.lexists(restore_j),
                 "unlocked": False,
                 "vault_keyset_repaired": False,
-                "keybag_error": str(exc),
+                "keybag_error": sanitize_log_message(str(exc)),
             }
         st = dict(st)
         st["read_only_mode"] = "repaired_under_vault_lock" if st.get("vault_keyset_repaired") else "lockless"
@@ -1648,7 +1649,7 @@ class SecurityHandler:
         if json_output:
             printer.write_json_stdout(st)
         else:
-            printer.info(json.dumps(st, indent=2))
+            printer.info(escape(json.dumps(st, indent=2)))
             if not has_any_journal:
                 printer.info(
                     "Note: security status reads locklessly (transient snapshot if restore/migrate is active)."

@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import socket
+import ssl
 import stat
 import threading
 import time
@@ -52,6 +53,7 @@ _PEM_CERT_BLOCK_RE = re.compile(
     rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
     re.DOTALL,
 )
+_PRIVATE_KEY_PEM_RE = re.compile(rb"-----BEGIN [^-]*PRIVATE KEY-----")
 _NO_RETRY_AUTH_METHODS = frozenset(OPEN_AUTH_METHODS) | {
     "/connpy.AuthService/change_password",
 }
@@ -1004,17 +1006,69 @@ def _host_matches_auto_pki_sans(canonical_host: str, ca_crt_bytes: bytes, certs_
     return canonical_host in local_sans
 
 
-def _resolve_client_ca_bundle(endpoint: GrpcEndpoint, config: Any) -> bytes | None:
-    tls_dict, defaultdir = _extract_tls_dict_and_defaultdir(config)
-    explicit_ca = os.environ.get("CONNPY_TLS_CA_CERT") or tls_dict.get("ca_cert")
-    if explicit_ca:
-        ca_bytes = _read_pem_file_follow_symlinks(
-            str(explicit_ca),
-            label="ca_cert",
-            is_private_key=False,
+def validate_client_ca_cert_file(ca_path: str) -> dict[str, Any]:
+    """Read and validate a client CA certificate PEM file (rejecting private keys and invalid PEMs)."""
+    if not isinstance(ca_path, str) or not ca_path.strip():
+        raise InvalidConfigurationError("Invalid ca_cert path")
+    abs_path = os.path.abspath(os.path.expanduser(ca_path.strip()))
+    pem_bytes = _read_pem_file_follow_symlinks(
+        abs_path,
+        label="ca_cert",
+        is_private_key=False,
+    )
+    if _PRIVATE_KEY_PEM_RE.search(pem_bytes):
+        raise InvalidConfigurationError(
+            "Refusing private key PEM as tls.ca_cert; pass the public CA certificate PEM."
         )
-        _parse_pem_certificates(ca_bytes, label="ca_cert")
-        return ca_bytes
+    certs = _parse_pem_certificates(pem_bytes, label="ca_cert")
+    now = datetime.datetime.now(_UTC)
+    is_time_valid = any(
+        _cert_valid_from(cert) <= now <= _cert_valid_until(cert) for cert in certs
+    )
+    is_expired = all(_cert_valid_until(cert) < now for cert in certs)
+    is_not_yet_valid = (not is_time_valid) and all(_cert_valid_from(cert) > now for cert in certs)
+    best_until = max(_cert_valid_until(cert) for cert in certs)
+    days_remaining = (best_until - now).total_seconds() / 86400.0
+    has_ca_bc = False
+    for cert in certs:
+        try:
+            bc = cert.extensions.get_extension_for_class(x509.BasicConstraints)
+            if bc.value.ca:
+                has_ca_bc = True
+                break
+        except x509.ExtensionNotFound:
+            continue
+    sha256_hex = hashlib.sha256(certs[0].public_bytes(serialization.Encoding.DER)).hexdigest()
+    subject_str = sanitize_log_message(certs[0].subject.rfc4514_string())
+    return {
+        "path": abs_path,
+        "pem_bytes": pem_bytes,
+        "cert_count": len(certs),
+        "is_time_valid": is_time_valid,
+        "is_expired": is_expired,
+        "is_not_yet_valid": is_not_yet_valid,
+        "days_remaining": days_remaining,
+        "has_ca_basic_constraints": has_ca_bc,
+        "sha256": sha256_hex,
+        "subject": subject_str,
+    }
+
+
+def _resolve_client_ca_bundle(
+    endpoint: GrpcEndpoint,
+    config: Any,
+    *,
+    ca_cert_override: str | None = None,
+) -> bytes | None:
+    tls_dict, defaultdir = _extract_tls_dict_and_defaultdir(config)
+    if ca_cert_override is not None:
+        ov = str(ca_cert_override).strip()
+        if ov.lower() not in ("none", "clear", ""):
+            return validate_client_ca_cert_file(ov)["pem_bytes"]
+    else:
+        explicit_ca = os.environ.get("CONNPY_TLS_CA_CERT") or tls_dict.get("ca_cert")
+        if explicit_ca:
+            return validate_client_ca_cert_file(str(explicit_ca))["pem_bytes"]
 
     if defaultdir:
         certs_dir = os.path.join(defaultdir, "certs")
@@ -1032,6 +1086,138 @@ def _resolve_client_ca_bundle(endpoint: GrpcEndpoint, config: Any) -> bytes | No
                 return None
 
     return None
+
+
+def probe_tls_handshake(
+    endpoint: GrpcEndpoint,
+    *,
+    config: Any = None,
+    ca_cert_override: str | None = None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Perform a live TLS handshake probe (or TCP reachability for grpc://) and inspect peer cert metadata."""
+    if endpoint.scheme == "grpc":
+        try:
+            with socket.create_connection((endpoint.host, endpoint.port), timeout=timeout):
+                pass
+        except OSError as exc:
+            raise InvalidConfigurationError(format_tls_error_hint(str(exc), endpoint)) from None
+        return {
+            "tls_enabled": False,
+            "scheme": endpoint.scheme,
+            "host": endpoint.host,
+            "port": endpoint.port,
+            "tls_version": "plaintext",
+            "server_cn": None,
+            "server_sans": [],
+            "cert_not_after": None,
+            "cert_days_remaining": None,
+            "ca_source": None,
+        }
+
+    tls_dict, _ = _extract_tls_dict_and_defaultdir(config)
+    ca_bundle = _resolve_client_ca_bundle(endpoint, config, ca_cert_override=ca_cert_override)
+    if ca_cert_override is not None:
+        ov = str(ca_cert_override).strip()
+        if ov.lower() not in ("none", "clear", ""):
+            ca_source = "--ca-cert"
+        elif ca_bundle is not None:
+            ca_source = "auto-pki"
+        else:
+            ca_source = "system"
+    elif (os.environ.get("CONNPY_TLS_CA_CERT") or "").strip():
+        ca_source = "CONNPY_TLS_CA_CERT"
+    elif tls_dict.get("ca_cert"):
+        ca_source = "tls.ca_cert"
+    elif ca_bundle is not None:
+        ca_source = "auto-pki"
+    else:
+        ca_source = "system"
+
+    client_cert_path = (os.environ.get("CONNPY_TLS_CLIENT_CERT") or "").strip() or tls_dict.get("client_cert")
+    client_key_path = (os.environ.get("CONNPY_TLS_CLIENT_KEY") or "").strip() or tls_dict.get("client_key")
+    if endpoint.scheme == "mtls" and (not client_cert_path or not client_key_path):
+        raise InvalidConfigurationError(
+            "mTLS endpoint requires both tls.client_cert (CONNPY_TLS_CLIENT_CERT) "
+            "and tls.client_key (CONNPY_TLS_CLIENT_KEY)"
+        )
+    if bool(client_cert_path) ^ bool(client_key_path):
+        raise InvalidConfigurationError(
+            "Both tls.client_cert and tls.client_key must be configured together"
+        )
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    if ca_bundle is not None:
+        try:
+            ctx.load_verify_locations(cadata=ca_bundle.decode("utf-8"))
+        except (ssl.SSLError, UnicodeDecodeError, ValueError) as exc:
+            raise InvalidConfigurationError(f"Invalid CA bundle for TLS probe: {exc}") from None
+    else:
+        ctx.load_default_certs()
+
+    if client_cert_path and client_key_path:
+        client_key_pem = _read_pem_file_follow_symlinks(
+            str(client_key_path), label="tls.client_key", is_private_key=True
+        )
+        client_cert_pem = _read_pem_file_follow_symlinks(
+            str(client_cert_path), label="tls.client_cert", is_private_key=False
+        )
+        _validate_cert_and_key_pair(
+            client_cert_pem,
+            client_key_pem,
+            cert_label="tls.client_cert",
+            key_label="tls.client_key",
+        )
+        ctx.load_cert_chain(certfile=str(client_cert_path), keyfile=str(client_key_path))
+
+    raw_sname = (os.environ.get("CONNPY_TLS_SERVER_NAME") or "").strip() or tls_dict.get("server_name")
+    if isinstance(raw_sname, str) and raw_sname.strip():
+        if _CONTROL_CHAR_RE.search(raw_sname):
+            raise InvalidConfigurationError("Invalid control characters in server_name")
+        server_hostname = raw_sname.strip()
+    else:
+        server_hostname = endpoint.host
+
+    try:
+        with socket.create_connection((endpoint.host, endpoint.port), timeout=timeout) as raw_sock:
+            raw_sock.settimeout(timeout)
+            with ctx.wrap_socket(raw_sock, server_hostname=server_hostname) as ssock:
+                tls_version = ssock.version() or "TLS"
+                der_cert = ssock.getpeercert(binary_form=True)
+    except (ssl.SSLError, OSError) as exc:
+        raise InvalidConfigurationError(format_tls_error_hint(str(exc), endpoint)) from None
+
+    server_cn: str | None = None
+    server_sans: list[str] = []
+    cert_not_after: str | None = None
+    cert_days_remaining: float | None = None
+    if der_cert:
+        cert = x509.load_der_x509_certificate(der_cert)
+        cn_attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        if cn_attrs:
+            server_cn = sanitize_log_message(str(cn_attrs[0].value))
+        server_sans = sorted(
+            f"{kind}:{sanitize_log_message(val)}" for kind, val in _extract_san_set(cert)
+        )
+        not_after_dt = _cert_valid_until(cert)
+        cert_not_after = not_after_dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+        cert_days_remaining = (not_after_dt - datetime.datetime.now(_UTC)).total_seconds() / 86400.0
+
+    return {
+        "tls_enabled": True,
+        "scheme": endpoint.scheme,
+        "host": endpoint.host,
+        "port": endpoint.port,
+        "tls_version": tls_version,
+        "server_cn": server_cn,
+        "server_sans": server_sans,
+        "cert_not_after": cert_not_after,
+        "cert_days_remaining": cert_days_remaining,
+        "ca_source": ca_source,
+    }
 
 
 class _BearerMetadataPlugin(grpc.AuthMetadataPlugin):
@@ -1412,6 +1598,7 @@ def build_client_channel(
     token_provider: Callable[[], str | None] | None = None,
     token_store: TokenStore | None = None,
     allow_insecure_legacy: bool = False,
+    ca_cert_override: str | None = None,
 ) -> tuple[grpc.Channel, grpc.Channel, GrpcEndpoint]:
     """Construct a TLS (or loopback/legacy plaintext) gRPC channel with bearer auth and cache invalidation."""
     endpoint = parse_grpc_endpoint(
@@ -1458,7 +1645,11 @@ def build_client_channel(
             )
 
     if endpoint.scheme in ("grpcs", "mtls"):
-        root_certs = _resolve_client_ca_bundle(endpoint, config)
+        root_certs = _resolve_client_ca_bundle(
+            endpoint,
+            config,
+            ca_cert_override=ca_cert_override,
+        )
         client_cert_path = (os.environ.get("CONNPY_TLS_CLIENT_CERT") or "").strip() or tls_dict.get("client_cert")
         client_key_path = (os.environ.get("CONNPY_TLS_CLIENT_KEY") or "").strip() or tls_dict.get("client_key")
 
