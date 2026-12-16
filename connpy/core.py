@@ -1528,14 +1528,954 @@ class node:
         self.lastinput = time()
         return a
 
+    _KEEPALIVE_INIT_LOCK = threading.Lock()
+    _KEEPALIVE_TAIL_BYTES = 8192
+    _MAX_KEEPALIVE_PROMPT_CHARS = 512
+    _MAX_KEEPALIVE_LINE_CHARS = 512
+    _DEFAULT_KEEPALIVE_PROMPT = r">$|#$|\$$|>.$|#.$|\$.$"
+    _DEFAULT_KEEPALIVE_PROMPT_RE = re.compile(_DEFAULT_KEEPALIVE_PROMPT)
+    _UNICODE_ESC_RE = re.compile(r"(\\\\)|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})")
+    _LEADING_INLINE_FLAGS_RE = re.compile(r"^\(\?([aiLmsux]+)\)")
+    _QUANTIFIER_RANGE_RE = re.compile(r"^\{(?:(\d+)(?:,(\d*))?|,(\d+))\}")
+    _TRAILING_INCOMPLETE_ALT_RE = re.compile(rb"\x1b(?:\[(?:\?[0-9;]{0,64})?)?\Z")
+    _ALT_SCREEN_CSI_RE = re.compile(rb"\x1b\[\?([0-9;]{1,64})([hl])|\x1bc")
+    _VERTICAL_CURSOR_UP_RE = re.compile(r"\x1b\[[0-9;]{0,32}[AHf]|\x1bM")
+    _TRAILING_SPACE_BEFORE_ANSI_RE = re.compile(
+        r"[ \t](?:\x1b\[[0-9;?]{0,64}[ -/]*[@-~]|\x1b\([0-9A-Za-z]|\x1b\][^\x07\x1b]{0,256}(?:\x07|\x1b\\))*\Z"
+    )
+    _KEEPALIVE_BLOCKED_TAIL_RE = re.compile(
+        r"(?i:"
+        r"enter[ \t]+passphrase(?:[ \t]+for[ \t]+key)?\b"
+        r"|\b(?:password|passphrase|passcode)\b[^\r\n]{0,96}:[ \t]*$"
+        r"|^[ \t]*(?:enable[ \t]+)?secret[ \t]*:[ \t]*$"
+        r"|\b(?:username|user[ \t]+name|login[ \t]+as)[ \t]*:[ \t]*$"
+        r"|(?:^|[ \t])login[ \t]*:[ \t]*$"
+        r"|(?:^|[ \t])(?:password|passphrase|passcode|username|verification[ \t]+code|otp|mfa|2fa)[ \t]*[?:>][ \t]*$"
+        r"|\byes/no\b"
+        r"|[\(\[](?:y/n|yes/no)(?:/[^)\]\r\n]{1,32})?[\)\]][ \t]*[?:>]?[ \t]*$"
+        r"|are[ \t]+you[ \t]+sure[ \t]+you[ \t]+want[ \t]+to[ \t]+continue"
+        r"|\b(?:verification[ \t]+code|security[ \t]+code|authenticator[ \t]+code"
+        r"|one-time[ \t]+(?:password|code)|mfa(?:[ \t]+(?:code|token))?"
+        r"|2fa(?:[ \t]+(?:code|token))?|totp|otp|token[ \t]+code|pin)"
+        r"[ \t]*(?:\([^)\r\n]{0,32}\))?[ \t]*:[ \t]*$"
+        r"|\benter[ \t]+(?:verification[ \t]+code|security[ \t]+code|authenticator[ \t]+code|otp|mfa|2fa|totp|passcode|token|pin)\b"
+        r"|^[ \t]*\[\?\](?:[ \t]+|$)"
+        r"|(?:^|[ \t])(?:--+[ \t]*more[ \t]*--+|<---+[ \t]*more[ \t]*---+>|---\([ \t]*more[^)\r\n]{0,24}\)---)[ \t]*$"
+        r"|^[ \t]*(?:lines[ \t]+\d+-\d+(?:/\d+)?[ \t]*)?\(END\)[ \t]*$"
+        r")"
+    )
+    _DISJOINT_CATEGORY_PAIRS = frozenset({
+        frozenset({"CATEGORY_DIGIT", "CATEGORY_NOT_DIGIT"}),
+        frozenset({"CATEGORY_DIGIT", "CATEGORY_SPACE"}),
+        frozenset({"CATEGORY_DIGIT", "CATEGORY_NOT_WORD"}),
+        frozenset({"CATEGORY_WORD", "CATEGORY_NOT_WORD"}),
+        frozenset({"CATEGORY_WORD", "CATEGORY_SPACE"}),
+        frozenset({"CATEGORY_SPACE", "CATEGORY_NOT_SPACE"}),
+    })
+
+    class _ThreadSafeBytesIO(io.BytesIO):
+        """Thread-safe BytesIO subclass protecting concurrent reads and writes."""
+
+        def __init__(self, *args, **kwargs):
+            self._rw_lock = threading.RLock()
+            super().__init__(*args, **kwargs)
+
+        def write(self, buffer):
+            with self._rw_lock:
+                return super().write(buffer)
+
+        def writelines(self, lines):
+            with self._rw_lock:
+                return super().writelines(lines)
+
+        def getvalue(self):
+            with self._rw_lock:
+                return super().getvalue()
+
+        def tell(self):
+            with self._rw_lock:
+                return super().tell()
+
+        def close(self):
+            with self._rw_lock:
+                return super().close()
+
+        def flush(self):
+            with self._rw_lock:
+                return super().flush()
+
+        def read(self, *args, **kwargs):
+            with self._rw_lock:
+                return super().read(*args, **kwargs)
+
+        def read1(self, *args, **kwargs):
+            with self._rw_lock:
+                return super().read1(*args, **kwargs)
+
+        def readline(self, *args, **kwargs):
+            with self._rw_lock:
+                return super().readline(*args, **kwargs)
+
+        def readlines(self, *args, **kwargs):
+            with self._rw_lock:
+                return super().readlines(*args, **kwargs)
+
+        def seek(self, *args, **kwargs):
+            with self._rw_lock:
+                return super().seek(*args, **kwargs)
+
+        def truncate(self, *args, **kwargs):
+            with self._rw_lock:
+                return super().truncate(*args, **kwargs)
+
+    def _snapshot_mylog_bytes(self) -> tuple[object, bytes] | None:
+        """Read a consistent snapshot of self.mylog without mutating stream offsets."""
+        mylog = getattr(self, "mylog", None)
+        if mylog is None or getattr(mylog, "closed", False) is True:
+            return None
+        rw_lock = getattr(mylog, "_rw_lock", None)
+
+        def _read_raw() -> bytes | None:
+            if getattr(mylog, "closed", False) is True:
+                return None
+            getvalue_fn = getattr(mylog, "getvalue", None)
+            if not callable(getvalue_fn):
+                return None
+            raw = getvalue_fn()
+            if isinstance(raw, bytes):
+                return raw
+            if isinstance(raw, bytearray):
+                return bytes(raw)
+            if isinstance(raw, str):
+                return raw.encode("utf-8", errors="replace")
+            return None
+
+        try:
+            if rw_lock is not None:
+                with rw_lock:
+                    data = _read_raw()
+            else:
+                data = _read_raw()
+        except Exception:  # noqa: BLE001
+            return None
+        if data is None:
+            return None
+        return mylog, data
+
+    def _ensure_keepalive_sync_primitives(self) -> tuple[threading.RLock, dict]:
+        """Lazily initialize per-instance keepalive lock, state, and prompt cache."""
+        with self._KEEPALIVE_INIT_LOCK:
+            lock = getattr(self, "_keepalive_lock", None)
+            if lock is None:
+                lock = threading.RLock()
+                self._keepalive_lock = lock
+            state = getattr(self, "_keepalive_state", None)
+            if state is None:
+                state = {
+                    "mylog_id": None,
+                    "scan_offset": 0,
+                    "alt_screen_active": False,
+                    "pre_auth_baseline_len": 0,
+                }
+                self._keepalive_state = state
+            if getattr(self, "_keepalive_prompt_cache", None) is None:
+                self._keepalive_prompt_cache = {}
+            return lock, state
+
+    def _reset_keepalive_state(self) -> None:
+        """Reset per-session keepalive tracking state while reusing the instance lock."""
+        lock, state = self._ensure_keepalive_sync_primitives()
+        with lock:
+            snap = self._snapshot_mylog_bytes()
+            if snap is not None:
+                mylog_obj, raw_bytes = snap
+                mylog_id = id(mylog_obj)
+                baseline_len = len(raw_bytes) if getattr(self, "missingtext", False) else 0
+            else:
+                mylog_id = None
+                baseline_len = 0
+            state.update({
+                "mylog_id": mylog_id,
+                "scan_offset": 0,
+                "alt_screen_active": False,
+                "pre_auth_baseline_len": baseline_len,
+            })
+
+    def _mark_keepalive_pre_auth_baseline(self) -> None:
+        """Record pre-auth mylog byte length after flushing handoff ghost output."""
+        lock, state = self._ensure_keepalive_sync_primitives()
+        with lock:
+            if not getattr(self, "missingtext", False):
+                return
+            snap = self._snapshot_mylog_bytes()
+            if snap is not None:
+                mylog_obj, raw_bytes = snap
+                state["mylog_id"] = id(mylog_obj)
+                state["pre_auth_baseline_len"] = len(raw_bytes)
+
+    def _is_local_protocol(self) -> bool:
+        """Return True when the node uses local shell execution."""
+        return str(getattr(self, "protocol", "") or "").strip().lower() == "local"
+
+    def _effective_keepalive_idletime(self) -> float:
+        """Return positive finite idle timeout in seconds, or 0.0 when disabled."""
+        raw_idle = getattr(self, "idletime", 0)
+        if isinstance(raw_idle, bool) or not isinstance(raw_idle, (int, float)):
+            return 0.0
+        val = float(raw_idle)
+        return val if 0.0 < val < float("inf") else 0.0
+
+    def _is_keepalive_session_eligible(self) -> bool:
+        """Return True only for non-local sessions with positive idle budget."""
+        return (not self._is_local_protocol()) and (self._effective_keepalive_idletime() > 0.0)
+
+    def _is_keepalive_child_alive(self) -> tuple[bool, int]:
+        """Verify the spawned PTY child and its file descriptor are open and alive."""
+        child = getattr(self, "child", None)
+        if child is None:
+            return False, -1
+        if (
+            getattr(child, "closed", False) is True
+            or getattr(child, "flag_eof", False) is True
+            or getattr(child, "terminated", False) is True
+        ):
+            return False, -1
+        child_fd = getattr(child, "child_fd", None)
+        if type(child_fd) is not int or child_fd < 0:
+            return False, -1
+        spawn_cls = getattr(pexpect, "spawn", None)
+        spawn_base = getattr(pexpect, "SpawnBase", None)
+        if spawn_base is None and isinstance(spawn_cls, type):
+            spawn_base = next(
+                (base for base in spawn_cls.__mro__ if base.__name__ == "SpawnBase"),
+                None,
+            )
+        spawn_types = tuple(
+            cls for cls in (spawn_base, spawn_cls)
+            if isinstance(cls, type)
+        )
+        if spawn_types and isinstance(child, spawn_types):
+            try:
+                os.fstat(child_fd)
+            except OSError:
+                return False, -1
+        isalive_fn = getattr(child, "isalive", None)
+        if not callable(isalive_fn):
+            return False, -1
+        try:
+            if not isalive_fn():
+                return False, -1
+        except Exception:  # noqa: BLE001
+            return False, -1
+        return True, child_fd
+
+    @staticmethod
+    def _negate_category_name(cat_name: str) -> str | None:
+        return {
+            "CATEGORY_DIGIT": "CATEGORY_NOT_DIGIT",
+            "CATEGORY_NOT_DIGIT": "CATEGORY_DIGIT",
+            "CATEGORY_SPACE": "CATEGORY_NOT_SPACE",
+            "CATEGORY_NOT_SPACE": "CATEGORY_SPACE",
+            "CATEGORY_WORD": "CATEGORY_NOT_WORD",
+            "CATEGORY_NOT_WORD": "CATEGORY_WORD",
+        }.get(cat_name)
+
+    @staticmethod
+    def _category_escape_pattern(cat_name: str) -> str | None:
+        return {
+            "CATEGORY_DIGIT": r"\d",
+            "CATEGORY_NOT_DIGIT": r"\D",
+            "CATEGORY_SPACE": r"\s",
+            "CATEGORY_NOT_SPACE": r"\S",
+            "CATEGORY_WORD": r"\w",
+            "CATEGORY_NOT_WORD": r"\W",
+        }.get(cat_name)
+
+    @staticmethod
+    def _unpack_subpattern(av):
+        if isinstance(av, tuple) and len(av) == 4:
+            return av[1], av[2], av[3]
+        return 0, 0, av[-1]
+
+    @staticmethod
+    def _fmt_re_cp(cp: int) -> str:
+        return f"\\x{cp:02x}" if cp <= 0xFF else f"\\U{cp:08x}"
+
+    @classmethod
+    def _decode_keepalive_prompt_escapes(cls, raw_prompt: str) -> str:
+        """Decode \\uXXXX/\\UXXXXXXXX escapes while preserving ASCII metachar literalism."""
+        def _replace(match: re.Match[str]) -> str:
+            if match.group(1) is not None:
+                return match.group(1)
+            hex_val = match.group(2) if match.group(2) is not None else match.group(3)
+            cp = int(hex_val, 16)
+            if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+                raise ValueError(f"Invalid Unicode codepoint in prompt regex: {hex_val}")
+            if cp < 0x80:
+                return f"\\x{cp:02x}"
+            return chr(cp)
+
+        decoded = cls._UNICODE_ESC_RE.sub(_replace, raw_prompt)
+        m_flags = cls._LEADING_INLINE_FLAGS_RE.match(decoded)
+        if m_flags is not None and "L" in m_flags.group(1):
+            cleaned_flags = m_flags.group(1).replace("L", "")
+            prefix = f"(?{cleaned_flags})" if cleaned_flags else ""
+            decoded = prefix + decoded[m_flags.end():]
+        return decoded
+
+    @staticmethod
+    def _skip_verbose_ws_and_comments(pattern: str, pos: int, verbose: bool) -> int:
+        if not verbose:
+            return pos
+        n = len(pattern)
+        while pos < n:
+            ch = pattern[pos]
+            if ch.isspace():
+                pos += 1
+            elif ch == "#":
+                nl = pattern.find("\n", pos)
+                if nl == -1:
+                    return n
+                pos = nl + 1
+            else:
+                break
+        return pos
+
+    @classmethod
+    def _consume_quantifier_token(cls, pattern: str, pos: int, verbose: bool) -> tuple[bool, int]:
+        """Consume an optional regex quantifier token and return (is_multi, next_pos)."""
+        n = len(pattern)
+        cur = cls._skip_verbose_ws_and_comments(pattern, pos, verbose)
+        if cur >= n:
+            return False, pos
+        ch = pattern[cur]
+        if ch in ("*", "+"):
+            nxt = cls._skip_verbose_ws_and_comments(pattern, cur + 1, verbose)
+            if nxt < n and pattern[nxt] in ("?", "+"):
+                nxt += 1
+            return True, nxt
+        if ch == "?":
+            nxt = cls._skip_verbose_ws_and_comments(pattern, cur + 1, verbose)
+            if nxt < n and pattern[nxt] in ("?", "+"):
+                nxt += 1
+            return False, nxt
+        if ch == "{":
+            m_q = cls._QUANTIFIER_RANGE_RE.match(pattern[cur:])
+            if m_q is None:
+                return False, pos
+            if m_q.group(1) is not None:
+                if m_q.group(2) is None:
+                    is_multi = int(m_q.group(1)) > 1
+                elif m_q.group(2) == "":
+                    is_multi = True
+                else:
+                    is_multi = int(m_q.group(2)) > 1
+            else:
+                is_multi = int(m_q.group(3)) > 1
+            nxt = cls._skip_verbose_ws_and_comments(pattern, cur + m_q.end(), verbose)
+            if nxt < n and pattern[nxt] in ("?", "+"):
+                nxt += 1
+            return is_multi, nxt
+        return False, pos
+
+    @classmethod
+    def _validate_keepalive_syntactic_groups(cls, pattern: str, verbose: bool) -> None:
+        """Reject quantified groups containing inner alternations or multi-repeats."""
+        n = len(pattern)
+        i = 0
+        in_class = False
+        class_start = -1
+        stack: list[dict[str, bool]] = []
+
+        while i < n:
+            ch = pattern[i]
+            if in_class:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == "]":
+                    is_leading_literal = (
+                        i == class_start
+                        or (i == class_start + 1 and pattern[class_start] == "^")
+                    )
+                    if not is_leading_literal:
+                        in_class = False
+                        is_multi, new_pos = cls._consume_quantifier_token(
+                            pattern, i + 1, verbose
+                        )
+                        if is_multi and stack:
+                            stack[-1]["has_multi_rep"] = True
+                        i = max(i + 1, new_pos)
+                        continue
+                i += 1
+                continue
+
+            if verbose:
+                if ch.isspace():
+                    i += 1
+                    continue
+                if ch == "#":
+                    nl = pattern.find("\n", i)
+                    i = n if nl == -1 else nl + 1
+                    continue
+
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+
+            if ch == "[":
+                in_class = True
+                class_start = i + 1
+                i += 1
+                continue
+
+            if ch == "(":
+                if pattern.startswith("(?#", i):
+                    end_c = pattern.find(")", i + 3)
+                    i = n if end_c == -1 else end_c + 1
+                    continue
+                stack.append({"has_alt": False, "has_multi_rep": False})
+                i += 1
+                continue
+
+            if ch == "|":
+                if stack:
+                    stack[-1]["has_alt"] = True
+                i += 1
+                continue
+
+            if ch == ")":
+                frame = stack.pop() if stack else {"has_alt": False, "has_multi_rep": False}
+                is_multi, new_pos = cls._consume_quantifier_token(pattern, i + 1, verbose)
+                if is_multi and (frame["has_alt"] or frame["has_multi_rep"]):
+                    raise ValueError("Quantified group contains alternation or nested repetition")
+                if stack:
+                    if is_multi or frame["has_multi_rep"]:
+                        stack[-1]["has_multi_rep"] = True
+                    if frame["has_alt"]:
+                        stack[-1]["has_alt"] = True
+                i = max(i + 1, new_pos)
+                continue
+
+            if ch in ("*", "+", "?", "{"):
+                is_multi, new_pos = cls._consume_quantifier_token(pattern, i, verbose)
+                if new_pos > i:
+                    if is_multi and stack:
+                        stack[-1]["has_multi_rep"] = True
+                    i = new_pos
+                    continue
+
+            i += 1
+
+    @classmethod
+    def _ast_contains_any(cls, items) -> bool:
+        for op, av in items:
+            op_name = getattr(op, "name", str(op))
+            if op_name == "ANY":
+                return True
+            if op_name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT") and cls._ast_contains_any(
+                av[2]
+            ):
+                return True
+            if op_name == "SUBPATTERN" and cls._ast_contains_any(cls._unpack_subpattern(av)[2]):
+                return True
+            if op_name == "ATOMIC_GROUP" and cls._ast_contains_any(av):
+                return True
+            if op_name == "BRANCH" and any(cls._ast_contains_any(br) for br in av[1]):
+                return True
+            if op_name in ("ASSERT", "ASSERT_NOT") and cls._ast_contains_any(av[1]):
+                return True
+        return False
+
+    @classmethod
+    def _unwrap_repeat_atom(cls, sub, cur_ic: bool):
+        """Extract a single 1-position atom from a repeat body, or None if complex/universal."""
+        items = list(sub)
+        while True:
+            if len(items) != 1:
+                return None
+            op, av = items[0]
+            op_name = getattr(op, "name", str(op))
+            if op_name == "SUBPATTERN":
+                add_flags, del_flags, inner_sub = cls._unpack_subpattern(av)
+                cur_ic = (
+                    cur_ic or bool(add_flags & re.IGNORECASE)
+                ) and not bool(del_flags & re.IGNORECASE)
+                items = list(inner_sub)
+                continue
+            if op_name == "ATOMIC_GROUP":
+                items = list(av)
+                continue
+            break
+
+        if op_name == "ANY" or op_name not in ("LITERAL", "NOT_LITERAL", "IN", "CATEGORY"):
+            return None
+        if op_name == "CATEGORY":
+            return ("CATEGORY", getattr(av, "name", str(av)), cur_ic)
+        if op_name == "IN":
+            in_items = list(av)
+            if (
+                len(in_items) == 1
+                and getattr(in_items[0][0], "name", str(in_items[0][0])) == "CATEGORY"
+            ):
+                return ("CATEGORY", getattr(in_items[0][1], "name", str(in_items[0][1])), cur_ic)
+            if (
+                len(in_items) == 2
+                and getattr(in_items[0][0], "name", str(in_items[0][0])) == "NEGATE"
+                and getattr(in_items[1][0], "name", str(in_items[1][0])) == "CATEGORY"
+            ):
+                cat_name = getattr(in_items[1][1], "name", str(in_items[1][1]))
+                mapped = cls._negate_category_name(cat_name)
+                if mapped is not None:
+                    return ("CATEGORY", mapped, cur_ic)
+            return ("IN", in_items, cur_ic)
+        return (op_name, av, cur_ic)
+
+    @staticmethod
+    def _expand_pos_atom(atom: tuple, eff_ic: bool) -> set[str] | None:
+        kind, val, _ = atom
+        if kind == "LITERAL":
+            ch = chr(val)
+            if not eff_ic:
+                return {ch}
+            return {v for v in (ch, ch.lower(), ch.upper(), ch.casefold()) if len(v) == 1}
+        if kind == "IN":
+            if not val:
+                return set()
+            if getattr(val[0][0], "name", str(val[0][0])) == "NEGATE":
+                return None
+            out: set[str] = set()
+            for iop, iav in val:
+                iop_name = getattr(iop, "name", str(iop))
+                if iop_name == "LITERAL":
+                    ch = chr(iav)
+                    if eff_ic:
+                        for v in (ch, ch.lower(), ch.upper(), ch.casefold()):
+                            if len(v) == 1:
+                                out.add(v)
+                    else:
+                        out.add(ch)
+                elif iop_name == "RANGE":
+                    lo, hi = iav
+                    if hi < lo or (hi - lo + 1) > 512:
+                        return None
+                    for cp in range(lo, hi + 1):
+                        ch = chr(cp)
+                        if eff_ic:
+                            for v in (ch, ch.lower(), ch.upper(), ch.casefold()):
+                                if len(v) == 1:
+                                    out.add(v)
+                        else:
+                            out.add(ch)
+                        if len(out) > 1024:
+                            return None
+                else:
+                    return None
+                if len(out) > 1024:
+                    return None
+            return out
+        return None
+
+    @classmethod
+    def _compile_atom_re(cls, atom: tuple, eff_ic: bool) -> re.Pattern[str] | None:
+        kind, val, _ = atom
+        flags = re.DOTALL | (re.IGNORECASE if eff_ic else 0)
+        try:
+            if kind == "CATEGORY":
+                cat_pat = cls._category_escape_pattern(val)
+                return re.compile(cat_pat, flags) if cat_pat is not None else None
+            if kind == "LITERAL":
+                return re.compile(cls._fmt_re_cp(val), flags)
+            if kind == "NOT_LITERAL":
+                return re.compile(f"[^{cls._fmt_re_cp(val)}]", flags)
+            if kind == "IN":
+                if not val:
+                    return None
+                neg = getattr(val[0][0], "name", str(val[0][0])) == "NEGATE"
+                items = val[1:] if neg else val
+                parts: list[str] = []
+                for iop, iav in items:
+                    iop_name = getattr(iop, "name", str(iop))
+                    if iop_name == "LITERAL":
+                        parts.append(cls._fmt_re_cp(iav))
+                    elif iop_name == "RANGE":
+                        parts.append(f"{cls._fmt_re_cp(iav[0])}-{cls._fmt_re_cp(iav[1])}")
+                    elif iop_name == "CATEGORY":
+                        cat_name = getattr(iav, "name", str(iav))
+                        cat_pat = cls._category_escape_pattern(cat_name)
+                        if cat_pat is None:
+                            return None
+                        parts.append(cat_pat)
+                    else:
+                        return None
+                if not parts:
+                    return None
+                return re.compile(f"[{'^' if neg else ''}{''.join(parts)}]", flags)
+        except re.error:
+            return None
+        return None
+
+    @staticmethod
+    def _neg_in_excludes_category(in_atom: tuple, cat_name: str) -> bool:
+        kind, val, _ = in_atom
+        if kind != "IN" or not val:
+            return False
+        if getattr(val[0][0], "name", str(val[0][0])) != "NEGATE":
+            return False
+        return any(
+            getattr(iop, "name", str(iop)) == "CATEGORY"
+            and getattr(iav, "name", str(iav)) == cat_name
+            for iop, iav in val[1:]
+        )
+
+    @classmethod
+    def _atoms_disjoint(cls, atom_a, atom_b) -> bool:
+        """Return True only if atom_a and atom_b cannot match any common character."""
+        if atom_a is None or atom_b is None:
+            return False
+        kind_a, val_a, ic_a = atom_a
+        kind_b, val_b, ic_b = atom_b
+        eff_ic = ic_a or ic_b
+
+        if kind_a == "CATEGORY" and kind_b == "CATEGORY":
+            return frozenset({val_a, val_b}) in cls._DISJOINT_CATEGORY_PAIRS
+
+        pos_a = cls._expand_pos_atom(atom_a, eff_ic)
+        pos_b = cls._expand_pos_atom(atom_b, eff_ic)
+        if pos_a is not None and pos_b is not None:
+            return pos_a.isdisjoint(pos_b)
+        if pos_a is not None:
+            re_b = cls._compile_atom_re(atom_b, eff_ic)
+            return re_b is not None and all(re_b.fullmatch(ch) is None for ch in pos_a)
+        if pos_b is not None:
+            re_a = cls._compile_atom_re(atom_a, eff_ic)
+            return re_a is not None and all(re_a.fullmatch(ch) is None for ch in pos_b)
+
+        return (
+            (kind_a == "IN" and kind_b == "CATEGORY" and cls._neg_in_excludes_category(atom_a, val_b))
+            or (kind_b == "IN" and kind_a == "CATEGORY" and cls._neg_in_excludes_category(atom_b, val_a))
+        )
+
+    @staticmethod
+    def _merge_prev_repeats(list_a: list, list_b: list) -> list:
+        merged = list(list_a)
+        for item in list_b:
+            if item not in merged:
+                merged.append(item)
+        return merged
+
+    @classmethod
+    def _walk_keepalive_prompt_ast(
+        cls,
+        items,
+        cur_ic: bool,
+        in_rep: bool,
+        prev_repeats: list,
+        any_unbounded: int,
+        maxrepeat: int,
+        total_repeats: list[int],
+    ) -> tuple[list, int]:
+        """Validate prompt AST against nested, overlapping, and backreferenced ReDoS constructs."""
+        for op, av in items:
+            op_name = getattr(op, "name", str(op))
+            if op_name.startswith("GROUPREF"):
+                raise ValueError("Backreferences are disallowed in prompt regex")
+            if op_name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
+                lo, hi, sub = av
+                if hi != maxrepeat and hi > 64:
+                    raise ValueError("Bounded repetition exceeds maximum of 64")
+                is_multi = hi == maxrepeat or hi > 1
+                if is_multi:
+                    total_repeats[0] += 1
+                    if total_repeats[0] > 16:
+                        raise ValueError("Too many repetitions in prompt regex")
+                    if in_rep:
+                        raise ValueError("Nested repetition in prompt regex")
+                    if hasattr(sub, "getwidth") and sub.getwidth()[0] == 0:
+                        raise ValueError("Zero-width-capable repetition in prompt regex")
+                    if hi == maxrepeat and cls._ast_contains_any(sub):
+                        any_unbounded += 1
+                        if any_unbounded > 1:
+                            raise ValueError("Multiple unbounded wildcard repetitions on path")
+                    cur_atom = cls._unwrap_repeat_atom(sub, cur_ic)
+                    for prev_atom in prev_repeats:
+                        if not cls._atoms_disjoint(prev_atom, cur_atom):
+                            raise ValueError("Adjacent overlapping repetitions in prompt regex")
+                    _, any_unbounded = cls._walk_keepalive_prompt_ast(
+                        sub,
+                        cur_ic,
+                        True,
+                        [],
+                        any_unbounded,
+                        maxrepeat,
+                        total_repeats,
+                    )
+                    if lo == 0:
+                        prev_repeats = cls._merge_prev_repeats(prev_repeats, [cur_atom])
+                    else:
+                        prev_repeats = [cur_atom]
+                else:
+                    sub_prev, any_unbounded = cls._walk_keepalive_prompt_ast(
+                        sub,
+                        cur_ic,
+                        in_rep,
+                        prev_repeats,
+                        any_unbounded,
+                        maxrepeat,
+                        total_repeats,
+                    )
+                    if lo == 0:
+                        prev_repeats = cls._merge_prev_repeats(prev_repeats, sub_prev)
+                    else:
+                        prev_repeats = sub_prev
+            elif op_name == "SUBPATTERN":
+                add_flags, del_flags, sub_items = cls._unpack_subpattern(av)
+                sub_ic = (
+                    cur_ic or bool(add_flags & re.IGNORECASE)
+                ) and not bool(del_flags & re.IGNORECASE)
+                prev_repeats, any_unbounded = cls._walk_keepalive_prompt_ast(
+                    sub_items,
+                    sub_ic,
+                    in_rep,
+                    prev_repeats,
+                    any_unbounded,
+                    maxrepeat,
+                    total_repeats,
+                )
+            elif op_name == "ATOMIC_GROUP":
+                prev_repeats, any_unbounded = cls._walk_keepalive_prompt_ast(
+                    av,
+                    cur_ic,
+                    in_rep,
+                    prev_repeats,
+                    any_unbounded,
+                    maxrepeat,
+                    total_repeats,
+                )
+            elif op_name == "BRANCH":
+                if in_rep:
+                    raise ValueError("Alternation inside repetition in prompt regex")
+                merged_prev: list = []
+                max_any = any_unbounded
+                for branch in av[1]:
+                    b_prev, b_any = cls._walk_keepalive_prompt_ast(
+                        branch,
+                        cur_ic,
+                        in_rep,
+                        list(prev_repeats),
+                        any_unbounded,
+                        maxrepeat,
+                        total_repeats,
+                    )
+                    merged_prev = cls._merge_prev_repeats(merged_prev, b_prev)
+                    max_any = max(max_any, b_any)
+                prev_repeats = merged_prev
+                any_unbounded = max_any
+            elif op_name in ("ASSERT", "ASSERT_NOT"):
+                _, any_unbounded = cls._walk_keepalive_prompt_ast(
+                    av[1],
+                    cur_ic,
+                    in_rep,
+                    [],
+                    any_unbounded,
+                    maxrepeat,
+                    total_repeats,
+                )
+            elif op_name == "AT":
+                continue
+            elif op_name in ("LITERAL", "NOT_LITERAL", "IN", "ANY", "CATEGORY"):
+                prev_repeats = []
+            else:
+                raise ValueError(f"Unsupported regex AST opcode: {op_name}")
+        return prev_repeats, any_unbounded
+
+    @classmethod
+    def _compile_safe_keepalive_prompt_regex(cls, raw_prompt: str) -> re.Pattern[str] | None:
+        """Compile a prompt regex safely in linear-time O(N), failing closed on unsafe input."""
+        try:
+            decoded = cls._decode_keepalive_prompt_escapes(raw_prompt)
+            re_parser = getattr(re, "_parser", None)
+            if re_parser is None:
+                import sre_parse as re_parser
+
+            parsed = re_parser.parse(decoded)
+            verbose = bool(parsed.state.flags & re.VERBOSE)
+            cls._validate_keepalive_syntactic_groups(decoded, verbose)
+            init_ic = bool(parsed.state.flags & re.IGNORECASE)
+            cls._walk_keepalive_prompt_ast(
+                parsed,
+                init_ic,
+                False,
+                [],
+                0,
+                re_parser.MAXREPEAT,
+                [0],
+            )
+            return re.compile(decoded)
+        except (re.error, ValueError) as exc:
+            _LOGGER.debug("Rejected unsafe/invalid keepalive prompt regex: %s", exc)
+            return None
+
+    def _get_keepalive_prompt_regex(self) -> re.Pattern[str] | None:
+        """Return compiled prompt regex for this node, or None if invalid/unsafe."""
+        raw_prompt = (
+            self.tags.get("prompt") if isinstance(getattr(self, "tags", None), dict) else None
+        )
+        if raw_prompt is None or (isinstance(raw_prompt, (str, bytes)) and not raw_prompt.strip()):
+            return self._DEFAULT_KEEPALIVE_PROMPT_RE
+        if isinstance(raw_prompt, bytes):
+            raw_prompt_str = raw_prompt.decode("utf-8", errors="replace")
+        elif isinstance(raw_prompt, str):
+            raw_prompt_str = raw_prompt
+        else:
+            return None
+        if len(raw_prompt_str) > self._MAX_KEEPALIVE_PROMPT_CHARS:
+            return None
+
+        lock, _ = self._ensure_keepalive_sync_primitives()
+        with lock:
+            cache = self._keepalive_prompt_cache
+            if raw_prompt_str in cache:
+                return cache[raw_prompt_str]
+            compiled = self._compile_safe_keepalive_prompt_regex(raw_prompt_str)
+            if len(cache) >= 32:
+                cache.clear()
+            cache[raw_prompt_str] = compiled
+            return compiled
+
+    def _should_send_keepalive(self) -> bool:
+        """Validate session, PTY liveness, terminal state, and prompt readiness before Ctrl+E."""
+        try:
+            lock, state = self._ensure_keepalive_sync_primitives()
+            with lock:
+                if not self._is_keepalive_session_eligible():
+                    return False
+                alive, child_fd = self._is_keepalive_child_alive()
+                if not alive:
+                    return False
+                if self._is_child_connpy_active(child_fd):
+                    return False
+
+                snap = self._snapshot_mylog_bytes()
+                if snap is None:
+                    return False
+                mylog_obj, raw_bytes = snap
+                if state["mylog_id"] != id(mylog_obj) or len(raw_bytes) < state["scan_offset"]:
+                    state["mylog_id"] = id(mylog_obj)
+                    state["scan_offset"] = 0
+                    state["alt_screen_active"] = False
+                    state["pre_auth_baseline_len"] = 0
+                if not raw_bytes:
+                    return False
+
+                delta = raw_bytes[state["scan_offset"]:]
+                m_inc = self._TRAILING_INCOMPLETE_ALT_RE.search(delta)
+                complete = delta[:m_inc.start()] if m_inc is not None else delta
+                state["scan_offset"] += len(complete)
+
+                for match in self._ALT_SCREEN_CSI_RE.finditer(complete):
+                    if match.group(1) is None:
+                        state["alt_screen_active"] = False
+                    else:
+                        is_enter = match.group(2) == b"h"
+                        for param in match.group(1).split(b";"):
+                            if param in (b"47", b"1047", b"1049"):
+                                state["alt_screen_active"] = is_enter
+
+                if state["alt_screen_active"] or m_inc is not None:
+                    return False
+
+                if (
+                    getattr(self, "missingtext", False)
+                    and len(raw_bytes) <= state["pre_auth_baseline_len"]
+                ):
+                    return False
+
+                if len(raw_bytes) > self._KEEPALIVE_TAIL_BYTES:
+                    tail_bytes = raw_bytes[-self._KEEPALIVE_TAIL_BYTES:]
+                    skip = 0
+                    while skip < 3 and skip < len(tail_bytes) and (tail_bytes[skip] & 0xC0) == 0x80:
+                        skip += 1
+                    if skip:
+                        tail_bytes = tail_bytes[skip:]
+                else:
+                    tail_bytes = raw_bytes
+
+                tail_str = tail_bytes.decode("utf-8", errors="replace")
+                last_nl = tail_str.rfind("\n")
+                last_raw_seg = tail_str[last_nl + 1:] if last_nl != -1 else tail_str
+                seg_clean = self._logclean(last_raw_seg, True) or ""
+                if (
+                    last_nl != -1
+                    and not seg_clean.strip()
+                    and not self._VERTICAL_CURSOR_UP_RE.search(last_raw_seg)
+                ):
+                    return False
+
+                cleaned_tail = self._logclean(tail_str, True) or ""
+                non_empty = [ln for ln in cleaned_tail.split("\n") if ln.strip()]
+                if not non_empty:
+                    return False
+                active_line = non_empty[-1][-self._MAX_KEEPALIVE_LINE_CHARS:]
+
+                if self._KEEPALIVE_BLOCKED_TAIL_RE.search(active_line):
+                    return False
+
+                prompt_re = self._get_keepalive_prompt_regex()
+                if prompt_re is None:
+                    return False
+
+                matched = bool(prompt_re.search(active_line))
+                if not matched:
+                    m_sp = self._TRAILING_SPACE_BEFORE_ANSI_RE.search(last_raw_seg)
+                    if m_sp is not None:
+                        trailing_ws = m_sp.group(0)[0]
+                        matched = bool(
+                            prompt_re.search((active_line + trailing_ws)[-self._MAX_KEEPALIVE_LINE_CHARS:])
+                        )
+                if not matched:
+                    return False
+
+                if getattr(self, "missingtext", False):
+                    self.missingtext = False
+                    state["pre_auth_baseline_len"] = 0
+                return True
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Keepalive readiness check failed: %s", exc)
+            return False
+
     @MethodHook
     def _keepalive(self):
-        #Send keepalive ctrl+e when idletime passed without new inputs on interact
+        # Send keepalive ctrl+e when idletime passed without new inputs on interact
+        if not self._is_keepalive_session_eligible():
+            return
         self.lastinput = time()
-        while True:
-            if time() - self.lastinput >= self.idletime:
-                self.child.sendcontrol("e")
-                self.lastinput = time()
+        t = threading.current_thread()
+        while getattr(t, "do_run", True):
+            if self._is_local_protocol():
+                break
+            alive, _ = self._is_keepalive_child_alive()
+            if not alive:
+                break
+            idle_budget = self._effective_keepalive_idletime()
+            if idle_budget <= 0.0:
+                sleep(1)
+                continue
+            raw_last = getattr(self, "lastinput", None)
+            if isinstance(raw_last, bool) or not isinstance(raw_last, (int, float)):
+                last_in = time()
+                self.lastinput = last_in
+            else:
+                last_in = float(raw_last)
+            if time() - last_in >= idle_budget and self._should_send_keepalive():
+                try:
+                    self.child.sendcontrol("e")
+                    self.lastinput = time()
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("Keepalive sendcontrol failed: %s", exc)
+                    alive_after, _ = self._is_keepalive_child_alive()
+                    if not alive_after:
+                        break
             sleep(1)
 
 
@@ -1551,7 +2491,7 @@ class node:
 
         # Always initialize self.mylog to capture terminal context for the AI Copilot
         if not hasattr(self, 'mylog'):
-            self.mylog = io.BytesIO()
+            self.mylog = self._ThreadSafeBytesIO()
             
         if not async_mode:
             self.child.logfile_read = self.mylog
@@ -1564,7 +2504,8 @@ class node:
             log_thread.start()
         if getattr(self, "missingtext", False) and not async_mode:
             print(self.child.after.decode(), end="")
-        if self.idletime > 0 and not async_mode:
+        self._reset_keepalive_state()
+        if self._is_keepalive_session_eligible() and not async_mode:
             x = threading.Thread(target=self._keepalive)
             x.daemon = True
             x.start()
@@ -1633,7 +2574,9 @@ class node:
                 await local_stream.write(b'\r\n' + ghost_buffer)
                 if hasattr(self, 'mylog'):
                     self.mylog.write(b'\n' + ghost_buffer)
-                    
+
+            self._mark_keepalive_pre_auth_baseline()
+
             self.child.buffer = b''
             self.child.before = b''
             
@@ -1763,14 +2706,33 @@ class node:
                         break
                         
             async def keepalive_task():
+                if not self._is_keepalive_session_eligible():
+                    return
                 while True:
                     await asyncio.sleep(1)
-                    if time() - self.lastinput >= self.idletime:
+                    if self._is_local_protocol():
+                        break
+                    alive, _ = self._is_keepalive_child_alive()
+                    if not alive:
+                        break
+                    idle_budget = self._effective_keepalive_idletime()
+                    if idle_budget <= 0.0:
+                        continue
+                    raw_last = getattr(self, "lastinput", None)
+                    if isinstance(raw_last, bool) or not isinstance(raw_last, (int, float)):
+                        last_in = time()
+                        self.lastinput = last_in
+                    else:
+                        last_in = float(raw_last)
+                    if time() - last_in >= idle_budget and self._should_send_keepalive():
                         try:
                             self.child.sendcontrol("e")
                             self.lastinput = time()
                         except Exception as exc:  # noqa: BLE001
                             _LOGGER.debug("Keepalive sendcontrol failed: %s", exc)
+                            alive_after, _ = self._is_keepalive_child_alive()
+                            if not alive_after:
+                                break
                             
             async def savelog_task():
                 prev_size = 0
@@ -1819,7 +2781,7 @@ class node:
                 ]
                 if self.protocol == "local":
                     tasks.append(asyncio.create_task(pwd_tracker_task()))
-                if self.idletime > 0:
+                if self._is_keepalive_session_eligible():
                     tasks.append(asyncio.create_task(keepalive_task()))
                 if hasattr(self, 'logfile') and hasattr(self, 'mylog'):
                     tasks.append(asyncio.create_task(savelog_task()))
