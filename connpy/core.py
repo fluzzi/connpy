@@ -2620,10 +2620,113 @@ class node:
                     re.IGNORECASE,
                 ):
                     raise ValueError("Options cannot contain LocalCommand or ProxyCommand")
+                if any(ch in opts for ch in ("\x00", "\r", "\n")):
+                    raise ValueError("Options cannot contain newlines or null bytes")
                 try:
-                    shlex.split(opts)
+                    opt_tokens = shlex.split(opts)
                 except ValueError as exc:
                     raise ValueError("Invalid options: unbalanced quotes") from exc
+
+                ssh_short_flags = frozenset({
+                    "i", "o", "F", "J", "c", "l", "m", "L", "R", "D", "W",
+                    "b", "E", "S", "w", "A", "X", "Y", "t", "T", "N", "f", "v", "q",
+                })
+                valid_mosh_bool_long = frozenset({
+                    "--ssh-agent",
+                    "--no-ssh-agent",
+                    "--ssh-pty",
+                    "--no-ssh-pty",
+                    "--init",
+                    "--no-init",
+                    "--predict-overwrite",
+                    "--no-predict-overwrite",
+                    "--local",
+                })
+                valid_mosh_val_long = frozenset({
+                    "--predict",
+                    "--family",
+                    "--port",
+                    "--bind-server",
+                    "--experimental-remote-ip",
+                })
+
+                for tok in opt_tokens:
+                    if tok == "--":
+                        raise ValueError("Options cannot contain end-of-options '--' for mosh")
+                    if len(tok) > 1 and tok[0] in ("-", "+"):
+                        prefix = "--" if tok.startswith("--") else tok[0]
+                        rest = tok[len(prefix):]
+                        opt_name, has_eq, _ = rest.partition("=")
+                        opt_lc = opt_name.lower()
+
+                        if (
+                            prefix == "-"
+                            and not has_eq
+                            and rest[0] == "c"
+                            and (rest == "c" or not "client".startswith(opt_lc))
+                        ):
+                            raise ValueError(
+                                "SSH option '-c' is not valid in mosh 'options' "
+                                "(and cannot override --client); use 'tags.mosh_ssh_options' instead"
+                            )
+                        if prefix == "-" and not has_eq and rest[0] == "S":
+                            raise ValueError(
+                                "SSH option '-S' is not valid in mosh 'options'; "
+                                "use 'tags.mosh_ssh_options' instead"
+                            )
+                        if opt_lc and any(
+                            target.startswith(opt_lc) for target in ("client", "server", "ssh")
+                        ):
+                            raise ValueError(
+                                "Options cannot override --ssh, --server or --client for mosh"
+                            )
+                        if prefix in ("-", "+") and rest[0] in ssh_short_flags:
+                            bad_flag = f"-{rest[0]}"
+                            raise ValueError(
+                                f"SSH option '{bad_flag}' is not valid in mosh 'options'; "
+                                "use 'tags.mosh_ssh_options' instead"
+                            )
+
+                if not self._is_unsafe_allowed():
+                    idx = 0
+                    while idx < len(opt_tokens):
+                        tok = opt_tokens[idx]
+                        if tok in ("-a", "-n", "-4", "-6") or tok in valid_mosh_bool_long:
+                            idx += 1
+                        elif tok == "-p" or tok in valid_mosh_val_long:
+                            if idx + 1 >= len(opt_tokens):
+                                raise ValueError(f"Missing argument for mosh option '{tok}'")
+                            val = opt_tokens[idx + 1]
+                            if not val or val[0] in ("-", "+"):
+                                raise ValueError(f"Invalid argument for mosh option '{tok}'")
+                            if tok in ("-p", "--port") and not re.fullmatch(
+                                r"\d+(?::\d+)?", val, re.ASCII
+                            ):
+                                raise ValueError(
+                                    f"Invalid UDP port in mosh option '{tok}': '{val}'"
+                                )
+                            idx += 2
+                        elif tok.startswith("-p") and len(tok) > 2:
+                            val = tok[3:] if tok.startswith("-p=") else tok[2:]
+                            if not re.fullmatch(r"\d+(?::\d+)?", val, re.ASCII):
+                                raise ValueError(
+                                    f"Invalid UDP port in mosh option '-p': '{val}'"
+                                )
+                            idx += 1
+                        elif tok.startswith("--") and "=" in tok:
+                            k, _, v = tok.partition("=")
+                            if k not in valid_mosh_val_long or not v:
+                                raise ValueError(f"Unsupported or invalid mosh option: '{tok}'")
+                            if k == "--port" and not re.fullmatch(
+                                r"\d+(?::\d+)?", v, re.ASCII
+                            ):
+                                raise ValueError(
+                                    f"Invalid UDP port in mosh option '--port': '{v}'"
+                                )
+                            idx += 1
+                        else:
+                            raise ValueError(f"Unsupported mosh option in options: '{tok}'")
+
                 cmd_parts.append(opts)
 
         user_host = f"{eff_user}@{self.host}" if eff_user else self.host
@@ -3126,21 +3229,109 @@ class node:
         if self.logs != '':
             self.logfile = self._logfile()
         default_prompt = r'>$|#$|\$$|>.$|#.$|\$.$'
-        prompt = tags_dict.get("prompt", default_prompt) if tags_dict else default_prompt
+        raw_prompt = tags_dict.get("prompt") if tags_dict else None
+        prompt = raw_prompt if isinstance(raw_prompt, str) and raw_prompt else default_prompt
         password_prompt = (
             r'[pP]assword:|[uU]sername:' if effective_protocol != 'telnet' else r'[pP]assword:'
         )
-        prompt_unanchored = "|".join(t.removesuffix("$") for t in prompt.split("|"))
-        mosh_prompt = r"(?:" + prompt_unanchored + r")\s*(?:\x1b\[[0-9;?]*[a-zA-Z])*$"
+
+        _unicode_esc_re = re.compile(r"(\\\\)|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})")
+        _ansi_seq = r"(?:\x1b\[[0-9;?]{0,64}[a-zA-Z]|\x1b\([0-9A-Za-z])"
+        _mosh_anchored_tail = rf"(?-x:[\x20\t]{{0,16}}(?:{_ansi_seq}[\x20\t]{{0,16}}){{0,32}})$"
+        _user_anchored_tail = rf"(?-x:(?:[\x20\t]{{0,16}}(?:{_ansi_seq}[\x20\t]{{0,16}}){{1,32}})?)$"
+
+        def _decode_unicode_escapes(pat_str: str) -> str:
+            def _repl(m: re.Match[str]) -> str:
+                if m.group(1):
+                    return m.group(1)
+                hex_str = m.group(2) or m.group(3)
+                cp = int(hex_str, 16)
+                if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+                    return m.group(0)
+                if cp < 0x80:
+                    return f"\\x{cp:02x}"
+                return chr(cp)
+
+            return _unicode_esc_re.sub(_repl, pat_str)
+
+        def _split_top_level_branches(pat_str: str) -> list[str]:
+            branches: list[str] = []
+            in_char_class = False
+            class_first = 0
+            paren_depth = 0
+            start = 0
+            i = 0
+            n = len(pat_str)
+            while i < n:
+                ch = pat_str[i]
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if in_char_class:
+                    if ch == "]" and i > class_first:
+                        in_char_class = False
+                    i += 1
+                    continue
+                if ch == "[":
+                    in_char_class = True
+                    class_first = i + 2 if (i + 1 < n and pat_str[i + 1] == "^") else i + 1
+                elif ch == "(":
+                    paren_depth += 1
+                elif ch == ")" and paren_depth > 0:
+                    paren_depth -= 1
+                elif ch == "|" and paren_depth == 0:
+                    branches.append(pat_str[start:i])
+                    start = i + 1
+                i += 1
+            branches.append(pat_str[start:])
+            return branches
+
+        def _has_unescaped_trailing_dollar(branch: str) -> bool:
+            if not branch.endswith("$"):
+                return False
+            num_bs = len(branch) - 1 - len(branch[:-1].rstrip("\\"))
+            return (num_bs % 2) == 0
+
+        def _adapt_prompt_pattern(raw_pat: str, anchored_tail: str) -> str:
+            decoded = _decode_unicode_escapes(raw_pat)
+            leading_flags = ""
+            m_flags = re.match(r"^\(\?([aiLmsux]+)\)", decoded)
+            if m_flags:
+                clean_flags = m_flags.group(1).replace("u", "").replace("L", "")
+                if clean_flags:
+                    leading_flags = f"(?{clean_flags})"
+                decoded = decoded[m_flags.end():]
+
+            branches = _split_top_level_branches(decoded)
+            out_parts: list[str] = []
+            anchored_run: list[str] = []
+
+            def _flush_anchored() -> None:
+                if anchored_run:
+                    joined = "|".join(anchored_run)
+                    out_parts.append(f"(?:{joined}){anchored_tail}")
+                    anchored_run.clear()
+
+            for br in branches:
+                if _has_unescaped_trailing_dollar(br):
+                    anchored_run.append(br[:-1])
+                else:
+                    _flush_anchored()
+                    out_parts.append(br)
+            _flush_anchored()
+            return leading_flags + "|".join(out_parts)
 
         def _precompile_user_pat(pat_str: str):
+            decoded = _decode_unicode_escapes(pat_str)
             try:
-                pat_str.encode("ascii")
+                decoded.encode("ascii")
             except UnicodeEncodeError:
-                return re.compile(pat_str.encode("utf-8"), re.DOTALL)
-            return pat_str
+                return re.compile(decoded.encode("utf-8"), re.DOTALL)
+            return decoded
 
-        user_prompt_pat = _precompile_user_pat(prompt)
+        user_prompt = _adapt_prompt_pattern(prompt, _user_anchored_tail)
+        mosh_prompt = _adapt_prompt_pattern(prompt, _mosh_anchored_tail)
+        user_prompt_pat = _precompile_user_pat(user_prompt)
         mosh_prompt_pat = _precompile_user_pat(mosh_prompt)
 
         expects = {
@@ -3245,22 +3436,22 @@ class node:
             'yes/no',
             r'(?:ssh: connect to host .* port .*: Connection refused|Connection refused)',
             r'(?:(?:ssh|mosh): .*supported|Permission denied \([^)\r\n]{1,256}\)\.)',
-            r'(?:(?:ssh|mosh): (?:Invalid|usage)|Unknown option:)',
+            r'(?:(?:ssh|mosh): (?:Invalid|usage)|Unknown option:[^\r\n]{0,256})',
             'ssh-keygen.*"',
             r'(?:ssh: connect to host .* port .*: Connection timed out|mosh: .* timed out)',
             r'(?:ssh|mosh): .*unavailable',
-            r'(?:Connection to .* closed|Connection closed by remote host)',
+            r'(?:Connection to [^\r\n]{1,256} closed[^\r\n]{0,64}|Connection closed by (?:remote host|foreign host|UNKNOWN\b[^\r\n]{0,256}))',
             password_prompt,
             mosh_prompt_pat,
             'suspend',
             pexpect.EOF,
             pexpect.TIMEOUT,
             "No route to host",
-            "resolve hostname",
+            r'(?i:resolve hostname[^\r\n]{0,256}|could not get canonical name[^\r\n]{0,256}|Name or service not known[^\r\n]{0,256}|Temporary failure in name resolution[^\r\n]{0,256}|No address associated with hostname[^\r\n]{0,256})',
             r'(?:ssh|mosh): .*no matching',
             r"[bB]ad (owner|permissions)",
             "mosh-server:.*not found|command not found",
-            r"(?:Did not find mosh server startup message|(?:mosh: )?Nothing received from server on UDP port \d+\.?|Nothing received from server)",
+            r"(?:Did not find mosh server startup message[^\r\n]{0,256}|Did not find remote IP address[^\r\n]{0,256}|(?:mosh: )?Nothing received from server on UDP port \d+\.?|Nothing received from server)",
             "needs a UTF-8 native locale to run|requires a UTF-8 locale|locale.*not available",
             r"(?im:^Enter passphrase for key\b[^\r\n]{0,256}:)",
         ]
@@ -3690,29 +3881,33 @@ class node:
                             break
 
                         transport_error_seen = not is_perm_denied
-                        after = _to_str(after_bytes)
-                        before = _to_str(before_bytes)
-                        readline_val = _to_str(child.readline())
+                        raw_after = _to_str(after_bytes)
+                        raw_before = _to_str(before_bytes)
+                        raw_readline = _to_str(child.readline())
                         if effective_protocol == "mosh":
-                            after = self._logclean(after, True)
-                            before = self._logclean(before, True)
-                            readline_val = self._logclean(readline_val, True)
-                        if (
-                            effective_protocol == "mosh"
-                            and results == 18
-                            and ("Nothing received from server" in after or "Nothing received from server" in before)
-                        ):
-                            err_msg = (
-                                after.strip()
-                                if "Nothing received from server" in after
-                                else before.strip()
+                            after = self._logclean(raw_after, True)
+                            before = self._logclean(raw_before, True)
+                            if results == 18 and (
+                                "Nothing received from server" in after
+                                or "Nothing received from server" in before
+                            ):
+                                err_msg = (
+                                    after.strip()
+                                    if "Nothing received from server" in after
+                                    else before.strip()
+                                )
+                                return _redact_known_secrets(
+                                    f"Connection failed code: {results}\n{err_msg} — UDP traffic is blocked or unreachable. Verify firewall rules for UDP ports (60000-61000 or mosh_udp_port).",
+                                    raw_secrets,
+                                )
+                            combined_err = self._logclean(
+                                f"{raw_before.lstrip()}{raw_after}{raw_readline}",
+                                True,
                             )
-                            return _redact_known_secrets(
-                                f"Connection failed code: {results}\n{err_msg} — UDP traffic is blocked or unreachable. Verify firewall rules for UDP ports (60000-61000 or mosh_udp_port).",
-                                raw_secrets,
-                            )
+                        else:
+                            combined_err = f"{raw_before.lstrip()}{raw_after}{raw_readline}"
                         return _redact_known_secrets(
-                            f"Connection failed code: {results}\n{before.lstrip()}{after}{readline_val}".rstrip(),
+                            f"Connection failed code: {results}\n{combined_err}".rstrip(),
                             raw_secrets,
                         )
 
@@ -3850,11 +4045,11 @@ class node:
                                         transport_error_seen = not is_pd
                                         b_str = _to_str(norm_buf[: m.start()])
                                         a_str = _to_str(m.group(0))
+                                        combined_err = f"{b_str.lstrip()}{a_str}"
                                         if effective_protocol == "mosh":
-                                            b_str = self._logclean(b_str, True)
-                                            a_str = self._logclean(a_str, True)
+                                            combined_err = self._logclean(combined_err, True)
                                         return _redact_known_secrets(
-                                            f"Connection failed code: {err_idx}\n{b_str.lstrip()}{a_str}".rstrip(),
+                                            f"Connection failed code: {err_idx}\n{combined_err}".rstrip(),
                                             raw_secrets,
                                         )
                             if eof_perm_denied:
@@ -3893,6 +4088,20 @@ class node:
                                             secrets=raw_secrets,
                                         )
                                     )
+
+                            if effective_protocol != "local":
+                                before_str = _to_str(before_bytes)
+                                if effective_protocol == "mosh":
+                                    before_str = self._logclean(before_str, True)
+                                cleaned_before = (
+                                    before_str.replace("\r\n", "\n").replace("\r", "\n").strip()
+                                )
+                                eof_msg = "Connection closed unexpectedly (EOF before prompt)"
+                                body = f"{cleaned_before}\n{eof_msg}" if cleaned_before else eof_msg
+                                return _redact_known_secrets(
+                                    f"Connection failed code: {results}\n{body}",
+                                    raw_secrets,
+                                )
 
                             try:
                                 child.sendline()
