@@ -41,7 +41,7 @@ el.replaceWith(d);
 <p align="center">
 <img src="https://nginx.gederico.dynu.net/images/CONNPY-resized.png" alt="App Logo">
 </p>
-<h1 id="connpy-v660">Connpy (v6.6.0)</h1>
+<h1 id="connpy-v661">Connpy (v6.6.1)</h1>
 <p><a href="https://pypi.org/pypi/connpy/"><img alt="" src="https://img.shields.io/pypi/v/connpy.svg?style=flat-square"></a>
 <a href="https://pypi.org/pypi/connpy/"><img alt="" src="https://img.shields.io/pypi/pyversions/connpy.svg?style=flat-square"></a>
 <a href="https://pypi.org/pypi/connpy/"><img alt="" src="https://img.shields.io/pypi/dm/connpy.svg?style=flat-square&amp;cacheSeconds=86400"></a>
@@ -228,7 +228,7 @@ tags: { &quot;os&quot;: &quot;cisco_ios&quot;, &quot;prompt&quot;: &quot;.*#&quo
 <h3 id="4a-ssh-sftp-mosh-telnet-kubectl-docker-aws-ssm">4a. SSH / SFTP / Mosh / Telnet / kubectl / Docker / AWS SSM</h3>
 <ul>
 <li><strong>SSH / Telnet</strong>: Native interactive and automated CLI protocols.</li>
-<li><strong>Mosh</strong>: Mobile Shell with roaming support, UDP range tuning (<code>mosh_udp_port</code>), and automatic SSH backend fallback for jumphosts, packet capture, and SFTP.</li>
+<li><strong>Mosh</strong>: Mobile Shell with roaming support, UDP range tuning (<code>mosh_udp_port</code>), SSH flags via <code>tags.mosh_ssh_options</code>, and automatic SSH backend fallback for jumphosts, packet capture, and SFTP.</li>
 <li><strong>SFTP</strong>: Transfer files over SSH or Mosh SSH fallback (<code>conn --sftp node</code>).</li>
 <li><strong>Docker</strong>: Connect directly to local container names or IDs.</li>
 <li><strong>Kubernetes (<code>kubectl</code>)</strong>: Exec into pods with configurable command and namespace options.</li>
@@ -237,7 +237,7 @@ tags: { &quot;os&quot;: &quot;cisco_ios&quot;, &quot;prompt&quot;: &quot;.*#&quo
 <h3 id="4b-jumphosts">4b. Jumphosts</h3>
 <p>Tunnel traffic through single or chained intermediate gateway nodes across SSH, Mosh, SSM, <code>kubectl</code>, and Docker jumphosts.</p>
 <h3 id="4c-debug-mode-keepalive-logging">4c. Debug Mode, Keepalive, Logging</h3>
-<p>Track connection handshakes (<code>conn --debug node</code>), set idle keepalive intervals (<code>conn config --keepalive 60</code>), and template session log filenames with <code>${id}</code>, <code>${unique}</code>, <code>${host}</code>, <code>${port}</code>, <code>${user}</code>, <code>${protocol}</code>, or <code>${date 'format'}</code>.</p>
+<p>Track connection handshakes (<code>conn --debug node</code>), set idle keepalive intervals (<code>conn config --keepalive 60</code>; <code>Ctrl+E</code> is sent only on authenticated remote interactive sessions sitting at the prompt), and template session log filenames with <code>${id}</code>, <code>${unique}</code>, <code>${host}</code>, <code>${port}</code>, <code>${user}</code>, <code>${protocol}</code>, or <code>${date 'format'}</code>.</p>
 <h3 id="4d-adaptive-multi-hop-timeouts">4d. Adaptive Multi-Hop Timeouts</h3>
 <p>Configure per-stage <code>connect_timeout</code> and <code>auth_timeout</code> budgets via node <code>tags</code> (<code>tags: { "connect_timeout": 20, "auth_timeout": 30 }</code>), MCP <code>run_commands</code> / <code>test_commands</code> parameters, or the Python API (<code>node.run(..., connect_timeout=20, auth_timeout=30)</code>). Connpy computes topological per-hop budgets automatically across chained <code>SSM</code> and <code>Jumphost</code> tunnels with bounded progress extensions on slow handshakes.</p>
 <hr>
@@ -5211,14 +5211,954 @@ class node:
         self.lastinput = time()
         return a
 
+    _KEEPALIVE_INIT_LOCK = threading.Lock()
+    _KEEPALIVE_TAIL_BYTES = 8192
+    _MAX_KEEPALIVE_PROMPT_CHARS = 512
+    _MAX_KEEPALIVE_LINE_CHARS = 512
+    _DEFAULT_KEEPALIVE_PROMPT = r&#34;&gt;$|#$|\$$|&gt;.$|#.$|\$.$&#34;
+    _DEFAULT_KEEPALIVE_PROMPT_RE = re.compile(_DEFAULT_KEEPALIVE_PROMPT)
+    _UNICODE_ESC_RE = re.compile(r&#34;(\\\\)|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})&#34;)
+    _LEADING_INLINE_FLAGS_RE = re.compile(r&#34;^\(\?([aiLmsux]+)\)&#34;)
+    _QUANTIFIER_RANGE_RE = re.compile(r&#34;^\{(?:(\d+)(?:,(\d*))?|,(\d+))\}&#34;)
+    _TRAILING_INCOMPLETE_ALT_RE = re.compile(rb&#34;\x1b(?:\[(?:\?[0-9;]{0,64})?)?\Z&#34;)
+    _ALT_SCREEN_CSI_RE = re.compile(rb&#34;\x1b\[\?([0-9;]{1,64})([hl])|\x1bc&#34;)
+    _VERTICAL_CURSOR_UP_RE = re.compile(r&#34;\x1b\[[0-9;]{0,32}[AHf]|\x1bM&#34;)
+    _TRAILING_SPACE_BEFORE_ANSI_RE = re.compile(
+        r&#34;[ \t](?:\x1b\[[0-9;?]{0,64}[ -/]*[@-~]|\x1b\([0-9A-Za-z]|\x1b\][^\x07\x1b]{0,256}(?:\x07|\x1b\\))*\Z&#34;
+    )
+    _KEEPALIVE_BLOCKED_TAIL_RE = re.compile(
+        r&#34;(?i:&#34;
+        r&#34;enter[ \t]+passphrase(?:[ \t]+for[ \t]+key)?\b&#34;
+        r&#34;|\b(?:password|passphrase|passcode)\b[^\r\n]{0,96}:[ \t]*$&#34;
+        r&#34;|^[ \t]*(?:enable[ \t]+)?secret[ \t]*:[ \t]*$&#34;
+        r&#34;|\b(?:username|user[ \t]+name|login[ \t]+as)[ \t]*:[ \t]*$&#34;
+        r&#34;|(?:^|[ \t])login[ \t]*:[ \t]*$&#34;
+        r&#34;|(?:^|[ \t])(?:password|passphrase|passcode|username|verification[ \t]+code|otp|mfa|2fa)[ \t]*[?:&gt;][ \t]*$&#34;
+        r&#34;|\byes/no\b&#34;
+        r&#34;|[\(\[](?:y/n|yes/no)(?:/[^)\]\r\n]{1,32})?[\)\]][ \t]*[?:&gt;]?[ \t]*$&#34;
+        r&#34;|are[ \t]+you[ \t]+sure[ \t]+you[ \t]+want[ \t]+to[ \t]+continue&#34;
+        r&#34;|\b(?:verification[ \t]+code|security[ \t]+code|authenticator[ \t]+code&#34;
+        r&#34;|one-time[ \t]+(?:password|code)|mfa(?:[ \t]+(?:code|token))?&#34;
+        r&#34;|2fa(?:[ \t]+(?:code|token))?|totp|otp|token[ \t]+code|pin)&#34;
+        r&#34;[ \t]*(?:\([^)\r\n]{0,32}\))?[ \t]*:[ \t]*$&#34;
+        r&#34;|\benter[ \t]+(?:verification[ \t]+code|security[ \t]+code|authenticator[ \t]+code|otp|mfa|2fa|totp|passcode|token|pin)\b&#34;
+        r&#34;|^[ \t]*\[\?\](?:[ \t]+|$)&#34;
+        r&#34;|(?:^|[ \t])(?:--+[ \t]*more[ \t]*--+|&lt;---+[ \t]*more[ \t]*---+&gt;|---\([ \t]*more[^)\r\n]{0,24}\)---)[ \t]*$&#34;
+        r&#34;|^[ \t]*(?:lines[ \t]+\d+-\d+(?:/\d+)?[ \t]*)?\(END\)[ \t]*$&#34;
+        r&#34;)&#34;
+    )
+    _DISJOINT_CATEGORY_PAIRS = frozenset({
+        frozenset({&#34;CATEGORY_DIGIT&#34;, &#34;CATEGORY_NOT_DIGIT&#34;}),
+        frozenset({&#34;CATEGORY_DIGIT&#34;, &#34;CATEGORY_SPACE&#34;}),
+        frozenset({&#34;CATEGORY_DIGIT&#34;, &#34;CATEGORY_NOT_WORD&#34;}),
+        frozenset({&#34;CATEGORY_WORD&#34;, &#34;CATEGORY_NOT_WORD&#34;}),
+        frozenset({&#34;CATEGORY_WORD&#34;, &#34;CATEGORY_SPACE&#34;}),
+        frozenset({&#34;CATEGORY_SPACE&#34;, &#34;CATEGORY_NOT_SPACE&#34;}),
+    })
+
+    class _ThreadSafeBytesIO(io.BytesIO):
+        &#34;&#34;&#34;Thread-safe BytesIO subclass protecting concurrent reads and writes.&#34;&#34;&#34;
+
+        def __init__(self, *args, **kwargs):
+            self._rw_lock = threading.RLock()
+            super().__init__(*args, **kwargs)
+
+        def write(self, buffer):
+            with self._rw_lock:
+                return super().write(buffer)
+
+        def writelines(self, lines):
+            with self._rw_lock:
+                return super().writelines(lines)
+
+        def getvalue(self):
+            with self._rw_lock:
+                return super().getvalue()
+
+        def tell(self):
+            with self._rw_lock:
+                return super().tell()
+
+        def close(self):
+            with self._rw_lock:
+                return super().close()
+
+        def flush(self):
+            with self._rw_lock:
+                return super().flush()
+
+        def read(self, *args, **kwargs):
+            with self._rw_lock:
+                return super().read(*args, **kwargs)
+
+        def read1(self, *args, **kwargs):
+            with self._rw_lock:
+                return super().read1(*args, **kwargs)
+
+        def readline(self, *args, **kwargs):
+            with self._rw_lock:
+                return super().readline(*args, **kwargs)
+
+        def readlines(self, *args, **kwargs):
+            with self._rw_lock:
+                return super().readlines(*args, **kwargs)
+
+        def seek(self, *args, **kwargs):
+            with self._rw_lock:
+                return super().seek(*args, **kwargs)
+
+        def truncate(self, *args, **kwargs):
+            with self._rw_lock:
+                return super().truncate(*args, **kwargs)
+
+    def _snapshot_mylog_bytes(self) -&gt; tuple[object, bytes] | None:
+        &#34;&#34;&#34;Read a consistent snapshot of self.mylog without mutating stream offsets.&#34;&#34;&#34;
+        mylog = getattr(self, &#34;mylog&#34;, None)
+        if mylog is None or getattr(mylog, &#34;closed&#34;, False) is True:
+            return None
+        rw_lock = getattr(mylog, &#34;_rw_lock&#34;, None)
+
+        def _read_raw() -&gt; bytes | None:
+            if getattr(mylog, &#34;closed&#34;, False) is True:
+                return None
+            getvalue_fn = getattr(mylog, &#34;getvalue&#34;, None)
+            if not callable(getvalue_fn):
+                return None
+            raw = getvalue_fn()
+            if isinstance(raw, bytes):
+                return raw
+            if isinstance(raw, bytearray):
+                return bytes(raw)
+            if isinstance(raw, str):
+                return raw.encode(&#34;utf-8&#34;, errors=&#34;replace&#34;)
+            return None
+
+        try:
+            if rw_lock is not None:
+                with rw_lock:
+                    data = _read_raw()
+            else:
+                data = _read_raw()
+        except Exception:  # noqa: BLE001
+            return None
+        if data is None:
+            return None
+        return mylog, data
+
+    def _ensure_keepalive_sync_primitives(self) -&gt; tuple[threading.RLock, dict]:
+        &#34;&#34;&#34;Lazily initialize per-instance keepalive lock, state, and prompt cache.&#34;&#34;&#34;
+        with self._KEEPALIVE_INIT_LOCK:
+            lock = getattr(self, &#34;_keepalive_lock&#34;, None)
+            if lock is None:
+                lock = threading.RLock()
+                self._keepalive_lock = lock
+            state = getattr(self, &#34;_keepalive_state&#34;, None)
+            if state is None:
+                state = {
+                    &#34;mylog_id&#34;: None,
+                    &#34;scan_offset&#34;: 0,
+                    &#34;alt_screen_active&#34;: False,
+                    &#34;pre_auth_baseline_len&#34;: 0,
+                }
+                self._keepalive_state = state
+            if getattr(self, &#34;_keepalive_prompt_cache&#34;, None) is None:
+                self._keepalive_prompt_cache = {}
+            return lock, state
+
+    def _reset_keepalive_state(self) -&gt; None:
+        &#34;&#34;&#34;Reset per-session keepalive tracking state while reusing the instance lock.&#34;&#34;&#34;
+        lock, state = self._ensure_keepalive_sync_primitives()
+        with lock:
+            snap = self._snapshot_mylog_bytes()
+            if snap is not None:
+                mylog_obj, raw_bytes = snap
+                mylog_id = id(mylog_obj)
+                baseline_len = len(raw_bytes) if getattr(self, &#34;missingtext&#34;, False) else 0
+            else:
+                mylog_id = None
+                baseline_len = 0
+            state.update({
+                &#34;mylog_id&#34;: mylog_id,
+                &#34;scan_offset&#34;: 0,
+                &#34;alt_screen_active&#34;: False,
+                &#34;pre_auth_baseline_len&#34;: baseline_len,
+            })
+
+    def _mark_keepalive_pre_auth_baseline(self) -&gt; None:
+        &#34;&#34;&#34;Record pre-auth mylog byte length after flushing handoff ghost output.&#34;&#34;&#34;
+        lock, state = self._ensure_keepalive_sync_primitives()
+        with lock:
+            if not getattr(self, &#34;missingtext&#34;, False):
+                return
+            snap = self._snapshot_mylog_bytes()
+            if snap is not None:
+                mylog_obj, raw_bytes = snap
+                state[&#34;mylog_id&#34;] = id(mylog_obj)
+                state[&#34;pre_auth_baseline_len&#34;] = len(raw_bytes)
+
+    def _is_local_protocol(self) -&gt; bool:
+        &#34;&#34;&#34;Return True when the node uses local shell execution.&#34;&#34;&#34;
+        return str(getattr(self, &#34;protocol&#34;, &#34;&#34;) or &#34;&#34;).strip().lower() == &#34;local&#34;
+
+    def _effective_keepalive_idletime(self) -&gt; float:
+        &#34;&#34;&#34;Return positive finite idle timeout in seconds, or 0.0 when disabled.&#34;&#34;&#34;
+        raw_idle = getattr(self, &#34;idletime&#34;, 0)
+        if isinstance(raw_idle, bool) or not isinstance(raw_idle, (int, float)):
+            return 0.0
+        val = float(raw_idle)
+        return val if 0.0 &lt; val &lt; float(&#34;inf&#34;) else 0.0
+
+    def _is_keepalive_session_eligible(self) -&gt; bool:
+        &#34;&#34;&#34;Return True only for non-local sessions with positive idle budget.&#34;&#34;&#34;
+        return (not self._is_local_protocol()) and (self._effective_keepalive_idletime() &gt; 0.0)
+
+    def _is_keepalive_child_alive(self) -&gt; tuple[bool, int]:
+        &#34;&#34;&#34;Verify the spawned PTY child and its file descriptor are open and alive.&#34;&#34;&#34;
+        child = getattr(self, &#34;child&#34;, None)
+        if child is None:
+            return False, -1
+        if (
+            getattr(child, &#34;closed&#34;, False) is True
+            or getattr(child, &#34;flag_eof&#34;, False) is True
+            or getattr(child, &#34;terminated&#34;, False) is True
+        ):
+            return False, -1
+        child_fd = getattr(child, &#34;child_fd&#34;, None)
+        if type(child_fd) is not int or child_fd &lt; 0:
+            return False, -1
+        spawn_cls = getattr(pexpect, &#34;spawn&#34;, None)
+        spawn_base = getattr(pexpect, &#34;SpawnBase&#34;, None)
+        if spawn_base is None and isinstance(spawn_cls, type):
+            spawn_base = next(
+                (base for base in spawn_cls.__mro__ if base.__name__ == &#34;SpawnBase&#34;),
+                None,
+            )
+        spawn_types = tuple(
+            cls for cls in (spawn_base, spawn_cls)
+            if isinstance(cls, type)
+        )
+        if spawn_types and isinstance(child, spawn_types):
+            try:
+                os.fstat(child_fd)
+            except OSError:
+                return False, -1
+        isalive_fn = getattr(child, &#34;isalive&#34;, None)
+        if not callable(isalive_fn):
+            return False, -1
+        try:
+            if not isalive_fn():
+                return False, -1
+        except Exception:  # noqa: BLE001
+            return False, -1
+        return True, child_fd
+
+    @staticmethod
+    def _negate_category_name(cat_name: str) -&gt; str | None:
+        return {
+            &#34;CATEGORY_DIGIT&#34;: &#34;CATEGORY_NOT_DIGIT&#34;,
+            &#34;CATEGORY_NOT_DIGIT&#34;: &#34;CATEGORY_DIGIT&#34;,
+            &#34;CATEGORY_SPACE&#34;: &#34;CATEGORY_NOT_SPACE&#34;,
+            &#34;CATEGORY_NOT_SPACE&#34;: &#34;CATEGORY_SPACE&#34;,
+            &#34;CATEGORY_WORD&#34;: &#34;CATEGORY_NOT_WORD&#34;,
+            &#34;CATEGORY_NOT_WORD&#34;: &#34;CATEGORY_WORD&#34;,
+        }.get(cat_name)
+
+    @staticmethod
+    def _category_escape_pattern(cat_name: str) -&gt; str | None:
+        return {
+            &#34;CATEGORY_DIGIT&#34;: r&#34;\d&#34;,
+            &#34;CATEGORY_NOT_DIGIT&#34;: r&#34;\D&#34;,
+            &#34;CATEGORY_SPACE&#34;: r&#34;\s&#34;,
+            &#34;CATEGORY_NOT_SPACE&#34;: r&#34;\S&#34;,
+            &#34;CATEGORY_WORD&#34;: r&#34;\w&#34;,
+            &#34;CATEGORY_NOT_WORD&#34;: r&#34;\W&#34;,
+        }.get(cat_name)
+
+    @staticmethod
+    def _unpack_subpattern(av):
+        if isinstance(av, tuple) and len(av) == 4:
+            return av[1], av[2], av[3]
+        return 0, 0, av[-1]
+
+    @staticmethod
+    def _fmt_re_cp(cp: int) -&gt; str:
+        return f&#34;\\x{cp:02x}&#34; if cp &lt;= 0xFF else f&#34;\\U{cp:08x}&#34;
+
+    @classmethod
+    def _decode_keepalive_prompt_escapes(cls, raw_prompt: str) -&gt; str:
+        &#34;&#34;&#34;Decode \\uXXXX/\\UXXXXXXXX escapes while preserving ASCII metachar literalism.&#34;&#34;&#34;
+        def _replace(match: re.Match[str]) -&gt; str:
+            if match.group(1) is not None:
+                return match.group(1)
+            hex_val = match.group(2) if match.group(2) is not None else match.group(3)
+            cp = int(hex_val, 16)
+            if cp &gt; 0x10FFFF or 0xD800 &lt;= cp &lt;= 0xDFFF:
+                raise ValueError(f&#34;Invalid Unicode codepoint in prompt regex: {hex_val}&#34;)
+            if cp &lt; 0x80:
+                return f&#34;\\x{cp:02x}&#34;
+            return chr(cp)
+
+        decoded = cls._UNICODE_ESC_RE.sub(_replace, raw_prompt)
+        m_flags = cls._LEADING_INLINE_FLAGS_RE.match(decoded)
+        if m_flags is not None and &#34;L&#34; in m_flags.group(1):
+            cleaned_flags = m_flags.group(1).replace(&#34;L&#34;, &#34;&#34;)
+            prefix = f&#34;(?{cleaned_flags})&#34; if cleaned_flags else &#34;&#34;
+            decoded = prefix + decoded[m_flags.end():]
+        return decoded
+
+    @staticmethod
+    def _skip_verbose_ws_and_comments(pattern: str, pos: int, verbose: bool) -&gt; int:
+        if not verbose:
+            return pos
+        n = len(pattern)
+        while pos &lt; n:
+            ch = pattern[pos]
+            if ch.isspace():
+                pos += 1
+            elif ch == &#34;#&#34;:
+                nl = pattern.find(&#34;\n&#34;, pos)
+                if nl == -1:
+                    return n
+                pos = nl + 1
+            else:
+                break
+        return pos
+
+    @classmethod
+    def _consume_quantifier_token(cls, pattern: str, pos: int, verbose: bool) -&gt; tuple[bool, int]:
+        &#34;&#34;&#34;Consume an optional regex quantifier token and return (is_multi, next_pos).&#34;&#34;&#34;
+        n = len(pattern)
+        cur = cls._skip_verbose_ws_and_comments(pattern, pos, verbose)
+        if cur &gt;= n:
+            return False, pos
+        ch = pattern[cur]
+        if ch in (&#34;*&#34;, &#34;+&#34;):
+            nxt = cls._skip_verbose_ws_and_comments(pattern, cur + 1, verbose)
+            if nxt &lt; n and pattern[nxt] in (&#34;?&#34;, &#34;+&#34;):
+                nxt += 1
+            return True, nxt
+        if ch == &#34;?&#34;:
+            nxt = cls._skip_verbose_ws_and_comments(pattern, cur + 1, verbose)
+            if nxt &lt; n and pattern[nxt] in (&#34;?&#34;, &#34;+&#34;):
+                nxt += 1
+            return False, nxt
+        if ch == &#34;{&#34;:
+            m_q = cls._QUANTIFIER_RANGE_RE.match(pattern[cur:])
+            if m_q is None:
+                return False, pos
+            if m_q.group(1) is not None:
+                if m_q.group(2) is None:
+                    is_multi = int(m_q.group(1)) &gt; 1
+                elif m_q.group(2) == &#34;&#34;:
+                    is_multi = True
+                else:
+                    is_multi = int(m_q.group(2)) &gt; 1
+            else:
+                is_multi = int(m_q.group(3)) &gt; 1
+            nxt = cls._skip_verbose_ws_and_comments(pattern, cur + m_q.end(), verbose)
+            if nxt &lt; n and pattern[nxt] in (&#34;?&#34;, &#34;+&#34;):
+                nxt += 1
+            return is_multi, nxt
+        return False, pos
+
+    @classmethod
+    def _validate_keepalive_syntactic_groups(cls, pattern: str, verbose: bool) -&gt; None:
+        &#34;&#34;&#34;Reject quantified groups containing inner alternations or multi-repeats.&#34;&#34;&#34;
+        n = len(pattern)
+        i = 0
+        in_class = False
+        class_start = -1
+        stack: list[dict[str, bool]] = []
+
+        while i &lt; n:
+            ch = pattern[i]
+            if in_class:
+                if ch == &#34;\\&#34; and i + 1 &lt; n:
+                    i += 2
+                    continue
+                if ch == &#34;]&#34;:
+                    is_leading_literal = (
+                        i == class_start
+                        or (i == class_start + 1 and pattern[class_start] == &#34;^&#34;)
+                    )
+                    if not is_leading_literal:
+                        in_class = False
+                        is_multi, new_pos = cls._consume_quantifier_token(
+                            pattern, i + 1, verbose
+                        )
+                        if is_multi and stack:
+                            stack[-1][&#34;has_multi_rep&#34;] = True
+                        i = max(i + 1, new_pos)
+                        continue
+                i += 1
+                continue
+
+            if verbose:
+                if ch.isspace():
+                    i += 1
+                    continue
+                if ch == &#34;#&#34;:
+                    nl = pattern.find(&#34;\n&#34;, i)
+                    i = n if nl == -1 else nl + 1
+                    continue
+
+            if ch == &#34;\\&#34; and i + 1 &lt; n:
+                i += 2
+                continue
+
+            if ch == &#34;[&#34;:
+                in_class = True
+                class_start = i + 1
+                i += 1
+                continue
+
+            if ch == &#34;(&#34;:
+                if pattern.startswith(&#34;(?#&#34;, i):
+                    end_c = pattern.find(&#34;)&#34;, i + 3)
+                    i = n if end_c == -1 else end_c + 1
+                    continue
+                stack.append({&#34;has_alt&#34;: False, &#34;has_multi_rep&#34;: False})
+                i += 1
+                continue
+
+            if ch == &#34;|&#34;:
+                if stack:
+                    stack[-1][&#34;has_alt&#34;] = True
+                i += 1
+                continue
+
+            if ch == &#34;)&#34;:
+                frame = stack.pop() if stack else {&#34;has_alt&#34;: False, &#34;has_multi_rep&#34;: False}
+                is_multi, new_pos = cls._consume_quantifier_token(pattern, i + 1, verbose)
+                if is_multi and (frame[&#34;has_alt&#34;] or frame[&#34;has_multi_rep&#34;]):
+                    raise ValueError(&#34;Quantified group contains alternation or nested repetition&#34;)
+                if stack:
+                    if is_multi or frame[&#34;has_multi_rep&#34;]:
+                        stack[-1][&#34;has_multi_rep&#34;] = True
+                    if frame[&#34;has_alt&#34;]:
+                        stack[-1][&#34;has_alt&#34;] = True
+                i = max(i + 1, new_pos)
+                continue
+
+            if ch in (&#34;*&#34;, &#34;+&#34;, &#34;?&#34;, &#34;{&#34;):
+                is_multi, new_pos = cls._consume_quantifier_token(pattern, i, verbose)
+                if new_pos &gt; i:
+                    if is_multi and stack:
+                        stack[-1][&#34;has_multi_rep&#34;] = True
+                    i = new_pos
+                    continue
+
+            i += 1
+
+    @classmethod
+    def _ast_contains_any(cls, items) -&gt; bool:
+        for op, av in items:
+            op_name = getattr(op, &#34;name&#34;, str(op))
+            if op_name == &#34;ANY&#34;:
+                return True
+            if op_name in (&#34;MAX_REPEAT&#34;, &#34;MIN_REPEAT&#34;, &#34;POSSESSIVE_REPEAT&#34;) and cls._ast_contains_any(
+                av[2]
+            ):
+                return True
+            if op_name == &#34;SUBPATTERN&#34; and cls._ast_contains_any(cls._unpack_subpattern(av)[2]):
+                return True
+            if op_name == &#34;ATOMIC_GROUP&#34; and cls._ast_contains_any(av):
+                return True
+            if op_name == &#34;BRANCH&#34; and any(cls._ast_contains_any(br) for br in av[1]):
+                return True
+            if op_name in (&#34;ASSERT&#34;, &#34;ASSERT_NOT&#34;) and cls._ast_contains_any(av[1]):
+                return True
+        return False
+
+    @classmethod
+    def _unwrap_repeat_atom(cls, sub, cur_ic: bool):
+        &#34;&#34;&#34;Extract a single 1-position atom from a repeat body, or None if complex/universal.&#34;&#34;&#34;
+        items = list(sub)
+        while True:
+            if len(items) != 1:
+                return None
+            op, av = items[0]
+            op_name = getattr(op, &#34;name&#34;, str(op))
+            if op_name == &#34;SUBPATTERN&#34;:
+                add_flags, del_flags, inner_sub = cls._unpack_subpattern(av)
+                cur_ic = (
+                    cur_ic or bool(add_flags &amp; re.IGNORECASE)
+                ) and not bool(del_flags &amp; re.IGNORECASE)
+                items = list(inner_sub)
+                continue
+            if op_name == &#34;ATOMIC_GROUP&#34;:
+                items = list(av)
+                continue
+            break
+
+        if op_name == &#34;ANY&#34; or op_name not in (&#34;LITERAL&#34;, &#34;NOT_LITERAL&#34;, &#34;IN&#34;, &#34;CATEGORY&#34;):
+            return None
+        if op_name == &#34;CATEGORY&#34;:
+            return (&#34;CATEGORY&#34;, getattr(av, &#34;name&#34;, str(av)), cur_ic)
+        if op_name == &#34;IN&#34;:
+            in_items = list(av)
+            if (
+                len(in_items) == 1
+                and getattr(in_items[0][0], &#34;name&#34;, str(in_items[0][0])) == &#34;CATEGORY&#34;
+            ):
+                return (&#34;CATEGORY&#34;, getattr(in_items[0][1], &#34;name&#34;, str(in_items[0][1])), cur_ic)
+            if (
+                len(in_items) == 2
+                and getattr(in_items[0][0], &#34;name&#34;, str(in_items[0][0])) == &#34;NEGATE&#34;
+                and getattr(in_items[1][0], &#34;name&#34;, str(in_items[1][0])) == &#34;CATEGORY&#34;
+            ):
+                cat_name = getattr(in_items[1][1], &#34;name&#34;, str(in_items[1][1]))
+                mapped = cls._negate_category_name(cat_name)
+                if mapped is not None:
+                    return (&#34;CATEGORY&#34;, mapped, cur_ic)
+            return (&#34;IN&#34;, in_items, cur_ic)
+        return (op_name, av, cur_ic)
+
+    @staticmethod
+    def _expand_pos_atom(atom: tuple, eff_ic: bool) -&gt; set[str] | None:
+        kind, val, _ = atom
+        if kind == &#34;LITERAL&#34;:
+            ch = chr(val)
+            if not eff_ic:
+                return {ch}
+            return {v for v in (ch, ch.lower(), ch.upper(), ch.casefold()) if len(v) == 1}
+        if kind == &#34;IN&#34;:
+            if not val:
+                return set()
+            if getattr(val[0][0], &#34;name&#34;, str(val[0][0])) == &#34;NEGATE&#34;:
+                return None
+            out: set[str] = set()
+            for iop, iav in val:
+                iop_name = getattr(iop, &#34;name&#34;, str(iop))
+                if iop_name == &#34;LITERAL&#34;:
+                    ch = chr(iav)
+                    if eff_ic:
+                        for v in (ch, ch.lower(), ch.upper(), ch.casefold()):
+                            if len(v) == 1:
+                                out.add(v)
+                    else:
+                        out.add(ch)
+                elif iop_name == &#34;RANGE&#34;:
+                    lo, hi = iav
+                    if hi &lt; lo or (hi - lo + 1) &gt; 512:
+                        return None
+                    for cp in range(lo, hi + 1):
+                        ch = chr(cp)
+                        if eff_ic:
+                            for v in (ch, ch.lower(), ch.upper(), ch.casefold()):
+                                if len(v) == 1:
+                                    out.add(v)
+                        else:
+                            out.add(ch)
+                        if len(out) &gt; 1024:
+                            return None
+                else:
+                    return None
+                if len(out) &gt; 1024:
+                    return None
+            return out
+        return None
+
+    @classmethod
+    def _compile_atom_re(cls, atom: tuple, eff_ic: bool) -&gt; re.Pattern[str] | None:
+        kind, val, _ = atom
+        flags = re.DOTALL | (re.IGNORECASE if eff_ic else 0)
+        try:
+            if kind == &#34;CATEGORY&#34;:
+                cat_pat = cls._category_escape_pattern(val)
+                return re.compile(cat_pat, flags) if cat_pat is not None else None
+            if kind == &#34;LITERAL&#34;:
+                return re.compile(cls._fmt_re_cp(val), flags)
+            if kind == &#34;NOT_LITERAL&#34;:
+                return re.compile(f&#34;[^{cls._fmt_re_cp(val)}]&#34;, flags)
+            if kind == &#34;IN&#34;:
+                if not val:
+                    return None
+                neg = getattr(val[0][0], &#34;name&#34;, str(val[0][0])) == &#34;NEGATE&#34;
+                items = val[1:] if neg else val
+                parts: list[str] = []
+                for iop, iav in items:
+                    iop_name = getattr(iop, &#34;name&#34;, str(iop))
+                    if iop_name == &#34;LITERAL&#34;:
+                        parts.append(cls._fmt_re_cp(iav))
+                    elif iop_name == &#34;RANGE&#34;:
+                        parts.append(f&#34;{cls._fmt_re_cp(iav[0])}-{cls._fmt_re_cp(iav[1])}&#34;)
+                    elif iop_name == &#34;CATEGORY&#34;:
+                        cat_name = getattr(iav, &#34;name&#34;, str(iav))
+                        cat_pat = cls._category_escape_pattern(cat_name)
+                        if cat_pat is None:
+                            return None
+                        parts.append(cat_pat)
+                    else:
+                        return None
+                if not parts:
+                    return None
+                return re.compile(f&#34;[{&#39;^&#39; if neg else &#39;&#39;}{&#39;&#39;.join(parts)}]&#34;, flags)
+        except re.error:
+            return None
+        return None
+
+    @staticmethod
+    def _neg_in_excludes_category(in_atom: tuple, cat_name: str) -&gt; bool:
+        kind, val, _ = in_atom
+        if kind != &#34;IN&#34; or not val:
+            return False
+        if getattr(val[0][0], &#34;name&#34;, str(val[0][0])) != &#34;NEGATE&#34;:
+            return False
+        return any(
+            getattr(iop, &#34;name&#34;, str(iop)) == &#34;CATEGORY&#34;
+            and getattr(iav, &#34;name&#34;, str(iav)) == cat_name
+            for iop, iav in val[1:]
+        )
+
+    @classmethod
+    def _atoms_disjoint(cls, atom_a, atom_b) -&gt; bool:
+        &#34;&#34;&#34;Return True only if atom_a and atom_b cannot match any common character.&#34;&#34;&#34;
+        if atom_a is None or atom_b is None:
+            return False
+        kind_a, val_a, ic_a = atom_a
+        kind_b, val_b, ic_b = atom_b
+        eff_ic = ic_a or ic_b
+
+        if kind_a == &#34;CATEGORY&#34; and kind_b == &#34;CATEGORY&#34;:
+            return frozenset({val_a, val_b}) in cls._DISJOINT_CATEGORY_PAIRS
+
+        pos_a = cls._expand_pos_atom(atom_a, eff_ic)
+        pos_b = cls._expand_pos_atom(atom_b, eff_ic)
+        if pos_a is not None and pos_b is not None:
+            return pos_a.isdisjoint(pos_b)
+        if pos_a is not None:
+            re_b = cls._compile_atom_re(atom_b, eff_ic)
+            return re_b is not None and all(re_b.fullmatch(ch) is None for ch in pos_a)
+        if pos_b is not None:
+            re_a = cls._compile_atom_re(atom_a, eff_ic)
+            return re_a is not None and all(re_a.fullmatch(ch) is None for ch in pos_b)
+
+        return (
+            (kind_a == &#34;IN&#34; and kind_b == &#34;CATEGORY&#34; and cls._neg_in_excludes_category(atom_a, val_b))
+            or (kind_b == &#34;IN&#34; and kind_a == &#34;CATEGORY&#34; and cls._neg_in_excludes_category(atom_b, val_a))
+        )
+
+    @staticmethod
+    def _merge_prev_repeats(list_a: list, list_b: list) -&gt; list:
+        merged = list(list_a)
+        for item in list_b:
+            if item not in merged:
+                merged.append(item)
+        return merged
+
+    @classmethod
+    def _walk_keepalive_prompt_ast(
+        cls,
+        items,
+        cur_ic: bool,
+        in_rep: bool,
+        prev_repeats: list,
+        any_unbounded: int,
+        maxrepeat: int,
+        total_repeats: list[int],
+    ) -&gt; tuple[list, int]:
+        &#34;&#34;&#34;Validate prompt AST against nested, overlapping, and backreferenced ReDoS constructs.&#34;&#34;&#34;
+        for op, av in items:
+            op_name = getattr(op, &#34;name&#34;, str(op))
+            if op_name.startswith(&#34;GROUPREF&#34;):
+                raise ValueError(&#34;Backreferences are disallowed in prompt regex&#34;)
+            if op_name in (&#34;MAX_REPEAT&#34;, &#34;MIN_REPEAT&#34;, &#34;POSSESSIVE_REPEAT&#34;):
+                lo, hi, sub = av
+                if hi != maxrepeat and hi &gt; 64:
+                    raise ValueError(&#34;Bounded repetition exceeds maximum of 64&#34;)
+                is_multi = hi == maxrepeat or hi &gt; 1
+                if is_multi:
+                    total_repeats[0] += 1
+                    if total_repeats[0] &gt; 16:
+                        raise ValueError(&#34;Too many repetitions in prompt regex&#34;)
+                    if in_rep:
+                        raise ValueError(&#34;Nested repetition in prompt regex&#34;)
+                    if hasattr(sub, &#34;getwidth&#34;) and sub.getwidth()[0] == 0:
+                        raise ValueError(&#34;Zero-width-capable repetition in prompt regex&#34;)
+                    if hi == maxrepeat and cls._ast_contains_any(sub):
+                        any_unbounded += 1
+                        if any_unbounded &gt; 1:
+                            raise ValueError(&#34;Multiple unbounded wildcard repetitions on path&#34;)
+                    cur_atom = cls._unwrap_repeat_atom(sub, cur_ic)
+                    for prev_atom in prev_repeats:
+                        if not cls._atoms_disjoint(prev_atom, cur_atom):
+                            raise ValueError(&#34;Adjacent overlapping repetitions in prompt regex&#34;)
+                    _, any_unbounded = cls._walk_keepalive_prompt_ast(
+                        sub,
+                        cur_ic,
+                        True,
+                        [],
+                        any_unbounded,
+                        maxrepeat,
+                        total_repeats,
+                    )
+                    if lo == 0:
+                        prev_repeats = cls._merge_prev_repeats(prev_repeats, [cur_atom])
+                    else:
+                        prev_repeats = [cur_atom]
+                else:
+                    sub_prev, any_unbounded = cls._walk_keepalive_prompt_ast(
+                        sub,
+                        cur_ic,
+                        in_rep,
+                        prev_repeats,
+                        any_unbounded,
+                        maxrepeat,
+                        total_repeats,
+                    )
+                    if lo == 0:
+                        prev_repeats = cls._merge_prev_repeats(prev_repeats, sub_prev)
+                    else:
+                        prev_repeats = sub_prev
+            elif op_name == &#34;SUBPATTERN&#34;:
+                add_flags, del_flags, sub_items = cls._unpack_subpattern(av)
+                sub_ic = (
+                    cur_ic or bool(add_flags &amp; re.IGNORECASE)
+                ) and not bool(del_flags &amp; re.IGNORECASE)
+                prev_repeats, any_unbounded = cls._walk_keepalive_prompt_ast(
+                    sub_items,
+                    sub_ic,
+                    in_rep,
+                    prev_repeats,
+                    any_unbounded,
+                    maxrepeat,
+                    total_repeats,
+                )
+            elif op_name == &#34;ATOMIC_GROUP&#34;:
+                prev_repeats, any_unbounded = cls._walk_keepalive_prompt_ast(
+                    av,
+                    cur_ic,
+                    in_rep,
+                    prev_repeats,
+                    any_unbounded,
+                    maxrepeat,
+                    total_repeats,
+                )
+            elif op_name == &#34;BRANCH&#34;:
+                if in_rep:
+                    raise ValueError(&#34;Alternation inside repetition in prompt regex&#34;)
+                merged_prev: list = []
+                max_any = any_unbounded
+                for branch in av[1]:
+                    b_prev, b_any = cls._walk_keepalive_prompt_ast(
+                        branch,
+                        cur_ic,
+                        in_rep,
+                        list(prev_repeats),
+                        any_unbounded,
+                        maxrepeat,
+                        total_repeats,
+                    )
+                    merged_prev = cls._merge_prev_repeats(merged_prev, b_prev)
+                    max_any = max(max_any, b_any)
+                prev_repeats = merged_prev
+                any_unbounded = max_any
+            elif op_name in (&#34;ASSERT&#34;, &#34;ASSERT_NOT&#34;):
+                _, any_unbounded = cls._walk_keepalive_prompt_ast(
+                    av[1],
+                    cur_ic,
+                    in_rep,
+                    [],
+                    any_unbounded,
+                    maxrepeat,
+                    total_repeats,
+                )
+            elif op_name == &#34;AT&#34;:
+                continue
+            elif op_name in (&#34;LITERAL&#34;, &#34;NOT_LITERAL&#34;, &#34;IN&#34;, &#34;ANY&#34;, &#34;CATEGORY&#34;):
+                prev_repeats = []
+            else:
+                raise ValueError(f&#34;Unsupported regex AST opcode: {op_name}&#34;)
+        return prev_repeats, any_unbounded
+
+    @classmethod
+    def _compile_safe_keepalive_prompt_regex(cls, raw_prompt: str) -&gt; re.Pattern[str] | None:
+        &#34;&#34;&#34;Compile a prompt regex safely in linear-time O(N), failing closed on unsafe input.&#34;&#34;&#34;
+        try:
+            decoded = cls._decode_keepalive_prompt_escapes(raw_prompt)
+            re_parser = getattr(re, &#34;_parser&#34;, None)
+            if re_parser is None:
+                import sre_parse as re_parser
+
+            parsed = re_parser.parse(decoded)
+            verbose = bool(parsed.state.flags &amp; re.VERBOSE)
+            cls._validate_keepalive_syntactic_groups(decoded, verbose)
+            init_ic = bool(parsed.state.flags &amp; re.IGNORECASE)
+            cls._walk_keepalive_prompt_ast(
+                parsed,
+                init_ic,
+                False,
+                [],
+                0,
+                re_parser.MAXREPEAT,
+                [0],
+            )
+            return re.compile(decoded)
+        except (re.error, ValueError) as exc:
+            _LOGGER.debug(&#34;Rejected unsafe/invalid keepalive prompt regex: %s&#34;, exc)
+            return None
+
+    def _get_keepalive_prompt_regex(self) -&gt; re.Pattern[str] | None:
+        &#34;&#34;&#34;Return compiled prompt regex for this node, or None if invalid/unsafe.&#34;&#34;&#34;
+        raw_prompt = (
+            self.tags.get(&#34;prompt&#34;) if isinstance(getattr(self, &#34;tags&#34;, None), dict) else None
+        )
+        if raw_prompt is None or (isinstance(raw_prompt, (str, bytes)) and not raw_prompt.strip()):
+            return self._DEFAULT_KEEPALIVE_PROMPT_RE
+        if isinstance(raw_prompt, bytes):
+            raw_prompt_str = raw_prompt.decode(&#34;utf-8&#34;, errors=&#34;replace&#34;)
+        elif isinstance(raw_prompt, str):
+            raw_prompt_str = raw_prompt
+        else:
+            return None
+        if len(raw_prompt_str) &gt; self._MAX_KEEPALIVE_PROMPT_CHARS:
+            return None
+
+        lock, _ = self._ensure_keepalive_sync_primitives()
+        with lock:
+            cache = self._keepalive_prompt_cache
+            if raw_prompt_str in cache:
+                return cache[raw_prompt_str]
+            compiled = self._compile_safe_keepalive_prompt_regex(raw_prompt_str)
+            if len(cache) &gt;= 32:
+                cache.clear()
+            cache[raw_prompt_str] = compiled
+            return compiled
+
+    def _should_send_keepalive(self) -&gt; bool:
+        &#34;&#34;&#34;Validate session, PTY liveness, terminal state, and prompt readiness before Ctrl+E.&#34;&#34;&#34;
+        try:
+            lock, state = self._ensure_keepalive_sync_primitives()
+            with lock:
+                if not self._is_keepalive_session_eligible():
+                    return False
+                alive, child_fd = self._is_keepalive_child_alive()
+                if not alive:
+                    return False
+                if self._is_child_connpy_active(child_fd):
+                    return False
+
+                snap = self._snapshot_mylog_bytes()
+                if snap is None:
+                    return False
+                mylog_obj, raw_bytes = snap
+                if state[&#34;mylog_id&#34;] != id(mylog_obj) or len(raw_bytes) &lt; state[&#34;scan_offset&#34;]:
+                    state[&#34;mylog_id&#34;] = id(mylog_obj)
+                    state[&#34;scan_offset&#34;] = 0
+                    state[&#34;alt_screen_active&#34;] = False
+                    state[&#34;pre_auth_baseline_len&#34;] = 0
+                if not raw_bytes:
+                    return False
+
+                delta = raw_bytes[state[&#34;scan_offset&#34;]:]
+                m_inc = self._TRAILING_INCOMPLETE_ALT_RE.search(delta)
+                complete = delta[:m_inc.start()] if m_inc is not None else delta
+                state[&#34;scan_offset&#34;] += len(complete)
+
+                for match in self._ALT_SCREEN_CSI_RE.finditer(complete):
+                    if match.group(1) is None:
+                        state[&#34;alt_screen_active&#34;] = False
+                    else:
+                        is_enter = match.group(2) == b&#34;h&#34;
+                        for param in match.group(1).split(b&#34;;&#34;):
+                            if param in (b&#34;47&#34;, b&#34;1047&#34;, b&#34;1049&#34;):
+                                state[&#34;alt_screen_active&#34;] = is_enter
+
+                if state[&#34;alt_screen_active&#34;] or m_inc is not None:
+                    return False
+
+                if (
+                    getattr(self, &#34;missingtext&#34;, False)
+                    and len(raw_bytes) &lt;= state[&#34;pre_auth_baseline_len&#34;]
+                ):
+                    return False
+
+                if len(raw_bytes) &gt; self._KEEPALIVE_TAIL_BYTES:
+                    tail_bytes = raw_bytes[-self._KEEPALIVE_TAIL_BYTES:]
+                    skip = 0
+                    while skip &lt; 3 and skip &lt; len(tail_bytes) and (tail_bytes[skip] &amp; 0xC0) == 0x80:
+                        skip += 1
+                    if skip:
+                        tail_bytes = tail_bytes[skip:]
+                else:
+                    tail_bytes = raw_bytes
+
+                tail_str = tail_bytes.decode(&#34;utf-8&#34;, errors=&#34;replace&#34;)
+                last_nl = tail_str.rfind(&#34;\n&#34;)
+                last_raw_seg = tail_str[last_nl + 1:] if last_nl != -1 else tail_str
+                seg_clean = self._logclean(last_raw_seg, True) or &#34;&#34;
+                if (
+                    last_nl != -1
+                    and not seg_clean.strip()
+                    and not self._VERTICAL_CURSOR_UP_RE.search(last_raw_seg)
+                ):
+                    return False
+
+                cleaned_tail = self._logclean(tail_str, True) or &#34;&#34;
+                non_empty = [ln for ln in cleaned_tail.split(&#34;\n&#34;) if ln.strip()]
+                if not non_empty:
+                    return False
+                active_line = non_empty[-1][-self._MAX_KEEPALIVE_LINE_CHARS:]
+
+                if self._KEEPALIVE_BLOCKED_TAIL_RE.search(active_line):
+                    return False
+
+                prompt_re = self._get_keepalive_prompt_regex()
+                if prompt_re is None:
+                    return False
+
+                matched = bool(prompt_re.search(active_line))
+                if not matched:
+                    m_sp = self._TRAILING_SPACE_BEFORE_ANSI_RE.search(last_raw_seg)
+                    if m_sp is not None:
+                        trailing_ws = m_sp.group(0)[0]
+                        matched = bool(
+                            prompt_re.search((active_line + trailing_ws)[-self._MAX_KEEPALIVE_LINE_CHARS:])
+                        )
+                if not matched:
+                    return False
+
+                if getattr(self, &#34;missingtext&#34;, False):
+                    self.missingtext = False
+                    state[&#34;pre_auth_baseline_len&#34;] = 0
+                return True
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug(&#34;Keepalive readiness check failed: %s&#34;, exc)
+            return False
+
     @MethodHook
     def _keepalive(self):
-        #Send keepalive ctrl+e when idletime passed without new inputs on interact
+        # Send keepalive ctrl+e when idletime passed without new inputs on interact
+        if not self._is_keepalive_session_eligible():
+            return
         self.lastinput = time()
-        while True:
-            if time() - self.lastinput &gt;= self.idletime:
-                self.child.sendcontrol(&#34;e&#34;)
-                self.lastinput = time()
+        t = threading.current_thread()
+        while getattr(t, &#34;do_run&#34;, True):
+            if self._is_local_protocol():
+                break
+            alive, _ = self._is_keepalive_child_alive()
+            if not alive:
+                break
+            idle_budget = self._effective_keepalive_idletime()
+            if idle_budget &lt;= 0.0:
+                sleep(1)
+                continue
+            raw_last = getattr(self, &#34;lastinput&#34;, None)
+            if isinstance(raw_last, bool) or not isinstance(raw_last, (int, float)):
+                last_in = time()
+                self.lastinput = last_in
+            else:
+                last_in = float(raw_last)
+            if time() - last_in &gt;= idle_budget and self._should_send_keepalive():
+                try:
+                    self.child.sendcontrol(&#34;e&#34;)
+                    self.lastinput = time()
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug(&#34;Keepalive sendcontrol failed: %s&#34;, exc)
+                    alive_after, _ = self._is_keepalive_child_alive()
+                    if not alive_after:
+                        break
             sleep(1)
 
 
@@ -5234,7 +6174,7 @@ class node:
 
         # Always initialize self.mylog to capture terminal context for the AI Copilot
         if not hasattr(self, &#39;mylog&#39;):
-            self.mylog = io.BytesIO()
+            self.mylog = self._ThreadSafeBytesIO()
             
         if not async_mode:
             self.child.logfile_read = self.mylog
@@ -5247,7 +6187,8 @@ class node:
             log_thread.start()
         if getattr(self, &#34;missingtext&#34;, False) and not async_mode:
             print(self.child.after.decode(), end=&#34;&#34;)
-        if self.idletime &gt; 0 and not async_mode:
+        self._reset_keepalive_state()
+        if self._is_keepalive_session_eligible() and not async_mode:
             x = threading.Thread(target=self._keepalive)
             x.daemon = True
             x.start()
@@ -5316,7 +6257,9 @@ class node:
                 await local_stream.write(b&#39;\r\n&#39; + ghost_buffer)
                 if hasattr(self, &#39;mylog&#39;):
                     self.mylog.write(b&#39;\n&#39; + ghost_buffer)
-                    
+
+            self._mark_keepalive_pre_auth_baseline()
+
             self.child.buffer = b&#39;&#39;
             self.child.before = b&#39;&#39;
             
@@ -5446,14 +6389,33 @@ class node:
                         break
                         
             async def keepalive_task():
+                if not self._is_keepalive_session_eligible():
+                    return
                 while True:
                     await asyncio.sleep(1)
-                    if time() - self.lastinput &gt;= self.idletime:
+                    if self._is_local_protocol():
+                        break
+                    alive, _ = self._is_keepalive_child_alive()
+                    if not alive:
+                        break
+                    idle_budget = self._effective_keepalive_idletime()
+                    if idle_budget &lt;= 0.0:
+                        continue
+                    raw_last = getattr(self, &#34;lastinput&#34;, None)
+                    if isinstance(raw_last, bool) or not isinstance(raw_last, (int, float)):
+                        last_in = time()
+                        self.lastinput = last_in
+                    else:
+                        last_in = float(raw_last)
+                    if time() - last_in &gt;= idle_budget and self._should_send_keepalive():
                         try:
                             self.child.sendcontrol(&#34;e&#34;)
                             self.lastinput = time()
                         except Exception as exc:  # noqa: BLE001
                             _LOGGER.debug(&#34;Keepalive sendcontrol failed: %s&#34;, exc)
+                            alive_after, _ = self._is_keepalive_child_alive()
+                            if not alive_after:
+                                break
                             
             async def savelog_task():
                 prev_size = 0
@@ -5502,7 +6464,7 @@ class node:
                 ]
                 if self.protocol == &#34;local&#34;:
                     tasks.append(asyncio.create_task(pwd_tracker_task()))
-                if self.idletime &gt; 0:
+                if self._is_keepalive_session_eligible():
                     tasks.append(asyncio.create_task(keepalive_task()))
                 if hasattr(self, &#39;logfile&#39;) and hasattr(self, &#39;mylog&#39;):
                     tasks.append(asyncio.create_task(savelog_task()))
@@ -6303,10 +7265,113 @@ class node:
                     re.IGNORECASE,
                 ):
                     raise ValueError(&#34;Options cannot contain LocalCommand or ProxyCommand&#34;)
+                if any(ch in opts for ch in (&#34;\x00&#34;, &#34;\r&#34;, &#34;\n&#34;)):
+                    raise ValueError(&#34;Options cannot contain newlines or null bytes&#34;)
                 try:
-                    shlex.split(opts)
+                    opt_tokens = shlex.split(opts)
                 except ValueError as exc:
                     raise ValueError(&#34;Invalid options: unbalanced quotes&#34;) from exc
+
+                ssh_short_flags = frozenset({
+                    &#34;i&#34;, &#34;o&#34;, &#34;F&#34;, &#34;J&#34;, &#34;c&#34;, &#34;l&#34;, &#34;m&#34;, &#34;L&#34;, &#34;R&#34;, &#34;D&#34;, &#34;W&#34;,
+                    &#34;b&#34;, &#34;E&#34;, &#34;S&#34;, &#34;w&#34;, &#34;A&#34;, &#34;X&#34;, &#34;Y&#34;, &#34;t&#34;, &#34;T&#34;, &#34;N&#34;, &#34;f&#34;, &#34;v&#34;, &#34;q&#34;,
+                })
+                valid_mosh_bool_long = frozenset({
+                    &#34;--ssh-agent&#34;,
+                    &#34;--no-ssh-agent&#34;,
+                    &#34;--ssh-pty&#34;,
+                    &#34;--no-ssh-pty&#34;,
+                    &#34;--init&#34;,
+                    &#34;--no-init&#34;,
+                    &#34;--predict-overwrite&#34;,
+                    &#34;--no-predict-overwrite&#34;,
+                    &#34;--local&#34;,
+                })
+                valid_mosh_val_long = frozenset({
+                    &#34;--predict&#34;,
+                    &#34;--family&#34;,
+                    &#34;--port&#34;,
+                    &#34;--bind-server&#34;,
+                    &#34;--experimental-remote-ip&#34;,
+                })
+
+                for tok in opt_tokens:
+                    if tok == &#34;--&#34;:
+                        raise ValueError(&#34;Options cannot contain end-of-options &#39;--&#39; for mosh&#34;)
+                    if len(tok) &gt; 1 and tok[0] in (&#34;-&#34;, &#34;+&#34;):
+                        prefix = &#34;--&#34; if tok.startswith(&#34;--&#34;) else tok[0]
+                        rest = tok[len(prefix):]
+                        opt_name, has_eq, _ = rest.partition(&#34;=&#34;)
+                        opt_lc = opt_name.lower()
+
+                        if (
+                            prefix == &#34;-&#34;
+                            and not has_eq
+                            and rest[0] == &#34;c&#34;
+                            and (rest == &#34;c&#34; or not &#34;client&#34;.startswith(opt_lc))
+                        ):
+                            raise ValueError(
+                                &#34;SSH option &#39;-c&#39; is not valid in mosh &#39;options&#39; &#34;
+                                &#34;(and cannot override --client); use &#39;tags.mosh_ssh_options&#39; instead&#34;
+                            )
+                        if prefix == &#34;-&#34; and not has_eq and rest[0] == &#34;S&#34;:
+                            raise ValueError(
+                                &#34;SSH option &#39;-S&#39; is not valid in mosh &#39;options&#39;; &#34;
+                                &#34;use &#39;tags.mosh_ssh_options&#39; instead&#34;
+                            )
+                        if opt_lc and any(
+                            target.startswith(opt_lc) for target in (&#34;client&#34;, &#34;server&#34;, &#34;ssh&#34;)
+                        ):
+                            raise ValueError(
+                                &#34;Options cannot override --ssh, --server or --client for mosh&#34;
+                            )
+                        if prefix in (&#34;-&#34;, &#34;+&#34;) and rest[0] in ssh_short_flags:
+                            bad_flag = f&#34;-{rest[0]}&#34;
+                            raise ValueError(
+                                f&#34;SSH option &#39;{bad_flag}&#39; is not valid in mosh &#39;options&#39;; &#34;
+                                &#34;use &#39;tags.mosh_ssh_options&#39; instead&#34;
+                            )
+
+                if not self._is_unsafe_allowed():
+                    idx = 0
+                    while idx &lt; len(opt_tokens):
+                        tok = opt_tokens[idx]
+                        if tok in (&#34;-a&#34;, &#34;-n&#34;, &#34;-4&#34;, &#34;-6&#34;) or tok in valid_mosh_bool_long:
+                            idx += 1
+                        elif tok == &#34;-p&#34; or tok in valid_mosh_val_long:
+                            if idx + 1 &gt;= len(opt_tokens):
+                                raise ValueError(f&#34;Missing argument for mosh option &#39;{tok}&#39;&#34;)
+                            val = opt_tokens[idx + 1]
+                            if not val or val[0] in (&#34;-&#34;, &#34;+&#34;):
+                                raise ValueError(f&#34;Invalid argument for mosh option &#39;{tok}&#39;&#34;)
+                            if tok in (&#34;-p&#34;, &#34;--port&#34;) and not re.fullmatch(
+                                r&#34;\d+(?::\d+)?&#34;, val, re.ASCII
+                            ):
+                                raise ValueError(
+                                    f&#34;Invalid UDP port in mosh option &#39;{tok}&#39;: &#39;{val}&#39;&#34;
+                                )
+                            idx += 2
+                        elif tok.startswith(&#34;-p&#34;) and len(tok) &gt; 2:
+                            val = tok[3:] if tok.startswith(&#34;-p=&#34;) else tok[2:]
+                            if not re.fullmatch(r&#34;\d+(?::\d+)?&#34;, val, re.ASCII):
+                                raise ValueError(
+                                    f&#34;Invalid UDP port in mosh option &#39;-p&#39;: &#39;{val}&#39;&#34;
+                                )
+                            idx += 1
+                        elif tok.startswith(&#34;--&#34;) and &#34;=&#34; in tok:
+                            k, _, v = tok.partition(&#34;=&#34;)
+                            if k not in valid_mosh_val_long or not v:
+                                raise ValueError(f&#34;Unsupported or invalid mosh option: &#39;{tok}&#39;&#34;)
+                            if k == &#34;--port&#34; and not re.fullmatch(
+                                r&#34;\d+(?::\d+)?&#34;, v, re.ASCII
+                            ):
+                                raise ValueError(
+                                    f&#34;Invalid UDP port in mosh option &#39;--port&#39;: &#39;{v}&#39;&#34;
+                                )
+                            idx += 1
+                        else:
+                            raise ValueError(f&#34;Unsupported mosh option in options: &#39;{tok}&#39;&#34;)
+
                 cmd_parts.append(opts)
 
         user_host = f&#34;{eff_user}@{self.host}&#34; if eff_user else self.host
@@ -6809,21 +7874,109 @@ class node:
         if self.logs != &#39;&#39;:
             self.logfile = self._logfile()
         default_prompt = r&#39;&gt;$|#$|\$$|&gt;.$|#.$|\$.$&#39;
-        prompt = tags_dict.get(&#34;prompt&#34;, default_prompt) if tags_dict else default_prompt
+        raw_prompt = tags_dict.get(&#34;prompt&#34;) if tags_dict else None
+        prompt = raw_prompt if isinstance(raw_prompt, str) and raw_prompt else default_prompt
         password_prompt = (
             r&#39;[pP]assword:|[uU]sername:&#39; if effective_protocol != &#39;telnet&#39; else r&#39;[pP]assword:&#39;
         )
-        prompt_unanchored = &#34;|&#34;.join(t.removesuffix(&#34;$&#34;) for t in prompt.split(&#34;|&#34;))
-        mosh_prompt = r&#34;(?:&#34; + prompt_unanchored + r&#34;)\s*(?:\x1b\[[0-9;?]*[a-zA-Z])*$&#34;
+
+        _unicode_esc_re = re.compile(r&#34;(\\\\)|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})&#34;)
+        _ansi_seq = r&#34;(?:\x1b\[[0-9;?]{0,64}[a-zA-Z]|\x1b\([0-9A-Za-z])&#34;
+        _mosh_anchored_tail = rf&#34;(?-x:[\x20\t]{{0,16}}(?:{_ansi_seq}[\x20\t]{{0,16}}){{0,32}})$&#34;
+        _user_anchored_tail = rf&#34;(?-x:(?:[\x20\t]{{0,16}}(?:{_ansi_seq}[\x20\t]{{0,16}}){{1,32}})?)$&#34;
+
+        def _decode_unicode_escapes(pat_str: str) -&gt; str:
+            def _repl(m: re.Match[str]) -&gt; str:
+                if m.group(1):
+                    return m.group(1)
+                hex_str = m.group(2) or m.group(3)
+                cp = int(hex_str, 16)
+                if cp &gt; 0x10FFFF or 0xD800 &lt;= cp &lt;= 0xDFFF:
+                    return m.group(0)
+                if cp &lt; 0x80:
+                    return f&#34;\\x{cp:02x}&#34;
+                return chr(cp)
+
+            return _unicode_esc_re.sub(_repl, pat_str)
+
+        def _split_top_level_branches(pat_str: str) -&gt; list[str]:
+            branches: list[str] = []
+            in_char_class = False
+            class_first = 0
+            paren_depth = 0
+            start = 0
+            i = 0
+            n = len(pat_str)
+            while i &lt; n:
+                ch = pat_str[i]
+                if ch == &#34;\\&#34; and i + 1 &lt; n:
+                    i += 2
+                    continue
+                if in_char_class:
+                    if ch == &#34;]&#34; and i &gt; class_first:
+                        in_char_class = False
+                    i += 1
+                    continue
+                if ch == &#34;[&#34;:
+                    in_char_class = True
+                    class_first = i + 2 if (i + 1 &lt; n and pat_str[i + 1] == &#34;^&#34;) else i + 1
+                elif ch == &#34;(&#34;:
+                    paren_depth += 1
+                elif ch == &#34;)&#34; and paren_depth &gt; 0:
+                    paren_depth -= 1
+                elif ch == &#34;|&#34; and paren_depth == 0:
+                    branches.append(pat_str[start:i])
+                    start = i + 1
+                i += 1
+            branches.append(pat_str[start:])
+            return branches
+
+        def _has_unescaped_trailing_dollar(branch: str) -&gt; bool:
+            if not branch.endswith(&#34;$&#34;):
+                return False
+            num_bs = len(branch) - 1 - len(branch[:-1].rstrip(&#34;\\&#34;))
+            return (num_bs % 2) == 0
+
+        def _adapt_prompt_pattern(raw_pat: str, anchored_tail: str) -&gt; str:
+            decoded = _decode_unicode_escapes(raw_pat)
+            leading_flags = &#34;&#34;
+            m_flags = re.match(r&#34;^\(\?([aiLmsux]+)\)&#34;, decoded)
+            if m_flags:
+                clean_flags = m_flags.group(1).replace(&#34;u&#34;, &#34;&#34;).replace(&#34;L&#34;, &#34;&#34;)
+                if clean_flags:
+                    leading_flags = f&#34;(?{clean_flags})&#34;
+                decoded = decoded[m_flags.end():]
+
+            branches = _split_top_level_branches(decoded)
+            out_parts: list[str] = []
+            anchored_run: list[str] = []
+
+            def _flush_anchored() -&gt; None:
+                if anchored_run:
+                    joined = &#34;|&#34;.join(anchored_run)
+                    out_parts.append(f&#34;(?:{joined}){anchored_tail}&#34;)
+                    anchored_run.clear()
+
+            for br in branches:
+                if _has_unescaped_trailing_dollar(br):
+                    anchored_run.append(br[:-1])
+                else:
+                    _flush_anchored()
+                    out_parts.append(br)
+            _flush_anchored()
+            return leading_flags + &#34;|&#34;.join(out_parts)
 
         def _precompile_user_pat(pat_str: str):
+            decoded = _decode_unicode_escapes(pat_str)
             try:
-                pat_str.encode(&#34;ascii&#34;)
+                decoded.encode(&#34;ascii&#34;)
             except UnicodeEncodeError:
-                return re.compile(pat_str.encode(&#34;utf-8&#34;), re.DOTALL)
-            return pat_str
+                return re.compile(decoded.encode(&#34;utf-8&#34;), re.DOTALL)
+            return decoded
 
-        user_prompt_pat = _precompile_user_pat(prompt)
+        user_prompt = _adapt_prompt_pattern(prompt, _user_anchored_tail)
+        mosh_prompt = _adapt_prompt_pattern(prompt, _mosh_anchored_tail)
+        user_prompt_pat = _precompile_user_pat(user_prompt)
         mosh_prompt_pat = _precompile_user_pat(mosh_prompt)
 
         expects = {
@@ -6928,22 +8081,22 @@ class node:
             &#39;yes/no&#39;,
             r&#39;(?:ssh: connect to host .* port .*: Connection refused|Connection refused)&#39;,
             r&#39;(?:(?:ssh|mosh): .*supported|Permission denied \([^)\r\n]{1,256}\)\.)&#39;,
-            r&#39;(?:(?:ssh|mosh): (?:Invalid|usage)|Unknown option:)&#39;,
+            r&#39;(?:(?:ssh|mosh): (?:Invalid|usage)|Unknown option:[^\r\n]{0,256})&#39;,
             &#39;ssh-keygen.*&#34;&#39;,
             r&#39;(?:ssh: connect to host .* port .*: Connection timed out|mosh: .* timed out)&#39;,
             r&#39;(?:ssh|mosh): .*unavailable&#39;,
-            r&#39;(?:Connection to .* closed|Connection closed by remote host)&#39;,
+            r&#39;(?:Connection to [^\r\n]{1,256} closed[^\r\n]{0,64}|Connection closed by (?:remote host|foreign host|UNKNOWN\b[^\r\n]{0,256}))&#39;,
             password_prompt,
             mosh_prompt_pat,
             &#39;suspend&#39;,
             pexpect.EOF,
             pexpect.TIMEOUT,
             &#34;No route to host&#34;,
-            &#34;resolve hostname&#34;,
+            r&#39;(?i:resolve hostname[^\r\n]{0,256}|could not get canonical name[^\r\n]{0,256}|Name or service not known[^\r\n]{0,256}|Temporary failure in name resolution[^\r\n]{0,256}|No address associated with hostname[^\r\n]{0,256})&#39;,
             r&#39;(?:ssh|mosh): .*no matching&#39;,
             r&#34;[bB]ad (owner|permissions)&#34;,
             &#34;mosh-server:.*not found|command not found&#34;,
-            r&#34;(?:Did not find mosh server startup message|(?:mosh: )?Nothing received from server on UDP port \d+\.?|Nothing received from server)&#34;,
+            r&#34;(?:Did not find mosh server startup message[^\r\n]{0,256}|Did not find remote IP address[^\r\n]{0,256}|(?:mosh: )?Nothing received from server on UDP port \d+\.?|Nothing received from server)&#34;,
             &#34;needs a UTF-8 native locale to run|requires a UTF-8 locale|locale.*not available&#34;,
             r&#34;(?im:^Enter passphrase for key\b[^\r\n]{0,256}:)&#34;,
         ]
@@ -7373,29 +8526,33 @@ class node:
                             break
 
                         transport_error_seen = not is_perm_denied
-                        after = _to_str(after_bytes)
-                        before = _to_str(before_bytes)
-                        readline_val = _to_str(child.readline())
+                        raw_after = _to_str(after_bytes)
+                        raw_before = _to_str(before_bytes)
+                        raw_readline = _to_str(child.readline())
                         if effective_protocol == &#34;mosh&#34;:
-                            after = self._logclean(after, True)
-                            before = self._logclean(before, True)
-                            readline_val = self._logclean(readline_val, True)
-                        if (
-                            effective_protocol == &#34;mosh&#34;
-                            and results == 18
-                            and (&#34;Nothing received from server&#34; in after or &#34;Nothing received from server&#34; in before)
-                        ):
-                            err_msg = (
-                                after.strip()
-                                if &#34;Nothing received from server&#34; in after
-                                else before.strip()
+                            after = self._logclean(raw_after, True)
+                            before = self._logclean(raw_before, True)
+                            if results == 18 and (
+                                &#34;Nothing received from server&#34; in after
+                                or &#34;Nothing received from server&#34; in before
+                            ):
+                                err_msg = (
+                                    after.strip()
+                                    if &#34;Nothing received from server&#34; in after
+                                    else before.strip()
+                                )
+                                return _redact_known_secrets(
+                                    f&#34;Connection failed code: {results}\n{err_msg} — UDP traffic is blocked or unreachable. Verify firewall rules for UDP ports (60000-61000 or mosh_udp_port).&#34;,
+                                    raw_secrets,
+                                )
+                            combined_err = self._logclean(
+                                f&#34;{raw_before.lstrip()}{raw_after}{raw_readline}&#34;,
+                                True,
                             )
-                            return _redact_known_secrets(
-                                f&#34;Connection failed code: {results}\n{err_msg} — UDP traffic is blocked or unreachable. Verify firewall rules for UDP ports (60000-61000 or mosh_udp_port).&#34;,
-                                raw_secrets,
-                            )
+                        else:
+                            combined_err = f&#34;{raw_before.lstrip()}{raw_after}{raw_readline}&#34;
                         return _redact_known_secrets(
-                            f&#34;Connection failed code: {results}\n{before.lstrip()}{after}{readline_val}&#34;.rstrip(),
+                            f&#34;Connection failed code: {results}\n{combined_err}&#34;.rstrip(),
                             raw_secrets,
                         )
 
@@ -7533,11 +8690,11 @@ class node:
                                         transport_error_seen = not is_pd
                                         b_str = _to_str(norm_buf[: m.start()])
                                         a_str = _to_str(m.group(0))
+                                        combined_err = f&#34;{b_str.lstrip()}{a_str}&#34;
                                         if effective_protocol == &#34;mosh&#34;:
-                                            b_str = self._logclean(b_str, True)
-                                            a_str = self._logclean(a_str, True)
+                                            combined_err = self._logclean(combined_err, True)
                                         return _redact_known_secrets(
-                                            f&#34;Connection failed code: {err_idx}\n{b_str.lstrip()}{a_str}&#34;.rstrip(),
+                                            f&#34;Connection failed code: {err_idx}\n{combined_err}&#34;.rstrip(),
                                             raw_secrets,
                                         )
                             if eof_perm_denied:
@@ -7576,6 +8733,20 @@ class node:
                                             secrets=raw_secrets,
                                         )
                                     )
+
+                            if effective_protocol != &#34;local&#34;:
+                                before_str = _to_str(before_bytes)
+                                if effective_protocol == &#34;mosh&#34;:
+                                    before_str = self._logclean(before_str, True)
+                                cleaned_before = (
+                                    before_str.replace(&#34;\r\n&#34;, &#34;\n&#34;).replace(&#34;\r&#34;, &#34;\n&#34;).strip()
+                                )
+                                eof_msg = &#34;Connection closed unexpectedly (EOF before prompt)&#34;
+                                body = f&#34;{cleaned_before}\n{eof_msg}&#34; if cleaned_before else eof_msg
+                                return _redact_known_secrets(
+                                    f&#34;Connection failed code: {results}\n{body}&#34;,
+                                    raw_secrets,
+                                )
 
                             try:
                                 child.sendline()
@@ -9039,7 +10210,7 @@ def test(
 <nav id="sidebar">
 <div class="toc">
 <ul>
-<li><a href="#connpy-v660">Connpy (v6.6.0)</a><ul>
+<li><a href="#connpy-v661">Connpy (v6.6.1)</a><ul>
 <li><a href="#quick-diagnostics-conn-status">Quick Diagnostics (conn status)</a></li>
 <li><a href="#1-ai-system-mcp-integration">1. 🤖 AI System &amp; MCP Integration</a><ul>
 <li><a href="#1a-terminal-copilot-ctrlspace">1a. Terminal Copilot (Ctrl+Space)</a></li>

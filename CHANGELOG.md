@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [6.6.1] - 2026-12-16
+
+### Fixed
+- **Mosh/SSH Connection & Prompt Handling (`TKT-019`)**: Prevented false-positive `Connected` returns on premature `pexpect.EOF` in passwordless/key-based remote sessions (`use_auth_chain=False`) with redacted captured output; expanded `expects["mosh"]` to capture `/usr/bin/mosh` wrapper DNS/remote-IP/close errors; hardened `_generate_mosh_cmd()` to reject SSH-only flags (`-i`, `-o`, `-F`, `-J`, `-c`, `-l`, etc.) and Perl `Getopt::Long` overrides in `options` while directing users to `tags.mosh_ssh_options`; and fixed `mosh_prompt`/`ssh` anchored & unanchored prompt compilation with linear-time `O(N)` CSI/charset ANSI tolerance and `\uXXXX` escape decoding.
+- **Interactive Keepalive Prompt & Session Guard (`TKT-018`)**: Restricted idle `Ctrl+E` keepalive across sync, async, and remote gRPC interactive sessions so it never starts on `protocol == "local"` sessions or injects bytes during manual login (`missingtext`), password/passphrase/MFA/form prompts, running commands, or alternate-screen TUIs, using thread-safe non-mutating `mylog` snapshots and `O(N)` AST prompt regex validation.
+
 ## [6.6.0] - 2026-12-13
 
 ### Security

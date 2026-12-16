@@ -5,7 +5,7 @@ r'''
 </p>
 
 
-# Connpy (v6.6.0)
+# Connpy (v6.6.1)
 [![](https://img.shields.io/pypi/v/connpy.svg?style=flat-square)](https://pypi.org/pypi/connpy/)
 [![](https://img.shields.io/pypi/pyversions/connpy.svg?style=flat-square)](https://pypi.org/pypi/connpy/)
 [![](https://img.shields.io/pypi/dm/connpy.svg?style=flat-square&cacheSeconds=86400)](https://pypi.org/pypi/connpy/)
@@ -232,7 +232,7 @@ Configure backup credentials (`fallback`) on nodes or `@profile` templates so in
 
 ### 4a. SSH / SFTP / Mosh / Telnet / kubectl / Docker / AWS SSM
 * **SSH / Telnet**: Native interactive and automated CLI protocols.
-* **Mosh**: Mobile Shell with roaming support, UDP range tuning (`mosh_udp_port`), and automatic SSH backend fallback for jumphosts, packet capture, and SFTP.
+* **Mosh**: Mobile Shell with roaming support, UDP range tuning (`mosh_udp_port`), SSH flags via `tags.mosh_ssh_options`, and automatic SSH backend fallback for jumphosts, packet capture, and SFTP.
 * **SFTP**: Transfer files over SSH or Mosh SSH fallback (`conn --sftp node`).
 * **Docker**: Connect directly to local container names or IDs.
 * **Kubernetes (`kubectl`)**: Exec into pods with configurable command and namespace options.
@@ -242,7 +242,7 @@ Configure backup credentials (`fallback`) on nodes or `@profile` templates so in
 Tunnel traffic through single or chained intermediate gateway nodes across SSH, Mosh, SSM, `kubectl`, and Docker jumphosts.
 
 ### 4c. Debug Mode, Keepalive, Logging
-Track connection handshakes (`conn --debug node`), set idle keepalive intervals (`conn config --keepalive 60`), and template session log filenames with `${id}`, `${unique}`, `${host}`, `${port}`, `${user}`, `${protocol}`, or `${date 'format'}`.
+Track connection handshakes (`conn --debug node`), set idle keepalive intervals (`conn config --keepalive 60`; `Ctrl+E` is sent only on authenticated remote interactive sessions sitting at the prompt), and template session log filenames with `${id}`, `${unique}`, `${host}`, `${port}`, `${user}`, `${protocol}`, or `${date 'format'}`.
 
 ### 4d. Adaptive Multi-Hop Timeouts
 Configure per-stage `connect_timeout` and `auth_timeout` budgets via node `tags` (`tags: { "connect_timeout": 20, "auth_timeout": 30 }`), MCP `run_commands` / `test_commands` parameters, or the Python API (`node.run(..., connect_timeout=20, auth_timeout=30)`). Connpy computes topological per-hop budgets automatically across chained `SSM` and `Jumphost` tunnels with bounded progress extensions on slow handshakes.
