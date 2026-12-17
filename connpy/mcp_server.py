@@ -2355,7 +2355,14 @@ class ConnpyMCPServer:
                         if isinstance(profiles.get("default"), dict)
                         else "ssh"
                     ) or "ssh"
-                ok_proto, proto_err = self.policy_engine.check_protocol_allowed(str(hop_proto))
+                hop_proto_norm = str(hop_proto).strip().lower() or "ssh"
+                if hop_proto_norm == "sftp":
+                    return (
+                        False,
+                        "denied",
+                        f"Jumphost '{hop_id}': protocol 'sftp' cannot be used as a jumphost (`ssh -W` forwarding unsupported)",
+                    )
+                ok_proto, proto_err = self.policy_engine.check_protocol_allowed(hop_proto_norm)
                 if not ok_proto:
                     return False, "denied", f"Jumphost '{hop_id}': {proto_err}"
                 nested_jh = hop_raw.get("jumphost", "")
@@ -2365,6 +2372,31 @@ class ConnpyMCPServer:
                     for sub in str(nested_jh).split(","):
                         if sub.strip():
                             queue.append((sub.strip(), depth + 1))
+        return True, "allowed", ""
+
+    def _authorize_jumphost_chain(
+        self,
+        snap: InventorySnapshot,
+        nid: str,
+        jh_val: str,
+        *,
+        mode: str,
+        legacy_trust_effective: bool,
+    ) -> tuple[bool, str, str]:
+        """Authorize a target's jumphost chain, always denying local protocol='sftp' hops."""
+        if not jh_val:
+            return True, "allowed", ""
+        if mode == "remote":
+            if not legacy_trust_effective:
+                return (
+                    False,
+                    "error",
+                    f"Remote mode cannot verify jumphost chain protocols for target '{nid}'",
+                )
+            return True, "allowed", ""
+        ok_jh, jh_status, jh_err = self._check_jumphost_chain_protocols(snap.config, jh_val)
+        if not ok_jh and (not legacy_trust_effective or jh_status == "denied"):
+            return False, ("denied" if jh_status == "denied" else "error"), jh_err
         return True, "allowed", ""
 
     def _fetch_target_metadata(
@@ -2446,6 +2478,7 @@ class ConnpyMCPServer:
         raw_nodes: str | list[str],
         commands: list[str],
         action: str = "run",
+        allow_sftp_protocol: bool = False,
     ) -> tuple[str, list[str], str, dict[str, dict[str, Any]], str | None]:
         """Resolve targets from snap, validate Axis B guards, and return pinned filter.
 
@@ -2456,7 +2489,11 @@ class ConnpyMCPServer:
         """
         decision_status, resolved, pinned, node_meta_map, err_msg, _ = (
             self._resolve_and_authorize_targets_detailed(
-                snap, raw_nodes, commands, action=action
+                snap,
+                raw_nodes,
+                commands,
+                action=action,
+                allow_sftp_protocol=allow_sftp_protocol,
             )
         )
         if decision_status == "elicit_required":
@@ -2469,6 +2506,7 @@ class ConnpyMCPServer:
         raw_nodes: str | list[str],
         commands: list[str],
         action: str = "run",
+        allow_sftp_protocol: bool = False,
     ) -> tuple[str, list[str], str, dict[str, dict[str, Any]], str | None, frozenset[str]]:
         """Resolve targets from snap, validate Axis B guards, and surface per-target elicit status.
 
@@ -2626,6 +2664,15 @@ class ConnpyMCPServer:
                 )
 
             proto = str(meta.get("protocol") or "ssh").strip().lower() or "ssh"
+            if proto == "sftp" and not allow_sftp_protocol:
+                return (
+                    "denied",
+                    resolved,
+                    "",
+                    node_meta_map,
+                    f"Permission denied for target '{nid}': protocol 'sftp' does not support shell command execution; use structured sftp_* MCP tools",
+                    frozenset(),
+                )
             ok_proto, proto_err = self.policy_engine.check_protocol_allowed(proto)
             if not ok_proto:
                 return (
@@ -2637,26 +2684,22 @@ class ConnpyMCPServer:
                     frozenset(),
                 )
 
-            if jh_val and not pol.legacy_trust_effective:
-                if mode == "remote":
-                    return (
-                        "error",
-                        resolved,
-                        "",
-                        node_meta_map,
-                        f"Remote mode cannot verify jumphost chain protocols for target '{nid}'",
-                        frozenset(),
-                    )
-                ok_jh, jh_status, jh_err = self._check_jumphost_chain_protocols(snap.config, jh_val)
-                if not ok_jh:
-                    return (
-                        "denied" if jh_status == "denied" else "error",
-                        resolved,
-                        "",
-                        node_meta_map,
-                        jh_err,
-                        frozenset(),
-                    )
+            ok_jh, jh_status, jh_err = self._authorize_jumphost_chain(
+                snap,
+                nid,
+                jh_val,
+                mode=mode,
+                legacy_trust_effective=pol.legacy_trust_effective,
+            )
+            if not ok_jh:
+                return (
+                    jh_status,
+                    resolved,
+                    "",
+                    node_meta_map,
+                    jh_err,
+                    frozenset(),
+                )
 
         # Step 4: Per-target command classification & write-folder enforcement
         secrets_cache: dict[str, set[str]] = {}
@@ -3489,7 +3532,7 @@ class ConnpyMCPServer:
             )
 
         decision_status, resolved, _, node_meta_map, err_msg = self._resolve_and_authorize_targets(
-            snap, nodes_filter, []
+            snap, nodes_filter, [], allow_sftp_protocol=True
         )
         evaluations: list[dict[str, Any]] = []
         cfg_dict = getattr(snap.config, "config", None)
@@ -3507,9 +3550,11 @@ class ConnpyMCPServer:
             meta = node_meta_map.get(nid, {})
             nsec = node_secrets_map.get(nid, set())
             actual_os = self._resolve_meta_os_name(meta, snap)
+            eff_proto = str(meta.get("protocol") or "ssh").strip().lower() or "ssh"
             evs = self._evaluate_explain_items_for_node(
                 nid=nid,
                 meta=meta,
+                proto=eff_proto,
                 commands=parsed_commands,
                 actual_os=actual_os,
                 os_override=os_name,
@@ -6288,6 +6333,7 @@ class ConnpyMCPServer:
         case_sensitive: bool,
         target_decision_status: str,
         target_err_msg: str | None,
+        proto: str | None = None,
     ) -> list[dict[str, Any]]:
         redact_on = bool(self.output_config.redact_secrets)
         actual_normalized_os = normalize_os_alias(actual_os)
@@ -6295,26 +6341,43 @@ class ConnpyMCPServer:
         eff_os = os_override or actual_os
         norm_eff_os = normalize_os_alias(eff_os)
         eff_os_fam = resolve_os_family(eff_os)
-        proto = str(meta.get("protocol") or "ssh").strip().lower() or "ssh"
+        eff_proto = (
+            str(proto).strip().lower()
+            if isinstance(proto, str) and proto.strip()
+            else (str(meta.get("protocol") or "ssh").strip().lower() or "ssh")
+        )
         results: list[dict[str, Any]] = []
         pending_shell_cmds: list[str] = []
 
         def _flush_shell_batch() -> None:
             if not pending_shell_cmds:
                 return
-            results.extend(
-                self._evaluate_commands_for_node(
-                    nid=nid,
-                    commands=list(pending_shell_cmds),
-                    actual_os=actual_os,
-                    os_override=os_override,
-                    known_secrets=known_secrets,
-                    case_sensitive=case_sensitive,
-                    target_decision_status=target_decision_status,
-                    target_err_msg=target_err_msg,
-                    action="run",
-                )
+            batch_evs = self._evaluate_commands_for_node(
+                nid=nid,
+                commands=list(pending_shell_cmds),
+                actual_os=actual_os,
+                os_override=os_override,
+                known_secrets=known_secrets,
+                case_sensitive=case_sensitive,
+                target_decision_status=target_decision_status,
+                target_err_msg=target_err_msg,
+                action="run",
             )
+            if eff_proto == "sftp":
+                sftp_shell_deny_reason = (
+                    f"Protocol 'sftp' on target '{nid}' does not support shell command execution; "
+                    "only structured sftp_* MCP tools are permitted"
+                )
+                red_sftp_reason, _ = redact_output(
+                    sftp_shell_deny_reason, known_secrets=known_secrets, enabled=redact_on
+                )
+                for ev in batch_evs:
+                    ev["allowed"] = False
+                    ev["decision"] = "denied"
+                    ev["requires_elicitation"] = False
+                    ev["reason"] = red_sftp_reason
+                    ev["warnings"] = []
+            results.extend(batch_evs)
             pending_shell_cmds.clear()
 
         for cmd in commands:
@@ -6338,12 +6401,12 @@ class ConnpyMCPServer:
                 requires_elicit = False
                 decision_str = "denied"
                 reason = target_err_msg or reason
-            elif proto not in SFTP_CAPABLE_PROTOCOLS:
+            elif eff_proto not in SFTP_CAPABLE_PROTOCOLS:
                 allowed = False
                 requires_elicit = False
                 decision_str = "denied"
                 reason = (
-                    f"Protocol '{proto}' does not support SFTP "
+                    f"Protocol '{eff_proto}' does not support SFTP "
                     f"(supported: {sorted(SFTP_CAPABLE_PROTOCOLS)})"
                 )
             elif sftp_tool in ("sftp_download", "sftp_upload") and not self._sftp_staging.enabled:
@@ -6558,24 +6621,15 @@ class ConnpyMCPServer:
             )
 
         jh_val = str(meta.get("jumphost") or "").strip()
-        if jh_val and not pol.legacy_trust_effective:
-            if mode == "remote":
-                return (
-                    "error",
-                    resolved_nid,
-                    meta,
-                    f"Remote mode cannot verify jumphost chain protocols for target '{resolved_nid}'",
-                    None,
-                )
-            ok_jh, jh_status, jh_err = self._check_jumphost_chain_protocols(snap.config, jh_val)
-            if not ok_jh:
-                return (
-                    "denied" if jh_status == "denied" else "error",
-                    resolved_nid,
-                    meta,
-                    jh_err,
-                    None,
-                )
+        ok_jh, jh_status, jh_err = self._authorize_jumphost_chain(
+            snap,
+            resolved_nid,
+            jh_val,
+            mode=mode,
+            legacy_trust_effective=pol.legacy_trust_effective,
+        )
+        if not ok_jh:
+            return jh_status, resolved_nid, meta, jh_err, None
 
         if tool_name in ("sftp_download", "sftp_upload") and not self._sftp_staging.enabled:
             return (

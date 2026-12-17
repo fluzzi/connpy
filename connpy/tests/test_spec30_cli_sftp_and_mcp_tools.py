@@ -15,7 +15,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import grpc
 import pytest
@@ -1419,3 +1419,229 @@ async def test_mcp_sftp_audit_fail_closed_and_explain_policy_compound_guard(tmp_
     assert exp_json["policy"]["sftp_staging_per_user"] is True
     assert exp_json["allowed"] is True
     assert len(exp_json["resolved_nodes"]) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("policy_kwargs", "trust_flag"),
+    [
+        ({"device_mode": "full", "allow_destructive": True}, False),
+        ({}, True),
+    ],
+)
+async def test_mcp_execution_tools_deny_protocol_sftp_even_under_full_and_trust(
+    tmp_path,
+    policy_kwargs,
+    trust_flag,
+):
+    cfg, _ = _make_config(
+        tmp_path,
+        {"sftp_node@ops": {"host": "10.0.1.2", "protocol": "sftp", "user": "u1"}},
+    )
+    provider = ServiceProvider(cfg)
+    provider.execution.run_commands = MagicMock(side_effect=AssertionError("run_commands must not run"))
+    provider.execution.test_commands = MagicMock(side_effect=AssertionError("test_commands must not run"))
+    evil_cmds = ["!id", "put /etc/passwd /tmp/exfil"]
+    pb_yaml = yaml.safe_dump(
+        {
+            "tasks": [
+                {
+                    "name": "sftp_shell_escape",
+                    "action": "run",
+                    "nodes": "sftp_node@ops",
+                    "commands": evil_cmds,
+                    "output": "stdout",
+                }
+            ]
+        },
+        sort_keys=False,
+    )
+
+    srv = ConnpyMCPServer(
+        config=cfg,
+        services=provider,
+        trust=trust_flag,
+        policy=policy_kwargs or None,
+    )
+    try:
+        res_run = srv.run_commands("sftp_node@ops", evil_cmds)
+        assert res_run["status"] == "denied"
+        assert "sftp" in (res_run.get("error") or "").lower()
+
+        res_test = srv.test_commands("sftp_node@ops", evil_cmds, expected=["uid="])
+        assert res_test["status"] == "denied"
+        assert "sftp" in (res_test.get("error") or "").lower()
+
+        res_val = srv.validate_playbook(pb_yaml)
+        assert res_val["decision"] == "denied" and res_val["valid"] is False
+
+        res_pb = srv.run_playbook(pb_yaml)
+        assert res_pb["status"] == "denied"
+
+        # Async FastMCP tool call path (and elicit_write_folders path) also fails closed without invoking execution
+        res_call = await srv.call_tool(
+            "run_commands",
+            {"nodes_filter": "sftp_node@ops", "commands": evil_cmds},
+        )
+        call_payload = json.loads(res_call.content[0].text)
+        assert call_payload["status"] == "denied"
+
+        provider.execution.run_commands.assert_not_called()
+        provider.execution.test_commands.assert_not_called()
+    finally:
+        srv.close()
+
+    # Verify elicit_write_folders path denies protocol='sftp' before prompting or running
+    srv_elicit = ConnpyMCPServer(
+        config=cfg,
+        services=provider,
+        policy={"device_mode": "full", "allow_destructive": True, "elicit_write_folders": ("ops",)},
+    )
+    try:
+        el_ctx = _fake_elicit_ctx()
+        res_el = await srv_elicit._authorize_and_elicit_device_execution(
+            ctx=el_ctx,
+            tool_name="run_commands",
+            nodes_filter="sftp_node@ops",
+            commands=evil_cmds,
+        )
+        assert res_el["status"] == "denied"
+        assert el_ctx.seen_messages == []
+        provider.execution.run_commands.assert_not_called()
+    finally:
+        srv_elicit.close()
+
+
+@pytest.mark.parametrize(
+    ("policy_kwargs", "trust_flag"),
+    [
+        ({"device_mode": "readonly"}, False),
+        ({"device_mode": "full", "allow_destructive": True}, False),
+        ({}, True),
+    ],
+)
+def test_mcp_explain_policy_denies_shell_allows_sftp_tools_on_protocol_sftp(
+    tmp_path,
+    policy_kwargs,
+    trust_flag,
+):
+    cfg, _ = _make_config(
+        tmp_path,
+        {"sftp_node@ops": {"host": "10.0.1.2", "protocol": "sftp", "user": "u1"}},
+    )
+    srv = ConnpyMCPServer(
+        config=cfg,
+        trust=trust_flag,
+        policy=policy_kwargs or None,
+        dry_run=True,
+    )
+    try:
+        res_mixed = srv.explain_policy("sftp_node@ops", ["!id", "ls", "sftp_list_dir /"])
+        assert res_mixed["status"] == "success"
+        assert res_mixed["decision"] == "denied"
+        assert res_mixed["allowed"] is False
+
+        by_cmd = {ev["command"]: ev for ev in res_mixed["evaluations"]}
+        for shell_cmd in ("!id", "ls"):
+            assert by_cmd[shell_cmd]["decision"] == "denied"
+            assert by_cmd[shell_cmd]["allowed"] is False
+            assert by_cmd[shell_cmd]["requires_elicitation"] is False
+            assert "sftp" in by_cmd[shell_cmd]["reason"].lower()
+
+        assert by_cmd["sftp_list_dir /"]["decision"] == "allowed"
+        assert by_cmd["sftp_list_dir /"]["allowed"] is True
+
+        res_sftp_only = srv.explain_policy(
+            "sftp_node@ops",
+            ["sftp_list_dir /", "mcp:sftp_stat /etc"],
+        )
+        assert res_sftp_only["decision"] == "allowed"
+        assert res_sftp_only["allowed"] is True
+        assert all(
+            ev["decision"] == "allowed" and ev["allowed"] is True
+            for ev in res_sftp_only["evaluations"]
+        )
+    finally:
+        srv.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("policy_kwargs", "trust_flag"),
+    [
+        ({"device_mode": "readonly"}, False),
+        ({"device_mode": "full", "allow_destructive": True}, False),
+        ({}, True),
+    ],
+)
+async def test_mcp_sftp_jumphost_denied_across_execution_and_sftp_tools_even_under_trust(
+    tmp_path,
+    policy_kwargs,
+    trust_flag,
+):
+    cfg, _ = _make_config(
+        tmp_path,
+        {
+            "sftp_jh@ops": {"host": "10.0.1.99", "protocol": "sftp", "user": "u1"},
+            "hop_to_sftp@ops": {
+                "host": "10.0.1.97",
+                "protocol": "ssh",
+                "user": "u1",
+                "jumphost": "sftp_jh@ops",
+            },
+            "behind_sftp_jh@ops": {
+                "host": "10.0.1.10",
+                "protocol": "ssh",
+                "user": "u1",
+                "jumphost": "sftp_jh@ops",
+            },
+            "behind_chain@ops": {
+                "host": "10.0.1.11",
+                "protocol": "ssh",
+                "user": "u1",
+                "jumphost": "hop_to_sftp@ops",
+            },
+        },
+    )
+    backend = _FakeRemoteSftpBackend()
+    list_dir_calls: list[tuple[str, str]] = []
+    orig_list_dir = backend.list_dir
+
+    def _spy_list_dir(node_id: str, path: str = "", **kwargs: Any) -> dict:
+        list_dir_calls.append((node_id, path))
+        return orig_list_dir(node_id, path=path, **kwargs)
+
+    backend.list_dir = _spy_list_dir  # type: ignore[method-assign]
+    provider = ServiceProvider(cfg)
+    provider._sftp = backend
+    provider.execution.run_commands = MagicMock(side_effect=AssertionError("run_commands must not run"))
+    provider.execution.test_commands = MagicMock(side_effect=AssertionError("test_commands must not run"))
+
+    srv = ConnpyMCPServer(
+        config=cfg,
+        services=provider,
+        trust=trust_flag,
+        policy=policy_kwargs or None,
+    )
+    try:
+        for target_nid in ("behind_sftp_jh@ops", "behind_chain@ops"):
+            res_run = srv.run_commands(target_nid, ["hostname"])
+            assert res_run["status"] == "denied"
+            assert "sftp" in (res_run.get("error") or "").lower()
+
+            res_test = srv.test_commands(target_nid, ["hostname"], expected=[".*"])
+            assert res_test["status"] == "denied"
+
+            res_sftp = await srv.sftp_list_dir(target_nid)
+            assert res_sftp["status"] == "denied"
+            assert "sftp" in (res_sftp.get("error") or "").lower()
+
+            res_exp = srv.explain_policy(target_nid, ["sftp_list_dir /"])
+            assert res_exp["decision"] == "denied"
+            assert res_exp["allowed"] is False
+
+        provider.execution.run_commands.assert_not_called()
+        provider.execution.test_commands.assert_not_called()
+        assert list_dir_calls == []
+    finally:
+        srv.close()
