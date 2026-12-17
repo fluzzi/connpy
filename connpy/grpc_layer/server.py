@@ -85,6 +85,23 @@ from ..services.exceptions import (
     UnsupportedKeySlotError,
     VaultLockBusyError,
 )
+from ..services.sftp_service import (
+    DEFAULT_GRPC_MAX_WORKERS,
+    SftpAlreadyExistsError,
+    SftpCancelledError,
+    SftpDeadlineExceededError,
+    SftpFailedPreconditionError,
+    SftpInvalidArgumentError,
+    SftpNotFoundError,
+    SftpPermissionDeniedError,
+    SftpPolicyConfig,
+    SftpResourceExhaustedError,
+    SftpService,
+    SftpSessionPool,
+    SftpTransportError,
+    resolve_grpc_max_workers,
+    resolve_sftp_policy_config,
+)
 from ..services.user_service import InvalidJwtSecretError, RegistryCorruptionError
 from . import connpy_pb2, connpy_pb2_grpc, remote_plugin_pb2, remote_plugin_pb2_grpc
 from .tls import _extract_tls_dict_and_defaultdir, build_server_credentials
@@ -96,7 +113,7 @@ _current_auth_type = contextvars.ContextVar("current_auth_type", default=None)
 _current_auth_amr = contextvars.ContextVar("current_auth_amr", default=None)
 _BULK_ADDED_COUNT_META_KEY = "x-connpy-bulk-added-count"
 MAX_GRPC_MESSAGE_APP_BYTES = 3 * 1024 * 1024
-SERVER_GRPC_MAX_WORKERS = 10
+SERVER_GRPC_MAX_WORKERS = DEFAULT_GRPC_MAX_WORKERS
 MAX_RESTORE_CHALLENGES_PER_USER = 8
 _RESTORE_CHALLENGE_TTL_SECONDS = 600.0
 
@@ -2724,6 +2741,303 @@ class AuthServicer(connpy_pb2_grpc.AuthServiceServicer):
         
         return Empty()
 
+
+def _sftp_entry_to_pb(entry: dict[str, Any]) -> connpy_pb2.SftpEntry:
+    return connpy_pb2.SftpEntry(
+        name=str(entry.get("name", "")),
+        path=str(entry.get("path", "")),
+        entry_type=str(entry.get("entry_type", "other")),
+        size=int(entry.get("size", 0)),
+        mode=int(entry.get("mode", 0)),
+        mtime=int(entry.get("mtime", 0)),
+        uid=int(entry.get("uid", 0)),
+        gid=int(entry.get("gid", 0)),
+        is_dir=bool(entry.get("is_dir", False)),
+        is_symlink=bool(entry.get("is_symlink", False)),
+        symlink_target=str(entry.get("symlink_target", "")),
+    )
+
+
+def _abort_for_sftp_exception(context, exc: BaseException) -> None:
+    msg = sanitize_log_message(str(exc))
+    if isinstance(exc, SftpInvalidArgumentError):
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT, msg)
+    elif isinstance(exc, (NodeNotFoundError, SftpNotFoundError)):
+        context.abort(grpc.StatusCode.NOT_FOUND, msg)
+    elif isinstance(exc, SftpAlreadyExistsError):
+        context.abort(grpc.StatusCode.ALREADY_EXISTS, msg)
+    elif isinstance(exc, SftpPermissionDeniedError):
+        context.abort(grpc.StatusCode.PERMISSION_DENIED, msg)
+    elif isinstance(exc, SftpFailedPreconditionError):
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, msg)
+    elif isinstance(exc, SftpResourceExhaustedError):
+        context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, msg)
+    elif isinstance(exc, SftpDeadlineExceededError):
+        context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, msg)
+    elif isinstance(exc, (SftpTransportError, ServerConfigError, RegistryCorruptionError)):
+        context.abort(grpc.StatusCode.UNAVAILABLE, msg)
+    elif isinstance(exc, SecretStoreError):
+        _abort_for_secret_store_error(context, exc)
+    elif isinstance(exc, InvalidConfigurationError):
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, msg)
+    elif isinstance(exc, ConnpyError):
+        context.abort(grpc.StatusCode.INTERNAL, msg)
+    else:
+        context.abort(grpc.StatusCode.UNKNOWN, msg)
+
+
+def _sftp_handle_errors(func):
+    import inspect
+
+    if inspect.isgeneratorfunction(func):
+        @functools.wraps(func)
+        def gen_wrapper(*args, **kwargs):
+            try:
+                yield from func(*args, **kwargs)
+            except grpc.RpcError:
+                raise
+            except Exception as e:
+                if type(e) is Exception and not e.args:
+                    raise
+                if e.__class__.__name__ in ("_AbortError", "RpcError"):
+                    raise
+                context = kwargs.get("context") or args[-1]
+                _abort_for_sftp_exception(context, e)
+            finally:
+                printer.clear_thread_state()
+        return gen_wrapper
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        except grpc.RpcError:
+            raise
+        except Exception as e:
+            if type(e) is Exception and not e.args:
+                raise
+            if e.__class__.__name__ in ("_AbortError", "RpcError"):
+                raise
+            context = kwargs.get("context") or args[-1]
+            _abort_for_sftp_exception(context, e)
+        finally:
+            printer.clear_thread_state()
+    return wrapper
+
+
+class SftpServicer(connpy_pb2_grpc.SftpServiceServicer):
+    def __init__(
+        self,
+        provider,
+        registry=None,
+        *,
+        policy: SftpPolicyConfig | None = None,
+    ) -> None:
+        provider = _ensure_server_provider(provider)
+        self._fallback_provider = provider
+        self._registry = registry
+        eff_policy = policy if policy is not None else SftpPolicyConfig()
+        self._pool = SftpSessionPool(policy=eff_policy)
+
+    def on_registry_evict(self, username: str | None) -> None:
+        if username is None:
+            self._pool.evict_all()
+        else:
+            self._pool.evict_scope(("user", username))
+
+    def close(self) -> None:
+        self._pool.close_all()
+
+    def _resolve_service(self, context) -> SftpService:
+        username = _current_user.get()
+        if self._registry is not None:
+            if not username:
+                try:
+                    is_degraded = bool(
+                        getattr(self._registry, "is_degraded_fail_closed", None)
+                        and self._registry.is_degraded_fail_closed()
+                    )
+                    req_auth = bool(
+                        getattr(self._registry, "is_auth_required_fail_closed", None)
+                        and self._registry.is_auth_required_fail_closed()
+                    )
+                    has_users = bool(self._registry.has_users())
+                except (ServerConfigError, KeybagIntegrityError, RegistryCorruptionError, OSError):
+                    context.abort(grpc.StatusCode.UNAVAILABLE, "Authentication service unavailable")
+                    raise
+                if is_degraded:
+                    context.abort(
+                        grpc.StatusCode.UNAVAILABLE,
+                        "Server configuration unavailable (fail-closed State C)",
+                    )
+                if has_users or req_auth:
+                    context.abort(grpc.StatusCode.UNAUTHENTICATED, AUTH_ERR_REQUIRED)
+            if hasattr(self._registry, "get_server_config"):
+                srv_cfg = self._registry.get_server_config()
+                live_policy = resolve_sftp_policy_config(server_config=srv_cfg)
+                self._pool.update_policy(live_policy)
+            if username:
+                provider = self._registry.get_provider(username)
+                auth_scope = ("user", username)
+            else:
+                provider = self._fallback_provider
+                auth_scope = ("local", "")
+        else:
+            provider = self._fallback_provider
+            auth_scope = ("local", "")
+
+        return SftpService(
+            provider.config,
+            pool=self._pool,
+            owns_pool=False,
+            auth_scope=auth_scope,
+            auth_tracker=getattr(provider, "auth_tracker", None),
+        )
+
+    @_sftp_handle_errors
+    def list_dir(self, request, context):
+        svc = self._resolve_service(context)
+        res = svc.list_dir(
+            request.node_id,
+            request.path,
+            include_hidden=bool(request.include_hidden),
+            cancel_check=lambda: not context.is_active(),
+        )
+        return connpy_pb2.SftpListDirResponse(
+            canonical_path=res["canonical_path"],
+            entries=[_sftp_entry_to_pb(e) for e in res["entries"]],
+        )
+
+    @_sftp_handle_errors
+    def stat(self, request, context):
+        svc = self._resolve_service(context)
+        res = svc.stat(
+            request.node_id,
+            request.path,
+            follow_symlinks=bool(request.follow_symlinks),
+            cancel_check=lambda: not context.is_active(),
+        )
+        return connpy_pb2.SftpStatResponse(
+            canonical_path=res["canonical_path"],
+            entry=_sftp_entry_to_pb(res["entry"]),
+        )
+
+    @_sftp_handle_errors
+    def mkdir(self, request, context):
+        svc = self._resolve_service(context)
+        res = svc.mkdir(
+            request.node_id,
+            request.path,
+            parents=bool(request.parents),
+            mode=int(request.mode),
+            cancel_check=lambda: not context.is_active(),
+        )
+        return connpy_pb2.SftpMkdirResponse(canonical_path=res["canonical_path"])
+
+    @_sftp_handle_errors
+    def remove(self, request, context):
+        svc = self._resolve_service(context)
+        res = svc.remove(
+            request.node_id,
+            request.path,
+            recursive=bool(request.recursive),
+            cancel_check=lambda: not context.is_active(),
+        )
+        return connpy_pb2.SftpRemoveResponse(
+            removed_path=res["removed_path"],
+            removed_count=int(res["removed_count"]),
+        )
+
+    @_sftp_handle_errors
+    def rename(self, request, context):
+        svc = self._resolve_service(context)
+        res = svc.rename(
+            request.node_id,
+            request.old_path,
+            request.new_path,
+            overwrite=bool(request.overwrite),
+            cancel_check=lambda: not context.is_active(),
+        )
+        return connpy_pb2.SftpRenameResponse(
+            final_path=res["final_path"],
+            overwritten=bool(res["overwritten"]),
+        )
+
+    @_sftp_handle_errors
+    def download(self, request, context):
+        svc = self._resolve_service(context)
+        for chunk in svc.download(
+            request.node_id,
+            request.path,
+            cancel_check=lambda: not context.is_active(),
+        ):
+            msg = connpy_pb2.SftpDownloadChunk(
+                data=bytes(chunk.get("data", b"")),
+                offset=int(chunk.get("offset", 0)),
+                eof=bool(chunk.get("eof", False)),
+            )
+            if chunk.get("metadata") is not None:
+                msg.metadata.CopyFrom(_sftp_entry_to_pb(chunk["metadata"]))
+            yield msg
+
+    @_sftp_handle_errors
+    def upload(self, request_iterator, context):
+        svc = self._resolve_service(context)
+        first = next(request_iterator, None)
+        if first is None or not first.HasField("header"):
+            raise SftpInvalidArgumentError("First upload chunk must include header")
+        header = first.header
+
+        def _chunk_bytes():
+            if not context.is_active():
+                raise SftpCancelledError("SFTP upload cancelled by caller")
+            if first.chunk_data:
+                yield bytes(first.chunk_data)
+            for chunk in request_iterator:
+                if not context.is_active():
+                    raise SftpCancelledError("SFTP upload cancelled by caller")
+                if chunk.HasField("header"):
+                    raise SftpInvalidArgumentError(
+                        "Upload header must only appear on the first chunk"
+                    )
+                if chunk.chunk_data:
+                    yield bytes(chunk.chunk_data)
+
+        res = svc.upload(
+            header.node_id,
+            header.remote_path,
+            _chunk_bytes(),
+            collision_mode=int(header.collision_mode),
+            expected_size=int(header.expected_size),
+            mode=int(header.mode),
+            cancel_check=lambda: not context.is_active(),
+        )
+        return connpy_pb2.SftpUploadResponse(
+            final_path=res["final_path"],
+            bytes_written=int(res["bytes_written"]),
+            overwritten=bool(res["overwritten"]),
+        )
+
+    @_sftp_handle_errors
+    def search(self, request, context):
+        svc = self._resolve_service(context)
+        res = svc.search(
+            request.node_id,
+            request.root_path,
+            request.query,
+            max_depth=int(request.max_depth),
+            max_results=int(request.max_results),
+            timeout_seconds=int(request.timeout_seconds),
+            include_hidden=bool(request.include_hidden),
+            cancel_check=lambda: not context.is_active(),
+        )
+        return connpy_pb2.SftpSearchResponse(
+            canonical_root=res["canonical_root"],
+            entries=[_sftp_entry_to_pb(e) for e in res["entries"]],
+            truncated=bool(res["truncated"]),
+            directories_scanned=int(res["directories_scanned"]),
+        )
+
 _STREAM_STREAM_METHODS = frozenset(
     {
         "/connpy.NodeService/interact_node",
@@ -2739,9 +3053,10 @@ _UNARY_STREAM_METHODS = frozenset(
         "/connpy.AIService/analyze_execution_results",
         "/connpy.AIService/predict_execution_results",
         "/connpy_remote.RemotePluginService/invoke_plugin",
+        "/connpy.SftpService/download",
     }
 )
-_STREAM_UNARY_METHODS: frozenset[str] = frozenset()
+_STREAM_UNARY_METHODS: frozenset[str] = frozenset({"/connpy.SftpService/upload"})
 
 
 class AuthInterceptor(grpc.ServerInterceptor):
@@ -2922,7 +3237,11 @@ class AuthInterceptor(grpc.ServerInterceptor):
                 request_deserializer=handler.request_deserializer,
                 response_serializer=handler.response_serializer,
             )
-        elif handler.stream_unary:
+        elif handler.stream_unary or (
+            getattr(handler, "request_streaming", False)
+            and not getattr(handler, "response_streaming", False)
+            and callable(getattr(handler, "stream_unary", None))
+        ):
             original_behavior = handler.stream_unary
             def wrapper(request_iterator, context):
                 u_tok = _current_user.set(username)
@@ -3091,6 +3410,8 @@ def _build_and_start_grpc_server(config, port=8048, debug=False, bind_host="[::]
     server_cfg = registry.get_server_config()
 
     initial_lrl = resolve_login_rate_limit_config(server_config=server_cfg)
+    effective_max_workers = resolve_grpc_max_workers(server_config=server_cfg)
+    initial_sftp_policy = resolve_sftp_policy_config(server_config=server_cfg)
     if not initial_lrl.enabled and not is_loopback_bind:
         printer.warning(
             "Login rate limiting on /connpy.AuthService/login is disabled on a non-loopback bind; "
@@ -3099,15 +3420,15 @@ def _build_and_start_grpc_server(config, port=8048, debug=False, bind_host="[::]
     if (
         initial_lrl.enabled
         and (initial_lrl.global_max_concurrent + TRUSTED_CONCURRENT_RESERVE)
-        >= SERVER_GRPC_MAX_WORKERS
+        >= effective_max_workers
     ):
         max_safe_concurrent = max(
-            1, SERVER_GRPC_MAX_WORKERS - TRUSTED_CONCURRENT_RESERVE - 1
+            1, effective_max_workers - TRUSTED_CONCURRENT_RESERVE - 1
         )
         printer.warning(
             f"login_rate_limit.global_max_concurrent ({initial_lrl.global_max_concurrent}) + "
             f"TRUSTED_CONCURRENT_RESERVE ({TRUSTED_CONCURRENT_RESERVE}) >= "
-            f"SERVER_GRPC_MAX_WORKERS ({SERVER_GRPC_MAX_WORKERS}); "
+            f"effective gRPC max workers ({effective_max_workers}, SERVER_GRPC_MAX_WORKERS={SERVER_GRPC_MAX_WORKERS}); "
             f"set global_max_concurrent <= {max_safe_concurrent} so concurrent bcrypt calls "
             "cannot saturate all gRPC worker threads."
         )
@@ -3143,7 +3464,7 @@ def _build_and_start_grpc_server(config, port=8048, debug=False, bind_host="[::]
         interceptors.append(LoggingInterceptor())
     interceptors.append(AuthInterceptor(registry, require_auth_on_empty=require_auth_on_empty))
 
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=SERVER_GRPC_MAX_WORKERS), interceptors=interceptors)
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=effective_max_workers), interceptors=interceptors)
 
     connpy_pb2_grpc.add_NodeServiceServicer_to_server(NodeServicer(fallback_provider, registry=registry, debug=debug), server)
     connpy_pb2_grpc.add_ProfileServiceServicer_to_server(ProfileServicer(fallback_provider, registry=registry), server)
@@ -3156,14 +3477,33 @@ def _build_and_start_grpc_server(config, port=8048, debug=False, bind_host="[::]
     connpy_pb2_grpc.add_AIServiceServicer_to_server(AIServicer(fallback_provider, registry=registry, debug=debug), server)
     connpy_pb2_grpc.add_SystemServiceServicer_to_server(SystemServicer(fallback_provider, registry=registry), server)
     connpy_pb2_grpc.add_AuthServiceServicer_to_server(AuthServicer(registry), server)
+    sftp_servicer = SftpServicer(fallback_provider, registry=registry, policy=initial_sftp_policy)
+    connpy_pb2_grpc.add_SftpServiceServicer_to_server(sftp_servicer, server)
+    registry.register_evict_callback(sftp_servicer.on_registry_evict)
+
+    orig_stop = server.stop
+
+    def _stop_with_sftp_close(grace=None):
+        try:
+            return orig_stop(grace)
+        finally:
+            with suppress(Exception):
+                sftp_servicer.close()
+
+    server.stop = _stop_with_sftp_close
 
     bind_fmt = f"[{canonical_bind}]" if ":" in canonical_bind else canonical_bind
-    bound_port = server.add_secure_port(f"{bind_fmt}:{port}", server_creds)
-    if isinstance(bound_port, int) and bound_port <= 0:
-        raise InvalidConfigurationError(
-            f"Failed to bind secure gRPC server on {bind_fmt}:{port}"
-        )
-    server.start()
+    try:
+        bound_port = server.add_secure_port(f"{bind_fmt}:{port}", server_creds)
+        if isinstance(bound_port, int) and bound_port <= 0:
+            raise InvalidConfigurationError(
+                f"Failed to bind secure gRPC server on {bind_fmt}:{port}"
+            )
+        server.start()
+    except BaseException:
+        with suppress(Exception):
+            sftp_servicer.close()
+        raise
     return server
 
 

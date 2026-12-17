@@ -2,6 +2,7 @@ import datetime
 import os
 import stat
 import threading
+from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
@@ -64,6 +65,7 @@ class UserRegistry:
         self._providers = {}   # username -> ServiceProvider
         self._mtimes = {}      # username -> last loaded _vault_dir_stamp
         self._lock = threading.Lock()
+        self._evict_callbacks: list[Callable[[str | None], None]] = []
         self._degraded_fail_closed: bool = False
         self._restore_fence_latched: bool = False
         self._last_degraded_error: str | None = None
@@ -117,13 +119,35 @@ class UserRegistry:
             self._artifact_fp_or_none(os.path.join(root, PERSONAL_CONFIG_FILENAME)),
         )
 
-    def _evict_all_providers_locked(self) -> None:
-        for provider in list(self._providers.values()):
-            if hasattr(provider, "close"):
-                with suppress(Exception):
-                    provider.close()
+    def register_evict_callback(self, callback: Callable[[str | None], None]) -> None:
+        """Register callback invoked strictly outside self._lock on user or global eviction."""
+        if not callable(callback):
+            raise TypeError("Eviction callback must be callable")
+        with self._lock:
+            if callback not in self._evict_callbacks:
+                self._evict_callbacks.append(callback)
+
+    @staticmethod
+    def _notify_evict_callbacks(
+        callbacks: list[Callable[[str | None], None]],
+        username: str | None,
+    ) -> None:
+        for cb in callbacks:
+            with suppress(Exception):
+                cb(username)
+
+    def _evict_all_providers_locked(self) -> list[Any]:
+        evicted = list(self._providers.values())
         self._providers.clear()
         self._mtimes.clear()
+        return evicted
+
+    @staticmethod
+    def _close_providers(providers: list[Any]) -> None:
+        for provider in providers:
+            if provider is not None and hasattr(provider, "close"):
+                with suppress(Exception):
+                    provider.close()
 
     def _ensure_shared_fresh(self) -> None:
         """Bidirectionally refresh ServerConfig on registry.yaml or server artifact changes (0ms wake-up)."""
@@ -141,6 +165,8 @@ class UserRegistry:
             ):
                 return
 
+        evicted_providers: list[Any] = []
+        callbacks_to_notify: list[Callable[[str | None], None]] = []
         for attempt in range(3):
             reg_corrupt = False
             reg_err_msg: str | None = None
@@ -183,8 +209,9 @@ class UserRegistry:
                     self._last_degraded_error = str(exc)
                     self._last_registry_fp = None if reg_corrupt else cur_reg_fp
                     self._last_server_fp = self._stat_server_artifacts()
-                    self._evict_all_providers_locked()
-                    return
+                    evicted_providers = self._evict_all_providers_locked()
+                    callbacks_to_notify = list(self._evict_callbacks)
+                    break
 
                 if self.server_config._ever_loaded_state_a:
                     self._ever_loaded_state_a = True
@@ -198,8 +225,13 @@ class UserRegistry:
                     or (has_mode_b != prev_mode_b)
                     or (not reg_corrupt and cur_reg_fp != prev_reg_fp)
                 ):
-                    self._evict_all_providers_locked()
-                return
+                    evicted_providers = self._evict_all_providers_locked()
+                    callbacks_to_notify = list(self._evict_callbacks)
+                break
+
+        self._close_providers(evicted_providers)
+        if callbacks_to_notify:
+            self._notify_evict_callbacks(callbacks_to_notify, None)
 
     def get_provider(self, username) -> ServiceProvider:
         """Get, lazy-load, or hot-reload a user's full ServiceProvider."""
@@ -234,6 +266,8 @@ class UserRegistry:
                     os.chmod(sub_p, 0o700)
             conf_file = os.path.join(conf_dir, "config.yaml")
 
+        evicted_old_provider: Any = None
+        callbacks_to_notify: list[Callable[[str | None], None]] = []
         with self._lock:
             current_stamp = _vault_dir_stamp(conf_file)
             if username not in self._providers or self._mtimes.get(username) != current_stamp:
@@ -249,9 +283,8 @@ class UserRegistry:
                     )
                     if old_provider:
                         self._providers.pop(username, None)
-                        if hasattr(old_provider, "close"):
-                            with suppress(Exception):
-                                old_provider.close()
+                        evicted_old_provider = old_provider
+                        callbacks_to_notify = list(self._evict_callbacks)
                     self._providers[username] = new_provider
                     self._mtimes[username] = current_stamp
                 except Exception as e:
@@ -263,7 +296,12 @@ class UserRegistry:
                         self._mtimes[username] = current_stamp
                     else:
                         raise
-            return self._providers[username]
+            provider = self._providers[username]
+        if evicted_old_provider is not None:
+            self._close_providers([evicted_old_provider])
+        if callbacks_to_notify:
+            self._notify_evict_callbacks(callbacks_to_notify, username)
+        return provider
 
     def has_users(self) -> bool:
         """Check if any users are registered (enables auth enforcement)."""
@@ -313,6 +351,8 @@ class UserRegistry:
         with self._lock:
             provider = self._providers.pop(username, None)
             self._mtimes.pop(username, None)
-            if provider and hasattr(provider, "close"):
-                with suppress(Exception):
-                    provider.close()
+            callbacks = list(self._evict_callbacks)
+        if provider is not None:
+            self._close_providers([provider])
+        if callbacks:
+            self._notify_evict_callbacks(callbacks, username)

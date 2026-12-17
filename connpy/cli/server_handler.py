@@ -6,6 +6,7 @@ import datetime
 import json
 import os
 import sys
+from contextlib import suppress
 from copy import deepcopy
 from typing import Any
 
@@ -26,8 +27,27 @@ from ..server_config import (
     validate_mcp_server_credentials,
 )
 from ..services.exceptions import ConnpyError, InvalidConfigurationError
+from ..services.sftp_service import (
+    validate_grpc_max_workers,
+    validate_sftp_config_section,
+)
 
 _UTC = datetime.timezone.utc  # noqa: UP017
+
+
+def _parse_int_flag(raw: Any, *, name: str) -> int:
+    if isinstance(raw, bool):
+        raise InvalidConfigurationError(f"Invalid integer value {raw!r} for '{name}'")
+    if type(raw) is int:
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s and "_" not in s and s.isascii():
+            with suppress(ValueError):
+                return int(s, 10)
+    raise InvalidConfigurationError(
+        f"Invalid integer value {raw!r} for '{name}' (expected ASCII integer)"
+    )
 
 
 def _parse_bool_flag(raw: Any, *, name: str) -> bool:
@@ -141,6 +161,8 @@ class ServerHandler:
                     "require_auth",
                     "allow_remote_admin_backup",
                     "server_instance",
+                    "grpc_max_workers",
+                    "sftp_max_file_bytes",
                     "tls_cert",
                     "tls_key",
                     "tls_client_ca_cert",
@@ -377,6 +399,24 @@ class ServerHandler:
             "client_ca_cert": getattr(args, "tls_client_ca_cert", None),
             "require_client_cert": getattr(args, "tls_require_client_cert", None),
         }
+        raw_gmw = getattr(args, "grpc_max_workers", None)
+        raw_sftp_max = getattr(args, "sftp_max_file_bytes", None)
+        gmw_val: int | None = (
+            validate_grpc_max_workers(
+                _parse_int_flag(raw_gmw, name="grpc_max_workers"),
+                error_cls=InvalidConfigurationError,
+            )
+            if raw_gmw is not None
+            else None
+        )
+        sftp_max_val: int | None = (
+            validate_sftp_config_section(
+                {"max_file_size_bytes": _parse_int_flag(raw_sftp_max, name="sftp_max_file_bytes")},
+                error_cls=InvalidConfigurationError,
+            )["max_file_size_bytes"]
+            if raw_sftp_max is not None
+            else None
+        )
 
         eng_model = getattr(args, "engineer_model", None)
         eng_key = getattr(args, "engineer_api_key", None)
@@ -401,6 +441,12 @@ class ServerHandler:
                 )
             if raw_updates["server_instance"] is not None:
                 doc["server_instance"] = validate_sync_instance(raw_updates["server_instance"])
+            if gmw_val is not None:
+                doc["grpc_max_workers"] = gmw_val
+            if sftp_max_val is not None:
+                sftp_sec = dict(doc["sftp"]) if isinstance(doc.get("sftp"), dict) else {}
+                sftp_sec["max_file_size_bytes"] = sftp_max_val
+                doc["sftp"] = sftp_sec
 
             tls_sec = doc.setdefault("tls", {})
             if not isinstance(tls_sec, dict):

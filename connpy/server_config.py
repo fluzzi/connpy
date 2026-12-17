@@ -111,6 +111,8 @@ ALLOWED_SERVER_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "sso",
         "ai",
         "login_rate_limit",
+        "grpc_max_workers",
+        "sftp",
     }
 )
 ALLOWED_SERVER_TLS_KEYS: frozenset[str] = frozenset(
@@ -121,7 +123,14 @@ ALLOWED_CLIENT_TLS_KEYS: frozenset[str] = frozenset(
 )
 LEGACY_SERVER_TOP_LEVEL_KEYS: frozenset[str] = frozenset({"require_auth", "sso"})
 SERVER_ONLY_SETTING_KEYS: frozenset[str] = frozenset(
-    {"require_auth", "sso", "allow_remote_admin_backup", "login_rate_limit"}
+    {
+        "require_auth",
+        "sso",
+        "allow_remote_admin_backup",
+        "login_rate_limit",
+        "grpc_max_workers",
+        "sftp",
+    }
 )
 POST_MIGRATION_EVIDENCE_NAMES: tuple[str, ...] = (
     SERVER_MIGRATED_FILENAME,
@@ -690,6 +699,23 @@ def validate_server_doc(
         if raw_lrl is not None
         else None
     )
+    from .services.sftp_service import (
+        validate_grpc_max_workers,
+        validate_sftp_config_section,
+    )
+
+    raw_gmw = doc.get("grpc_max_workers")
+    clean_gmw = (
+        validate_grpc_max_workers(raw_gmw, error_cls=ServerConfigError)
+        if raw_gmw is not None
+        else None
+    )
+    raw_sftp = doc.get("sftp")
+    clean_sftp = (
+        validate_sftp_config_section(raw_sftp, error_cls=ServerConfigError)
+        if raw_sftp is not None
+        else None
+    )
 
     normalized: dict[str, Any] = {
         "schema_version": 1,
@@ -707,6 +733,10 @@ def validate_server_doc(
         normalized["ai"] = clean_ai
     if clean_lrl is not None:
         normalized["login_rate_limit"] = clean_lrl
+    if clean_gmw is not None:
+        normalized["grpc_max_workers"] = clean_gmw
+    if clean_sftp is not None:
+        normalized["sftp"] = clean_sftp
     return normalized
 
 
@@ -752,6 +782,10 @@ def extract_legacy_daemon_keys_from_config_dict(raw_root_doc: dict[str, Any] | N
         present.append("allow_remote_admin_backup")
     if "login_rate_limit" in cfg_sec:
         present.append("login_rate_limit")
+    if "grpc_max_workers" in cfg_sec:
+        present.append("grpc_max_workers")
+    if "sftp" in cfg_sec:
+        present.append("sftp")
     tls_sec = cfg_sec.get("tls")
     if isinstance(tls_sec, dict):
         srv_tls = {k: tls_sec[k] for k in ALLOWED_SERVER_TLS_KEYS if k in tls_sec}
@@ -764,7 +798,14 @@ def extract_legacy_daemon_keys_from_config_dict(raw_root_doc: dict[str, Any] | N
 def strip_legacy_daemon_keys_in_place(cfg_sec: dict[str, Any], *, strip_ai: bool = False) -> bool:
     """Remove server-daemon keys (and optionally shared ai) from a personal config dict. Return True if changed."""
     changed = False
-    for k in ("require_auth", "sso", "allow_remote_admin_backup", "login_rate_limit"):
+    for k in (
+        "require_auth",
+        "sso",
+        "allow_remote_admin_backup",
+        "login_rate_limit",
+        "grpc_max_workers",
+        "sftp",
+    ):
         if k in cfg_sec:
             cfg_sec.pop(k, None)
             changed = True

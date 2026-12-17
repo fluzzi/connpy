@@ -675,10 +675,10 @@ def test_1000_slash64_distributed_flood_bounds_concurrency_and_avoids_starvation
             with count_lock:
                 active_bcrypt -= 1
 
-    # Verify real 10-worker gRPC server keeps authenticated NodeService & verify_api_token
+    # Verify real 32-worker gRPC server keeps authenticated NodeService & verify_api_token
     # starvation-free while all 4 global_max_concurrent untrusted bcrypt slots are held!
     cfg = configfile(conf=str(srv_dir / "config.yaml"))
-    assert grpc_server.SERVER_GRPC_MAX_WORKERS == 10
+    assert grpc_server.SERVER_GRPC_MAX_WORKERS == 32
 
     bound_ports: list[int] = []
     orig_grpc_srv = grpc.server
@@ -1605,7 +1605,7 @@ def test_env_empty_means_unset_and_startup_warnings_and_e2e_tls_cli_and_log_thro
     sc_w.mutate(
         lambda d, _s: {
             **d,
-            "login_rate_limit": {"enabled": True, "global_max_concurrent": 8},
+            "login_rate_limit": {"enabled": True, "global_max_concurrent": 30},
         }
     )
     with patch.object(printer, "warning") as warn_pool:

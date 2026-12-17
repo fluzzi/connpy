@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import inspect
 import json
 import math
 import queue
@@ -90,46 +91,56 @@ _RPC_ERR_PREFIX_MAP: tuple[tuple[str, type[ConnpyError]], ...] = (
 )
 
 
+def _translate_rpc_error(e: grpc.RpcError, args: tuple) -> ConnpyError:
+    raw_details = None
+    if hasattr(e, "details") and callable(e.details):
+        with suppress(Exception):
+            raw_details = e.details()
+    details = raw_details if raw_details else str(e)
+
+    instance = args[0] if args else None
+    host = getattr(instance, "remote_host", "remote host")
+
+    err_cls: type[ConnpyError] = ConnpyError
+    if "failed to connect to all addresses" in details:
+        simplified = f"Failed to connect to remote host at {host} (Connection refused)"
+    elif "Method not found" in details:
+        simplified = f"Remote server at {host} is using an incompatible version"
+    elif "Deadline Exceeded" in details:
+        simplified = f"Request to {host} timed out"
+    else:
+        simplified = details
+        for prefix, cls in _RPC_ERR_PREFIX_MAP:
+            if prefix in details:
+                err_cls = cls
+                simplified = details.replace(prefix, "", 1).strip() or details
+                break
+
+    err = err_cls(simplified)
+    grpc_code = None
+    if hasattr(e, "code") and callable(e.code):
+        with suppress(Exception):
+            grpc_code = e.code()
+    err.grpc_code = grpc_code
+    return err
+
+
 def handle_errors(func):
+    if inspect.isgeneratorfunction(func):
+        @wraps(func)
+        def gen_wrapper(*args, **kwargs):
+            try:
+                yield from func(*args, **kwargs)
+            except grpc.RpcError as e:
+                raise _translate_rpc_error(e, args) from None
+        return gen_wrapper
+
     @wraps(func)
     def wrapper(*args, **kwargs):
         try:
             return func(*args, **kwargs)
         except grpc.RpcError as e:
-            # Re-raise gRPC errors as native ConnpyError to keep CLI handlers agnostic
-            raw_details = None
-            if hasattr(e, "details") and callable(e.details):
-                with suppress(Exception):
-                    raw_details = e.details()
-            details = raw_details if raw_details else str(e)
-
-            # Identify the host if available on the instance
-            instance = args[0] if args else None
-            host = getattr(instance, "remote_host", "remote host")
-
-            # Make common gRPC errors more readable
-            err_cls: type[ConnpyError] = ConnpyError
-            if "failed to connect to all addresses" in details:
-                simplified = f"Failed to connect to remote host at {host} (Connection refused)"
-            elif "Method not found" in details:
-                simplified = f"Remote server at {host} is using an incompatible version"
-            elif "Deadline Exceeded" in details:
-                simplified = f"Request to {host} timed out"
-            else:
-                simplified = details
-                for prefix, cls in _RPC_ERR_PREFIX_MAP:
-                    if prefix in details:
-                        err_cls = cls
-                        simplified = details.replace(prefix, "", 1).strip() or details
-                        break
-
-            err = err_cls(simplified)
-            grpc_code = None
-            if hasattr(e, "code") and callable(e.code):
-                with suppress(Exception):
-                    grpc_code = e.code()
-            err.grpc_code = grpc_code
-            raise err from None
+            raise _translate_rpc_error(e, args) from None
     return wrapper
 
 
@@ -2017,3 +2028,252 @@ class AuthStub:
     def revoke_api_token(self, token_id):
         req = connpy_pb2.RevokeApiTokenRequest(token_id=token_id)
         self.stub.revoke_api_token(req)
+
+
+_SFTP_UPLOAD_CHUNK_BYTES = 65_536
+
+
+def _sftp_entry_from_pb(entry) -> dict:
+    return {
+        "name": str(entry.name),
+        "path": str(entry.path),
+        "entry_type": str(entry.entry_type),
+        "size": int(entry.size),
+        "mode": int(entry.mode),
+        "mtime": int(entry.mtime),
+        "uid": int(entry.uid),
+        "gid": int(entry.gid),
+        "is_dir": bool(entry.is_dir),
+        "is_symlink": bool(entry.is_symlink),
+        "symlink_target": str(entry.symlink_target),
+    }
+
+
+class SftpStub:
+    def __init__(self, channel, remote_host):
+        self.stub = connpy_pb2_grpc.SftpServiceStub(channel)
+        self.remote_host = remote_host
+
+    @handle_errors
+    def list_dir(
+        self,
+        node_id: str,
+        path: str = "",
+        *,
+        include_hidden: bool = False,
+        timeout: float | None = None,
+    ) -> dict:
+        req = connpy_pb2.SftpListDirRequest(
+            node_id=node_id,
+            path=path,
+            include_hidden=bool(include_hidden),
+        )
+        kw = {"timeout": timeout} if timeout is not None else {}
+        resp = self.stub.list_dir(req, **kw)
+        return {
+            "canonical_path": str(resp.canonical_path),
+            "entries": [_sftp_entry_from_pb(e) for e in resp.entries],
+        }
+
+    @handle_errors
+    def stat(
+        self,
+        node_id: str,
+        path: str = "",
+        *,
+        follow_symlinks: bool = True,
+        timeout: float | None = None,
+    ) -> dict:
+        req = connpy_pb2.SftpStatRequest(
+            node_id=node_id,
+            path=path,
+            follow_symlinks=bool(follow_symlinks),
+        )
+        kw = {"timeout": timeout} if timeout is not None else {}
+        resp = self.stub.stat(req, **kw)
+        return {
+            "canonical_path": str(resp.canonical_path),
+            "entry": _sftp_entry_from_pb(resp.entry),
+        }
+
+    @handle_errors
+    def mkdir(
+        self,
+        node_id: str,
+        path: str,
+        *,
+        parents: bool = False,
+        mode: int = 0,
+        timeout: float | None = None,
+    ) -> dict:
+        req = connpy_pb2.SftpMkdirRequest(
+            node_id=node_id,
+            path=path,
+            parents=bool(parents),
+            mode=int(mode),
+        )
+        kw = {"timeout": timeout} if timeout is not None else {}
+        resp = self.stub.mkdir(req, **kw)
+        return {"canonical_path": str(resp.canonical_path)}
+
+    @handle_errors
+    def remove(
+        self,
+        node_id: str,
+        path: str,
+        *,
+        recursive: bool = False,
+        timeout: float | None = None,
+    ) -> dict:
+        req = connpy_pb2.SftpRemoveRequest(
+            node_id=node_id,
+            path=path,
+            recursive=bool(recursive),
+        )
+        kw = {"timeout": timeout} if timeout is not None else {}
+        resp = self.stub.remove(req, **kw)
+        return {
+            "removed_path": str(resp.removed_path),
+            "removed_count": int(resp.removed_count),
+        }
+
+    @handle_errors
+    def rename(
+        self,
+        node_id: str,
+        old_path: str,
+        new_path: str,
+        *,
+        overwrite: bool = False,
+        timeout: float | None = None,
+    ) -> dict:
+        req = connpy_pb2.SftpRenameRequest(
+            node_id=node_id,
+            old_path=old_path,
+            new_path=new_path,
+            overwrite=bool(overwrite),
+        )
+        kw = {"timeout": timeout} if timeout is not None else {}
+        resp = self.stub.rename(req, **kw)
+        return {
+            "final_path": str(resp.final_path),
+            "overwritten": bool(resp.overwritten),
+        }
+
+    @handle_errors
+    def download(
+        self,
+        node_id: str,
+        path: str,
+        *,
+        timeout: float | None = None,
+    ):
+        req = connpy_pb2.SftpDownloadRequest(node_id=node_id, path=path)
+        kw = {"timeout": timeout} if timeout is not None else {}
+        for chunk in self.stub.download(req, **kw):
+            yield {
+                "metadata": _sftp_entry_from_pb(chunk.metadata) if chunk.HasField("metadata") else None,
+                "data": bytes(chunk.data),
+                "offset": int(chunk.offset),
+                "eof": bool(chunk.eof),
+            }
+
+    @handle_errors
+    def upload(
+        self,
+        node_id: str,
+        remote_path: str,
+        data_or_iter,
+        *,
+        collision_mode: int = 0,
+        expected_size: int | None = None,
+        mode: int = 0,
+        timeout: float | None = None,
+    ) -> dict:
+        if expected_size is None:
+            if isinstance(data_or_iter, (bytes, bytearray, memoryview)):
+                eff_expected = len(data_or_iter)
+            elif isinstance(data_or_iter, (list, tuple)):
+                eff_expected = sum(len(x) for x in data_or_iter)
+            else:
+                raise InvalidConfigurationError(
+                    "expected_size must be provided when uploading from an unsized stream"
+                )
+        else:
+            eff_expected = int(expected_size)
+
+        header = connpy_pb2.SftpUploadHeader(
+            node_id=node_id,
+            remote_path=remote_path,
+            collision_mode=int(collision_mode),
+            expected_size=eff_expected,
+            mode=int(mode),
+        )
+
+        def _req_iter():
+            sent_header = False
+            if isinstance(data_or_iter, (bytes, bytearray, memoryview)):
+                mv = memoryview(data_or_iter)
+                if len(mv) == 0:
+                    yield connpy_pb2.SftpUploadChunk(header=header, chunk_data=b"")
+                    return
+                for pos in range(0, len(mv), _SFTP_UPLOAD_CHUNK_BYTES):
+                    sl = bytes(mv[pos : pos + _SFTP_UPLOAD_CHUNK_BYTES])
+                    if not sent_header:
+                        sent_header = True
+                        yield connpy_pb2.SftpUploadChunk(header=header, chunk_data=sl)
+                    else:
+                        yield connpy_pb2.SftpUploadChunk(chunk_data=sl)
+            else:
+                for raw in data_or_iter:
+                    if not raw:
+                        continue
+                    mv = memoryview(raw)
+                    for pos in range(0, len(mv), _SFTP_UPLOAD_CHUNK_BYTES):
+                        sl = bytes(mv[pos : pos + _SFTP_UPLOAD_CHUNK_BYTES])
+                        if not sent_header:
+                            sent_header = True
+                            yield connpy_pb2.SftpUploadChunk(header=header, chunk_data=sl)
+                        else:
+                            yield connpy_pb2.SftpUploadChunk(chunk_data=sl)
+                if not sent_header:
+                    yield connpy_pb2.SftpUploadChunk(header=header, chunk_data=b"")
+
+        kw = {"timeout": timeout} if timeout is not None else {}
+        resp = self.stub.upload(_req_iter(), **kw)
+        return {
+            "final_path": str(resp.final_path),
+            "bytes_written": int(resp.bytes_written),
+            "overwritten": bool(resp.overwritten),
+        }
+
+    @handle_errors
+    def search(
+        self,
+        node_id: str,
+        root_path: str = "",
+        query: str = "",
+        *,
+        max_depth: int = 0,
+        max_results: int = 0,
+        timeout_seconds: int = 0,
+        include_hidden: bool = False,
+        timeout: float | None = None,
+    ) -> dict:
+        req = connpy_pb2.SftpSearchRequest(
+            node_id=node_id,
+            root_path=root_path,
+            query=query,
+            max_depth=int(max_depth),
+            max_results=int(max_results),
+            timeout_seconds=int(timeout_seconds),
+            include_hidden=bool(include_hidden),
+        )
+        kw = {"timeout": timeout} if timeout is not None else {}
+        resp = self.stub.search(req, **kw)
+        return {
+            "canonical_root": str(resp.canonical_root),
+            "entries": [_sftp_entry_from_pb(e) for e in resp.entries],
+            "truncated": bool(resp.truncated),
+            "directories_scanned": int(resp.directories_scanned),
+        }

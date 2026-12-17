@@ -442,3 +442,138 @@ message PreflightRequest {
     repeated string target_nodes = 1;
     repeated string commands = 2;
 }
+
+service SftpService {
+    rpc list_dir (SftpListDirRequest) returns (SftpListDirResponse) {}
+    rpc stat (SftpStatRequest) returns (SftpStatResponse) {}
+    rpc mkdir (SftpMkdirRequest) returns (SftpMkdirResponse) {}
+    rpc remove (SftpRemoveRequest) returns (SftpRemoveResponse) {}
+    rpc rename (SftpRenameRequest) returns (SftpRenameResponse) {}
+    rpc download (SftpDownloadRequest) returns (stream SftpDownloadChunk) {}
+    rpc upload (stream SftpUploadChunk) returns (SftpUploadResponse) {}
+    rpc search (SftpSearchRequest) returns (SftpSearchResponse) {}
+}
+
+enum SftpCollisionMode {
+    SFTP_COLLISION_FAIL_IF_EXISTS = 0;
+    SFTP_COLLISION_OVERWRITE = 1;
+    SFTP_COLLISION_CREATE_COPY = 2;
+}
+
+message SftpEntry {
+    string name = 1;
+    string path = 2;
+    string entry_type = 3; // "file", "dir", "symlink", "other"
+    int64 size = 4;
+    uint32 mode = 5;
+    int64 mtime = 6;
+    uint32 uid = 7;
+    uint32 gid = 8;
+    bool is_dir = 9;
+    bool is_symlink = 10;
+    string symlink_target = 11;
+}
+
+message SftpListDirRequest {
+    string node_id = 1;
+    string path = 2;
+    bool include_hidden = 3;
+}
+
+message SftpListDirResponse {
+    string canonical_path = 1;
+    repeated SftpEntry entries = 2;
+}
+
+message SftpStatRequest {
+    string node_id = 1;
+    string path = 2;
+    bool follow_symlinks = 3;
+}
+
+message SftpStatResponse {
+    string canonical_path = 1;
+    SftpEntry entry = 2;
+}
+
+message SftpMkdirRequest {
+    string node_id = 1;
+    string path = 2;
+    bool parents = 3;
+    uint32 mode = 4; // 0 = omit SSH_FILEXFER_ATTR_PERMISSIONS (use remote umask)
+}
+
+message SftpMkdirResponse {
+    string canonical_path = 1;
+}
+
+message SftpRemoveRequest {
+    string node_id = 1;
+    string path = 2;
+    bool recursive = 3;
+}
+
+message SftpRemoveResponse {
+    string removed_path = 1;
+    int32 removed_count = 2;
+}
+
+message SftpRenameRequest {
+    string node_id = 1;
+    string old_path = 2;
+    string new_path = 3;
+    bool overwrite = 4;
+}
+
+message SftpRenameResponse {
+    string final_path = 1;
+    bool overwritten = 2;
+}
+
+message SftpDownloadRequest {
+    string node_id = 1;
+    string path = 2;
+}
+
+message SftpDownloadChunk {
+    SftpEntry metadata = 1;
+    bytes data = 2;
+    int64 offset = 3;
+    bool eof = 4;
+}
+
+message SftpUploadHeader {
+    string node_id = 1;
+    string remote_path = 2;
+    SftpCollisionMode collision_mode = 3;
+    int64 expected_size = 4;
+    uint32 mode = 5; // 0 = omit SSH_FILEXFER_ATTR_PERMISSIONS (use remote umask)
+}
+
+message SftpUploadChunk {
+    SftpUploadHeader header = 1;
+    bytes chunk_data = 2;
+}
+
+message SftpUploadResponse {
+    string final_path = 1;
+    int64 bytes_written = 2;
+    bool overwritten = 3;
+}
+
+message SftpSearchRequest {
+    string node_id = 1;
+    string root_path = 2;
+    string query = 3;
+    int32 max_depth = 4;
+    int32 max_results = 5;
+    int32 timeout_seconds = 6;
+    bool include_hidden = 7;
+}
+
+message SftpSearchResponse {
+    string canonical_root = 1;
+    repeated SftpEntry entries = 2;
+    bool truncated = 3;
+    int32 directories_scanned = 4;
+}

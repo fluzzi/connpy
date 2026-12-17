@@ -48,6 +48,7 @@ class ServiceProvider:
         self._sync = None
         self._users = None
         self._ai = None
+        self._sftp = None
         self._channel = None
         self._raw_channel = None
         self._endpoint = None
@@ -112,6 +113,7 @@ class ServiceProvider:
             NodeStub,
             PluginStub,
             ProfileStub,
+            SftpStub,
             SystemStub,
         )
 
@@ -164,6 +166,7 @@ class ServiceProvider:
             on_remote_mutation=self._on_remote_mutation,
         )
         self.auth = AuthStub(channel, remote_host=self.remote_host)
+        self.sftp = SftpStub(channel, remote_host=self.remote_host)
 
     def set_remote_mutation_callback(self, callback) -> None:
         """Attach or clear the post-mutation callback across remote gRPC stubs."""
@@ -251,6 +254,18 @@ class ServiceProvider:
     def ai(self, value):
         self._ai = value
 
+    @property
+    def sftp(self):
+        if self._sftp is None and self.mode == "local":
+            from .sftp_service import SftpService
+
+            self._sftp = SftpService(self.config, auth_tracker=self.auth_tracker)
+        return self._sftp
+
+    @sftp.setter
+    def sftp(self, value):
+        self._sftp = value
+
     def close(self) -> None:
         """Close any underlying gRPC channel held by this provider."""
         if self._raw_channel is not None:
@@ -261,3 +276,6 @@ class ServiceProvider:
         if self._execution is not None and hasattr(self._execution, "close"):
             with suppress(Exception):
                 self._execution.close()
+        if self._sftp is not None and hasattr(self._sftp, "close"):
+            with suppress(Exception):
+                self._sftp.close()

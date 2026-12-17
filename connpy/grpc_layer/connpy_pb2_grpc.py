@@ -3123,3 +3123,376 @@ class AuthService(object):
             timeout,
             metadata,
             _registered_method=True)
+
+
+class SftpServiceStub:
+    """Missing associated documentation comment in .proto file."""
+
+    def __init__(self, channel):
+        """Constructor.
+
+        Args:
+            channel: A grpc.Channel.
+        """
+        self.list_dir = channel.unary_unary(
+                '/connpy.SftpService/list_dir',
+                request_serializer=connpy__pb2.SftpListDirRequest.SerializeToString,
+                response_deserializer=connpy__pb2.SftpListDirResponse.FromString,
+                _registered_method=True)
+        self.stat = channel.unary_unary(
+                '/connpy.SftpService/stat',
+                request_serializer=connpy__pb2.SftpStatRequest.SerializeToString,
+                response_deserializer=connpy__pb2.SftpStatResponse.FromString,
+                _registered_method=True)
+        self.mkdir = channel.unary_unary(
+                '/connpy.SftpService/mkdir',
+                request_serializer=connpy__pb2.SftpMkdirRequest.SerializeToString,
+                response_deserializer=connpy__pb2.SftpMkdirResponse.FromString,
+                _registered_method=True)
+        self.remove = channel.unary_unary(
+                '/connpy.SftpService/remove',
+                request_serializer=connpy__pb2.SftpRemoveRequest.SerializeToString,
+                response_deserializer=connpy__pb2.SftpRemoveResponse.FromString,
+                _registered_method=True)
+        self.rename = channel.unary_unary(
+                '/connpy.SftpService/rename',
+                request_serializer=connpy__pb2.SftpRenameRequest.SerializeToString,
+                response_deserializer=connpy__pb2.SftpRenameResponse.FromString,
+                _registered_method=True)
+        self.download = channel.unary_stream(
+                '/connpy.SftpService/download',
+                request_serializer=connpy__pb2.SftpDownloadRequest.SerializeToString,
+                response_deserializer=connpy__pb2.SftpDownloadChunk.FromString,
+                _registered_method=True)
+        self.upload = channel.stream_unary(
+                '/connpy.SftpService/upload',
+                request_serializer=connpy__pb2.SftpUploadChunk.SerializeToString,
+                response_deserializer=connpy__pb2.SftpUploadResponse.FromString,
+                _registered_method=True)
+        self.search = channel.unary_unary(
+                '/connpy.SftpService/search',
+                request_serializer=connpy__pb2.SftpSearchRequest.SerializeToString,
+                response_deserializer=connpy__pb2.SftpSearchResponse.FromString,
+                _registered_method=True)
+
+
+class SftpServiceServicer:
+    """Missing associated documentation comment in .proto file."""
+
+    def list_dir(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def stat(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def mkdir(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def remove(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def rename(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def download(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def upload(self, request_iterator, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def search(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+
+def add_SftpServiceServicer_to_server(servicer, server):
+    rpc_method_handlers = {
+            'list_dir': grpc.unary_unary_rpc_method_handler(
+                    servicer.list_dir,
+                    request_deserializer=connpy__pb2.SftpListDirRequest.FromString,
+                    response_serializer=connpy__pb2.SftpListDirResponse.SerializeToString,
+            ),
+            'stat': grpc.unary_unary_rpc_method_handler(
+                    servicer.stat,
+                    request_deserializer=connpy__pb2.SftpStatRequest.FromString,
+                    response_serializer=connpy__pb2.SftpStatResponse.SerializeToString,
+            ),
+            'mkdir': grpc.unary_unary_rpc_method_handler(
+                    servicer.mkdir,
+                    request_deserializer=connpy__pb2.SftpMkdirRequest.FromString,
+                    response_serializer=connpy__pb2.SftpMkdirResponse.SerializeToString,
+            ),
+            'remove': grpc.unary_unary_rpc_method_handler(
+                    servicer.remove,
+                    request_deserializer=connpy__pb2.SftpRemoveRequest.FromString,
+                    response_serializer=connpy__pb2.SftpRemoveResponse.SerializeToString,
+            ),
+            'rename': grpc.unary_unary_rpc_method_handler(
+                    servicer.rename,
+                    request_deserializer=connpy__pb2.SftpRenameRequest.FromString,
+                    response_serializer=connpy__pb2.SftpRenameResponse.SerializeToString,
+            ),
+            'download': grpc.unary_stream_rpc_method_handler(
+                    servicer.download,
+                    request_deserializer=connpy__pb2.SftpDownloadRequest.FromString,
+                    response_serializer=connpy__pb2.SftpDownloadChunk.SerializeToString,
+            ),
+            'upload': grpc.stream_unary_rpc_method_handler(
+                    servicer.upload,
+                    request_deserializer=connpy__pb2.SftpUploadChunk.FromString,
+                    response_serializer=connpy__pb2.SftpUploadResponse.SerializeToString,
+            ),
+            'search': grpc.unary_unary_rpc_method_handler(
+                    servicer.search,
+                    request_deserializer=connpy__pb2.SftpSearchRequest.FromString,
+                    response_serializer=connpy__pb2.SftpSearchResponse.SerializeToString,
+            ),
+    }
+    generic_handler = grpc.method_handlers_generic_handler(
+            'connpy.SftpService', rpc_method_handlers)
+    server.add_generic_rpc_handlers((generic_handler,))
+    server.add_registered_method_handlers('connpy.SftpService', rpc_method_handlers)
+
+
+ # This class is part of an EXPERIMENTAL API.
+class SftpService:
+    """Missing associated documentation comment in .proto file."""
+
+    @staticmethod
+    def list_dir(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/connpy.SftpService/list_dir',
+            connpy__pb2.SftpListDirRequest.SerializeToString,
+            connpy__pb2.SftpListDirResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def stat(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/connpy.SftpService/stat',
+            connpy__pb2.SftpStatRequest.SerializeToString,
+            connpy__pb2.SftpStatResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def mkdir(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/connpy.SftpService/mkdir',
+            connpy__pb2.SftpMkdirRequest.SerializeToString,
+            connpy__pb2.SftpMkdirResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def remove(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/connpy.SftpService/remove',
+            connpy__pb2.SftpRemoveRequest.SerializeToString,
+            connpy__pb2.SftpRemoveResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def rename(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/connpy.SftpService/rename',
+            connpy__pb2.SftpRenameRequest.SerializeToString,
+            connpy__pb2.SftpRenameResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def download(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_stream(
+            request,
+            target,
+            '/connpy.SftpService/download',
+            connpy__pb2.SftpDownloadRequest.SerializeToString,
+            connpy__pb2.SftpDownloadChunk.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def upload(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_unary(
+            request_iterator,
+            target,
+            '/connpy.SftpService/upload',
+            connpy__pb2.SftpUploadChunk.SerializeToString,
+            connpy__pb2.SftpUploadResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def search(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/connpy.SftpService/search',
+            connpy__pb2.SftpSearchRequest.SerializeToString,
+            connpy__pb2.SftpSearchResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)

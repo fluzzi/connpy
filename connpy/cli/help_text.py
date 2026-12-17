@@ -28,7 +28,7 @@ def get_help(type, parsers=None):
             "Subcommands: 'show', 'init-vault [--enroll-keyring]', 'migrate [--include-shared-ai] [--include-shared-plugins] [--resume | --rollback] [--yes]', "
             "'restore-recover [--resume | --rollback]', 'bind-sso <user> --provider <p> --sub <sub> [--iss <iss>]', and "
             "'rename-legacy-user <old_name> <new_name>' (strictly quarantined legacy reserved usernames only; active healthy accounts are rejected). "
-            "Daemon flags: '--server-instance', '--require-auth', '--allow-remote-admin-backup', '--tls-{cert,key,client-ca-cert,require-client-cert}', "
+            "Daemon flags: '--server-instance', '--require-auth', '--allow-remote-admin-backup', '--grpc-max-workers', '--sftp-max-file-bytes', '--tls-{cert,key,client-ca-cert,require-client-cert}', "
             "and shared AI flags ('--engineer-*', '--architect-*', '--trusted-commands', '--mcp-{add,remove}', '--clear-ai'). "
             "SSO TOFU Security: automatic TOFU binding requires boolean email_verified is True and exact issuer match; "
             "IdPs omitting email_verified or emitting string 'true' (e.g., Azure AD / Cognito) are rejected fail-closed and require "

@@ -755,6 +755,8 @@ class connapp:
         serverparser.add_argument("--require-auth", dest="require_auth", default=None, help="Set require_auth (true/false)")
         serverparser.add_argument("--allow-remote-admin-backup", dest="allow_remote_admin_backup", default=None, help="Set allow_remote_admin_backup opt-in gate (true/false)")
         serverparser.add_argument("--server-instance", dest="server_instance", default=None, help="Set named server backup instance identity")
+        serverparser.add_argument("--grpc-max-workers", dest="grpc_max_workers", default=None, help="Set gRPC server worker pool size (4-256, default 32)")
+        serverparser.add_argument("--sftp-max-file-bytes", dest="sftp_max_file_bytes", default=None, help="Set SFTP max file transfer size in bytes (1024-10737418240)")
         serverparser.add_argument("--tls-cert", dest="tls_cert", default=None, help="Server TLS certificate PEM path")
         serverparser.add_argument("--tls-key", dest="tls_key", default=None, help="Server TLS private key PEM path")
         serverparser.add_argument("--tls-client-ca-cert", dest="tls_client_ca_cert", default=None, help="Server mTLS client CA cert path")

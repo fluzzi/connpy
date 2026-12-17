@@ -545,7 +545,7 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
     for opt in ("--require-auth", "--allow-remote-admin-backup", "--tls-require-client-cert"):
         server_dict[opt] = C(["true", "false"], server_dict, allow_any=True)
     _dl(server_dict, "--tls-cert", "--tls-key", "--tls-client-ca-cert", "--engineer-auth", "--architect-auth")
-    _vl(server_dict, "--server-instance", "--engineer-model", "--engineer-api-key", "--architect-model", "--architect-api-key", "--trusted-commands", "--mcp-remove")
+    _vl(server_dict, "--server-instance", "--grpc-max-workers", "--sftp-max-file-bytes", "--engineer-model", "--engineer-api-key", "--architect-model", "--architect-api-key", "--trusted-commands", "--mcp-remove")
     server_dict["--mcp-add"] = V(V(server_dict))
 
     sso_done = _loop()
