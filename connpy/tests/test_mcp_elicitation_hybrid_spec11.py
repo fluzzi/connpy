@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
 import gc
 import hashlib
 import json
@@ -49,6 +50,8 @@ from connpy.mcp_server import (
 )
 from connpy.services.exceptions import InvalidConfigurationError
 from connpy.services.provider import ServiceProvider
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 
 @pytest.fixture(scope="module")
@@ -611,7 +614,7 @@ class TestToolSchemaRegistrationAndSdkFallbacks:
                 async def _inspect(session: ClientSession, expect_delete: bool = del_flag):
                     listed = await session.list_tools()
                     names = {t.name for t in listed.tools}
-                    assert len(listed.tools) == (20 if expect_delete else 19)
+                    assert len(listed.tools) == (30 if expect_delete else 29)
                     assert "approve_proposal" not in names
                     assert "reject_proposal" not in names
                     assert "list_proposals" in names

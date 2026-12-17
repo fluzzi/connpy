@@ -92,6 +92,9 @@ _ALLOW_INSECURE_SKIP_NEXT_FLAGS = frozenset(
         "--sub",
         "--iss",
         "--confirm-over",
+        "--max-depth",
+        "--max-results",
+        "--timeout",
     }
 )
 
@@ -235,6 +238,7 @@ class connapp:
         from .cli.run_handler import RunHandler
         from .cli.security_handler import SecurityHandler
         from .cli.server_handler import ServerHandler
+        from .cli.sftp_handler import SftpHandler
         from .cli.shell_handler import ShellHandler
         from .cli.sso_handler import SSOHandler
         from .cli.status_handler import StatusHandler
@@ -252,6 +256,7 @@ class connapp:
         self._context = ContextHandler(self)
         self._import_export = ImportExportHandler(self)
         self._shell = ShellHandler(self)
+        self._sftp = SftpHandler(self)
         self._status = StatusHandler(self)
         self._sync = SyncHandler(self)
         self._user = UserHandler(self)
@@ -935,6 +940,144 @@ class connapp:
 
         syncparser.parse_known_args = _validated_sync_parse_known
 
+        # SFTPPARSER
+        from .services.sftp_service import (
+            DEFAULT_SEARCH_MAX_DEPTH,
+            DEFAULT_SEARCH_MAX_RESULTS,
+            DEFAULT_SEARCH_TIMEOUT_SECONDS,
+        )
+
+        sftpparser = subparsers.add_parser(
+            "sftp",
+            help="Non-interactive SFTP operations (local and remote gRPC)",
+            description=get_help("sftp"),
+            formatter_class=RichHelpFormatter,
+            allow_abbrev=False,
+        )
+        sftpparser.error = self._custom_error
+        sftpparser.set_defaults(func=self._sftp.dispatch)
+        sftp_sub = sftpparser.add_subparsers(
+            dest="sftp_action",
+            required=True,
+            metavar="{ls,stat,get,put,find,mkdir,rm,mv}",
+        )
+
+        sftp_ls = sftp_sub.add_parser(
+            "ls",
+            help="List remote directory entries",
+            description="List files and directories on a remote node via SFTP",
+            formatter_class=RichHelpFormatter,
+            allow_abbrev=False,
+        )
+        sftp_ls.error = self._custom_error
+        sftp_ls.add_argument("node", help="Target node identifier (concrete node or node@folder)")
+        sftp_ls.add_argument("remote_path", nargs="?", default="", help="Remote directory path (default: home)")
+        sftp_ls.add_argument("--hidden", action="store_true", default=False, help="Include dotfiles")
+        sftp_ls.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output result as single-line UTF-8 JSON")
+
+        sftp_stat = sftp_sub.add_parser(
+            "stat",
+            help="Inspect remote path metadata",
+            description="Fetch remote SFTP attributes for a file, directory, or symlink",
+            formatter_class=RichHelpFormatter,
+            allow_abbrev=False,
+        )
+        sftp_stat.error = self._custom_error
+        sftp_stat.add_argument("node", help="Target node identifier")
+        sftp_stat.add_argument("remote_path", nargs="?", default="", help="Remote path (default: home)")
+        sftp_stat.add_argument("--no-follow", dest="no_follow", action="store_true", default=False, help="Use lstat instead of stat (do not follow symlinks)")
+        sftp_stat.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output result as single-line UTF-8 JSON")
+
+        sftp_get = sftp_sub.add_parser(
+            "get",
+            help="Download a remote file locally",
+            description="Stream a remote file to local disk atomically via SFTP",
+            formatter_class=RichHelpFormatter,
+            allow_abbrev=False,
+        )
+        sftp_get.error = self._custom_error
+        sftp_get.add_argument("node", help="Target node identifier")
+        sftp_get.add_argument("remote_path", help="Remote file path")
+        sftp_get.add_argument("local_path", nargs="?", default=None, help="Optional local destination file or directory")
+        sftp_get.add_argument("--overwrite", action="store_true", default=False, help="Replace existing local file atomically")
+        sftp_get.add_argument("--quiet", action="store_true", default=False, help="Suppress stderr progress bar and human summary")
+        sftp_get.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output result as single-line UTF-8 JSON")
+
+        sftp_put = sftp_sub.add_parser(
+            "put",
+            help="Upload a local file remotely",
+            description="Stream a local file to a remote node atomically via SFTP",
+            formatter_class=RichHelpFormatter,
+            allow_abbrev=False,
+        )
+        sftp_put.error = self._custom_error
+        sftp_put.add_argument("node", help="Target node identifier")
+        sftp_put.add_argument("local_path", help="Local source regular file path")
+        sftp_put.add_argument("remote_path", help="Remote destination file path")
+        sftp_put_col = sftp_put.add_mutually_exclusive_group()
+        sftp_put_col.add_argument("--overwrite", action="store_true", default=False, help="Overwrite existing remote file")
+        sftp_put_col.add_argument("--create-copy", dest="create_copy", action="store_true", default=False, help="Create numbered suffix copy if remote file exists")
+        sftp_put.add_argument("--mode", default=None, metavar="OCTAL", help="Strict octal POSIX permissions (0001..0777)")
+        sftp_put.add_argument("--quiet", action="store_true", default=False, help="Suppress stderr progress bar and human summary")
+        sftp_put.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output result as single-line UTF-8 JSON")
+
+        sftp_find = sftp_sub.add_parser(
+            "find",
+            help="Search remote directory tree",
+            description="Bounded non-symlink-following SFTP filename search",
+            formatter_class=RichHelpFormatter,
+            allow_abbrev=False,
+        )
+        sftp_find.error = self._custom_error
+        sftp_find.add_argument("node", help="Target node identifier")
+        sftp_find.add_argument("find_args", nargs="+", metavar="[root_path] <query>", help="Optional root directory followed by filename substring query")
+        sftp_find.add_argument("--max-depth", dest="max_depth", default=DEFAULT_SEARCH_MAX_DEPTH, metavar="INT", help="Maximum traversal depth (1..16)")
+        sftp_find.add_argument("--max-results", dest="max_results", default=DEFAULT_SEARCH_MAX_RESULTS, metavar="INT", help="Maximum result count (1..500)")
+        sftp_find.add_argument("--timeout", dest="timeout", default=DEFAULT_SEARCH_TIMEOUT_SECONDS, metavar="INT", help="Search timeout in seconds (1..60)")
+        sftp_find.add_argument("--hidden", action="store_true", default=False, help="Include dotfiles and hidden directories")
+        sftp_find.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output result as single-line UTF-8 JSON")
+
+        sftp_mkdir = sftp_sub.add_parser(
+            "mkdir",
+            help="Create a remote directory",
+            description="Create a remote directory via SFTP",
+            formatter_class=RichHelpFormatter,
+            allow_abbrev=False,
+        )
+        sftp_mkdir.error = self._custom_error
+        sftp_mkdir.add_argument("node", help="Target node identifier")
+        sftp_mkdir.add_argument("remote_path", help="Remote directory path to create")
+        sftp_mkdir.add_argument("--parents", action="store_true", default=False, help="Create missing parent directories")
+        sftp_mkdir.add_argument("--mode", default=None, metavar="OCTAL", help="Strict octal POSIX permissions (0001..0777)")
+        sftp_mkdir.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output result as single-line UTF-8 JSON")
+
+        sftp_rm = sftp_sub.add_parser(
+            "rm",
+            help="Remove a remote file or directory",
+            description="Remove a remote file, symlink, empty directory, or directory tree via SFTP",
+            formatter_class=RichHelpFormatter,
+            allow_abbrev=False,
+        )
+        sftp_rm.error = self._custom_error
+        sftp_rm.add_argument("node", help="Target node identifier")
+        sftp_rm.add_argument("remote_path", help="Remote path to remove")
+        sftp_rm.add_argument("--recursive", action="store_true", default=False, help="Recursively delete non-empty directory contents")
+        sftp_rm.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output result as single-line UTF-8 JSON")
+
+        sftp_mv = sftp_sub.add_parser(
+            "mv",
+            help="Rename or move a remote file or directory",
+            description="Atomically rename or move a remote path via SFTP",
+            formatter_class=RichHelpFormatter,
+            allow_abbrev=False,
+        )
+        sftp_mv.error = self._custom_error
+        sftp_mv.add_argument("node", help="Target node identifier")
+        sftp_mv.add_argument("old_path", help="Existing remote source path")
+        sftp_mv.add_argument("new_path", help="New remote destination path")
+        sftp_mv.add_argument("--overwrite", action="store_true", default=False, help="Allow overwriting existing destination")
+        sftp_mv.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output result as single-line UTF-8 JSON")
+
         #Add plugins
 
         self.plugins = Plugins()
@@ -1182,6 +1325,20 @@ class connapp:
                     sync_svc_loaded.flush_pending_sync(
                         timeout=PENDING_SYNC_FLUSH_TIMEOUT_SECONDS
                     )
+            sftp_svc_loaded = getattr(services_obj, "_sftp", None)
+            if (
+                sftp_svc_loaded is None
+                and services_obj is not None
+                and not hasattr(type(services_obj), "sftp")
+            ):
+                sftp_svc_loaded = getattr(services_obj, "sftp", None)
+            if (
+                sftp_svc_loaded is not None
+                and not _is_mock_obj(sftp_svc_loaded)
+                and callable(getattr(sftp_svc_loaded, "close", None))
+            ):
+                with suppress(Exception):
+                    sftp_svc_loaded.close()
             # Safely cleanup AI sessions (litellm) if AI was loaded
             if "connpy.ai" in sys.modules:
                 try:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import datetime
 import hashlib
 import json
 import os
@@ -34,6 +35,8 @@ from connpy.mcp_core.proposals import (
 from connpy.mcp_server import ConnpyMCPServer, ToolError
 from connpy.services.exceptions import InvalidConfigurationError
 from connpy.services.node_service import NodeService
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 
 @pytest.fixture(scope="module")
@@ -221,7 +224,7 @@ class TestSpec10FastMCPSchemaInspection:
     ):
         expected_base_fields = set(ALLOWED_MCP_NODE_FIELDS)
 
-        for mode, expected_count in (("approval", 20), ("readwrite", 18)):
+        for mode, expected_count in (("approval", 30), ("readwrite", 28)):
             srv, *_ = _make_server(
                 tmp_path,
                 shared_osk_pem,

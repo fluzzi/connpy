@@ -58,6 +58,14 @@ def get_help(type, parsers=None):
             "Argon2id KDF Ceilings: incoming backups default to 512 MiB / t=10 / p=8; '--allow-high-kdf-cost' raises the override ceiling to 2 GiB / t=30 / p=16 (hard OOM cap). "
             "gRPC Size Remedy: inventories/bundles exceeding the 3 MiB..4 MiB gRPC ceiling should be split across folders or backed up via Drive remote-user scope."
         )
+    if type == "sftp":
+        return (
+            "Scriptable non-interactive SFTP operations (ls, stat, get, put, find, mkdir, rm, mv) "
+            "executing identically across local SSH pools and remote TLS gRPC channels with 64 KiB streaming, "
+            "atomic downloads/uploads, '--json' UTF-8 stdout purity, and deterministic exit codes "
+            "(0=ok, 2=invalid arg, 3=not found, 4=denied, 5=exists, 6=precondition, 7=resource limit, "
+            "8=timeout, 9=transport error, 130=cancelled). Interactive OpenSSH PTY SFTP remains preserved via 'connpy -t / --sftp <node>'."
+        )
     if type == "node":
         return "node\[@subfolder]\[@folder]\nConnect to specific node or show all matching nodes\n\[@subfolder]\[@folder]\nShow all available connections globally or in specified path"
     if type == "usage":

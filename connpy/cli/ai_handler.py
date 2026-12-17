@@ -11,6 +11,7 @@ from rich.rule import Rule
 from .. import printer
 from ..auth_token_store import _is_mock_obj
 from ..auth_utils import mask_node_secrets, sanitize_log_message
+from ..mcp_core.sftp_staging import normalize_sftp_staging_dir_config
 from ..services.exceptions import InvalidConfigurationError, KeybagLockedError
 
 _UTC = datetime.timezone.utc  # noqa: UP017
@@ -160,6 +161,25 @@ class _ServeArgumentParser(argparse.ArgumentParser):
                 "exclusively by --proposal-ttl)."
             ),
         )
+        self.add_argument(
+            "--sftp-staging-dir",
+            default=None,
+            dest="sftp_staging_dir",
+            help=(
+                "Opt-in local POSIX staging sandbox root directory for MCP sftp_download "
+                "and sftp_upload transfers (disabled by default even under --trust)."
+            ),
+        )
+        self.add_argument(
+            "--sftp-staging-per-user",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            dest="sftp_staging_per_user",
+            help=(
+                "Isolate MCP SFTP staging transfers under <sftp_staging_dir>/<user>/ "
+                "using the authenticated runtime user identity."
+            ),
+        )
 
     def error(self, message: str) -> None:
         raise ValueError(message)
@@ -188,6 +208,7 @@ _SERVE_VALUE_FLAGS = frozenset({
     "--max-pending-proposals",
     "--elicit-write-folders",
     "--elicit-timeout",
+    "--sftp-staging-dir",
 })
 
 
@@ -300,10 +321,15 @@ def _validate_and_extract_serve_options(
         "allow_os_retag",
         "elicit_write_folders",
         "elicit_timeout_seconds",
+        "sftp_staging_per_user",
     ):
         val = getattr(ns, key)
         if val is not None:
             policy_overrides[key] = val
+    if ns.sftp_staging_dir is not None:
+        policy_overrides["sftp_staging_dir"] = normalize_sftp_staging_dir_config(
+            ns.sftp_staging_dir
+        )
     if eff_block_jumphosts is not None:
         policy_overrides["block_jumphosts"] = eff_block_jumphosts
 
@@ -393,6 +419,7 @@ _CANONICAL_BOOL_POLICY_FLAGS: tuple[tuple[str, str, str], ...] = (
     ("block_jumphosts", "--block-jumphosts", "--no-block-jumphosts"),
     ("audit_fail_closed", "--audit-fail-closed", "--no-audit-fail-closed"),
     ("allow_os_retag", "--allow-os-retag", "--no-allow-os-retag"),
+    ("sftp_staging_per_user", "--sftp-staging-per-user", "--no-sftp-staging-per-user"),
 )
 
 _CANONICAL_VALUE_POLICY_FLAGS: tuple[tuple[str, str], ...] = (
@@ -409,6 +436,7 @@ _CANONICAL_VALUE_POLICY_FLAGS: tuple[tuple[str, str], ...] = (
     ("max_pending_proposals", "--max-pending-proposals"),
     ("elicit_write_folders", "--elicit-write-folders"),
     ("elicit_timeout_seconds", "--elicit-timeout"),
+    ("sftp_staging_dir", "--sftp-staging-dir"),
 )
 
 
@@ -1406,6 +1434,8 @@ class AIHandler:
                 "max_target_nodes": int(pol.max_target_nodes),
                 "elicit_write_folders": list(pol.elicit_write_folders),
                 "trust_requested": bool(pol.trust_requested),
+                "sftp_staging_enabled": bool(pol.sftp_staging_dir is not None),
+                "sftp_staging_per_user": bool(pol.sftp_staging_per_user),
             }
             redact_on = bool(server.output_config.redact_secrets)
 
@@ -1480,8 +1510,8 @@ class AIHandler:
             else:
                 eff_os = ns.os_override or "unknown"
                 raw_tiers = [
-                    d.tier.value
-                    for d in server.policy_engine.evaluate_commands(parsed_cmds, os_name=eff_os)
+                    server._classify_explain_command_tier(c, os_name=eff_os)
+                    for c in parsed_cmds
                 ]
             unique_tiers = list(dict.fromkeys(raw_tiers))
 
@@ -1549,7 +1579,9 @@ class AIHandler:
                 f"device_mode={_sanitize_cli_display(pol.device_mode, single_line=True)}, "
                 f"allow_destructive={bool(pol.allow_destructive)}, "
                 f"allow_folder_targets={bool(pol.allow_folder_targets)}, "
-                f"allow_wildcards={bool(pol.allow_wildcards)}"
+                f"allow_wildcards={bool(pol.allow_wildcards)}, "
+                f"sftp_staging_enabled={bool(pol.sftp_staging_dir is not None)}, "
+                f"sftp_staging_per_user={bool(pol.sftp_staging_per_user)}"
             ),
             f"[bold]Reason:[/bold] {_sanitize_cli_display(primary_reason, single_line=True)}",
         ]

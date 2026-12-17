@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime
+
 from .audit import AuditLogger
 from .models import (
     MAX_PLAYBOOK_YAML_BYTES,
@@ -24,6 +26,8 @@ from .policy import (
     OS_ALIAS_MAP,
     OS_FAMILIES,
     SAFE_PIPE_FILTERS,
+    SFTP_CAPABLE_PROTOCOLS,
+    SFTP_MCP_TOOL_TIERS,
     CommandTier,
     PolicyConfig,
     PolicyDecision,
@@ -71,6 +75,9 @@ from .reloader import (
     InventoryReloader,
     InventorySnapshot,
 )
+from .sftp_staging import SftpStagingSandbox, normalize_sftp_staging_dir_config
+
+_UTC = datetime.timezone.utc  # noqa: UP017
 
 __all__ = [
     "ALLOWED_MCP_NODE_FIELDS",
@@ -80,6 +87,8 @@ __all__ = [
     "OS_ALIAS_MAP",
     "OS_FAMILIES",
     "SAFE_PIPE_FILTERS",
+    "SFTP_CAPABLE_PROTOCOLS",
+    "SFTP_MCP_TOOL_TIERS",
     "ApprovalMode",
     "AuditLogger",
     "CommandTier",
@@ -111,6 +120,7 @@ __all__ = [
     "ProposalValidationError",
     "ProtocolResolutionError",
     "SearchNodeItem",
+    "SftpStagingSandbox",
     "SupportedOS",
     "build_node_execution_result",
     "build_simulated_proposal_diff",
@@ -126,6 +136,7 @@ __all__ = [
     "is_sensitive_key",
     "normalize_os_alias",
     "normalize_os_raw",
+    "normalize_sftp_staging_dir_config",
     "payload_has_plaintext_secrets",
     "redact_output",
     "resolve_effective_os_from_raw",

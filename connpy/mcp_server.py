@@ -10,6 +10,7 @@ import ipaddress
 import json
 import logging
 import os
+import posixpath
 import re
 import sys
 import threading
@@ -26,6 +27,7 @@ import yaml
 
 from . import auth_utils as _auth_utils
 from . import printer
+from .auth_token_store import _is_mock_obj
 from .auth_utils import (
     MAX_JSON_INPUT_BYTES,
     MAX_JSON_INPUT_DEPTH,
@@ -35,6 +37,7 @@ from .auth_utils import (
     sanitize_log_message,
     validate_json_depth_and_size,
 )
+from .cli.sftp_handler import parse_octal_mode
 from .configfile import ConcurrentModificationError, configfile
 from .hooks import ClassHook
 from .mcp_core.audit import AuditLogger
@@ -50,8 +53,11 @@ from .mcp_core.output_cache import OutputCache
 from .mcp_core.policy import (
     ENDPOINT_IDENTITY_FIELDS,
     OS_FAMILIES,
+    SFTP_CAPABLE_PROTOCOLS,
+    SFTP_MCP_TOOL_TIERS,
     CommandTier,
     PolicyConfig,
+    PolicyDecision,
     PolicyEngine,
     ProtocolResolutionError,
     _is_literal_secret_replacement,
@@ -98,6 +104,12 @@ from .mcp_core.reloader import (
     InventorySnapshot,
     _read_trusted_file_bytes,
 )
+from .mcp_core.sftp_staging import (
+    PinnedUploadSource,
+    SftpStagingSandbox,
+    StagingSandboxError,
+    resolve_trusted_staging_user,
+)
 from .secret_store import (
     decode_legacy_rsa_bytes_literal,
     generate_node_unique_id,
@@ -117,6 +129,22 @@ from .services.exceptions import (
 from .services.execution_service import ExecutionService
 from .services.node_service import NodeService, _merge_cloned_tags
 from .services.provider import ServiceProvider
+from .services.sftp_service import (
+    DEFAULT_SEARCH_MAX_DEPTH,
+    DEFAULT_SEARCH_TIMEOUT_SECONDS,
+    MAX_SEARCH_MAX_DEPTH,
+    MAX_SEARCH_MAX_RESULTS,
+    MAX_SEARCH_QUERY_BYTES,
+    SFTP_CHUNK_SIZE,
+    SFTP_COLLISION_CREATE_COPY,
+    SFTP_COLLISION_FAIL_IF_EXISTS,
+    SFTP_COLLISION_OVERWRITE,
+    SftpError,
+    SftpService,
+    SftpSessionPool,
+    resolve_sftp_policy_config,
+    validate_sftp_path_syntax,
+)
 
 try:
     from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
@@ -148,7 +176,11 @@ except ImportError:  # pragma: no cover
 try:
     from mcp.server.mcpserver import Context, MCPServer
     from mcp.server.mcpserver.exceptions import ToolError
+    from mcp.server.mcpserver.tools.base import Tool as _MCPTool
+    from mcp.server.mcpserver.tools.tool_manager import ToolManager as _MCPToolMgr
 except ImportError:
+    _MCPTool = None  # type: ignore[assignment]
+    _MCPToolMgr = None  # type: ignore[assignment]
     try:
         from mcp.server.fastmcp import Context
         from mcp.server.fastmcp import FastMCP as MCPServer
@@ -176,6 +208,18 @@ _AXIS_B_TOOL_LABELS: dict[str, str] = {
     "run_commands": "RUN_COMMANDS",
     "test_commands": "TEST_COMMANDS",
     "run_playbook": "RUN_PLAYBOOK",
+}
+DEFAULT_MCP_SFTP_TIMEOUT_SECONDS: int = 60
+MAX_MCP_SFTP_TEXT_READ_BYTES: int = 4_194_304
+MAX_MCP_SFTP_SEARCH_TIMEOUT_SECONDS: int = 30
+_UNSAFE_ROUNDTRIP_MARKER_RE: re.Pattern[str] = re.compile(
+    r"\[REDACTED(?:_[A-Z0-9_]+)?\]|\[\s*TRUNCATED\s*:|\[CACHE_CAPPED_AT_MAX_FILE_BYTES\]",
+    re.IGNORECASE,
+)
+_SFTP_COLLISION_STR_TO_INT: dict[str, int] = {
+    "FAIL_IF_EXISTS": SFTP_COLLISION_FAIL_IF_EXISTS,
+    "OVERWRITE": SFTP_COLLISION_OVERWRITE,
+    "CREATE_COPY": SFTP_COLLISION_CREATE_COPY,
 }
 _AXIS_A_ACTION_LABELS: dict[str, str] = {
     "add_node": "ADD_NODE",
@@ -316,6 +360,55 @@ class _CrudPolicyDeniedError(PermissionError):
         self.targets = list(targets)
 
 
+_MCP_TOOL_TEMPLATE_LOCK = threading.Lock()
+_MCP_TOOL_TEMPLATE_CACHE: dict[tuple[Any, ...], Any] = {}
+_MCP_TOOL_CACHE_SPEC: dict[str, Any] | None = None
+
+
+def _cache_placeholder_tool_fn(*_args: Any, **_kwargs: Any) -> Any:
+    """Placeholder callable stored on cached MCP Tool templates to avoid retaining server instances."""
+    raise RuntimeError("Placeholder tool callable must never be invoked directly")
+
+
+_PYTHON_CODE_TYPE = type(_cache_placeholder_tool_fn.__code__)
+
+
+def _get_mcp_tool_cache_spec() -> dict[str, Any] | None:
+    """Return unpatched MCP Tool schema primitives for cross-instance template reuse, or None."""
+    global _MCP_TOOL_CACHE_SPEC
+    with _MCP_TOOL_TEMPLATE_LOCK:
+        if _MCP_TOOL_CACHE_SPEC is not None:
+            return _MCP_TOOL_CACHE_SPEC
+        if MCPServer is None or _MCPTool is None or _MCPToolMgr is None:
+            return None
+        exposes_attr = ConnpyMCPServer.__dict__.get("_tool_schema_exposes_ctx")
+        exposes_fn = (
+            exposes_attr.__func__
+            if isinstance(exposes_attr, staticmethod)
+            else getattr(ConnpyMCPServer, "_tool_schema_exposes_ctx", None)
+        )
+        if (
+            getattr(_MCPTool.from_function, "__qualname__", None) != "Tool.from_function"
+            or getattr(_MCPToolMgr.add_tool, "__qualname__", None) != "ToolManager.add_tool"
+            or getattr(MCPServer.tool, "__qualname__", None) != "MCPServer.tool"
+            or getattr(MCPServer.add_tool, "__qualname__", None) != "MCPServer.add_tool"
+            or getattr(ConfigDict, "__name__", None) != "ConfigDict"
+            or getattr(exposes_fn, "__qualname__", None) != "ConnpyMCPServer._tool_schema_exposes_ctx"
+        ):
+            return None
+        _MCP_TOOL_CACHE_SPEC = {
+            "tool_cls": _MCPTool,
+            "tool_mgr_cls": _MCPToolMgr,
+            "orig_from_function": _MCPTool.from_function,
+            "orig_add_tool": _MCPToolMgr.add_tool,
+            "orig_server_tool": MCPServer.tool,
+            "orig_server_add_tool": MCPServer.add_tool,
+            "orig_config_dict": ConfigDict,
+            "orig_exposes_ctx": exposes_fn,
+        }
+        return _MCP_TOOL_CACHE_SPEC
+
+
 class ConnpyMCPServer:
     """Native Model Context Protocol (MCP) Server for connpy."""
 
@@ -401,6 +494,20 @@ class ConnpyMCPServer:
         self.safe_commands = list(self.SAFE_COMMANDS) + list(
             self.policy_engine.config.trusted_commands
         )
+        self._sftp_staging = SftpStagingSandbox(
+            self.policy_engine.config.sftp_staging_dir,
+            per_user=self.policy_engine.config.sftp_staging_per_user,
+        )
+        if not self._dry_run and self.policy_engine.config.sftp_staging_dir is not None:
+            self._sftp_staging.verify_startup_root()
+        self._sftp_pool = SftpSessionPool(
+            policy=resolve_sftp_policy_config(),
+            start_reaper=not self._dry_run,
+        )
+        self._sftp_pool_finalizer = weakref.finalize(self, self._sftp_pool.close_all)
+        self._sftp_scopes_lock = threading.Lock()
+        self._known_sftp_auth_scopes: set[tuple[str, str]] = {("local", "")}
+        self._known_snapshot_node_ids: set[str] = set()
 
         # Step 2: Instantiate AuditLogger and verify writability (skipped in dry_run)
         if self._dry_run:
@@ -446,6 +553,9 @@ class ConnpyMCPServer:
             min_interval_ms=self.policy_engine.config.reload_min_interval_ms,
             inv_hash_fn=self._compute_memory_inventory_hash,
             on_publish=self._on_snapshot_published,
+        )
+        self._known_snapshot_node_ids = set(
+            self._safe_list_snapshot_node_ids(self.reloader.current_snapshot)
         )
 
         if self._dry_run:
@@ -530,7 +640,7 @@ class ConnpyMCPServer:
         # Initialize MCP Server
         if MCPServer is not None:
             self.server = MCPServer("connpy")
-            self._register_tools()
+            self._register_tools_with_template_cache()
         else:
             self.server = None
 
@@ -1228,6 +1338,212 @@ class ConnpyMCPServer:
         self.server.tool()(self.query_output)
         self.server.tool()(self.diff_outputs)
 
+        # Level 2 SFTP Tools (Axis B: 5 L0_READONLY, 4 L1_CONFIGURE, 1 L2_DESTRUCTIVE)
+        async def _ctx_sftp_download(
+            node: str,
+            remote_path: str,
+            staging_relative_path: str = "",
+            overwrite: bool = False,
+            ctx: Context | None = None,
+        ) -> dict:
+            """Download a remote file via SFTP into the opt-in local staging sandbox."""
+            return await self.sftp_download(
+                node,
+                remote_path,
+                staging_relative_path=staging_relative_path,
+                overwrite=overwrite,
+                ctx=ctx,
+            )
+
+        async def _noctx_sftp_download(
+            node: str,
+            remote_path: str,
+            staging_relative_path: str = "",
+            overwrite: bool = False,
+        ) -> dict:
+            """Download a remote file via SFTP into the opt-in local staging sandbox."""
+            return await self.sftp_download(
+                node,
+                remote_path,
+                staging_relative_path=staging_relative_path,
+                overwrite=overwrite,
+                ctx=None,
+            )
+
+        async def _ctx_sftp_write_file(
+            node: str,
+            path: str,
+            content: str,
+            collision_mode: str = "FAIL_IF_EXISTS",
+            mode: str = "",
+            allow_redacted_placeholders: bool = False,
+            ctx: Context | None = None,
+        ) -> dict:
+            """Write a UTF-8 text file to a remote node via SFTP under Axis B policy."""
+            return await self.sftp_write_file(
+                node,
+                path,
+                content,
+                collision_mode=collision_mode,
+                mode=mode,
+                allow_redacted_placeholders=allow_redacted_placeholders,
+                ctx=ctx,
+            )
+
+        async def _noctx_sftp_write_file(
+            node: str,
+            path: str,
+            content: str,
+            collision_mode: str = "FAIL_IF_EXISTS",
+            mode: str = "",
+            allow_redacted_placeholders: bool = False,
+        ) -> dict:
+            """Write a UTF-8 text file to a remote node via SFTP under Axis B policy."""
+            return await self.sftp_write_file(
+                node,
+                path,
+                content,
+                collision_mode=collision_mode,
+                mode=mode,
+                allow_redacted_placeholders=allow_redacted_placeholders,
+                ctx=None,
+            )
+
+        async def _ctx_sftp_upload(
+            node: str,
+            staging_relative_path: str,
+            remote_path: str,
+            collision_mode: str = "FAIL_IF_EXISTS",
+            mode: str = "",
+            ctx: Context | None = None,
+        ) -> dict:
+            """Upload a file from the opt-in staging sandbox to a remote node via SFTP."""
+            return await self.sftp_upload(
+                node,
+                staging_relative_path,
+                remote_path,
+                collision_mode=collision_mode,
+                mode=mode,
+                ctx=ctx,
+            )
+
+        async def _noctx_sftp_upload(
+            node: str,
+            staging_relative_path: str,
+            remote_path: str,
+            collision_mode: str = "FAIL_IF_EXISTS",
+            mode: str = "",
+        ) -> dict:
+            """Upload a file from the opt-in staging sandbox to a remote node via SFTP."""
+            return await self.sftp_upload(
+                node,
+                staging_relative_path,
+                remote_path,
+                collision_mode=collision_mode,
+                mode=mode,
+                ctx=None,
+            )
+
+        async def _ctx_sftp_mkdir(
+            node: str,
+            path: str,
+            parents: bool = False,
+            mode: str = "",
+            ctx: Context | None = None,
+        ) -> dict:
+            """Create a remote directory via SFTP under Axis B policy."""
+            return await self.sftp_mkdir(
+                node,
+                path,
+                parents=parents,
+                mode=mode,
+                ctx=ctx,
+            )
+
+        async def _noctx_sftp_mkdir(
+            node: str,
+            path: str,
+            parents: bool = False,
+            mode: str = "",
+        ) -> dict:
+            """Create a remote directory via SFTP under Axis B policy."""
+            return await self.sftp_mkdir(
+                node,
+                path,
+                parents=parents,
+                mode=mode,
+                ctx=None,
+            )
+
+        async def _ctx_sftp_rename(
+            node: str,
+            old_path: str,
+            new_path: str,
+            overwrite: bool = False,
+            ctx: Context | None = None,
+        ) -> dict:
+            """Rename or move a remote file or directory via SFTP under Axis B policy."""
+            return await self.sftp_rename(
+                node,
+                old_path,
+                new_path,
+                overwrite=overwrite,
+                ctx=ctx,
+            )
+
+        async def _noctx_sftp_rename(
+            node: str,
+            old_path: str,
+            new_path: str,
+            overwrite: bool = False,
+        ) -> dict:
+            """Rename or move a remote file or directory via SFTP under Axis B policy."""
+            return await self.sftp_rename(
+                node,
+                old_path,
+                new_path,
+                overwrite=overwrite,
+                ctx=None,
+            )
+
+        async def _ctx_sftp_remove(
+            node: str,
+            path: str,
+            recursive: bool = False,
+            ctx: Context | None = None,
+        ) -> dict:
+            """Remove a remote file, symlink, or directory via SFTP (L2_DESTRUCTIVE)."""
+            return await self.sftp_remove(
+                node,
+                path,
+                recursive=recursive,
+                ctx=ctx,
+            )
+
+        async def _noctx_sftp_remove(
+            node: str,
+            path: str,
+            recursive: bool = False,
+        ) -> dict:
+            """Remove a remote file, symlink, or directory via SFTP (L2_DESTRUCTIVE)."""
+            return await self.sftp_remove(
+                node,
+                path,
+                recursive=recursive,
+                ctx=None,
+            )
+
+        self.server.tool()(self.sftp_list_dir)
+        self.server.tool()(self.sftp_stat)
+        self.server.tool()(self.sftp_search)
+        self.server.tool()(self.sftp_read_file)
+        _register_ctx_tool("sftp_download", _ctx_sftp_download, _noctx_sftp_download)
+        _register_ctx_tool("sftp_write_file", _ctx_sftp_write_file, _noctx_sftp_write_file)
+        _register_ctx_tool("sftp_upload", _ctx_sftp_upload, _noctx_sftp_upload)
+        _register_ctx_tool("sftp_mkdir", _ctx_sftp_mkdir, _noctx_sftp_mkdir)
+        _register_ctx_tool("sftp_rename", _ctx_sftp_rename, _noctx_sftp_rename)
+        _register_ctx_tool("sftp_remove", _ctx_sftp_remove, _noctx_sftp_remove)
+
         # Level 3 Tools (CRUD - Conditionally registered per inventory_mode; NEVER register approve/reject)
         if self.policy_engine.config.inventory_mode in ("readwrite", "approval"):
             _register_ctx_tool("add_node", _ctx_add_node, _noctx_add_node)
@@ -1244,27 +1560,208 @@ class ConnpyMCPServer:
         tools_map = getattr(tool_mgr, "_tools", None)
         if isinstance(tools_map, dict):
             for tool in tools_map.values():
-                fn_meta = getattr(tool, "fn_metadata", None)
-                arg_model = getattr(fn_meta, "arg_model", None)
-                if (
-                    arg_model is not None
-                    and hasattr(arg_model, "model_config")
-                    and hasattr(arg_model, "model_rebuild")
-                ):
-                    cfg_copy = dict(arg_model.model_config)
-                    cfg_copy["hide_input_in_errors"] = True
-                    arg_model.model_config = ConfigDict(**cfg_copy)
-                    arg_model.model_rebuild(force=True)
+                self._apply_hide_input_in_errors(tool)
+
+    @staticmethod
+    def _apply_hide_input_in_errors(tool: Any) -> None:
+        """Apply ConfigDict(hide_input_in_errors=True) and rebuild arg_model once."""
+        fn_meta = getattr(tool, "fn_metadata", None)
+        arg_model = getattr(fn_meta, "arg_model", None)
+        if (
+            arg_model is not None
+            and hasattr(arg_model, "model_config")
+            and hasattr(arg_model, "model_rebuild")
+        ):
+            cfg_copy = dict(arg_model.model_config)
+            if cfg_copy.get("hide_input_in_errors") is not True:
+                cfg_copy["hide_input_in_errors"] = True
+                arg_model.model_config = ConfigDict(**cfg_copy)
+                arg_model.model_rebuild(force=True)
+
+    def _register_tools_with_template_cache(self) -> None:
+        """Register MCP tools, reusing rebuilt Pydantic Tool templates across instances."""
+        spec = _get_mcp_tool_cache_spec()
+        tool_mgr = getattr(self.server, "_tool_manager", None)
+        tools_map = getattr(tool_mgr, "_tools", None)
+        if (
+            spec is None
+            or not isinstance(tools_map, dict)
+            or type(self.server) is not MCPServer
+            or type(tool_mgr) is not spec["tool_mgr_cls"]
+            or spec["tool_mgr_cls"].add_tool is not spec["orig_add_tool"]
+            or spec["tool_cls"].from_function is not spec["orig_from_function"]
+            or MCPServer.tool is not spec["orig_server_tool"]
+            or MCPServer.add_tool is not spec["orig_server_add_tool"]
+            or ConfigDict is not spec["orig_config_dict"]
+            or ConnpyMCPServer._tool_schema_exposes_ctx is not spec["orig_exposes_ctx"]
+            or self._tool_schema_exposes_ctx is not spec["orig_exposes_ctx"]
+        ):
+            self._register_tools()
+            return
+
+        orig_add_tool = spec["orig_add_tool"]
+
+        def _cached_add_tool(
+            fn: Any,
+            name: str | None = None,
+            title: str | None = None,
+            description: str | None = None,
+            annotations: Any = None,
+            icons: Any = None,
+            meta: dict[str, Any] | None = None,
+            structured_output: bool | None = None,
+        ) -> Any:
+            code_obj = getattr(fn, "__code__", None)
+            if (
+                title is not None
+                or description is not None
+                or annotations is not None
+                or icons is not None
+                or meta is not None
+                or not isinstance(code_obj, _PYTHON_CODE_TYPE)
+            ):
+                return orig_add_tool(
+                    tool_mgr,
+                    fn,
+                    name=name,
+                    title=title,
+                    description=description,
+                    annotations=annotations,
+                    icons=icons,
+                    meta=meta,
+                    structured_output=structured_output,
+                )
+            func_name = name or getattr(fn, "__name__", "")
+            nparams = getattr(code_obj, "co_argcount", 0) + getattr(code_obj, "co_kwonlyargcount", 0)
+            has_ctx_param = "ctx" in getattr(code_obj, "co_varnames", ())[:nparams]
+            cache_key = (func_name, has_ctx_param, code_obj, id(Context), structured_output)
+            with _MCP_TOOL_TEMPLATE_LOCK:
+                tmpl = _MCP_TOOL_TEMPLATE_CACHE.get(cache_key)
+            if tmpl is not None:
+                existing = tools_map.get(tmpl.name)
+                if existing is not None:
+                    return existing
+                cloned = tmpl.model_copy(
+                    update={"fn": fn, "parameters": deepcopy(tmpl.parameters)}
+                )
+                tools_map[cloned.name] = cloned
+                return cloned
+
+            built = orig_add_tool(
+                tool_mgr,
+                fn,
+                name=name,
+                title=title,
+                description=description,
+                annotations=annotations,
+                icons=icons,
+                meta=meta,
+                structured_output=structured_output,
+            )
+            if built is not None and getattr(built, "fn", None) is fn:
+                self._apply_hide_input_in_errors(built)
+                _ = built.output_schema
+                template = built.model_copy(
+                    update={
+                        "fn": _cache_placeholder_tool_fn,
+                        "parameters": deepcopy(built.parameters),
+                    }
+                )
+                with _MCP_TOOL_TEMPLATE_LOCK:
+                    _MCP_TOOL_TEMPLATE_CACHE.setdefault(cache_key, template)
+            return built
+
+        tool_mgr.add_tool = _cached_add_tool
+        try:
+            self._register_tools()
+        finally:
+            if getattr(tool_mgr, "__dict__", None) is not None:
+                tool_mgr.__dict__.pop("add_tool", None)
 
     # -------------------------------------------------------------------------
     # Snapshot Lifecycle, Lock-Free Fingerprinting & Health
     # -------------------------------------------------------------------------
+
+    def close(self) -> None:
+        """Close pooled SFTP sessions, background reaper, and output cache cleanly."""
+        finalizer = getattr(self, "_sftp_pool_finalizer", None)
+        if finalizer is not None and getattr(finalizer, "alive", False):
+            with contextlib.suppress(Exception):
+                finalizer()
+        else:
+            pool = getattr(self, "_sftp_pool", None)
+            if pool is not None:
+                with contextlib.suppress(Exception):
+                    pool.close_all()
+        cache = getattr(self, "output_cache", None)
+        if cache is not None and callable(getattr(cache, "close", None)):
+            with contextlib.suppress(Exception):
+                cache.close()
+
+    def _safe_list_snapshot_node_ids(self, snap: InventorySnapshot) -> list[str]:
+        cfg = getattr(snap, "config", None)
+        if cfg is not None and not _is_mock_obj(cfg):
+            with _mutation_lock_for(cfg), contextlib.suppress(Exception):
+                if callable(getattr(cfg, "_getallnodes_unlocked", None)):
+                    return list(cfg._getallnodes_unlocked())
+                if callable(getattr(cfg, "_getallnodes", None)):
+                    return list(cfg._getallnodes())
+        svcs = getattr(snap, "services", None)
+        nodes_svc = getattr(svcs, "nodes", None) if svcs is not None else None
+        if nodes_svc is not None:
+            with contextlib.suppress(Exception):
+                return list(nodes_svc.list_nodes() or ())
+        return []
+
+    def _get_sftp_backend(
+        self,
+        snap: InventorySnapshot,
+        *,
+        auth_scope: tuple[str, str] = ("local", ""),
+    ) -> Any:
+        svcs = snap.services
+        if svcs is not None:
+            if getattr(svcs, "mode", "local") == "remote":
+                return svcs.sftp
+            injected = getattr(svcs, "_sftp", None)
+            if injected is not None:
+                return injected
+            if not isinstance(svcs, ServiceProvider) and hasattr(svcs, "sftp"):
+                return svcs.sftp
+
+        with self._sftp_scopes_lock:
+            self._known_sftp_auth_scopes.add(auth_scope)
+        return SftpService(
+            snap.config,
+            pool=self._sftp_pool,
+            owns_pool=False,
+            auth_scope=auth_scope,
+            auth_tracker=getattr(svcs, "auth_tracker", None) if svcs is not None else None,
+        )
 
     def _on_snapshot_published(self, new_snap: InventorySnapshot) -> None:
         self.config = new_snap.config
         self.services = new_snap.services
         with self._inv_hash_lock:
             self._inv_hash_cache = None
+
+        pool = getattr(self, "_sftp_pool", None)
+        if pool is None:
+            return
+        new_nids = set(self._safe_list_snapshot_node_ids(new_snap))
+        with self._sftp_scopes_lock:
+            removed_nids = self._known_snapshot_node_ids - new_nids
+            self._known_snapshot_node_ids = new_nids
+            scopes = list(self._known_sftp_auth_scopes)
+
+        if not new_nids and removed_nids:
+            with contextlib.suppress(Exception):
+                pool.evict_all()
+        elif removed_nids:
+            for nid in removed_nids:
+                for scope in scopes:
+                    with contextlib.suppress(Exception):
+                        pool.evict_key((scope, nid))
 
     def _ensure_fresh_inventory(
         self,
@@ -1414,6 +1911,8 @@ class ConnpyMCPServer:
             "approval_mode": self.policy_engine.config.approval_mode,
             "proposal_store_available": store_available,
             "pending_proposals": pending_proposals,
+            "sftp_staging_enabled": bool(self.policy_engine.config.sftp_staging_dir is not None),
+            "sftp_staging_per_user": bool(self.policy_engine.config.sftp_staging_per_user),
         }
 
     def reload_inventory(self, force: bool = False) -> dict[str, Any]:
@@ -2748,6 +3247,8 @@ class ConnpyMCPServer:
             "allow_destructive": self.policy_engine.config.allow_destructive,
             "elicit_write_folders": list(self.policy_engine.config.elicit_write_folders),
             "elicit_timeout_seconds": self.policy_engine.config.elicit_timeout_seconds,
+            "sftp_staging_enabled": bool(self.policy_engine.config.sftp_staging_dir is not None),
+            "sftp_staging_per_user": bool(self.policy_engine.config.sftp_staging_per_user),
         }
         if not snap.services or not hasattr(snap.services, "context"):
             return {
@@ -3006,8 +3507,9 @@ class ConnpyMCPServer:
             meta = node_meta_map.get(nid, {})
             nsec = node_secrets_map.get(nid, set())
             actual_os = self._resolve_meta_os_name(meta, snap)
-            evs = self._evaluate_commands_for_node(
+            evs = self._evaluate_explain_items_for_node(
                 nid=nid,
+                meta=meta,
                 commands=parsed_commands,
                 actual_os=actual_os,
                 os_override=os_name,
@@ -3015,7 +3517,6 @@ class ConnpyMCPServer:
                 case_sensitive=case_sens,
                 target_decision_status=decision_status,
                 target_err_msg=err_msg,
-                action="run",
             )
             for ev in evs:
                 evaluations.append(
@@ -3093,6 +3594,8 @@ class ConnpyMCPServer:
                 "requires_elicitation": overall_requires_elicit,
                 "resolved_nodes": resolved,
                 "evaluations": evaluations,
+                "sftp_staging_enabled": bool(self.policy_engine.config.sftp_staging_dir is not None),
+                "sftp_staging_per_user": bool(self.policy_engine.config.sftp_staging_per_user),
                 "error": red_err_msg,
             },
         )
@@ -5727,6 +6230,1899 @@ class ConnpyMCPServer:
             output_id_b=output_id_b,
             context_lines=context_lines,
             max_lines=max_lines,
+        )
+
+    # -------------------------------------------------------------------------
+    # Level 2 SFTP Tools (Axis B: L0_READONLY | L1_CONFIGURE | L2_DESTRUCTIVE)
+    # -------------------------------------------------------------------------
+
+    _SFTP_AUDIT_EVENT_MAP: ClassVar[dict[str, str]] = {
+        "sftp_list_dir": "sftp_read",
+        "sftp_stat": "sftp_read",
+        "sftp_search": "sftp_read",
+        "sftp_read_file": "sftp_read",
+        "sftp_download": "sftp_read",
+        "sftp_write_file": "sftp_write",
+        "sftp_upload": "sftp_write",
+        "sftp_mkdir": "sftp_write",
+        "sftp_rename": "sftp_write",
+        "sftp_remove": "sftp_delete",
+    }
+
+    @staticmethod
+    def _parse_sftp_explain_tool(cmd: str) -> str | None:
+        """Recognize standalone MCP SFTP tool previews while rejecting shell metacharacters."""
+        if not isinstance(cmd, str):
+            return None
+        if ConnpyMCPServer._has_wysiwys_ctrl_or_bidi(cmd):
+            return None
+        if any(
+            tok in cmd
+            for tok in ("\n", "\r", "\x00", ";", "|", "&", "`", "$(", "$", ">", "<")
+        ):
+            return None
+        tokens = cmd.strip().split()
+        if not tokens:
+            return None
+        head = tokens[0].removeprefix("mcp:")
+        if head in SFTP_MCP_TOOL_TIERS:
+            return head
+        return None
+
+    def _classify_explain_command_tier(self, cmd: str, os_name: str = "unknown") -> str:
+        """Classify command or SFTP tool preview for explain summaries."""
+        sftp_tool = self._parse_sftp_explain_tool(cmd)
+        if sftp_tool is not None:
+            return SFTP_MCP_TOOL_TIERS[sftp_tool].value
+        return self.policy_engine.evaluate_command(cmd, os_name=os_name).tier.value
+
+    def _evaluate_explain_items_for_node(
+        self,
+        *,
+        nid: str,
+        meta: dict[str, Any],
+        commands: Sequence[str],
+        actual_os: str,
+        os_override: str,
+        known_secrets: Iterable[str],
+        case_sensitive: bool,
+        target_decision_status: str,
+        target_err_msg: str | None,
+    ) -> list[dict[str, Any]]:
+        redact_on = bool(self.output_config.redact_secrets)
+        actual_normalized_os = normalize_os_alias(actual_os)
+        actual_os_family = resolve_os_family(actual_os)
+        eff_os = os_override or actual_os
+        norm_eff_os = normalize_os_alias(eff_os)
+        eff_os_fam = resolve_os_family(eff_os)
+        proto = str(meta.get("protocol") or "ssh").strip().lower() or "ssh"
+        results: list[dict[str, Any]] = []
+        pending_shell_cmds: list[str] = []
+
+        def _flush_shell_batch() -> None:
+            if not pending_shell_cmds:
+                return
+            results.extend(
+                self._evaluate_commands_for_node(
+                    nid=nid,
+                    commands=list(pending_shell_cmds),
+                    actual_os=actual_os,
+                    os_override=os_override,
+                    known_secrets=known_secrets,
+                    case_sensitive=case_sensitive,
+                    target_decision_status=target_decision_status,
+                    target_err_msg=target_err_msg,
+                    action="run",
+                )
+            )
+            pending_shell_cmds.clear()
+
+        for cmd in commands:
+            sftp_tool = self._parse_sftp_explain_tool(cmd)
+            if sftp_tool is None:
+                pending_shell_cmds.append(cmd)
+                continue
+            _flush_shell_batch()
+
+            sftp_dec = self.policy_engine.evaluate_sftp_operation(
+                sftp_tool,
+                nid,
+                case_sensitive=case_sensitive,
+            )
+            allowed = sftp_dec.allowed
+            decision_str = sftp_dec.decision
+            requires_elicit = decision_str == "elicit_required"
+            reason = sftp_dec.reason
+            if target_decision_status != "allowed":
+                allowed = False
+                requires_elicit = False
+                decision_str = "denied"
+                reason = target_err_msg or reason
+            elif proto not in SFTP_CAPABLE_PROTOCOLS:
+                allowed = False
+                requires_elicit = False
+                decision_str = "denied"
+                reason = (
+                    f"Protocol '{proto}' does not support SFTP "
+                    f"(supported: {sorted(SFTP_CAPABLE_PROTOCOLS)})"
+                )
+            elif sftp_tool in ("sftp_download", "sftp_upload") and not self._sftp_staging.enabled:
+                allowed = False
+                requires_elicit = False
+                decision_str = "denied"
+                reason = (
+                    "SFTP staging directory is disabled (opt-in required via --sftp-staging-dir)"
+                )
+
+            red_cmd, _ = redact_output(str(cmd), known_secrets=known_secrets, enabled=redact_on)
+            red_reason, _ = redact_output(reason, known_secrets=known_secrets, enabled=redact_on)
+            results.append(
+                {
+                    "node": nid,
+                    "normalized_os": norm_eff_os,
+                    "actual_normalized_os": actual_normalized_os,
+                    "os_family": eff_os_fam,
+                    "actual_os_family": actual_os_family,
+                    "os_override_used": bool(os_override),
+                    "command": red_cmd,
+                    "tier": sftp_dec.tier.value if sftp_dec.tier else None,
+                    "allowed": allowed,
+                    "decision": decision_str,
+                    "requires_elicitation": requires_elicit,
+                    "reason": red_reason,
+                    "warnings": [],
+                }
+            )
+        _flush_shell_batch()
+        return results
+
+    @staticmethod
+    def _sanitize_sftp_entry_for_output(entry: Mapping[str, Any]) -> dict[str, Any]:
+        out = dict(entry)
+        for fld in ("name", "path"):
+            val = out.get(fld)
+            if isinstance(val, str) and ConnpyMCPServer._has_wysiwys_ctrl_or_bidi(val):
+                out[fld] = _sanitize_wysiwys_text(val, single_line=True)
+        return out
+
+    def _resolve_and_authorize_sftp_node(
+        self,
+        snap: InventorySnapshot,
+        node_arg: Any,
+        tool_name: str,
+    ) -> tuple[str, str, dict[str, Any], str | None, PolicyDecision | None]:
+        """Resolve a concrete SFTP node target and enforce all Axis B transversal guards."""
+        if not isinstance(node_arg, str) or not node_arg.strip():
+            return (
+                "error",
+                "",
+                {},
+                "SFTP tools require a concrete target node identifier",
+                None,
+            )
+        if self._has_wysiwys_ctrl_or_bidi(node_arg):
+            return (
+                "error",
+                "",
+                {},
+                "Target node identifier contains disallowed control characters",
+                None,
+            )
+        query = node_arg.strip()
+        if query.startswith("@") or any(ch in _WILDCARD_META_CHARS for ch in query):
+            return (
+                "error",
+                "",
+                {},
+                "SFTP tools require a single explicit node identifier (wildcards and @folder targets are not permitted)",
+                None,
+            )
+
+        pol = self.policy_engine.config
+        svcs = snap.services
+        nodes_svc = getattr(svcs, "nodes", None) if svcs is not None else None
+        if nodes_svc is None:
+            return "error", "", {}, "Node service unavailable.", None
+
+        cfg_dict = getattr(snap.config, "config", None)
+        case_sens = bool(cfg_dict.get("case", False)) if isinstance(cfg_dict, dict) else False
+
+        try:
+            all_candidates = list(nodes_svc.list_nodes() or ())
+        except Exception as exc:  # noqa: BLE001
+            return "error", "", {}, sanitize_log_message(str(exc)), None
+
+        if case_sens:
+            exact = [c for c in all_candidates if c == query]
+        else:
+            q_low = query.lower()
+            exact = [c for c in all_candidates if c.lower() == q_low]
+
+        if len(exact) == 1:
+            resolved_nid = exact[0]
+        elif len(exact) > 1:
+            sample = ", ".join(sorted(exact)[:5])
+            return (
+                "error",
+                "",
+                {},
+                f"Ambiguous node '{query}' matches multiple inventory entries: {sample}; specify full node@folder",
+                None,
+            )
+        elif "@" not in query:
+            if case_sens:
+                short_m = [c for c in all_candidates if c.split("@", 1)[0] == query]
+            else:
+                q_low = query.lower()
+                short_m = [c for c in all_candidates if c.split("@", 1)[0].lower() == q_low]
+            if len(short_m) == 1:
+                resolved_nid = short_m[0]
+            elif len(short_m) > 1:
+                sample = ", ".join(sorted(short_m)[:5])
+                return (
+                    "error",
+                    "",
+                    {},
+                    f"Ambiguous node '{query}' matches multiple inventory entries: {sample}; specify full node@folder",
+                    None,
+                )
+            else:
+                return (
+                    "error",
+                    "",
+                    {},
+                    f"Node '{query}' not found in active inventory context",
+                    None,
+                )
+        else:
+            return (
+                "error",
+                "",
+                {},
+                f"Node '{query}' not found in active inventory context",
+                None,
+            )
+
+        if pol.max_target_nodes > 0 and 1 > pol.max_target_nodes:
+            return (
+                "denied",
+                resolved_nid,
+                {},
+                f"Permission denied: target exceeds max_target_nodes={pol.max_target_nodes}",
+                None,
+            )
+
+        short_id = resolved_nid.split("@", 1)[0]
+        deny_pat = self.policy_engine.check_target_pattern_denylist(
+            resolved_nid
+        ) or self.policy_engine.check_target_pattern_denylist(short_id)
+        if deny_pat is not None:
+            return (
+                "denied",
+                resolved_nid,
+                {},
+                f"Permission denied: target '{resolved_nid}' matches deny_target_patterns ({deny_pat!r})",
+                None,
+            )
+
+        mode = getattr(svcs, "mode", "local") if svcs is not None else "local"
+        if mode == "remote" and pol.block_jumphosts and not pol.legacy_trust_effective:
+            return (
+                "error",
+                resolved_nid,
+                {},
+                "Remote mode cannot verify jumphost membership across inventory; set block_jumphosts=False explicitly or use local mode",
+                None,
+            )
+
+        meta, meta_err = self._fetch_target_metadata(snap, resolved_nid)
+        if meta_err is not None or meta is None:
+            return (
+                "error",
+                resolved_nid,
+                {},
+                meta_err or f"Metadata unavailable for target '{resolved_nid}'",
+                None,
+            )
+
+        if mode == "local" and pol.block_jumphosts:
+            jh_set = self.deduce_jumphost_set(snap.config)
+            nid_norm = resolved_nid if case_sens else resolved_nid.lower()
+            short_norm = short_id if case_sens else short_id.lower()
+            if nid_norm in jh_set or short_norm in jh_set:
+                return (
+                    "denied",
+                    resolved_nid,
+                    meta,
+                    f"Permission denied: target '{resolved_nid}' acts as a jumphost (block_jumphosts=True)",
+                    None,
+                )
+
+        proto = str(meta.get("protocol") or "ssh").strip().lower() or "ssh"
+        ok_proto, proto_err = self.policy_engine.check_protocol_allowed(proto)
+        if not ok_proto:
+            return (
+                "denied",
+                resolved_nid,
+                meta,
+                f"Permission denied for target '{resolved_nid}': {proto_err}",
+                None,
+            )
+        if proto not in SFTP_CAPABLE_PROTOCOLS:
+            return (
+                "error",
+                resolved_nid,
+                meta,
+                f"Protocol '{proto}' does not support SFTP (supported: {sorted(SFTP_CAPABLE_PROTOCOLS)})",
+                None,
+            )
+
+        jh_val = str(meta.get("jumphost") or "").strip()
+        if jh_val and not pol.legacy_trust_effective:
+            if mode == "remote":
+                return (
+                    "error",
+                    resolved_nid,
+                    meta,
+                    f"Remote mode cannot verify jumphost chain protocols for target '{resolved_nid}'",
+                    None,
+                )
+            ok_jh, jh_status, jh_err = self._check_jumphost_chain_protocols(snap.config, jh_val)
+            if not ok_jh:
+                return (
+                    "denied" if jh_status == "denied" else "error",
+                    resolved_nid,
+                    meta,
+                    jh_err,
+                    None,
+                )
+
+        if tool_name in ("sftp_download", "sftp_upload") and not self._sftp_staging.enabled:
+            return (
+                "denied",
+                resolved_nid,
+                meta,
+                "SFTP staging directory is disabled (opt-in required via --sftp-staging-dir / CONNPY_MCP_SFTP_STAGING_DIR / mcp.policy.sftp_staging_dir)",
+                None,
+            )
+
+        sftp_dec = self.policy_engine.evaluate_sftp_operation(
+            tool_name,
+            resolved_nid,
+            case_sensitive=case_sens,
+        )
+        if sftp_dec.decision == "denied":
+            return "denied", resolved_nid, meta, sftp_dec.reason, sftp_dec
+        if sftp_dec.decision == "elicit_required":
+            return "elicit_required", resolved_nid, meta, sftp_dec.reason, sftp_dec
+        return "allowed", resolved_nid, meta, None, sftp_dec
+
+    def _collect_single_target_secrets(
+        self,
+        snap: InventorySnapshot,
+        resolved_nid: str,
+    ) -> set[str]:
+        if (
+            not resolved_nid
+            or snap.config is None
+            or (snap.services is not None and getattr(snap.services, "mode", "local") == "remote")
+        ):
+            return set()
+        out: set[str] = set()
+        with _mutation_lock_for(snap.config), contextlib.suppress(Exception):
+            out.update(
+                collect_node_known_secrets(
+                    resolved_nid,
+                    snap.config,
+                    decrypt_secrets=True,
+                )
+            )
+        return out
+
+    def _emit_sftp_audit_checked(
+        self,
+        *,
+        tool_name: str,
+        decision: str,
+        reason: str,
+        snap: InventorySnapshot,
+        targets: list[str] | tuple[str, ...],
+        commands: list[str] | tuple[str, ...],
+        status: str,
+        duration_ms: int = 0,
+        output_ids: list[str] | tuple[str, ...] = (),
+        decided_by: str | None = None,
+        known_secrets: Iterable[str] = (),
+    ) -> str | None:
+        """Emit SFTP JSONL audit event, returning an error string if audit_fail_closed trips."""
+        event_type = self._SFTP_AUDIT_EVENT_MAP.get(tool_name, "sftp_read")
+        try:
+            self._emit_audit(
+                event_type=event_type,
+                tool=tool_name,
+                decision=decision,
+                reason=reason,
+                snap=snap,
+                targets=targets,
+                commands=commands,
+                status=status,
+                duration_ms=duration_ms,
+                output_ids=output_ids,
+                decided_by=decided_by,
+                known_secrets=known_secrets,
+            )
+        except OSError as exc:
+            if self.policy_engine.config.audit_fail_closed:
+                return f"Audit log unavailable (fail-closed): {sanitize_log_message(str(exc))}"
+        return None
+
+    def _build_sftp_elicitation_message(
+        self,
+        *,
+        tool_name: str,
+        snap: InventorySnapshot,
+        resolved_nid: str,
+        meta: dict[str, Any],
+        tier: CommandTier,
+        details: Mapping[str, Any],
+        known_secrets: Iterable[str],
+    ) -> str | None:
+        """Build sanitized CommonMark WYSIWYS approval prompt for Axis B SFTP mutations."""
+        check_values: list[Any] = [
+            tool_name,
+            snap.inventory_hash,
+            self.policy_engine.config.device_mode,
+            resolved_nid,
+            meta.get("host"),
+            meta.get("port"),
+            meta.get("protocol"),
+            meta.get("user"),
+            meta.get("jumphost"),
+            self._resolve_meta_os_name(meta, snap),
+            tier.value,
+        ]
+        check_values.extend(details.values())
+        for val in check_values:
+            if self._has_wysiwys_ctrl_or_bidi(val):
+                return None
+
+        secrets_list = [s for s in known_secrets if isinstance(s, str) and len(s) >= 4]
+
+        def _scrub(v: Any) -> str:
+            return self._scrub_elicitation_text(str(v or ""), secrets_list=secrets_list)
+
+        ic = self._md_inline_code
+        s_tool = _scrub(tool_name)
+        s_mode = _scrub(self.policy_engine.config.device_mode)
+        s_inv = _scrub(snap.inventory_hash)
+        s_host = _scrub(meta.get("host", ""))
+        s_port = _scrub(meta.get("port", ""))
+        endpoint = f"{s_host}:{s_port}" if (s_host and s_port) else (s_host or s_port)
+        s_proto = _scrub(meta.get("protocol") or "ssh")
+        s_os = _scrub(self._resolve_meta_os_name(meta, snap))
+        s_user = _scrub(meta.get("user", ""))
+        s_jump = _scrub(meta.get("jumphost", ""))
+        l2_badge = (
+            " ⚠️ **L2_DESTRUCTIVE WARNING**"
+            if tier == CommandTier.L2_DESTRUCTIVE
+            else ""
+        )
+
+        meta_parts = [
+            ic(endpoint),
+            ic(s_proto),
+            f"os={ic(s_os)}",
+            f"user={ic(s_user)}",
+        ]
+        if s_jump.strip():
+            meta_parts.append(f"jumphost={ic(s_jump)}")
+
+        lines: list[str] = [
+            f"### Connpy · SFTP Approval ({ic(s_tool)})",
+            f"- **Mode:** {ic(s_mode)} · **Inventory Hash:** {ic(s_inv)}",
+            f"- **Target:** {ic(_scrub(resolved_nid))} ({', '.join(meta_parts)}) · **Tier:** {ic(tier.value)}{l2_badge}",
+        ]
+        if details.get("remote_path"):
+            lines.append(f"- **Remote Path:** {ic(_scrub(details['remote_path']))}")
+        if details.get("old_path"):
+            lines.append(f"- **Source Path:** {ic(_scrub(details['old_path']))}")
+        if details.get("new_path"):
+            lines.append(f"- **Destination Path:** {ic(_scrub(details['new_path']))}")
+        if details.get("staging_relative_path"):
+            lines.append(
+                f"- **Staged File:** {ic(_scrub(details['staging_relative_path']))}"
+            )
+        if details.get("size_bytes") is not None:
+            lines.append(f"- **Payload Size:** {ic(str(details['size_bytes']))} bytes")
+        if details.get("sha256"):
+            lines.append(f"- **SHA-256:** {ic(_scrub(details['sha256']))}")
+
+        flags_parts: list[str] = []
+        for key in ("collision_mode", "parents", "recursive", "overwrite", "mode"):
+            if key in details and details[key] not in (None, ""):
+                flags_parts.append(f"{key}={ic(_scrub(details[key]))}")
+        if flags_parts:
+            lines.append(f"- **Options:** {', '.join(flags_parts)}")
+
+        lines.append(
+            "*Accept = approve and execute · Decline = reject · Cancel = abort (no SFTP transfer)*"
+        )
+        final_msg = "\n".join(lines)
+        if self._has_verbatim_secret(final_msg, secrets_list):
+            return None
+        if len(final_msg) > MAX_ELICITATION_MESSAGE_CHARS:
+            return None
+        return final_msg
+
+    def _compute_sftp_binding_hmac(self, binding: Mapping[str, Any]) -> str:
+        """Compute keyed HMAC-SHA256 digest binding SFTP approval to target & payload."""
+        fields = (
+            "tool_name",
+            "node",
+            "policy_hash",
+            "target_fingerprint",
+            "tier",
+            "remote_path",
+            "old_path",
+            "new_path",
+            "collision_mode",
+            "mode",
+            "parents",
+            "recursive",
+            "overwrite",
+            "size_bytes",
+            "sha256",
+            "staging_relative_path",
+            "trusted_user",
+        )
+        payload = {k: binding.get(k) for k in fields}
+        return self._hmac_digest(payload)
+
+    @staticmethod
+    def _effective_sftp_max_bytes(sftp_svc: Any) -> int:
+        pol_obj = getattr(sftp_svc, "policy", None)
+        val = getattr(pol_obj, "max_file_size_bytes", None)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+        return resolve_sftp_policy_config().max_file_size_bytes
+
+    async def _run_sftp_tool(
+        self,
+        *,
+        tool_name: str,
+        node: str,
+        summary_cmds: list[str],
+        ctx: Any,
+        elicit_details: Mapping[str, Any],
+        timeout_seconds: int = DEFAULT_MCP_SFTP_TIMEOUT_SECONDS,
+        prepare_staging: Any = None,
+        execute_fn: Any,
+    ) -> dict[str, Any]:
+        """Authorize, optionally elicit & verify anti-TOCTOU, acquire host lock, and execute."""
+        t0 = time.monotonic()
+
+        def _pre_authorize() -> tuple[
+            str,
+            InventorySnapshot,
+            str,
+            dict[str, Any],
+            str | None,
+            PolicyDecision | None,
+            set[str],
+            list[tuple[str, str]],
+            str,
+            str,
+            Any,
+        ]:
+            snap1 = self._ensure_fresh_inventory()
+            status1, resolved_nid, meta1, err1, sftp_dec = self._resolve_and_authorize_sftp_node(
+                snap1, node, tool_name
+            )
+            trusted_user = resolve_trusted_staging_user(ctx, snap1.config, snap1.services)
+            known_secrets = self._collect_single_target_secrets(snap1, resolved_nid)
+            if status1 in ("denied", "error"):
+                return (
+                    status1,
+                    snap1,
+                    resolved_nid,
+                    meta1,
+                    err1,
+                    sftp_dec,
+                    known_secrets,
+                    [],
+                    "",
+                    trusted_user,
+                    None,
+                )
+
+            fp1 = self._compute_target_exec_fingerprint(snap1, resolved_nid, meta1)
+            host_keys = self._host_lock_keys_for_targets([resolved_nid], {resolved_nid: meta1})
+            staged_ctx = None
+            if prepare_staging is not None:
+                staged_ctx = prepare_staging(snap1, resolved_nid, meta1, trusted_user)
+            return (
+                status1,
+                snap1,
+                resolved_nid,
+                meta1,
+                err1,
+                sftp_dec,
+                known_secrets,
+                host_keys,
+                fp1,
+                trusted_user,
+                staged_ctx,
+            )
+
+        staged_ctx: Any = None
+        close_staged_in_outer = True
+        try:
+            try:
+                (
+                    status1,
+                    snap1,
+                    resolved_nid,
+                    meta1,
+                    err1,
+                    sftp_dec,
+                    known_secrets,
+                    host_keys,
+                    fp1,
+                    trusted_user,
+                    staged_ctx,
+                ) = await asyncio.to_thread(_pre_authorize)
+            except (StagingSandboxError, SftpError, ValueError, InvalidConfigurationError) as exc:
+                snap_err = await asyncio.to_thread(self._ensure_fresh_inventory)
+                err_msg = self._format_crud_error(exc)
+                audit_err = await asyncio.to_thread(
+                    self._emit_sftp_audit_checked,
+                    tool_name=tool_name,
+                    decision="error",
+                    reason=err_msg,
+                    snap=snap_err,
+                    targets=[node] if isinstance(node, str) and node else (),
+                    commands=summary_cmds,
+                    status="error",
+                )
+                return self._execution_envelope(
+                    status="error",
+                    snap=snap_err,
+                    extra={"error": audit_err or err_msg},
+                )
+
+            if status1 in ("denied", "error"):
+                clean_err = self._format_crud_error(err1 or "Access denied", known_secrets=known_secrets)
+                targets = [resolved_nid] if resolved_nid else ([node] if isinstance(node, str) and node else ())
+                audit_err = await asyncio.to_thread(
+                    self._emit_sftp_audit_checked,
+                    tool_name=tool_name,
+                    decision=status1,
+                    reason=clean_err,
+                    snap=snap1,
+                    targets=targets,
+                    commands=summary_cmds,
+                    status=status1,
+                    known_secrets=known_secrets,
+                )
+                if audit_err:
+                    return self._execution_envelope(status="error", snap=snap1, extra={"error": audit_err})
+                return self._execution_envelope(
+                    status=status1,
+                    snap=snap1,
+                    extra={"error": clean_err},
+                )
+
+            merged_details = dict(elicit_details)
+            if isinstance(staged_ctx, PinnedUploadSource):
+                merged_details["size_bytes"] = staged_ctx.size_bytes
+                merged_details["sha256"] = staged_ctx.sha256
+                merged_details["staging_relative_path"] = staged_ctx.rel_path
+
+            def _execute_locked_sync(
+                *,
+                expected_binding_hmac: str | None = None,
+                decided_by: str | None = None,
+            ) -> dict[str, Any]:
+                if self.policy_engine.config.audit_fail_closed:
+                    try:
+                        self.audit_logger.verify_writable()
+                    except OSError as exc:
+                        return self._execution_envelope(
+                            status="error",
+                            snap=snap1,
+                            extra={
+                                "error": f"Audit log unavailable (fail-closed): {sanitize_log_message(str(exc))}"
+                            },
+                        )
+
+                wait_budget = HostExecutionLocker.compute_wait_budget(timeout_seconds)
+                try:
+                    with self.host_locker.acquire(host_keys, timeout=wait_budget):
+                        eff_snap = snap1
+                        eff_meta = meta1
+                        if expected_binding_hmac is not None:
+                            try:
+                                snap2 = self._ensure_fresh_inventory(allow_busy_fallback=False)
+                            except Exception as exc:  # noqa: BLE001
+                                err_msg = (
+                                    "Fresh inventory verification failed before SFTP execution: "
+                                    + sanitize_log_message(str(exc))
+                                )
+                                self._emit_sftp_audit_checked(
+                                    tool_name=tool_name,
+                                    decision="error",
+                                    reason=err_msg,
+                                    snap=snap1,
+                                    targets=[resolved_nid],
+                                    commands=summary_cmds,
+                                    status="error",
+                                    decided_by=decided_by,
+                                    known_secrets=known_secrets,
+                                )
+                                return self._execution_envelope(
+                                    status="error",
+                                    snap=snap1,
+                                    extra={"elicitation_approved": True, "error": err_msg},
+                                )
+
+                            if snap2.stale and not snap1.stale:
+                                err_msg = "Inventory became stale before verified SFTP execution"
+                                self._emit_sftp_audit_checked(
+                                    tool_name=tool_name,
+                                    decision="error",
+                                    reason=err_msg,
+                                    snap=snap2,
+                                    targets=[resolved_nid],
+                                    commands=summary_cmds,
+                                    status="error",
+                                    decided_by=decided_by,
+                                    known_secrets=known_secrets,
+                                )
+                                return self._execution_envelope(
+                                    status="error",
+                                    snap=snap2,
+                                    extra={"elicitation_approved": True, "error": err_msg},
+                                )
+
+                            st2, nid2, meta2, err2, dec2 = self._resolve_and_authorize_sftp_node(
+                                snap2, resolved_nid, tool_name
+                            )
+                            toctou_err: str | None = None
+                            if st2 not in ("allowed", "elicit_required") or nid2 != resolved_nid or dec2 is None:
+                                toctou_err = err2 or "Target authorization changed after approval"
+                            else:
+                                fp2 = self._compute_target_exec_fingerprint(snap2, nid2, meta2)
+                                try:
+                                    if isinstance(staged_ctx, PinnedUploadSource):
+                                        self._sftp_staging.verify_pinned_unchanged(staged_ctx)
+                                except StagingSandboxError as stg_exc:
+                                    toctou_err = self._format_crud_error(stg_exc, known_secrets=known_secrets)
+                                if toctou_err is None:
+                                    bind2 = self._compute_sftp_binding_hmac(
+                                        {
+                                            "tool_name": tool_name,
+                                            "node": nid2,
+                                            "policy_hash": self.policy_engine.policy_hash,
+                                            "target_fingerprint": fp2,
+                                            "tier": dec2.tier.value if dec2.tier else "",
+                                            **merged_details,
+                                            "trusted_user": trusted_user,
+                                        }
+                                    )
+                                    if not hmac.compare_digest(expected_binding_hmac, bind2):
+                                        toctou_err = (
+                                            "Anti-TOCTOU verification failed: target inventory, policy, or staged file changed after approval"
+                                        )
+
+                            if toctou_err is not None:
+                                self._emit_sftp_audit_checked(
+                                    tool_name=tool_name,
+                                    decision="denied",
+                                    reason=toctou_err,
+                                    snap=snap2,
+                                    targets=[resolved_nid],
+                                    commands=summary_cmds,
+                                    status="denied",
+                                    decided_by=decided_by,
+                                    known_secrets=known_secrets,
+                                )
+                                return self._execution_envelope(
+                                    status="denied",
+                                    snap=snap2,
+                                    extra={"elicitation_approved": False, "error": toctou_err},
+                                )
+                            eff_snap = snap2
+                            eff_meta = meta2
+
+                        backend = self._get_sftp_backend(
+                            eff_snap,
+                            auth_scope=("mcp", trusted_user) if trusted_user else ("local", ""),
+                        )
+                        try:
+                            out_data, out_ids, extra_cmds = execute_fn(
+                                eff_snap,
+                                resolved_nid,
+                                eff_meta,
+                                backend,
+                                trusted_user,
+                                staged_ctx,
+                            )
+                        except (SftpError, StagingSandboxError, ConnpyError, OSError, ValueError) as exc:
+                            err_msg = self._format_crud_error(exc, known_secrets=known_secrets)
+                            dur = int((time.monotonic() - t0) * 1000)
+                            audit_err = self._emit_sftp_audit_checked(
+                                tool_name=tool_name,
+                                decision="allowed" if decided_by else status1,
+                                reason=err_msg,
+                                snap=eff_snap,
+                                targets=[resolved_nid],
+                                commands=summary_cmds,
+                                status="error",
+                                duration_ms=dur,
+                                decided_by=decided_by,
+                                known_secrets=known_secrets,
+                            )
+                            return self._execution_envelope(
+                                status="error",
+                                snap=eff_snap,
+                                extra={"error": audit_err or err_msg},
+                            )
+
+                        dur = int((time.monotonic() - t0) * 1000)
+                        audit_err = self._emit_sftp_audit_checked(
+                            tool_name=tool_name,
+                            decision="allowed",
+                            reason=f"{tool_name} executed successfully",
+                            snap=eff_snap,
+                            targets=[resolved_nid],
+                            commands=extra_cmds if extra_cmds else summary_cmds,
+                            status="success",
+                            duration_ms=dur,
+                            output_ids=out_ids,
+                            decided_by=decided_by,
+                            known_secrets=known_secrets,
+                        )
+                        if audit_err:
+                            return self._execution_envelope(
+                                status="error",
+                                snap=eff_snap,
+                                extra={"error": audit_err},
+                            )
+                        extra_payload = dict(out_data)
+                        if decided_by is not None:
+                            extra_payload["elicitation_approved"] = True
+                            extra_payload["decided_by"] = decided_by
+                        return self._execution_envelope(
+                            status="success",
+                            snap=eff_snap,
+                            extra=extra_payload,
+                        )
+                except HostBusyError as exc:
+                    err_msg = self._format_crud_error(exc, known_secrets=known_secrets)
+                    self._emit_sftp_audit_checked(
+                        tool_name=tool_name,
+                        decision="error",
+                        reason=err_msg,
+                        snap=snap1,
+                        targets=[resolved_nid],
+                        commands=summary_cmds,
+                        status="error",
+                        decided_by=decided_by,
+                        known_secrets=known_secrets,
+                    )
+                    return self._execution_envelope(
+                        status="error",
+                        snap=snap1,
+                        extra={"error": err_msg},
+                    )
+
+            if status1 == "allowed":
+                return await asyncio.to_thread(_execute_locked_sync)
+
+            # status1 == "elicit_required"
+            assert sftp_dec is not None and sftp_dec.tier is not None
+
+            async def _deny_elicit(
+                reason_msg: str,
+                *,
+                extra_fields: dict[str, Any] | None = None,
+                decided_by: str | None = None,
+            ) -> dict[str, Any]:
+                audit_err = await asyncio.to_thread(
+                    self._emit_sftp_audit_checked,
+                    tool_name=tool_name,
+                    decision="denied",
+                    reason=reason_msg,
+                    snap=snap1,
+                    targets=[resolved_nid],
+                    commands=summary_cmds,
+                    status="denied",
+                    decided_by=decided_by,
+                    known_secrets=known_secrets,
+                )
+                if audit_err:
+                    return self._execution_envelope(
+                        status="error",
+                        snap=snap1,
+                        extra={"error": audit_err},
+                    )
+                extra = dict(extra_fields or {})
+                extra.setdefault("error", reason_msg)
+                return self._execution_envelope(status="denied", snap=snap1, extra=extra)
+
+            if not self._client_supports_elicitation(ctx):
+                return await _deny_elicit(
+                    "Permission denied: elicit_write_folders requires Form Mode elicitation; "
+                    "MCP client does not support Form Mode elicitation"
+                )
+
+            if self.policy_engine.config.audit_fail_closed:
+                try:
+                    await asyncio.to_thread(self.audit_logger.verify_writable)
+                except OSError as exc:
+                    return self._execution_envelope(
+                        status="error",
+                        snap=snap1,
+                        extra={
+                            "error": f"Audit log unavailable (fail-closed): {sanitize_log_message(str(exc))}"
+                        },
+                    )
+
+            message = self._build_sftp_elicitation_message(
+                tool_name=tool_name,
+                snap=snap1,
+                resolved_nid=resolved_nid,
+                meta=meta1,
+                tier=sftp_dec.tier,
+                details=merged_details,
+                known_secrets=known_secrets,
+            )
+            if message is None:
+                return await _deny_elicit(
+                    "Permission denied: SFTP elicitation WYSIWYS guard rejected unsafe control/BiDi characters, "
+                    "secret exposure, or oversized prompt"
+                )
+
+            binding1_hmac = self._compute_sftp_binding_hmac(
+                {
+                    "tool_name": tool_name,
+                    "node": resolved_nid,
+                    "policy_hash": self.policy_engine.policy_hash,
+                    "target_fingerprint": fp1,
+                    "tier": sftp_dec.tier.value,
+                    **merged_details,
+                    "trusted_user": trusted_user,
+                }
+            )
+
+            slots = await self._acquire_elicit_slots(ctx)
+            if slots is None:
+                return await _deny_elicit(
+                    "Elicitation busy: another interactive elicitation is already in progress "
+                    "or global elicitation capacity is exhausted",
+                    extra_fields={"elicitation_busy": True},
+                )
+
+            sess_sem, global_sem = slots
+            elicit_timeout = self.policy_engine.config.elicit_timeout_seconds
+            try:
+                if elicit_timeout == 0:
+                    elicit_res = await self._send_form_elicitation(
+                        ctx=ctx,
+                        message=message,
+                        schema=_ProposalElicitationForm,
+                    )
+                else:
+                    elicit_res = await asyncio.wait_for(
+                        self._send_form_elicitation(
+                            ctx=ctx,
+                            message=message,
+                            schema=_ProposalElicitationForm,
+                        ),
+                        timeout=float(elicit_timeout),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                return await _deny_elicit(
+                    f"SFTP elicitation timed out or failed ({type(exc).__name__}); execution denied",
+                    extra_fields={"elicitation_approved": False},
+                )
+            finally:
+                global_sem.release()
+                sess_sem.release()
+
+            elicit_action = getattr(elicit_res, "action", None)
+            elicit_data = getattr(elicit_res, "data", None)
+            validated_form = (
+                self._validate_accepted_elicitation_data(elicit_data)
+                if elicit_action == "accept"
+                else None
+            )
+            if elicit_action == "accept" and validated_form is not None:
+                def _run_shielded_sync() -> dict[str, Any]:
+                    try:
+                        return _execute_locked_sync(
+                            expected_binding_hmac=binding1_hmac,
+                            decided_by="mcp-elicitation",
+                        )
+                    finally:
+                        if isinstance(staged_ctx, PinnedUploadSource):
+                            staged_ctx.close()
+
+                close_staged_in_outer = False
+                return await self._spawn_shielded_task(
+                    asyncio.to_thread(_run_shielded_sync),
+                    tool=tool_name,
+                    target=resolved_nid,
+                    proposal_id=None,
+                    event_type=self._SFTP_AUDIT_EVENT_MAP.get(tool_name, "sftp_write"),
+                    known_secrets=known_secrets,
+                )
+
+            if elicit_action == "decline":
+                raw_decline = (
+                    elicit_data.get("reason")
+                    if isinstance(elicit_data, dict)
+                    else getattr(elicit_data, "reason", None)
+                )
+                clean_reason = self._sanitize_operator_reason(
+                    raw_decline[:500] if isinstance(raw_decline, str) else None,
+                    default="Rejected via MCP elicitation",
+                    known_secrets=known_secrets,
+                )
+                return await _deny_elicit(
+                    clean_reason,
+                    decided_by="mcp-elicitation",
+                    extra_fields={
+                        "elicitation_approved": False,
+                        "decided_by": "mcp-elicitation",
+                        "decision_reason": clean_reason,
+                        "error": f"SFTP operation declined via MCP elicitation: {clean_reason}",
+                    },
+                )
+
+            return await _deny_elicit(
+                "SFTP elicitation cancelled or invalid; execution denied",
+                extra_fields={"elicitation_approved": False},
+            )
+        finally:
+            if close_staged_in_outer and isinstance(staged_ctx, PinnedUploadSource):
+                staged_ctx.close()
+
+    async def sftp_list_dir(
+        self,
+        node: str,
+        path: str = "",
+        include_hidden: bool = False,
+    ) -> dict[str, Any]:
+        """List remote directory entries via SFTP (L0_READONLY)."""
+        try:
+            validate_sftp_path_syntax(path, allow_empty=True, forbid_root_or_dot=False)
+        except SftpError as exc:
+            snap = await asyncio.to_thread(self._ensure_fresh_inventory)
+            return self._execution_envelope(status="error", snap=snap, extra={"error": str(exc)})
+
+        def _exec(
+            _snap: InventorySnapshot,
+            resolved_nid: str,
+            _meta: dict[str, Any],
+            backend: Any,
+            _user: str,
+            _staged: Any,
+        ) -> tuple[dict[str, Any], tuple[str, ...], list[str]]:
+            res = backend.list_dir(
+                resolved_nid,
+                path=path,
+                include_hidden=bool(include_hidden),
+            )
+            entries = [
+                self._sanitize_sftp_entry_for_output(e)
+                for e in (res.get("entries") or ())
+                if isinstance(e, Mapping)
+            ]
+            canon_path = str(res.get("canonical_path") or path)
+            return (
+                {
+                    "node": resolved_nid,
+                    "canonical_path": canon_path,
+                    "count": len(entries),
+                    "entries": entries,
+                },
+                (),
+                [f"sftp_list_dir {canon_path} count={len(entries)}"],
+            )
+
+        return await self._run_sftp_tool(
+            tool_name="sftp_list_dir",
+            node=node,
+            summary_cmds=[f"sftp_list_dir {path}"],
+            ctx=None,
+            elicit_details={},
+            execute_fn=_exec,
+        )
+
+    async def sftp_stat(
+        self,
+        node: str,
+        path: str = "",
+        follow_symlinks: bool = True,
+    ) -> dict[str, Any]:
+        """Fetch remote path metadata via SFTP (L0_READONLY)."""
+        try:
+            validate_sftp_path_syntax(path, allow_empty=True, forbid_root_or_dot=False)
+        except SftpError as exc:
+            snap = await asyncio.to_thread(self._ensure_fresh_inventory)
+            return self._execution_envelope(status="error", snap=snap, extra={"error": str(exc)})
+
+        def _exec(
+            _snap: InventorySnapshot,
+            resolved_nid: str,
+            _meta: dict[str, Any],
+            backend: Any,
+            _user: str,
+            _staged: Any,
+        ) -> tuple[dict[str, Any], tuple[str, ...], list[str]]:
+            res = backend.stat(
+                resolved_nid,
+                path=path,
+                follow_symlinks=bool(follow_symlinks),
+            )
+            canon_path = str(res.get("canonical_path") or path)
+            raw_entry = res.get("entry") or {}
+            entry = (
+                self._sanitize_sftp_entry_for_output(raw_entry)
+                if isinstance(raw_entry, Mapping)
+                else {}
+            )
+            return (
+                {
+                    "node": resolved_nid,
+                    "canonical_path": canon_path,
+                    "entry": entry,
+                },
+                (),
+                [f"sftp_stat {canon_path}"],
+            )
+
+        return await self._run_sftp_tool(
+            tool_name="sftp_stat",
+            node=node,
+            summary_cmds=[f"sftp_stat {path}"],
+            ctx=None,
+            elicit_details={},
+            execute_fn=_exec,
+        )
+
+    async def sftp_search(
+        self,
+        node: str,
+        query: str,
+        root_path: str = "",
+        max_depth: StrictInt = DEFAULT_SEARCH_MAX_DEPTH,
+        max_results: StrictInt = 100,
+        timeout_seconds: StrictInt = DEFAULT_SEARCH_TIMEOUT_SECONDS,
+        include_hidden: bool = False,
+    ) -> dict[str, Any]:
+        """Search a remote directory tree without following symlinks (L0_READONLY)."""
+        err: str | None = None
+        if not isinstance(query, str) or not query or "\x00" in query or "/" in query or self._has_wysiwys_ctrl_or_bidi(query):
+            err = "Search query must be a non-empty filename pattern without '/' or control characters"
+        elif len(query.encode("utf-8")) > MAX_SEARCH_QUERY_BYTES:
+            err = f"Search query exceeds {MAX_SEARCH_QUERY_BYTES} bytes"
+        elif type(max_depth) is not int or not (1 <= max_depth <= MAX_SEARCH_MAX_DEPTH):
+            err = f"max_depth must be an integer between 1 and {MAX_SEARCH_MAX_DEPTH}"
+        elif type(max_results) is not int or not (1 <= max_results <= MAX_SEARCH_MAX_RESULTS):
+            err = f"max_results must be an integer between 1 and {MAX_SEARCH_MAX_RESULTS}"
+        elif type(timeout_seconds) is not int or not (1 <= timeout_seconds <= MAX_MCP_SFTP_SEARCH_TIMEOUT_SECONDS):
+            err = f"timeout_seconds must be an integer between 1 and {MAX_MCP_SFTP_SEARCH_TIMEOUT_SECONDS}"
+        else:
+            try:
+                validate_sftp_path_syntax(root_path, allow_empty=True, forbid_root_or_dot=False)
+            except SftpError as exc:
+                err = str(exc)
+
+        if err is not None:
+            snap = await asyncio.to_thread(self._ensure_fresh_inventory)
+            return self._execution_envelope(status="error", snap=snap, extra={"error": err})
+
+        def _exec(
+            _snap: InventorySnapshot,
+            resolved_nid: str,
+            _meta: dict[str, Any],
+            backend: Any,
+            _user: str,
+            _staged: Any,
+        ) -> tuple[dict[str, Any], tuple[str, ...], list[str]]:
+            res = backend.search(
+                resolved_nid,
+                root_path=root_path,
+                query=query,
+                max_depth=max_depth,
+                max_results=max_results,
+                timeout_seconds=timeout_seconds,
+                include_hidden=bool(include_hidden),
+            )
+            entries = [
+                self._sanitize_sftp_entry_for_output(e)
+                for e in (res.get("entries") or ())
+                if isinstance(e, Mapping)
+            ]
+            canon_root = str(res.get("canonical_root") or root_path)
+            truncated = bool(res.get("truncated", False))
+            return (
+                {
+                    "node": resolved_nid,
+                    "canonical_root": canon_root,
+                    "query": query,
+                    "count": len(entries),
+                    "truncated": truncated,
+                    "entries": entries,
+                },
+                (),
+                [f"sftp_search root={canon_root} count={len(entries)}"],
+            )
+
+        return await self._run_sftp_tool(
+            tool_name="sftp_search",
+            node=node,
+            summary_cmds=[f"sftp_search {root_path} query={query}"],
+            ctx=None,
+            elicit_details={},
+            timeout_seconds=max(DEFAULT_MCP_SFTP_TIMEOUT_SECONDS, timeout_seconds),
+            execute_fn=_exec,
+        )
+
+    async def sftp_read_file(
+        self,
+        node: str,
+        path: str,
+        max_bytes: StrictInt = 262_144,
+    ) -> dict[str, Any]:
+        """Read and unconditionally redact a bounded UTF-8 remote file (L0_READONLY)."""
+        err: str | None = None
+        if type(max_bytes) is not int or not (1 <= max_bytes <= MAX_MCP_SFTP_TEXT_READ_BYTES):
+            err = f"max_bytes must be an integer between 1 and {MAX_MCP_SFTP_TEXT_READ_BYTES}"
+        else:
+            try:
+                validate_sftp_path_syntax(path, allow_empty=False, forbid_root_or_dot=True)
+            except SftpError as exc:
+                err = str(exc)
+
+        if err is not None:
+            snap = await asyncio.to_thread(self._ensure_fresh_inventory)
+            return self._execution_envelope(status="error", snap=snap, extra={"error": err})
+
+        def _exec(
+            snap: InventorySnapshot,
+            resolved_nid: str,
+            _meta: dict[str, Any],
+            backend: Any,
+            _user: str,
+            _staged: Any,
+        ) -> tuple[dict[str, Any], tuple[str, ...], list[str]]:
+            iter_stream = iter(backend.download(resolved_nid, path=path))
+            first_chunk = next(iter_stream, None)
+            if first_chunk is None:
+                raise ValueError("Empty SFTP download stream")
+
+            meta = first_chunk.get("metadata") or {}
+            decl_size = meta.get("size") if isinstance(meta, Mapping) else None
+            if (
+                isinstance(decl_size, int)
+                and not isinstance(decl_size, bool)
+                and decl_size > max_bytes
+            ):
+                raise ValueError(
+                    f"Remote file size ({decl_size} bytes) exceeds max_bytes ({max_bytes}); use sftp_download for large files"
+                )
+
+            raw_canon = str(
+                (meta.get("path") if isinstance(meta, Mapping) else None) or path
+            )
+            buf = bytearray()
+            seen_eof = bool(first_chunk.get("eof", False))
+            first_data = bytes(first_chunk.get("data") or b"")
+            if first_data:
+                if len(first_data) > max_bytes:
+                    raise ValueError(
+                        f"Remote file exceeded max_bytes ({max_bytes}); use sftp_download instead"
+                    )
+                buf.extend(first_data)
+
+            for chunk in iter_stream:
+                data = bytes(chunk.get("data") or b"")
+                if data:
+                    if len(buf) + len(data) > max_bytes:
+                        raise ValueError(
+                            f"Remote file exceeded max_bytes ({max_bytes}); use sftp_download instead"
+                        )
+                    buf.extend(data)
+                if chunk.get("eof"):
+                    seen_eof = True
+
+            if not seen_eof:
+                raise ValueError("Truncated SFTP download stream (missing EOF)")
+
+            raw_bytes = bytes(buf)
+            if b"\x00" in raw_bytes:
+                raise ValueError(
+                    "Remote file contains NUL bytes (binary payload); use sftp_download for binary files"
+                )
+            try:
+                decoded_text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(
+                    "Remote file is not valid UTF-8 text; use sftp_download for binary files"
+                ) from exc
+
+            with ScopedSessionRedactor(
+                config_obj=snap.config,
+                targets=[resolved_nid],
+                enabled=True,
+                decrypt_secrets=True,
+            ) as redactor:
+                redacted_text, redaction_count = redactor.redact(decoded_text)
+
+            redacted_bytes = redacted_text.encode("utf-8")
+            redacted_sha256 = hashlib.sha256(redacted_bytes).hexdigest()
+            raw_size_omitted = redaction_count > 0
+            raw_sha256 = None if raw_size_omitted else hashlib.sha256(raw_bytes).hexdigest()
+            reported_size = len(redacted_bytes) if raw_size_omitted else len(raw_bytes)
+
+            if self.output_cache is not None:
+                cached = self.output_cache.store_and_format(
+                    redacted_text,
+                    max_inline_chars=self.output_config.max_inline_chars,
+                    node_name=resolved_nid,
+                    context_name=self._safe_context_name(snap),
+                )
+            else:
+                inline_val = redacted_text
+                trunc_flag = False
+                if len(inline_val) > self.output_config.max_inline_chars:
+                    half = max(0, self.output_config.max_inline_chars // 2 - 40)
+                    omitted = max(0, len(inline_val) - 2 * half)
+                    inline_val = (
+                        inline_val[:half]
+                        + f"\n... [TRUNCATED: {omitted} chars omitted | cache_unavailable] ...\n"
+                        + (inline_val[-half:] if half else "")
+                    )
+                    trunc_flag = True
+                cached = {
+                    "output_id": None,
+                    "inline_text": inline_val,
+                    "total_lines": len(redacted_text.splitlines()),
+                    "truncated": trunc_flag,
+                    "cached_truncated": False,
+                }
+
+            is_truncated = bool(cached.get("truncated") or cached.get("cached_truncated"))
+            roundtrip_safe = bool(redaction_count == 0 and not is_truncated)
+            warnings: list[str] = []
+            if redaction_count > 0:
+                warnings.append(
+                    f"Sensitive values were redacted ({redaction_count}); raw sha256 and raw size omitted. "
+                    "Do NOT blindly pass this content to sftp_write_file."
+                )
+            if is_truncated:
+                warnings.append(
+                    "Inline output was truncated; use query_output(output_id) to inspect omitted content "
+                    "and do NOT pass truncated text to sftp_write_file."
+                )
+            out_ids = (cached["output_id"],) if cached.get("output_id") else ()
+            return (
+                {
+                    "node": resolved_nid,
+                    "canonical_path": raw_canon,
+                    "size_bytes": reported_size,
+                    "raw_size_omitted": raw_size_omitted,
+                    "sha256": raw_sha256,
+                    "redacted_sha256": redacted_sha256,
+                    "content": cached["inline_text"],
+                    "truncated": is_truncated,
+                    "output_id": cached.get("output_id"),
+                    "total_lines": cached.get("total_lines", 0),
+                    "redacted": bool(redaction_count > 0),
+                    "redaction_count": int(redaction_count),
+                    "roundtrip_safe": roundtrip_safe,
+                    "reupload_warning": " ".join(warnings),
+                },
+                out_ids,
+                [f"sftp_read_file {raw_canon} bytes={reported_size} redacted={redaction_count}"],
+            )
+
+        return await self._run_sftp_tool(
+            tool_name="sftp_read_file",
+            node=node,
+            summary_cmds=[f"sftp_read_file {path}"],
+            ctx=None,
+            elicit_details={},
+            execute_fn=_exec,
+        )
+
+    async def sftp_download(
+        self,
+        node: str,
+        remote_path: str,
+        staging_relative_path: str = "",
+        overwrite: bool = False,
+        ctx: Any = None,
+    ) -> dict[str, Any]:
+        """Download a remote file bit-exactly into the opt-in staging sandbox (L0_READONLY)."""
+        try:
+            validate_sftp_path_syntax(remote_path, allow_empty=False, forbid_root_or_dot=True)
+        except SftpError as exc:
+            snap = await asyncio.to_thread(self._ensure_fresh_inventory)
+            return self._execution_envelope(status="error", snap=snap, extra={"error": str(exc)})
+
+        target_rel = (
+            staging_relative_path.strip()
+            if isinstance(staging_relative_path, str) and staging_relative_path.strip()
+            else posixpath.basename(remote_path.rstrip("/"))
+        )
+
+        def _exec(
+            _snap: InventorySnapshot,
+            resolved_nid: str,
+            _meta: dict[str, Any],
+            backend: Any,
+            trusted_user: str,
+            _staged: Any,
+        ) -> tuple[dict[str, Any], tuple[str, ...], list[str]]:
+            norm_rel = self._sftp_staging.prepare_download(
+                target_rel,
+                overwrite=bool(overwrite),
+                user=trusted_user,
+            )
+            iter_stream = iter(backend.download(resolved_nid, path=remote_path))
+            first_chunk = next(iter_stream, None)
+            if first_chunk is None:
+                raise ValueError("Empty SFTP download stream")
+
+            meta = first_chunk.get("metadata") or {}
+            canon_remote = str(
+                (meta.get("path") if isinstance(meta, Mapping) else None) or remote_path
+            )
+            stg_res = self._sftp_staging.write_stream_atomic(
+                norm_rel,
+                first_chunk,
+                iter_stream,
+                overwrite=bool(overwrite),
+                user=trusted_user,
+            )
+            return (
+                {
+                    "node": resolved_nid,
+                    "remote_path": canon_remote,
+                    "staging_relative_path": stg_res["staging_relative_path"],
+                    "size_bytes": stg_res["size_bytes"],
+                    "sha256": stg_res["sha256"],
+                },
+                (),
+                [
+                    f"sftp_download {canon_remote} -> staging:{stg_res['staging_relative_path']} bytes={stg_res['size_bytes']} sha256={stg_res['sha256']}"
+                ],
+            )
+
+        return await self._run_sftp_tool(
+            tool_name="sftp_download",
+            node=node,
+            summary_cmds=[f"sftp_download {remote_path}"],
+            ctx=ctx,
+            elicit_details={},
+            execute_fn=_exec,
+        )
+
+    async def sftp_write_file(
+        self,
+        node: str,
+        path: str,
+        content: str,
+        collision_mode: str = "FAIL_IF_EXISTS",
+        mode: str = "",
+        allow_redacted_placeholders: bool = False,
+        ctx: Any = None,
+    ) -> dict[str, Any]:
+        """Write UTF-8 text content to a remote file via SFTP (L1_CONFIGURE)."""
+        err: str | None = None
+        mode_int = 0
+        col_code = SFTP_COLLISION_FAIL_IF_EXISTS
+        payload_bytes = b""
+
+        if not isinstance(content, str):
+            err = "content must be a UTF-8 string"
+        elif not isinstance(collision_mode, str) or collision_mode not in _SFTP_COLLISION_STR_TO_INT:
+            err = (
+                f"Invalid collision_mode {collision_mode!r}: expected FAIL_IF_EXISTS, OVERWRITE, or CREATE_COPY"
+            )
+        else:
+            col_code = _SFTP_COLLISION_STR_TO_INT[collision_mode]
+            try:
+                validate_sftp_path_syntax(path, allow_empty=False, forbid_root_or_dot=True)
+                mode_int = parse_octal_mode(mode)
+            except SftpError as exc:
+                err = str(exc)
+
+        if err is None:
+            payload_bytes = content.encode("utf-8")
+            max_limit = min(MAX_MCP_SFTP_TEXT_READ_BYTES, resolve_sftp_policy_config().max_file_size_bytes)
+            if len(payload_bytes) > max_limit:
+                err = (
+                    f"content byte size ({len(payload_bytes)}) exceeds maximum write ceiling ({max_limit})"
+                )
+            elif (
+                allow_redacted_placeholders is not True
+                and _UNSAFE_ROUNDTRIP_MARKER_RE.search(content) is not None
+            ):
+                err = (
+                    "Refusing to write content containing [REDACTED...] or [TRUNCATED: ...] placeholder markers "
+                    "unless allow_redacted_placeholders=True"
+                )
+
+        if err is not None:
+            snap = await asyncio.to_thread(self._ensure_fresh_inventory)
+            return self._execution_envelope(status="error", snap=snap, extra={"error": err})
+
+        sha_hex = hashlib.sha256(payload_bytes).hexdigest()
+        size_bytes = len(payload_bytes)
+
+        def _exec(
+            _snap: InventorySnapshot,
+            resolved_nid: str,
+            _meta: dict[str, Any],
+            backend: Any,
+            _user: str,
+            _staged: Any,
+        ) -> tuple[dict[str, Any], tuple[str, ...], list[str]]:
+            max_backend = min(MAX_MCP_SFTP_TEXT_READ_BYTES, self._effective_sftp_max_bytes(backend))
+            if size_bytes > max_backend:
+                raise ValueError(
+                    f"content byte size ({size_bytes}) exceeds SFTP policy ceiling ({max_backend})"
+                )
+            mv = memoryview(payload_bytes)
+            chunks_iter = (
+                bytes(mv[pos : pos + SFTP_CHUNK_SIZE])
+                for pos in range(0, len(mv), SFTP_CHUNK_SIZE)
+            )
+            res = backend.upload(
+                resolved_nid,
+                path,
+                chunks_iter,
+                collision_mode=col_code,
+                expected_size=size_bytes,
+                mode=mode_int,
+            )
+            final_path = str(res.get("final_path") or path)
+            written = int(res.get("bytes_written", size_bytes))
+            overwritten = bool(res.get("overwritten", False))
+            return (
+                {
+                    "node": resolved_nid,
+                    "final_path": final_path,
+                    "bytes_written": written,
+                    "overwritten": overwritten,
+                    "sha256": sha_hex,
+                    "collision_mode": collision_mode,
+                },
+                (),
+                [
+                    f"sftp_write_file {final_path} mode={collision_mode} bytes={written} sha256={sha_hex}"
+                ],
+            )
+
+        return await self._run_sftp_tool(
+            tool_name="sftp_write_file",
+            node=node,
+            summary_cmds=[
+                f"sftp_write_file {path} mode={collision_mode} bytes={size_bytes} sha256={sha_hex}"
+            ],
+            ctx=ctx,
+            elicit_details={
+                "remote_path": path,
+                "collision_mode": collision_mode,
+                "mode": mode,
+                "size_bytes": size_bytes,
+                "sha256": sha_hex,
+            },
+            execute_fn=_exec,
+        )
+
+    async def sftp_upload(
+        self,
+        node: str,
+        staging_relative_path: str,
+        remote_path: str,
+        collision_mode: str = "FAIL_IF_EXISTS",
+        mode: str = "",
+        ctx: Any = None,
+    ) -> dict[str, Any]:
+        """Upload a file bit-exactly from the opt-in staging sandbox to a remote node (L1_CONFIGURE)."""
+        err: str | None = None
+        mode_int = 0
+        col_code = SFTP_COLLISION_FAIL_IF_EXISTS
+
+        if not isinstance(staging_relative_path, str) or not staging_relative_path.strip():
+            err = "staging_relative_path must be a non-empty relative path inside staging"
+        elif not isinstance(collision_mode, str) or collision_mode not in _SFTP_COLLISION_STR_TO_INT:
+            err = (
+                f"Invalid collision_mode {collision_mode!r}: expected FAIL_IF_EXISTS, OVERWRITE, or CREATE_COPY"
+            )
+        else:
+            col_code = _SFTP_COLLISION_STR_TO_INT[collision_mode]
+            try:
+                validate_sftp_path_syntax(remote_path, allow_empty=False, forbid_root_or_dot=True)
+                mode_int = parse_octal_mode(mode)
+            except SftpError as exc:
+                err = str(exc)
+
+        if err is not None:
+            snap = await asyncio.to_thread(self._ensure_fresh_inventory)
+            return self._execution_envelope(status="error", snap=snap, extra={"error": err})
+
+        def _prepare_upload_pin(
+            _snap: InventorySnapshot,
+            _resolved_nid: str,
+            _meta: dict[str, Any],
+            trusted_user: str,
+        ) -> PinnedUploadSource:
+            max_limit = resolve_sftp_policy_config().max_file_size_bytes
+            return self._sftp_staging.open_verified_upload_source(
+                staging_relative_path,
+                user=trusted_user,
+                max_bytes=max_limit,
+            )
+
+        def _exec(
+            _snap: InventorySnapshot,
+            resolved_nid: str,
+            _meta: dict[str, Any],
+            backend: Any,
+            _user: str,
+            staged_ctx: PinnedUploadSource,
+        ) -> tuple[dict[str, Any], tuple[str, ...], list[str]]:
+            max_backend = self._effective_sftp_max_bytes(backend)
+            if staged_ctx.size_bytes > max_backend:
+                raise ValueError(
+                    f"Staged file size ({staged_ctx.size_bytes}) exceeds SFTP policy ceiling ({max_backend})"
+                )
+            abort_holder: list[BaseException] = []
+            chunks_iter = self._sftp_staging.iter_verified_upload_chunks(
+                staged_ctx,
+                chunk_size=SFTP_CHUNK_SIZE,
+                abort_holder=abort_holder,
+            )
+            try:
+                first_chunk = next(chunks_iter, None)
+
+                def _stream_chunks():
+                    if first_chunk is not None:
+                        yield first_chunk
+                    yield from chunks_iter
+
+                res = backend.upload(
+                    resolved_nid,
+                    remote_path,
+                    _stream_chunks(),
+                    collision_mode=col_code,
+                    expected_size=staged_ctx.size_bytes,
+                    mode=mode_int,
+                )
+            except Exception as exc:
+                if abort_holder:
+                    abort_exc = abort_holder[0]
+                    if isinstance(abort_exc, BaseException):
+                        raise abort_exc from exc
+                raise
+            finally:
+                with contextlib.suppress(Exception):
+                    chunks_iter.close()
+
+            final_path = str(res.get("final_path") or remote_path)
+            written = int(res.get("bytes_written", staged_ctx.size_bytes))
+            overwritten = bool(res.get("overwritten", False))
+            return (
+                {
+                    "node": resolved_nid,
+                    "staging_relative_path": staged_ctx.rel_path,
+                    "final_path": final_path,
+                    "bytes_written": written,
+                    "overwritten": overwritten,
+                    "sha256": staged_ctx.sha256,
+                    "collision_mode": collision_mode,
+                },
+                (),
+                [
+                    f"sftp_upload staging:{staged_ctx.rel_path} -> {final_path} mode={collision_mode} bytes={written} sha256={staged_ctx.sha256}"
+                ],
+            )
+
+        return await self._run_sftp_tool(
+            tool_name="sftp_upload",
+            node=node,
+            summary_cmds=[
+                f"sftp_upload {staging_relative_path} -> {remote_path} mode={collision_mode}"
+            ],
+            ctx=ctx,
+            elicit_details={
+                "remote_path": remote_path,
+                "staging_relative_path": staging_relative_path,
+                "collision_mode": collision_mode,
+                "mode": mode,
+            },
+            prepare_staging=_prepare_upload_pin,
+            execute_fn=_exec,
+        )
+
+    async def sftp_mkdir(
+        self,
+        node: str,
+        path: str,
+        parents: bool = False,
+        mode: str = "",
+        ctx: Any = None,
+    ) -> dict[str, Any]:
+        """Create a remote directory via SFTP (L1_CONFIGURE)."""
+        try:
+            validate_sftp_path_syntax(path, allow_empty=False, forbid_root_or_dot=True)
+            mode_int = parse_octal_mode(mode)
+        except SftpError as exc:
+            snap = await asyncio.to_thread(self._ensure_fresh_inventory)
+            return self._execution_envelope(status="error", snap=snap, extra={"error": str(exc)})
+
+        def _exec(
+            _snap: InventorySnapshot,
+            resolved_nid: str,
+            _meta: dict[str, Any],
+            backend: Any,
+            _user: str,
+            _staged: Any,
+        ) -> tuple[dict[str, Any], tuple[str, ...], list[str]]:
+            res = backend.mkdir(
+                resolved_nid,
+                path=path,
+                parents=bool(parents),
+                mode=mode_int,
+            )
+            canon_path = str(res.get("canonical_path") or path)
+            return (
+                {
+                    "node": resolved_nid,
+                    "canonical_path": canon_path,
+                    "parents": bool(parents),
+                    "mode": mode_int,
+                },
+                (),
+                [f"sftp_mkdir {canon_path} parents={bool(parents)} mode={mode_int}"],
+            )
+
+        return await self._run_sftp_tool(
+            tool_name="sftp_mkdir",
+            node=node,
+            summary_cmds=[f"sftp_mkdir {path} parents={bool(parents)}"],
+            ctx=ctx,
+            elicit_details={
+                "remote_path": path,
+                "parents": bool(parents),
+                "mode": mode,
+            },
+            execute_fn=_exec,
+        )
+
+    async def sftp_rename(
+        self,
+        node: str,
+        old_path: str,
+        new_path: str,
+        overwrite: bool = False,
+        ctx: Any = None,
+    ) -> dict[str, Any]:
+        """Rename or move a remote file or directory via SFTP (L1_CONFIGURE)."""
+        try:
+            validate_sftp_path_syntax(
+                old_path,
+                allow_empty=False,
+                forbid_root_or_dot=True,
+                forbid_home=True,
+            )
+            validate_sftp_path_syntax(new_path, allow_empty=False, forbid_root_or_dot=True)
+        except SftpError as exc:
+            snap = await asyncio.to_thread(self._ensure_fresh_inventory)
+            return self._execution_envelope(status="error", snap=snap, extra={"error": str(exc)})
+
+        def _exec(
+            _snap: InventorySnapshot,
+            resolved_nid: str,
+            _meta: dict[str, Any],
+            backend: Any,
+            _user: str,
+            _staged: Any,
+        ) -> tuple[dict[str, Any], tuple[str, ...], list[str]]:
+            res = backend.rename(
+                resolved_nid,
+                old_path=old_path,
+                new_path=new_path,
+                overwrite=bool(overwrite),
+            )
+            final_path = str(res.get("final_path") or new_path)
+            overwritten = bool(res.get("overwritten", False))
+            return (
+                {
+                    "node": resolved_nid,
+                    "old_path": old_path,
+                    "final_path": final_path,
+                    "overwritten": overwritten,
+                },
+                (),
+                [f"sftp_rename {old_path} -> {final_path} overwrite={bool(overwrite)}"],
+            )
+
+        return await self._run_sftp_tool(
+            tool_name="sftp_rename",
+            node=node,
+            summary_cmds=[f"sftp_rename {old_path} -> {new_path}"],
+            ctx=ctx,
+            elicit_details={
+                "old_path": old_path,
+                "new_path": new_path,
+                "overwrite": bool(overwrite),
+            },
+            execute_fn=_exec,
+        )
+
+    async def sftp_remove(
+        self,
+        node: str,
+        path: str,
+        recursive: bool = False,
+        ctx: Any = None,
+    ) -> dict[str, Any]:
+        """Remove a remote file, symlink, or directory tree via SFTP (L2_DESTRUCTIVE)."""
+        try:
+            validate_sftp_path_syntax(
+                path,
+                allow_empty=False,
+                forbid_root_or_dot=True,
+                forbid_home=True,
+            )
+        except SftpError as exc:
+            snap = await asyncio.to_thread(self._ensure_fresh_inventory)
+            return self._execution_envelope(status="error", snap=snap, extra={"error": str(exc)})
+
+        def _exec(
+            _snap: InventorySnapshot,
+            resolved_nid: str,
+            _meta: dict[str, Any],
+            backend: Any,
+            _user: str,
+            _staged: Any,
+        ) -> tuple[dict[str, Any], tuple[str, ...], list[str]]:
+            res = backend.remove(
+                resolved_nid,
+                path=path,
+                recursive=bool(recursive),
+            )
+            removed_path = str(res.get("removed_path") or path)
+            removed_count = int(res.get("removed_count", 1))
+            return (
+                {
+                    "node": resolved_nid,
+                    "removed_path": removed_path,
+                    "removed_count": removed_count,
+                    "recursive": bool(recursive),
+                },
+                (),
+                [f"sftp_remove {removed_path} recursive={bool(recursive)} count={removed_count}"],
+            )
+
+        return await self._run_sftp_tool(
+            tool_name="sftp_remove",
+            node=node,
+            summary_cmds=[f"sftp_remove {path} recursive={bool(recursive)}"],
+            ctx=ctx,
+            elicit_details={
+                "remote_path": path,
+                "recursive": bool(recursive),
+            },
+            execute_fn=_exec,
         )
 
     # -------------------------------------------------------------------------
@@ -9092,6 +11488,7 @@ class ConnpyMCPServer:
             )
             raise ValueError(msg)
         finally:
+            self.close()
             if prev_active is None:
                 os.environ.pop("CONNPY_MCP_SERVER_ACTIVE", None)
             else:

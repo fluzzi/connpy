@@ -415,12 +415,18 @@ def _parser_ctx(populated_config, tmp_path, monkeypatch):
     dp, _ = (app := connapp(populated_config)).get_parser()
     builtins = {k: v for k, v in _sub_act(dp).choices.items() if k not in app.plugins.plugin_parsers}
     tree = _build_tree(["router1"], ["@office"], ["default"], {}, str(tmp_path))
-    sec, srv = _sub_act(builtins["security"]), _sub_act(builtins["server"])
+    sec, srv, sftp_sub = (
+        _sub_act(builtins["security"]),
+        _sub_act(builtins["server"]),
+        _sub_act(builtins["sftp"]),
+    )
     parsers = [
         (dp, [], ()),
         *[(sp, [c], ()) for c, sp in builtins.items()],
         *[(sp, ["security", c], {"--server"} if c == "migrate" else ()) for c, sp in sec.choices.items()],
         *[(sp, ["server", c], ()) for c, sp in srv.choices.items()],
+        *[(sp, ["sftp", c], ()) for c, sp in sftp_sub.choices.items()],
+        *[(sp, ["sftp", c, "router1"], ()) for c, sp in sftp_sub.choices.items()],
         (_ServeArgumentParser(), ["ai", "--mcp", "serve"], ()),
         (_ServeArgumentParser(), ["ai", "--mcp", "print-config"], ()),
         (_ExplainArgumentParser(), ["ai", "--mcp", "explain"], ()),
@@ -434,11 +440,13 @@ class TestArgparseCompletionParity:
     def test_subcommand_alias_and_short_flag_parity(self, populated_config, tmp_path, monkeypatch):
         builtins, sec, srv, parsers, tree = _parser_ctx(populated_config, tmp_path, monkeypatch)
         rc, aliases = resolve_completion, {"mv", "cp", "ls"}
-        assert len(set(builtins) - aliases) == 23
+        assert len(set(builtins) - aliases) == 24
         root_c = rc([""], tree)
         assert set(builtins) - aliases <= set(root_c) and all(a in tree and a not in root_c for a in aliases)
-        assert len(sec.choices) == 12 and len(srv.choices) == 6
+        sftp_sub = _sub_act(builtins["sftp"])
+        assert len(sec.choices) == 12 and len(srv.choices) == 6 and len(sftp_sub.choices) == 8
         assert set(sec.choices) <= set(rc(["security", ""], tree)) and set(srv.choices) <= set(rc(["server", ""], tree))
+        assert set(sftp_sub.choices) <= set(rc(["sftp", ""], tree))
         for p, pfx, incl in parsers:
             comp, nd = rc(pfx + [""], tree), _walk(tree, pfx)
             assert all(sf in nd and sf not in comp for sf in _flags(p, incl)[2])
@@ -649,3 +657,19 @@ class TestCompletionCounterexamplesAndInvariants:
                 assert (n.module or "").split(".", 1)[0] in allowed
         probe = f"import importlib.util, sys; s = importlib.util.spec_from_file_location('sc', {cpath!r}); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); t = m._build_tree(['r1'], [], [], {{}}, '/tmp'); assert '--theme' in m.resolve_completion(['config', '--unlock-ttl', '1h', ''], t); assert not ({{'connpy.services','connpy.connapp','connpy.configfile','argparse','yaml','rich','grpc','litellm'}} & set(sys.modules))"
         subprocess.run([sys.executable, "-c", probe], check=True, capture_output=True, text=True)
+
+    def test_sftp_subcommand_and_staging_flag_completion(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "payload.bin").write_text("hi", encoding="utf-8")
+        (tmp_path / "stage_dir").mkdir()
+        tree = _build_tree(["r1@lab"], ["@lab"], ["default"], {}, str(tmp_path))
+
+        sub_c = resolve_completion(["sftp", ""], tree)
+        assert {"ls", "stat", "get", "put", "find", "mkdir", "rm", "mv"} <= set(sub_c)
+        assert "r1@lab" in resolve_completion(["sftp", "ls", ""], tree)
+        assert "payload.bin" in resolve_completion(["sftp", "put", "r1@lab", ""], tree)
+        assert "payload.bin" not in resolve_completion(["sftp", "put", "r1@lab", "payload.bin", ""], tree)
+        assert "payload.bin" in resolve_completion(["sftp", "get", "r1@lab", "/etc/hosts", ""], tree)
+        assert "stage_dir/" in resolve_completion(["ai", "--mcp", "serve", "--sftp-staging-dir", ""], tree)
+        assert "--sftp-staging-per-user" in resolve_completion(["ai", "--mcp", "serve", ""], tree)
+        assert "--no-sftp-staging-per-user" in resolve_completion(["ai", "--mcp", "explain", ""], tree)

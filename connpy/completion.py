@@ -412,9 +412,9 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
 
     # State Machine Definitions
     def _populate_serve_flags(d):
-        _bl(d, "--sse", "--stdio", "--http", "--streamable-http", "--trust", "--no-trust", "--allow-inventory-delete", "--no-allow-inventory-delete", "--allow-destructive", "--no-allow-destructive", "--allow-folder-targets", "--no-allow-folder-targets", "--allow-wildcards", "--no-allow-wildcards", "--block-jumphosts", "--no-block-jumphosts", "--allow-jumphost-targets", "--audit-fail-closed", "--no-audit-fail-closed", "--allow-os-retag", "--no-allow-os-retag")
+        _bl(d, "--sse", "--stdio", "--http", "--streamable-http", "--trust", "--no-trust", "--allow-inventory-delete", "--no-allow-inventory-delete", "--allow-destructive", "--no-allow-destructive", "--allow-folder-targets", "--no-allow-folder-targets", "--allow-wildcards", "--no-allow-wildcards", "--block-jumphosts", "--no-block-jumphosts", "--allow-jumphost-targets", "--audit-fail-closed", "--no-audit-fail-closed", "--allow-os-retag", "--no-allow-os-retag", "--sftp-staging-per-user", "--no-sftp-staging-per-user")
         _vl(d, "--port", "-p", "--host", "-h", "--backup-keep", "--max-target-nodes", "--proposal-ttl", "--max-pending-proposals", "--elicit-timeout")
-        _dl(d, "--backup-dir", "--proposal-dir", folderonly=True)
+        _dl(d, "--backup-dir", "--proposal-dir", "--sftp-staging-dir", folderonly=True)
         _dl(d, "--proposal-key-file")
         d.update({
             "--inventory-mode": C(["readonly", "approval", "readwrite"], d),
@@ -724,6 +724,35 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
         "shell": shell_dict,
         "sync": sync_dict,
     }
+
+    def _sftp_chain(bool_flags, val_flags, pos_extras):
+        states = [_loop() for _ in range(len(pos_extras) + 1)]
+        for idx, st in enumerate(states):
+            if bool_flags:
+                _bl(st, *bool_flags)
+            if val_flags:
+                _vl(st, *val_flags)
+            if idx < len(pos_extras):
+                if pos_extras[idx] is not None:
+                    st["__extra__"] = pos_extras[idx]
+                st["*"] = states[idx + 1]
+            else:
+                st["*"] = st
+        return states[0]
+
+    sftp_dict = {
+        "--help": None,
+        "-h": None,
+        "ls": _sftp_chain(("--hidden", "--json"), (), (_nodes, None)),
+        "stat": _sftp_chain(("--no-follow", "--json"), (), (_nodes, None)),
+        "get": _sftp_chain(("--overwrite", "--quiet", "--json"), (), (_nodes, None, lambda w: get_cwd(w, "get"))),
+        "put": _sftp_chain(("--overwrite", "--create-copy", "--quiet", "--json"), ("--mode",), (_nodes, lambda w: get_cwd(w, "put"), None)),
+        "find": _sftp_chain(("--hidden", "--json"), ("--max-depth", "--max-results", "--timeout"), (_nodes, None, None)),
+        "mkdir": _sftp_chain(("--parents", "--json"), ("--mode",), (_nodes, None)),
+        "rm": _sftp_chain(("--recursive", "--json"), (), (_nodes, None)),
+        "mv": _sftp_chain(("--overwrite", "--json"), (), (_nodes, None, None)),
+    }
+    root_dict["sftp"] = sftp_dict
     root_dict["--config-dir"] = D("--config-dir", root_dict, folderonly=True)
     root_dict["--allow-insecure-legacy"] = root_dict
     return root_dict
@@ -793,7 +822,7 @@ def resolve_completion(words, tree):
             k for k in current
             if isinstance(k, str)
             and not k.startswith(("__", "*"))
-            and k not in ("mv", "cp", "ls")
+            and not (current is tree and k in ("mv", "cp", "ls"))
             and not (len(k) == 2 and k[0] == "-" and k[1] != "-")
         ]
         if current.get("__exclude_used__"):

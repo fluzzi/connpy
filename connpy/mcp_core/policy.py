@@ -32,8 +32,10 @@ from connpy.auth_utils import (
 )
 from connpy.secret_store import is_enc_v2_blob
 from connpy.services.exceptions import InvalidConfigurationError
+from connpy.services.sftp_service import SUPPORTED_SFTP_PROTOCOLS
 
 from .models import is_sensitive_key, validate_safe_regex
+from .sftp_staging import normalize_sftp_staging_dir_config
 
 _UTC = datetime.timezone.utc  # noqa: UP017
 
@@ -99,7 +101,10 @@ ALLOWED_MCP_NODE_FIELDS: frozenset[str] = frozenset({
 _VALID_INVENTORY_MODES: frozenset[str] = frozenset({"readonly", "approval", "readwrite"})
 _VALID_DEVICE_MODES: frozenset[str] = frozenset({"readonly", "configure", "full"})
 _VALID_APPROVAL_MODES: tuple[str, ...] = ("cli-signed", "hybrid")
-_VALID_PROTOCOLS: frozenset[str] = frozenset({"ssh", "telnet", "kubectl", "docker", "ssm", "mosh"})
+_VALID_PROTOCOLS: frozenset[str] = frozenset(
+    {"ssh", "sftp", "telnet", "kubectl", "docker", "ssm", "mosh"}
+)
+SFTP_CAPABLE_PROTOCOLS: frozenset[str] = SUPPORTED_SFTP_PROTOCOLS
 _OS_RAW_ALLOWED_RE = re.compile(r"\A[A-Za-z0-9 ._-]+\Z", re.ASCII)
 _OS_ALIAS_TOKEN_RE = re.compile(r"\A[a-z0-9][a-z0-9 ._-]{0,63}\Z", re.ASCII)
 
@@ -199,6 +204,20 @@ class CommandTier(str, Enum):
     L2_DESTRUCTIVE = "L2_DESTRUCTIVE"
     UNKNOWN_CMD = "UNKNOWN_CMD"
     BLOCKED_INJECTION = "BLOCKED_INJECTION"
+
+
+SFTP_MCP_TOOL_TIERS: dict[str, CommandTier] = {
+    "sftp_list_dir": CommandTier.L0_READONLY,
+    "sftp_stat": CommandTier.L0_READONLY,
+    "sftp_search": CommandTier.L0_READONLY,
+    "sftp_read_file": CommandTier.L0_READONLY,
+    "sftp_download": CommandTier.L0_READONLY,
+    "sftp_write_file": CommandTier.L1_CONFIGURE,
+    "sftp_upload": CommandTier.L1_CONFIGURE,
+    "sftp_mkdir": CommandTier.L1_CONFIGURE,
+    "sftp_rename": CommandTier.L1_CONFIGURE,
+    "sftp_remove": CommandTier.L2_DESTRUCTIVE,
+}
 
 
 def _normalize_os_raw_with_validity(raw_os: Any) -> tuple[str, bool]:
@@ -2710,6 +2729,16 @@ class PolicyConfig:
     allow_os_retag: bool = False
     elicit_write_folders: tuple[str, ...] = ()
     elicit_timeout_seconds: int = 3600
+    sftp_staging_dir: str | None = None
+    sftp_staging_per_user: bool = False
+
+    def __post_init__(self) -> None:
+        norm_dir = normalize_sftp_staging_dir_config(self.sftp_staging_dir)
+        object.__setattr__(self, "sftp_staging_dir", norm_dir)
+        if type(self.sftp_staging_per_user) is not bool:
+            raise InvalidConfigurationError(
+                f"Invalid sftp_staging_per_user: expected bool, got {type(self.sftp_staging_per_user).__name__}"
+            )
 
     def semantic_policy_dict(self) -> dict[str, Any]:
         """Return persistent inventory/write-guard policy rules for server/CLI parity.
@@ -2850,6 +2879,8 @@ class PolicyConfig:
                 "proposal_ttl_seconds": 900,
                 "max_pending_proposals": 256,
                 "allow_os_retag": False,
+                "sftp_staging_dir": None,
+                "sftp_staging_per_user": False,
             }
         else:
             defaults = {
@@ -2880,6 +2911,8 @@ class PolicyConfig:
                 "proposal_ttl_seconds": 900,
                 "max_pending_proposals": 256,
                 "allow_os_retag": False,
+                "sftp_staging_dir": None,
+                "sftp_staging_per_user": False,
             }
 
         env_map: dict[str, str] = {
@@ -2910,6 +2943,8 @@ class PolicyConfig:
             "proposal_ttl_seconds": "CONNPY_MCP_PROPOSAL_TTL",
             "max_pending_proposals": "CONNPY_MCP_MAX_PENDING_PROPOSALS",
             "allow_os_retag": "CONNPY_MCP_ALLOW_OS_RETAG",
+            "sftp_staging_dir": "CONNPY_MCP_SFTP_STAGING_DIR",
+            "sftp_staging_per_user": "CONNPY_MCP_SFTP_STAGING_PER_USER",
         }
 
         def _pick(field: str) -> Any:
@@ -3047,6 +3082,10 @@ class PolicyConfig:
         audit_fail_closed = _parse_bool_strict(
             _pick("audit_fail_closed"), "audit_fail_closed"
         )
+        sftp_staging_dir = normalize_sftp_staging_dir_config(_pick("sftp_staging_dir"))
+        sftp_staging_per_user = _parse_bool_strict(
+            _pick("sftp_staging_per_user"), "sftp_staging_per_user"
+        )
 
         # Trusted commands from tier1 or ai.trusted_commands
         raw_trusted = (
@@ -3106,6 +3145,8 @@ class PolicyConfig:
             allow_os_retag=allow_os_retag,
             elicit_write_folders=elicit_write_folders,
             elicit_timeout_seconds=elicit_timeout_seconds,
+            sftp_staging_dir=sftp_staging_dir,
+            sftp_staging_per_user=sftp_staging_per_user,
         )
 
 
@@ -3326,9 +3367,15 @@ class PolicyEngine:
     def check_protocol_allowed(self, protocol: str) -> tuple[bool, str]:
         """Validate target or hop protocol against denied_protocols and allowed_protocols."""
         proto = str(protocol or "ssh").strip().lower() or "ssh"
-        if self.config.denied_protocols and proto in self.config.denied_protocols:
+        if self.config.denied_protocols and (
+            proto in self.config.denied_protocols
+            or (proto == "sftp" and "ssh" in self.config.denied_protocols)
+        ):
             return False, f"Protocol '{proto}' is denied by policy"
-        if self.config.allowed_protocols and proto not in self.config.allowed_protocols:
+        if self.config.allowed_protocols and not (
+            proto in self.config.allowed_protocols
+            or (proto == "sftp" and "ssh" in self.config.allowed_protocols)
+        ):
             return (
                 False,
                 f"Protocol '{proto}' is not in allowed_protocols {list(self.config.allowed_protocols)}",
@@ -3424,3 +3471,82 @@ class PolicyEngine:
                 f"Write target '{unique_id}' is outside allowed_write_folders / elicit_write_folders (default read-only)",
             )
         return "allowed", ""
+
+    def evaluate_sftp_operation(
+        self,
+        tool_name: str,
+        target_id: str,
+        *,
+        is_folder: bool = False,
+        case_sensitive: bool = False,
+    ) -> PolicyDecision:
+        """Evaluate Axis B Device Plane policy for a structured MCP SFTP tool."""
+        tier = SFTP_MCP_TOOL_TIERS.get(tool_name)
+        if tier is None:
+            return PolicyDecision(
+                allowed=False,
+                decision="denied",
+                reason=f"Unknown SFTP MCP tool: {tool_name!r}",
+                tier=CommandTier.BLOCKED_INJECTION,
+            )
+
+        if tier == CommandTier.L0_READONLY:
+            return PolicyDecision(
+                allowed=True,
+                decision="allowed",
+                reason="SFTP L0 read-only operation allowed on Device Plane",
+                tier=tier,
+            )
+
+        if tier == CommandTier.L1_CONFIGURE and not (
+            self.config.legacy_trust_effective
+            or self.config.device_mode in ("configure", "full")
+        ):
+            return PolicyDecision(
+                allowed=False,
+                decision="denied",
+                reason=(
+                    f"SFTP configuration tool '{tool_name}' ({tier.value}) requires "
+                    f"--device-mode configure|full (current: {self.config.device_mode!r})"
+                ),
+                tier=tier,
+            )
+        if tier == CommandTier.L2_DESTRUCTIVE and not (
+            self.config.legacy_trust_effective
+            or (self.config.device_mode == "full" and self.config.allow_destructive)
+        ):
+            return PolicyDecision(
+                allowed=False,
+                decision="denied",
+                reason=(
+                    f"SFTP destructive tool '{tool_name}' ({tier.value}) requires "
+                    "--device-mode full and --allow-destructive"
+                ),
+                tier=tier,
+            )
+
+        wf_decision, wf_reason = self.evaluate_device_write_folder(
+            target_id,
+            is_folder=is_folder,
+            case_sensitive=case_sensitive,
+        )
+        if wf_decision == "denied":
+            return PolicyDecision(
+                allowed=False,
+                decision="denied",
+                reason=wf_reason,
+                tier=tier,
+            )
+        if wf_decision == "elicit_required":
+            return PolicyDecision(
+                allowed=False,
+                decision="elicit_required",
+                reason=wf_reason,
+                tier=tier,
+            )
+        return PolicyDecision(
+            allowed=True,
+            decision="allowed",
+            reason=f"SFTP {tier.value} operation allowed on Device Plane",
+            tier=tier,
+        )
