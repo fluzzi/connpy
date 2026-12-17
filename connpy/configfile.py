@@ -83,7 +83,7 @@ _SERVER_DAEMON_TLS_KEYS: frozenset[str] = frozenset(
 )
 _WARNED_PERSONAL_SERVER_KEYS: set[str] = set()
 _WARNED_PERSONAL_SERVER_KEYS_LOCK = threading.Lock()
-from .services.exceptions import (
+from .exceptions import (
     AADOwnerMismatchError,
     ConnpyError,
     InvalidConfigurationError,

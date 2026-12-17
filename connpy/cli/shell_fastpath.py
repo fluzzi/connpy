@@ -16,7 +16,7 @@ from ..secret_store import (
     SyncPendingLock,
     _read_pending_marker_raw,
 )
-from ..services.exceptions import ConnpyError, KeybagIntegrityError, VaultLockBusyError
+from ..exceptions import ConnpyError, KeybagIntegrityError, VaultLockBusyError
 from .shell_handler import ShellHandler
 
 if TYPE_CHECKING:

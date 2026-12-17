@@ -1,19 +1,39 @@
-import datetime
+"""Lazy PEP 562 entrypoint exports for connpy CLI handlers."""
 
-from .ai_handler import AIHandler
-from .api_handler import APIHandler
-from .config_handler import ConfigHandler
-from .context_handler import ContextHandler
-from .import_export_handler import ImportExportHandler
-from .node_handler import NodeHandler
-from .plugin_handler import PluginHandler
-from .profile_handler import ProfileHandler
-from .run_handler import RunHandler
-from .security_handler import SecurityHandler
-from .server_handler import ServerHandler
-from .sso_handler import SSOHandler
+import datetime
+import importlib
 
 _UTC = datetime.timezone.utc  # noqa: UP017
+
+_LAZY_HANDLERS: dict[str, str] = {
+    "AIHandler": "ai_handler",
+    "APIHandler": "api_handler",
+    "ConfigHandler": "config_handler",
+    "ContextHandler": "context_handler",
+    "ImportExportHandler": "import_export_handler",
+    "NodeHandler": "node_handler",
+    "PluginHandler": "plugin_handler",
+    "ProfileHandler": "profile_handler",
+    "RunHandler": "run_handler",
+    "SSOHandler": "sso_handler",
+    "SecurityHandler": "security_handler",
+    "ServerHandler": "server_handler",
+}
+
+
+def __getattr__(name: str):
+    mod_name = _LAZY_HANDLERS.get(name)
+    if mod_name is not None:
+        module = importlib.import_module(f".{mod_name}", __name__)
+        attr = getattr(module, name)
+        globals()[name] = attr
+        return attr
+    raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
 
 __all__ = [
     "AIHandler",
@@ -29,4 +49,3 @@ __all__ = [
     "SecurityHandler",
     "ServerHandler",
 ]
-

@@ -5,7 +5,7 @@ _UTC = datetime.timezone.utc  # noqa: UP017
 
 def get_help(type, parsers=None):
     if type == "export":
-        return "Export /path/to/file.yml \[@subfolder1]\[@folder1] \[@subfolderN]\[@folderN]"
+        return r"Export /path/to/file.yml \[@subfolder1]\[@folder1] \[@subfolderN]\[@folderN]"
     if type == "import":
         return "Import /path/to/file.yml"
     if type == "config-dir":
@@ -67,7 +67,7 @@ def get_help(type, parsers=None):
             "8=timeout, 9=transport error, 130=cancelled). Interactive OpenSSH PTY SFTP remains preserved via 'connpy -t / --sftp <node>'."
         )
     if type == "node":
-        return "node\[@subfolder]\[@folder]\nConnect to specific node or show all matching nodes\n\[@subfolder]\[@folder]\nShow all available connections globally or in specified path"
+        return "node\\[@subfolder]\\[@folder]\nConnect to specific node or show all matching nodes\n\\[@subfolder]\\[@folder]\nShow all available connections globally or in specified path"
     if type == "usage":
         commands = []
         for subcommand, subparser in parsers.choices.items():

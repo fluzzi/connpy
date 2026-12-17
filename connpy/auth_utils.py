@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import datetime
 import importlib
-import importlib.util
 import json
 import math
 import re
 import shlex
-import sys
 import threading
 import time
 import traceback
@@ -18,8 +16,9 @@ from collections.abc import Callable, Iterable
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, NoReturn
+
+from .exceptions import ConnpyError
 
 _UTC = datetime.timezone.utc  # noqa: UP017
 
@@ -56,26 +55,6 @@ def _preserve_scoped_strip(raw: str) -> str:
 def is_enc_v2_blob(value: Any) -> bool:
     """Return True if value looks like an enc:v2 envelope token."""
     return isinstance(value, str) and value.startswith("enc:v2:")
-
-
-def _load_connpy_error() -> type[Exception]:
-    mod_name = "connpy.services.exceptions"
-    existing = sys.modules.get(mod_name)
-    if existing is not None and hasattr(existing, "ConnpyError"):
-        return existing.ConnpyError
-    if "connpy.services" not in sys.modules:
-        exc_path = Path(__file__).resolve().parent / "services" / "exceptions.py"
-        spec = importlib.util.spec_from_file_location(mod_name, exc_path)
-        if spec is not None and spec.loader is not None:
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules[mod_name] = mod
-            spec.loader.exec_module(mod)
-            return mod.ConnpyError
-    mod = importlib.import_module(mod_name)
-    return mod.ConnpyError
-
-
-ConnpyError = _load_connpy_error()
 
 MAX_FALLBACK_ENTRIES = 5
 MAX_PROFILE_DEPTH = 5

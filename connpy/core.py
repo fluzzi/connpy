@@ -57,7 +57,7 @@ from .secret_store import (
     is_enc_v2_blob,
     wrap_scoped_secret,
 )
-from .services.exceptions import (
+from .exceptions import (
     AADOwnerMismatchError,
     KeybagIntegrityError,
     LegacyCiphertextRejectedError,

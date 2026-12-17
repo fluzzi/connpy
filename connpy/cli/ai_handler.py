@@ -11,8 +11,7 @@ from rich.rule import Rule
 from .. import printer
 from ..auth_token_store import _is_mock_obj
 from ..auth_utils import mask_node_secrets, sanitize_log_message
-from ..mcp_core.sftp_staging import normalize_sftp_staging_dir_config
-from ..services.exceptions import InvalidConfigurationError, KeybagLockedError
+from ..exceptions import InvalidConfigurationError, KeybagLockedError
 
 _UTC = datetime.timezone.utc  # noqa: UP017
 
@@ -327,6 +326,8 @@ def _validate_and_extract_serve_options(
         if val is not None:
             policy_overrides[key] = val
     if ns.sftp_staging_dir is not None:
+        from ..mcp_core.sftp_staging import normalize_sftp_staging_dir_config
+
         policy_overrides["sftp_staging_dir"] = normalize_sftp_staging_dir_config(
             ns.sftp_staging_dir
         )

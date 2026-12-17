@@ -4,7 +4,7 @@ import sys
 from connpy import configfile, connapp, printer
 from connpy.cli.shell_fastpath import is_shell_fastpath_argv, run_shell_fastpath
 from connpy.secret_store import parse_cli_bootstrap_args_ex
-from connpy.services.exceptions import ConnpyError
+from connpy.exceptions import ConnpyError
 
 
 def main():

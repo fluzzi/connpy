@@ -42,7 +42,7 @@ from .auth_utils import (
     sanitize_log_message,
     validate_fallback_entries,
 )
-from .services.exceptions import (
+from .exceptions import (
     AADOwnerMismatchError,
     ActiveKeyMismatchError,
     InvalidConfigurationError,

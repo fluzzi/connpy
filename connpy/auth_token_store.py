@@ -27,7 +27,7 @@ from .auth_utils import (
     is_rsa_blob,
     sanitize_log_message,
 )
-from .services.exceptions import ConnpyError, InvalidConfigurationError
+from .exceptions import ConnpyError, InvalidConfigurationError
 
 _UTC = datetime.timezone.utc  # noqa: UP017
 

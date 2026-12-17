@@ -11,7 +11,7 @@ from rich.rule import Rule
 from .. import printer
 from ..auth_token_store import _is_mock_obj
 from ..auth_utils import sanitize_log_message
-from ..services.exceptions import (
+from ..exceptions import (
     ConnpyError,
     InvalidConfigurationError,
     NodeNotFoundError,

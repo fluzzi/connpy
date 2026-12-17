@@ -18,7 +18,7 @@ from .secret_store import (
     SyncPendingLock,
     _read_pending_marker_raw,
 )
-from .services.exceptions import ConnpyError, KeybagIntegrityError, VaultLockBusyError
+from .exceptions import ConnpyError, KeybagIntegrityError, VaultLockBusyError
 
 _UTC = datetime.timezone.utc  # noqa: UP017
 _TREE_META_KEYS = frozenset({"__extra__", "__takes_value__", "__alias_groups__", "__exclude_used__"})
