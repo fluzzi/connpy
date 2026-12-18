@@ -126,24 +126,51 @@ Here are some important instructions and tips for configuring your new node:
    - `mosh_ssh_options`: Additional SSH options injected into `mosh --ssh="ssh ..."` and reused when connecting via `--sftp`, as a jumphost, for remote capture, or running batch commands (`run`/`test`).
 """
     if type == "bashcompletion":
-        return '''
+        return r'''
 # Bash completion for connpy
 # Run: eval "$(connpy config --completion bash)"
 # Or add it to your .bashrc
 
 _connpy_autocomplete()
 {
-  local strings
-  strings=$(python3 -m connpy.completion bash ${#COMP_WORDS[@]} "${COMP_WORDS[@]}")
-  
-  local IFS=$'\\t'
-  COMPREPLY=( $(compgen -W "$strings" -- "${COMP_WORDS[$COMP_CWORD]}") )
+  local cur last_word home_dir strings word_count line
+  cur="${COMP_WORDS[$COMP_CWORD]}"
+  home_dir=~
+  if [ "$home_dir" != "/" ]; then
+    home_dir="${home_dir%/}"
+  fi
+  if [[ "$cur" == "~" || "$cur" == "~/"* ]]; then
+    last_word="${home_dir}${cur#\~}"
+  else
+    last_word="$cur"
+  fi
+
+  word_count=$((COMP_CWORD + 1))
+  strings=$(python3 -m connpy.completion bash "$word_count" "${COMP_WORDS[@]:0:$word_count}")
+  COMPREPLY=()
+  if [ -z "$strings" ]; then
+    return 0
+  fi
+
+  local IFS=$'\t\n'
+  while IFS= read -r line; do
+    COMPREPLY+=("$line")
+  done < <(compgen -W "$strings" -- "$last_word")
+
+  if [ "$last_word" != "$cur" ] && [ "${#COMPREPLY[@]}" -gt 0 ]; then
+    local i
+    for i in "${!COMPREPLY[@]}"; do
+      if [[ "${COMPREPLY[$i]}" == "$home_dir/"* || "${COMPREPLY[$i]}" == "$home_dir" || "${COMPREPLY[$i]}" == "$home_dir " ]]; then
+        COMPREPLY[$i]="~${COMPREPLY[$i]#"$home_dir"}"
+      fi
+    done
+  fi
 }
-complete -o nosort -F _connpy_autocomplete conn
-complete -o nosort -F _connpy_autocomplete connpy
+complete -o nospace -o nosort -F _connpy_autocomplete conn
+complete -o nospace -o nosort -F _connpy_autocomplete connpy
 '''
     if type == "zshcompletion":
-        return '''
+        return r'''
 # Zsh completion for connpy
 # Run: eval "$(connpy config --completion zsh)"
 # Or add it to your .zshrc
@@ -152,16 +179,40 @@ complete -o nosort -F _connpy_autocomplete connpy
 autoload -U compinit && compinit
 _connpy_autocomplete()
 {
-    local COMP_WORDS num strings
-    COMP_WORDS=( $words )
-    num=${#COMP_WORDS[@]}
-    if [[ $words =~ '.* $' ]]; then
-        num=$(($num + 1))
+    local cur_idx cur last_word home_dir raw_output string
+    local -a comp_words strings
+    cur_idx=${CURRENT:-${#words}}
+    (( cur_idx < 1 )) && return 0
+    comp_words=( "${(@)words[1,cur_idx]}" )
+    cur="${comp_words[-1]}"
+    home_dir=~
+    if [[ "$home_dir" != "/" ]]; then
+        home_dir="${home_dir%/}"
     fi
-    strings=$(python3 -m connpy.completion zsh ${num} ${COMP_WORDS[@]})
-    
-    local IFS=$'\\t'
-    compadd "$@" -- ${=strings}
+    if [[ "$cur" == "~" || "$cur" == "~/"* ]]; then
+        last_word="${home_dir}${cur#\~}"
+    else
+        last_word="$cur"
+    fi
+
+    raw_output=$(python3 -m connpy.completion zsh "${#comp_words}" "${(@)comp_words}")
+    if [[ -z "$raw_output" ]]; then
+        return 0
+    fi
+
+    strings=( "${(@ps:\t:)raw_output}" )
+    for string in "${strings[@]}"; do
+        if [[ "$last_word" != "$cur" ]]; then
+            if [[ "$string" == "$home_dir/"* || "$string" == "$home_dir" ]]; then
+                string="~${string#"$home_dir"}"
+            fi
+        fi
+        if [[ "$string" == */ ]]; then
+            compadd -Q -S '' -- "$string"
+        else
+            compadd -Q -S ' ' -- "$string"
+        fi
+    done
 }
 compdef _connpy_autocomplete conn
 compdef _connpy_autocomplete connpy

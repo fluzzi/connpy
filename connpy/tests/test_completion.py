@@ -3,8 +3,11 @@ import argparse
 import ast
 import datetime
 import os
+import shutil
+import site
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -15,6 +18,7 @@ from connpy.cli.ai_handler import (
     _ProposalsArgumentParser,
     _ServeArgumentParser,
 )
+from connpy.cli.help_text import get_instructions
 from connpy.completion import (
     _build_tree,
     _get_plugins,
@@ -673,3 +677,211 @@ class TestCompletionCounterexamplesAndInvariants:
         assert "stage_dir/" in resolve_completion(["ai", "--mcp", "serve", "--sftp-staging-dir", ""], tree)
         assert "--sftp-staging-per-user" in resolve_completion(["ai", "--mcp", "serve", ""], tree)
         assert "--no-sftp-staging-per-user" in resolve_completion(["ai", "--mcp", "explain", ""], tree)
+
+
+def _run_bash_completion(
+    tmp_path: Path,
+    comp_words: list[str],
+    comp_cword: int,
+    *,
+    cwd: Path | None = None,
+    nodes: tuple[str, ...] = (),
+    strict: bool = True,
+) -> tuple[list[str], Path]:
+    bash_bin = shutil.which("bash")
+    assert bash_bin is not None
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(fake_home, 0o700)
+    cfg_dir = fake_home / ".config" / "conn"
+    cfg_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(fake_home / ".config", 0o700)
+    os.chmod(cfg_dir, 0o700)
+    if nodes:
+        nodes_cache = cfg_dir / ".fzf_nodes_cache.txt"
+        nodes_cache.write_text("\n".join(nodes) + "\n", encoding="utf-8")
+        os.chmod(nodes_cache, 0o600)
+
+    repo_root = str(Path(__file__).resolve().parents[2])
+    env = os.environ.copy()
+    env.setdefault("PYTHONUSERBASE", site.getuserbase())
+    env["HOME"] = str(fake_home)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+    py_dir = os.path.dirname(sys.executable)
+    existing_path = env.get("PATH", "")
+    path_parts = existing_path.split(os.pathsep) if existing_path else []
+    if not path_parts or path_parts[0] != py_dir:
+        env["PATH"] = f"{py_dir}{os.pathsep}{existing_path}" if existing_path else py_dir
+
+    script = get_instructions("bashcompletion")
+    strict_line = "set -euo pipefail\n" if strict else ""
+    harness = (
+        f"{strict_line}"
+        f"{script}\n"
+        'COMP_WORDS=("$@")\n'
+        f"COMP_CWORD={comp_cword}\n"
+        "COMPREPLY=()\n"
+        "_connpy_autocomplete\n"
+        "rc=$?\n"
+        "printf '%d\\0' \"$rc\" \"${#COMPREPLY[@]}\"\n"
+        "if [ \"${#COMPREPLY[@]}\" -gt 0 ]; then\n"
+        "  printf '%s\\0' \"${COMPREPLY[@]}\"\n"
+        "fi\n"
+    )
+    res = subprocess.run(
+        [bash_bin, "-c", harness, "--", *comp_words],
+        cwd=str(cwd or tmp_path),
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr.decode("utf-8", errors="replace")
+    assert res.stderr == b"", res.stderr.decode("utf-8", errors="replace")
+
+    parts = res.stdout.split(b"\0")
+    assert parts[-1] == b""
+    fields = [p.decode("utf-8") for p in parts[:-1]]
+    assert len(fields) >= 2
+    rc = int(fields[0])
+    count = int(fields[1])
+    compreply = fields[2:]
+    assert rc == 0
+    assert len(compreply) == count
+    return compreply, fake_home
+
+
+class TestShellCompletionScripts:
+    """End-to-end regression tests for generated bash and zsh completion scripts."""
+
+    def test_bash_completion_template_structure_syntax_and_complete_opts(self):
+        script = get_instructions("bashcompletion")
+        assert "python3 -m connpy.completion bash" in script
+        assert "connpy-completion-helper" not in script
+        assert "local IFS=$'\\t\\n'" in script
+        assert "complete -o nospace -o nosort -F _connpy_autocomplete conn" in script
+        assert "complete -o nospace -o nosort -F _connpy_autocomplete connpy" in script
+
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None
+        syntax_chk = subprocess.run(
+            [bash_bin, "-n"],
+            input=script,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert syntax_chk.returncode == 0, syntax_chk.stderr
+        assert syntax_chk.stderr == ""
+
+        complete_chk = subprocess.run(
+            [bash_bin, "-c", f"{script}\ncomplete -p conn\ncomplete -p connpy\n"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert complete_chk.returncode == 0, complete_chk.stderr
+        lines = [line for line in complete_chk.stdout.splitlines() if line.strip()]
+        assert len(lines) == 2
+        for line in lines:
+            assert "-o nospace" in line
+            assert "-o nosort" in line
+
+    def test_bash_completion_multiple_candidates_and_special_chars(self, tmp_path: Path):
+        compreply, _ = _run_bash_completion(tmp_path, ["connpy", "config", ""], 2)
+        assert len(compreply) > 1
+        assert all("\n" not in item and "\t" not in item for item in compreply)
+        assert "--theme " in compreply
+        assert "--ca-cert " in compreply
+        assert "--completion " in compreply
+
+        decoy_dir = tmp_path / "decoy"
+        decoy_dir.mkdir()
+        (decoy_dir / "edge1@lab").touch()
+        node_reply, _ = _run_bash_completion(
+            tmp_path,
+            ["connpy", ""],
+            1,
+            cwd=decoy_dir,
+            nodes=("router1@dc1", "router2@dc1", "edge[1]@lab"),
+        )
+        assert "router1@dc1 " in node_reply
+        assert "router2@dc1 " in node_reply
+        assert "edge[1]@lab " in node_reply
+
+    def test_bash_completion_files_and_directories_nospace(self, tmp_path: Path):
+        work = tmp_path / "work"
+        work.mkdir()
+        (work / "alpha_dir").mkdir()
+        (work / "alpha_file.yaml").touch()
+        (work / "my file.yaml").touch()
+
+        compreply, _ = _run_bash_completion(tmp_path, ["connpy", "import", ""], 2, cwd=work)
+        assert len(compreply) >= 3
+        assert "alpha_dir/" in compreply
+        assert "alpha_file.yaml " in compreply
+        assert "my file.yaml " in compreply
+
+    def test_bash_completion_partial_prefix_midline_and_no_matches(self, tmp_path: Path):
+        partial, _ = _run_bash_completion(tmp_path, ["connpy", "sync", "--s"], 2)
+        assert len(partial) > 1
+        assert all(item.startswith("--s") for item in partial)
+        assert "--scope " in partial
+        assert "--status " in partial
+
+        midline, _ = _run_bash_completion(tmp_path, ["connpy", "sync", "--sco", "--dry-run"], 2)
+        assert midline == ["--scope "]
+
+        empty, _ = _run_bash_completion(
+            tmp_path, ["connpy", "config", "--nonexistent-xyz"], 2, strict=True
+        )
+        assert empty == []
+
+    def test_bash_completion_tilde_expansion_and_restoration(self, tmp_path: Path):
+        fake_home = tmp_path / "home"
+        fake_home.mkdir(mode=0o700)
+        os.chmod(fake_home, 0o700)
+        (tmp_path / "home_other").mkdir(mode=0o700)
+        (fake_home / "tilde_dir").mkdir()
+        (fake_home / "tilde_file.yaml").touch()
+
+        prefixed, _ = _run_bash_completion(tmp_path, ["connpy", "import", "~/tilde_"], 2)
+        assert set(prefixed) == {"~/tilde_dir/", "~/tilde_file.yaml "}
+
+        listed, _ = _run_bash_completion(tmp_path, ["connpy", "import", "~/"], 2)
+        assert "~/tilde_dir/" in listed
+        assert "~/tilde_file.yaml " in listed
+        assert not any(item.startswith(str(fake_home)) for item in listed)
+
+        bare_tilde, _ = _run_bash_completion(tmp_path, ["connpy", "import", "~"], 2)
+        assert "~/" in bare_tilde
+        assert "~_other/" not in bare_tilde
+
+    def test_zsh_completion_template_and_syntax(self):
+        script = get_instructions("zshcompletion")
+        assert "python3 -m connpy.completion zsh" in script
+        assert "connpy-completion-helper" not in script
+        assert "COMP_WORDS=( $words )" not in script
+        assert '"${(@)words[1,cur_idx]}"' in script
+        assert '"${(@)comp_words}"' in script
+        assert '(@ps:\\t:)' in script
+        assert 'home_dir=~' in script
+        assert 'last_word="${home_dir}${cur#\\~}"' in script
+        assert 'string="~${string#"$home_dir"}"' in script
+        assert "compadd -Q -S '' -- \"$string\"" in script
+        assert "compadd -Q -S ' ' -- \"$string\"" in script
+        assert "compdef _connpy_autocomplete conn" in script
+        assert "compdef _connpy_autocomplete connpy" in script
+
+        zsh_bin = shutil.which("zsh")
+        if zsh_bin is not None:
+            syntax_chk = subprocess.run(
+                [zsh_bin, "-n"],
+                input=script,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert syntax_chk.returncode == 0, syntax_chk.stderr
+            assert syntax_chk.stderr == ""
