@@ -114,8 +114,74 @@ _current_auth_amr = contextvars.ContextVar("current_auth_amr", default=None)
 _BULK_ADDED_COUNT_META_KEY = "x-connpy-bulk-added-count"
 MAX_GRPC_MESSAGE_APP_BYTES = 3 * 1024 * 1024
 SERVER_GRPC_MAX_WORKERS = DEFAULT_GRPC_MAX_WORKERS
+GRPC_SERVER_KEEPALIVE_TIME_MS: int = 60_000
+GRPC_SERVER_KEEPALIVE_TIMEOUT_MS: int = 20_000
+GRPC_SERVER_KEEPALIVE_PERMIT_WITHOUT_CALLS: int = 1
+GRPC_SERVER_MIN_PING_INTERVAL_WITHOUT_DATA_MS: int = 20_000
+GRPC_SERVER_MAX_PING_STRIKES: int = 5
+GRPC_SERVER_MAX_PINGS_WITHOUT_DATA: int = 0
+
+DEFAULT_GRPC_SERVER_OPTIONS: tuple[tuple[str, int], ...] = (
+    ("grpc.keepalive_time_ms", GRPC_SERVER_KEEPALIVE_TIME_MS),
+    ("grpc.keepalive_timeout_ms", GRPC_SERVER_KEEPALIVE_TIMEOUT_MS),
+    ("grpc.keepalive_permit_without_calls", GRPC_SERVER_KEEPALIVE_PERMIT_WITHOUT_CALLS),
+    ("grpc.http2.min_ping_interval_without_data_ms", GRPC_SERVER_MIN_PING_INTERVAL_WITHOUT_DATA_MS),
+    ("grpc.http2.max_ping_strikes", GRPC_SERVER_MAX_PING_STRIKES),
+    ("grpc.http2.max_pings_without_data", GRPC_SERVER_MAX_PINGS_WITHOUT_DATA),
+)
 MAX_RESTORE_CHALLENGES_PER_USER = 8
 _RESTORE_CHALLENGE_TTL_SECONDS = 600.0
+
+
+def _require_strict_int_min(value: Any, *, name: str, minimum: int) -> int:
+    if type(value) is not int or value < minimum:
+        raise InvalidConfigurationError(
+            f"Invalid gRPC server option '{name}' value {value!r}; expected integer >= {minimum}"
+        )
+    return value
+
+
+def build_grpc_server_options(
+    *,
+    keepalive_time_ms: int = GRPC_SERVER_KEEPALIVE_TIME_MS,
+    keepalive_timeout_ms: int = GRPC_SERVER_KEEPALIVE_TIMEOUT_MS,
+    keepalive_permit_without_calls: int = GRPC_SERVER_KEEPALIVE_PERMIT_WITHOUT_CALLS,
+    min_ping_interval_without_data_ms: int = GRPC_SERVER_MIN_PING_INTERVAL_WITHOUT_DATA_MS,
+    max_ping_strikes: int = GRPC_SERVER_MAX_PING_STRIKES,
+    max_pings_without_data: int = GRPC_SERVER_MAX_PINGS_WITHOUT_DATA,
+) -> list[tuple[str, int]]:
+    """Build a fresh validated list of gRPC C-core HTTP/2 keepalive server channel options."""
+    ka_time = _require_strict_int_min(
+        keepalive_time_ms, name="grpc.keepalive_time_ms", minimum=1
+    )
+    ka_timeout = _require_strict_int_min(
+        keepalive_timeout_ms, name="grpc.keepalive_timeout_ms", minimum=1
+    )
+    if type(keepalive_permit_without_calls) is not int or keepalive_permit_without_calls not in (0, 1):
+        raise InvalidConfigurationError(
+            "Invalid gRPC server option 'grpc.keepalive_permit_without_calls' "
+            f"value {keepalive_permit_without_calls!r}; expected 0 or 1"
+        )
+    min_ping_interval = _require_strict_int_min(
+        min_ping_interval_without_data_ms,
+        name="grpc.http2.min_ping_interval_without_data_ms",
+        minimum=1,
+    )
+    # max_ping_strikes MUST be >= 1; 0 disables C-core ping-strike DoS protection completely.
+    strikes = _require_strict_int_min(
+        max_ping_strikes, name="grpc.http2.max_ping_strikes", minimum=1
+    )
+    max_pings_no_data = _require_strict_int_min(
+        max_pings_without_data, name="grpc.http2.max_pings_without_data", minimum=0
+    )
+    return [
+        ("grpc.keepalive_time_ms", ka_time),
+        ("grpc.keepalive_timeout_ms", ka_timeout),
+        ("grpc.keepalive_permit_without_calls", keepalive_permit_without_calls),
+        ("grpc.http2.min_ping_interval_without_data_ms", min_ping_interval),
+        ("grpc.http2.max_ping_strikes", strikes),
+        ("grpc.http2.max_pings_without_data", max_pings_no_data),
+    ]
 
 
 def _abort_for_secret_store_error(context, exc: SecretStoreError) -> None:
@@ -3412,6 +3478,7 @@ def _build_and_start_grpc_server(config, port=8048, debug=False, bind_host="[::]
     initial_lrl = resolve_login_rate_limit_config(server_config=server_cfg)
     effective_max_workers = resolve_grpc_max_workers(server_config=server_cfg)
     initial_sftp_policy = resolve_sftp_policy_config(server_config=server_cfg)
+    server_options = build_grpc_server_options()
     if not initial_lrl.enabled and not is_loopback_bind:
         printer.warning(
             "Login rate limiting on /connpy.AuthService/login is disabled on a non-loopback bind; "
@@ -3464,7 +3531,11 @@ def _build_and_start_grpc_server(config, port=8048, debug=False, bind_host="[::]
         interceptors.append(LoggingInterceptor())
     interceptors.append(AuthInterceptor(registry, require_auth_on_empty=require_auth_on_empty))
 
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=effective_max_workers), interceptors=interceptors)
+    server = grpc.server(
+        futures.ThreadPoolExecutor(max_workers=effective_max_workers),
+        interceptors=interceptors,
+        options=server_options,
+    )
 
     connpy_pb2_grpc.add_NodeServiceServicer_to_server(NodeServicer(fallback_provider, registry=registry, debug=debug), server)
     connpy_pb2_grpc.add_ProfileServiceServicer_to_server(ProfileServicer(fallback_provider, registry=registry), server)
