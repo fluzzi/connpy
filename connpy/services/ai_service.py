@@ -1,6 +1,6 @@
 import re
 
-from connpy.utils import log_cleaner
+from connpy.utils import clean_cisco_scrolling
 
 from .base import BaseService
 from .exceptions import InvalidConfigurationError
@@ -11,34 +11,7 @@ class AIService(BaseService):
 
     def _clean_cisco_scrolling(self, text: str) -> str:
         """Resolves horizontal scrolling artifacts (backspaces, \r, ANSI) by merging overlapping segments."""
-        def merge_overlapping(s1, s2):
-            s2_clean = s2.lstrip(' $')
-            max_overlap = min(len(s1), len(s2_clean))
-            for i in range(max_overlap, 0, -1):
-                if s1[-i:] == s2_clean[:i]:
-                    return s1 + s2_clean[i:]
-            return s1 + s2_clean
-
-        scroll_re = re.compile(r'(\x08{5,}\s*\$?|\$\r|\x1b\[\d+[GD]\s*\$?)')
-        parts = scroll_re.split(text)
-        merged = ""
-        
-        for part in parts:
-            if scroll_re.match(part):
-                continue
-                
-            cleaned = log_cleaner(part)
-            if not merged:
-                merged = cleaned
-            else:
-                merged_lines = merged.split('\n')
-                cleaned_lines = cleaned.split('\n')
-                
-                merged_lines[-1] = merge_overlapping(merged_lines[-1], cleaned_lines[0])
-                merged_lines.extend(cleaned_lines[1:])
-                merged = "\n".join(merged_lines)
-                
-        return merged
+        return clean_cisco_scrolling(text)
 
     def build_context_blocks(self, raw_bytes: bytes, cmd_byte_positions: list, node_info: dict, last_line: str = "") -> list:
         """Identifies command blocks in the terminal history."""

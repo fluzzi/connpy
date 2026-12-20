@@ -49,6 +49,7 @@ class ServiceProvider:
         self._users = None
         self._ai = None
         self._sftp = None
+        self._completion = None
         self._channel = None
         self._raw_channel = None
         self._endpoint = None
@@ -107,6 +108,7 @@ class ServiceProvider:
         from ..grpc_layer.stubs import (
             AIStub,
             AuthStub,
+            CompletionStub,
             ConfigStub,
             ExecutionStub,
             ImportExportStub,
@@ -167,6 +169,11 @@ class ServiceProvider:
         )
         self.auth = AuthStub(channel, remote_host=self.remote_host)
         self.sftp = SftpStub(channel, remote_host=self.remote_host)
+        self.completion = CompletionStub(
+            channel,
+            remote_host=self.remote_host,
+            on_remote_mutation=self._on_remote_mutation,
+        )
 
     def set_remote_mutation_callback(self, callback) -> None:
         """Attach or clear the post-mutation callback across remote gRPC stubs."""
@@ -175,6 +182,8 @@ class ServiceProvider:
             stub_obj = getattr(self, stub_attr, None)
             if stub_obj is not None and hasattr(stub_obj, "_on_remote_mutation"):
                 stub_obj._on_remote_mutation = callback
+        if self._completion is not None and hasattr(self._completion, "_on_remote_mutation"):
+            self._completion._on_remote_mutation = callback
 
     @property
     def system(self):
@@ -266,6 +275,18 @@ class ServiceProvider:
     def sftp(self, value):
         self._sftp = value
 
+    @property
+    def completion(self):
+        if self._completion is None and self.mode == "local":
+            from .completion_service import CompletionService
+
+            self._completion = CompletionService(self.config)
+        return self._completion
+
+    @completion.setter
+    def completion(self, value):
+        self._completion = value
+
     def close(self) -> None:
         """Close any underlying gRPC channel held by this provider."""
         if self._raw_channel is not None:
@@ -279,3 +300,6 @@ class ServiceProvider:
         if self._sftp is not None and hasattr(self._sftp, "close"):
             with suppress(Exception):
                 self._sftp.close()
+        if self._completion is not None and hasattr(self._completion, "close"):
+            with suppress(Exception):
+                self._completion.close()

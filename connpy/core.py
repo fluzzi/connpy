@@ -20,6 +20,7 @@ from time import sleep, time
 import pexpect
 
 from . import printer
+from . import utils as _utils
 from .auth_token_store import _is_mock_obj
 from .auth_utils import (
     DEFAULT_MAX_AUTH_PROMPTS,
@@ -51,16 +52,16 @@ from .auth_utils import (
     sanitize_log_message,
     validate_strict_int_range,
 )
+from .exceptions import (
+    AADOwnerMismatchError,
+    KeybagIntegrityError,
+    LegacyCiphertextRejectedError,
+)
 from .hooks import ClassHook, MethodHook
 from .secret_store import (
     decode_legacy_rsa_bytes_literal,
     is_enc_v2_blob,
     wrap_scoped_secret,
-)
-from .exceptions import (
-    AADOwnerMismatchError,
-    KeybagIntegrityError,
-    LegacyCiphertextRejectedError,
 )
 from .tunnels import LocalStream
 
@@ -369,6 +370,7 @@ class node:
         fallback=None,
         disable_fallback_on_insecure_hostkey=None,
         unique_id='',
+        incognito: bool = False,
     ):
         ''' 
             
@@ -409,6 +411,7 @@ class node:
         '''
         self.config = config
         self.unique_id = str(unique_id or "")
+        self.incognito = bool(incognito)
         if config == '':
             self.idletime = 0
             self.key = None
@@ -1537,33 +1540,11 @@ class node:
     _UNICODE_ESC_RE = re.compile(r"(\\\\)|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})")
     _LEADING_INLINE_FLAGS_RE = re.compile(r"^\(\?([aiLmsux]+)\)")
     _QUANTIFIER_RANGE_RE = re.compile(r"^\{(?:(\d+)(?:,(\d*))?|,(\d+))\}")
-    _TRAILING_INCOMPLETE_ALT_RE = re.compile(rb"\x1b(?:\[(?:\?[0-9;]{0,64})?)?\Z")
-    _ALT_SCREEN_CSI_RE = re.compile(rb"\x1b\[\?([0-9;]{1,64})([hl])|\x1bc")
-    _VERTICAL_CURSOR_UP_RE = re.compile(r"\x1b\[[0-9;]{0,32}[AHf]|\x1bM")
-    _TRAILING_SPACE_BEFORE_ANSI_RE = re.compile(
-        r"[ \t](?:\x1b\[[0-9;?]{0,64}[ -/]*[@-~]|\x1b\([0-9A-Za-z]|\x1b\][^\x07\x1b]{0,256}(?:\x07|\x1b\\))*\Z"
-    )
-    _KEEPALIVE_BLOCKED_TAIL_RE = re.compile(
-        r"(?i:"
-        r"enter[ \t]+passphrase(?:[ \t]+for[ \t]+key)?\b"
-        r"|\b(?:password|passphrase|passcode)\b[^\r\n]{0,96}:[ \t]*$"
-        r"|^[ \t]*(?:enable[ \t]+)?secret[ \t]*:[ \t]*$"
-        r"|\b(?:username|user[ \t]+name|login[ \t]+as)[ \t]*:[ \t]*$"
-        r"|(?:^|[ \t])login[ \t]*:[ \t]*$"
-        r"|(?:^|[ \t])(?:password|passphrase|passcode|username|verification[ \t]+code|otp|mfa|2fa)[ \t]*[?:>][ \t]*$"
-        r"|\byes/no\b"
-        r"|[\(\[](?:y/n|yes/no)(?:/[^)\]\r\n]{1,32})?[\)\]][ \t]*[?:>]?[ \t]*$"
-        r"|are[ \t]+you[ \t]+sure[ \t]+you[ \t]+want[ \t]+to[ \t]+continue"
-        r"|\b(?:verification[ \t]+code|security[ \t]+code|authenticator[ \t]+code"
-        r"|one-time[ \t]+(?:password|code)|mfa(?:[ \t]+(?:code|token))?"
-        r"|2fa(?:[ \t]+(?:code|token))?|totp|otp|token[ \t]+code|pin)"
-        r"[ \t]*(?:\([^)\r\n]{0,32}\))?[ \t]*:[ \t]*$"
-        r"|\benter[ \t]+(?:verification[ \t]+code|security[ \t]+code|authenticator[ \t]+code|otp|mfa|2fa|totp|passcode|token|pin)\b"
-        r"|^[ \t]*\[\?\](?:[ \t]+|$)"
-        r"|(?:^|[ \t])(?:--+[ \t]*more[ \t]*--+|<---+[ \t]*more[ \t]*---+>|---\([ \t]*more[^)\r\n]{0,24}\)---)[ \t]*$"
-        r"|^[ \t]*(?:lines[ \t]+\d+-\d+(?:/\d+)?[ \t]*)?\(END\)[ \t]*$"
-        r")"
-    )
+    _TRAILING_INCOMPLETE_ALT_RE = _utils.TRAILING_INCOMPLETE_ALT_RE
+    _ALT_SCREEN_CSI_RE = _utils.ALT_SCREEN_CSI_RE
+    _VERTICAL_CURSOR_UP_RE = _utils.VERTICAL_CURSOR_UP_RE
+    _TRAILING_SPACE_BEFORE_ANSI_RE = _utils.TRAILING_SPACE_BEFORE_ANSI_RE
+    _KEEPALIVE_BLOCKED_TAIL_RE = _utils.KEEPALIVE_BLOCKED_TAIL_RE
     _DISJOINT_CATEGORY_PAIRS = frozenset({
         frozenset({"CATEGORY_DIGIT", "CATEGORY_NOT_DIGIT"}),
         frozenset({"CATEGORY_DIGIT", "CATEGORY_SPACE"}),
@@ -2590,6 +2571,31 @@ class node:
             # Reset and track command byte positions for copilot context navigation
             # Each entry is (byte_position, command_text_or_None)
             self.cmd_byte_positions = [(self.mylog.tell() if hasattr(self, 'mylog') else 0, None)]
+
+            from .services.completion_service import (
+                TerminalLineTracker,
+                enqueue_captured_commands_nowait,
+            )
+
+            _node_tags = getattr(self, "tags", None)
+            _prompt_re_str = (
+                _node_tags.get("prompt", "")
+                if isinstance(_node_tags, dict) and isinstance(_node_tags.get("prompt"), str)
+                else ""
+            )
+            _os_hint = (
+                str(_node_tags.get("os") or "")
+                if isinstance(_node_tags, dict)
+                else ""
+            )
+            _eff_proto = str(getattr(self, "_orig_protocol", None) or getattr(self, "protocol", "ssh") or "ssh")
+            _line_tracker = TerminalLineTracker(
+                prompt_regex=_prompt_re_str or r">$|#$|\$$|>.$|#.$|\$.$",
+                os_family=_os_hint,
+                protocol=_eff_proto,
+                child_fd=child_fd,
+            )
+            self._completion_line_tracker = _line_tracker
             
             def _child_read_ready():
                 try:
@@ -2659,6 +2665,7 @@ class node:
                             os.write(child_fd, clean_data)
                         except OSError:
                             break
+                        _line_tracker.on_input(clean_data)
                         self.lastinput = time()
                     
             async def egress_task():
@@ -2701,6 +2708,18 @@ class node:
                         await local_stream.write(combined_data)
                         if hasattr(self, 'mylog'):
                             self.mylog.write(combined_data)
+                        captured_cmds = _line_tracker.on_output(combined_data)
+                        if captured_cmds and not getattr(self, "incognito", False):
+                            enqueue_captured_commands_nowait(
+                                getattr(self, "config", None),
+                                node_id=str(getattr(self, "unique", "") or ""),
+                                node_unique_id=str(getattr(self, "unique_id", "") or ""),
+                                entries=captured_cmds,
+                                os_hint=_os_hint,
+                                protocol=_eff_proto,
+                                incognito=bool(getattr(self, "incognito", False)),
+                                tags=getattr(self, "tags", None),
+                            )
                     
                     if has_eof:
                         break
@@ -2863,16 +2882,39 @@ class node:
                     await on_inject(cmd)
                 else:
                     on_inject(cmd)
-            
+
+            # Hook 2: Enqueue injected Copilot command (zero disk I/O, catch-all)
+            if cmd != slc and not getattr(self, "incognito", False):
+                from .services.completion_service import (
+                    enqueue_captured_commands_nowait,
+                )
+
+                _inj_tags = getattr(self, "tags", None)
+                _inj_os = str(_inj_tags.get("os") or "") if isinstance(_inj_tags, dict) else ""
+                _inj_proto = str(getattr(self, "_orig_protocol", None) or getattr(self, "protocol", "ssh") or "ssh")
+                enqueue_captured_commands_nowait(
+                    getattr(self, "config", None),
+                    node_id=str(getattr(self, "unique", "") or ""),
+                    node_unique_id=str(getattr(self, "unique_id", "") or ""),
+                    commands=(cmd,),
+                    os_hint=_inj_os,
+                    protocol=_inj_proto,
+                    incognito=bool(getattr(self, "incognito", False)),
+                    tags=_inj_tags,
+                )
+
             # Delay to avoid overwhelming the router
             await asyncio.sleep(0.8)
 
     @MethodHook
-    def interact(self, debug=False, logger=None, ai_service=None):
+    def interact(self, debug=False, logger=None, ai_service=None, incognito: bool = False):
         '''
         Asynchronous interactive session using Smart Tunnel architecture.
         Allows multiplexing I/O and handling SIGWINCH events locally without blocking.
         '''
+        prev_incognito = bool(getattr(self, "incognito", False))
+        if incognito:
+            self.incognito = True
         connect = self._connect(debug=debug, logger=logger)
         if connect is True:
             owned_providers: list = []
@@ -2895,11 +2937,13 @@ class node:
                 
                 asyncio.run(self._async_interact_loop(local_stream, resize_callback, copilot_handler=copilot_handler))
             finally:
+                self.incognito = prev_incognito
                 for prov in owned_providers:
                     with suppress(Exception):
                         prov.close()
                 self._teardown_interact_environment()
         else:
+            self.incognito = prev_incognito
             if logger:
                 logger("error", str(connect))
             else:

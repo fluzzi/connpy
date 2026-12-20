@@ -1,3 +1,4 @@
+import inspect
 import os
 import re
 import sys
@@ -1182,16 +1183,27 @@ class RunHandler:
                         )
 
                     if action in ("run", "configure"):
-                        raw_results = self.app.services.execution.run_commands(
-                            nodes_filter=exec_nodes,
-                            commands=commands,
-                            variables=variables,
-                            parallel=options.get("parallel", 10),
-                            timeout=options.get("timeout", 20),
-                            folder=folder,
-                            prompt=prompt,
-                            on_node_complete=None,
-                        )
+                        exec_fn = self.app.services.execution.run_commands
+                        run_kwargs: dict[str, Any] = {
+                            "nodes_filter": exec_nodes,
+                            "commands": commands,
+                            "variables": variables,
+                            "parallel": options.get("parallel", 10),
+                            "timeout": options.get("timeout", 20),
+                            "folder": folder,
+                            "prompt": prompt,
+                            "on_node_complete": None,
+                        }
+                        try:
+                            run_params = inspect.signature(exec_fn).parameters
+                            if "capture_history" in run_params or any(
+                                p.kind is inspect.Parameter.VAR_KEYWORD
+                                for p in run_params.values()
+                            ):
+                                run_kwargs["capture_history"] = False
+                        except (TypeError, ValueError):
+                            pass
+                        raw_results = exec_fn(**run_kwargs)
                         task_results = self._build_cli_results_list(
                             raw_results,
                             commands=commands,
@@ -1469,16 +1481,27 @@ class RunHandler:
                                 header_printed = True
                         printer.node_panel(unique, node_output, node_status)
 
-                results = self.app.services.execution.run_commands(
-                    nodes_filter=nodelist,
-                    commands=commands,
-                    variables=variables,
-                    parallel=options.get("parallel", 10),
-                    timeout=options.get("timeout", 20),
-                    folder=folder,
-                    prompt=prompt,
-                    on_node_complete=_on_run_complete
-                )
+                exec_fn = self.app.services.execution.run_commands
+                run_kwargs: dict[str, Any] = {
+                    "nodes_filter": nodelist,
+                    "commands": commands,
+                    "variables": variables,
+                    "parallel": options.get("parallel", 10),
+                    "timeout": options.get("timeout", 20),
+                    "folder": folder,
+                    "prompt": prompt,
+                    "on_node_complete": _on_run_complete,
+                }
+                try:
+                    run_params = inspect.signature(exec_fn).parameters
+                    if "capture_history" in run_params or any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD
+                        for p in run_params.values()
+                    ):
+                        run_kwargs["capture_history"] = False
+                except (TypeError, ValueError):
+                    pass
+                results = exec_fn(**run_kwargs)
                 # Final Summary
                 if not stdout and not folder:
                     with self.print_lock:

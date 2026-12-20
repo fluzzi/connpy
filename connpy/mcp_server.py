@@ -3156,7 +3156,16 @@ class ConnpyMCPServer:
         if timeout is not None:
             exec_kwargs["timeout"] = timeout
 
-        raw_results = snap.services.execution.run_commands(**exec_kwargs)
+        exec_fn = snap.services.execution.run_commands
+        try:
+            exec_params = inspect.signature(exec_fn).parameters
+            if "capture_history" in exec_params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in exec_params.values()
+            ):
+                exec_kwargs["capture_history"] = False
+        except (TypeError, ValueError):
+            pass
+        raw_results = exec_fn(**exec_kwargs)
         results_list, known_secrets = self._build_mcp_results_list(
             raw_results,
             commands=commands,

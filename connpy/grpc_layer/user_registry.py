@@ -275,6 +275,8 @@ class UserRegistry:
                 shared_arg = None if self._degraded_fail_closed else self.server_config
                 try:
                     config = configfile(conf=conf_file, shared_config=shared_arg)
+                    config._owner_username = username
+                    config._owner_workspace_dir = os.path.normpath(os.path.abspath(conf_dir))
                     new_provider = ServiceProvider(
                         config,
                         mode="local",

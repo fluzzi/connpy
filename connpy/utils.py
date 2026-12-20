@@ -1,5 +1,35 @@
 import re
 
+TRAILING_INCOMPLETE_ALT_RE = re.compile(rb"\x1b(?:\[(?:\?[0-9;]{0,64})?)?\Z")
+ALT_SCREEN_CSI_RE = re.compile(rb"\x1b\[\?([0-9;]{1,64})([hl])|\x1bc")
+VERTICAL_CURSOR_UP_RE = re.compile(r"\x1b\[[0-9;]{0,32}[AHf]|\x1bM")
+TRAILING_SPACE_BEFORE_ANSI_RE = re.compile(
+    r"[ \t](?:\x1b\[[0-9;?]{0,64}[ -/]*[@-~]|\x1b\([0-9A-Za-z]|\x1b\][^\x07\x1b]{0,256}(?:\x07|\x1b\\))*\Z"
+)
+KEEPALIVE_BLOCKED_TAIL_RE = re.compile(
+    r"(?i:"
+    r"enter[ \t]+passphrase(?:[ \t]+for[ \t]+key)?\b"
+    r"|\b(?:password|passphrase|passcode)\b[^\r\n]{0,96}:[ \t]*$"
+    r"|^[ \t]*(?:enable[ \t]+)?secret[ \t]*:[ \t]*$"
+    r"|\b(?:username|user[ \t]+name|login[ \t]+as)[ \t]*:[ \t]*$"
+    r"|(?:^|[ \t])login[ \t]*:[ \t]*$"
+    r"|(?:^|[ \t])(?:password|passphrase|passcode|username|verification[ \t]+code|otp|mfa|2fa)[ \t]*[?:>][ \t]*$"
+    r"|\byes/no\b"
+    r"|[\(\[](?:y/n|yes/no)(?:/[^)\]\r\n]{1,32})?[\)\]][ \t]*[?:>]?[ \t]*$"
+    r"|are[ \t]+you[ \t]+sure[ \t]+you[ \t]+want[ \t]+to[ \t]+continue"
+    r"|\b(?:verification[ \t]+code|security[ \t]+code|authenticator[ \t]+code"
+    r"|one-time[ \t]+(?:password|code)|mfa(?:[ \t]+(?:code|token))?"
+    r"|2fa(?:[ \t]+(?:code|token))?|totp|otp|token[ \t]+code|pin)"
+    r"[ \t]*(?:\([^)\r\n]{0,32}\))?[ \t]*:[ \t]*$"
+    r"|\benter[ \t]+(?:verification[ \t]+code|security[ \t]+code|authenticator[ \t]+code|otp|mfa|2fa|totp|passcode|token|pin)\b"
+    r"|^[ \t]*\[\?\](?:[ \t]+|$)"
+    r"|(?:^|[ \t])(?:--+[ \t]*more[ \t]*--+|<---+[ \t]*more[ \t]*---+>|---\([ \t]*more[^)\r\n]{0,24}\)---)[ \t]*$"
+    r"|^[ \t]*(?:lines[ \t]+\d+-\d+(?:/\d+)?[ \t]*)?\(END\)[ \t]*$"
+    r")"
+)
+_CISCO_SCROLL_RE = re.compile(r"(\x08{5,}\s*\$?|\$\r|\x1b\[\d+[GD]\s*\$?)")
+
+
 def log_cleaner(data: str) -> str:
     """
     Stateless utility to remove ANSI sequences and process cursor movements.
@@ -68,3 +98,33 @@ def log_cleaner(data: str) -> str:
         cleaned_lines.append("".join(buffer))
         
     return "\n".join(cleaned_lines).replace('\n\n', '\n').strip()
+
+
+def clean_cisco_scrolling(text: str) -> str:
+    """Resolve horizontal scrolling artifacts (backspaces, CR, ANSI) by merging overlapping segments."""
+    if not text:
+        return ""
+
+    def _merge_overlapping(s1: str, s2: str) -> str:
+        s2_clean = s2.lstrip(" $")
+        max_overlap = min(len(s1), len(s2_clean))
+        for i in range(max_overlap, 0, -1):
+            if s1[-i:] == s2_clean[:i]:
+                return s1 + s2_clean[i:]
+        return s1 + s2_clean
+
+    parts = _CISCO_SCROLL_RE.split(text)
+    merged = ""
+    for part in parts:
+        if _CISCO_SCROLL_RE.match(part):
+            continue
+        cleaned = log_cleaner(part)
+        if not merged:
+            merged = cleaned
+        else:
+            merged_lines = merged.split("\n")
+            cleaned_lines = cleaned.split("\n")
+            merged_lines[-1] = _merge_overlapping(merged_lines[-1], cleaned_lines[0])
+            merged_lines.extend(cleaned_lines[1:])
+            merged = "\n".join(merged_lines)
+    return merged

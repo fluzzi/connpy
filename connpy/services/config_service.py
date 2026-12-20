@@ -275,6 +275,18 @@ class ConfigService(BaseService):
         }
         manifest_json = json.dumps(manifest, sort_keys=True)
 
+        from .completion_service import COMPLETION_SYNC_FILENAME, CompletionStoreHub
+
+        if username and not _is_mock_obj(cfg):
+            cfg._owner_username = username
+            cfg._owner_workspace_dir = os.path.normpath(os.path.abspath(defaultdir))
+        elif not _is_mock_obj(cfg) and not getattr(cfg, "_owner_workspace_dir", ""):
+            cfg._owner_workspace_dir = os.path.normpath(os.path.abspath(defaultdir))
+
+        completion_snap_bytes: bytes | None = None
+        if not _is_mock_obj(cfg):
+            completion_snap_bytes = CompletionStoreHub.export_sync_snapshot_bytes(cfg)
+
         zip_buf = io.BytesIO()
         with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("config.yaml", config_yaml_text.encode("utf-8"))
@@ -282,6 +294,8 @@ class ConfigService(BaseService):
                 zf.writestr("keybag.portable.json", keybag_json.encode("utf-8"))
                 zf.writestr(VAULT_KEYSET_FILENAME, (keyset_json + "\n").encode("utf-8"))
                 zf.writestr("backup_manifest.json", manifest_json.encode("utf-8"))
+            if completion_snap_bytes:
+                zf.writestr(COMPLETION_SYNC_FILENAME, completion_snap_bytes)
 
         return {
             "archive_bytes": zip_buf.getvalue(),
@@ -313,6 +327,7 @@ class ConfigService(BaseService):
         adopt_vault: bool = False,
         passphrase: str | None = None,
         recovery_key: str | None = None,
+        username: str = "",
     ) -> dict[str, Any]:
         """Validate & apply a user backup bundle uniformly via SyncService, stripping host-local keys."""
         import tempfile
@@ -341,6 +356,18 @@ class ConfigService(BaseService):
                     "Workspace inventory changed concurrently (CAS inventory_sha256 mismatch)"
                 )
 
+        if not _is_mock_obj(cfg):
+            saved_owner = username or str(getattr(cfg, "_owner_username", "") or "")
+            raw_ws = getattr(cfg, "_owner_workspace_dir", "") or getattr(cfg, "defaultdir", "")
+            saved_ws = os.path.normpath(os.path.abspath(raw_ws)) if isinstance(raw_ws, str) and raw_ws.strip() else ""
+            if saved_owner:
+                cfg._owner_username = saved_owner
+            if saved_ws:
+                cfg._owner_workspace_dir = saved_ws
+        else:
+            saved_owner = ""
+            saved_ws = ""
+
         sync_svc = SyncService(cfg)
         with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tf:
             tf.write(archive_bytes)
@@ -362,6 +389,11 @@ class ConfigService(BaseService):
                 _allow_zk_server_commit=bool(self._is_remote_user_workspace),
             )
         finally:
+            if not _is_mock_obj(cfg):
+                if saved_owner:
+                    cfg._owner_username = saved_owner
+                if saved_ws:
+                    cfg._owner_workspace_dir = saved_ws
             with suppress(OSError):
                 os.unlink(tmp_zip)
         if not ok:
@@ -378,5 +410,6 @@ class ConfigService(BaseService):
         return {
             "status": "imported",
             "inventory_sha256": canonical_inventory_sha256(cfg.connections, cfg.profiles),
+            "completion_merge_error": sync_svc.last_completion_merge_error,
         }
 

@@ -6,6 +6,7 @@ import math
 import queue
 import re
 import threading
+import time
 from collections.abc import Sequence
 from contextlib import suppress
 from functools import wraps
@@ -183,6 +184,7 @@ class NodeStub:
         self.config = config
         self._last_observed_inventory_sha256: str | None = None
         self._on_remote_mutation = on_remote_mutation
+        self.last_session_meta: dict | None = None
 
     def _get_context_service(self):
         if not getattr(self.config, "_enforce_context", True):
@@ -318,8 +320,9 @@ class NodeStub:
         tty.setraw(sys.stdin.fileno())
 
     @handle_errors
-    def connect_node(self, unique_id, sftp=False, debug=False, logger=None):
+    def connect_node(self, unique_id, sftp=False, debug=False, logger=None, incognito: bool = False):
         self._ensure_in_active_context(unique_id, is_folder=False)
+        self.last_session_meta = None
         import sys
         import select
         import tty
@@ -349,7 +352,8 @@ class NodeStub:
                 pass
                 
             yield connpy_pb2.InteractRequest(
-                id=unique_id, sftp=sftp, debug=debug, cols=cols, rows=rows
+                id=unique_id, sftp=sftp, debug=debug, cols=cols, rows=rows,
+                incognito=bool(incognito),
             )
             
             while True:
@@ -424,7 +428,19 @@ class NodeStub:
                         os.write(sys.stdout.fileno(), data)
                     
                     if res.success:
-                        # Connection established on server, show success message
+                        # Connection established on server, extract optional session metadata
+                        if res.HasField("session_meta"):
+                            sm = res.session_meta
+                            self.last_session_meta = {
+                                "os_alias": str(sm.os_alias),
+                                "protocol": str(sm.protocol),
+                                "fallback_used": bool(sm.fallback_used),
+                                "logging_active": bool(sm.logging_active),
+                                "history_enabled": bool(sm.history_enabled),
+                                "prompt_regex": str(sm.prompt_regex),
+                            }
+                        else:
+                            self.last_session_meta = None
                         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
                         printer.success(conn_msg)
                         pause_stdin[0] = False
@@ -463,7 +479,8 @@ class NodeStub:
             os.close(wake_w)
 
     @handle_errors
-    def connect_dynamic(self, connection_params, debug=False):
+    def connect_dynamic(self, connection_params, debug=False, incognito: bool = False):
+        self.last_session_meta = None
         import sys
         import select
         import tty
@@ -495,7 +512,8 @@ class NodeStub:
                 
             yield connpy_pb2.InteractRequest(
                 id="dynamic", debug=debug, cols=cols, rows=rows,
-                connection_params_json=params_json
+                connection_params_json=params_json,
+                incognito=bool(incognito),
             )
             
             while True:
@@ -571,7 +589,19 @@ class NodeStub:
                         os.write(sys.stdout.fileno(), data)
                     
                     if res.success:
-                        # Connection established on server, show success message
+                        # Connection established on server, extract optional session metadata
+                        if res.HasField("session_meta"):
+                            sm = res.session_meta
+                            self.last_session_meta = {
+                                "os_alias": str(sm.os_alias),
+                                "protocol": str(sm.protocol),
+                                "fallback_used": bool(sm.fallback_used),
+                                "logging_active": bool(sm.logging_active),
+                                "history_enabled": bool(sm.history_enabled),
+                                "prompt_regex": str(sm.prompt_regex),
+                            }
+                        else:
+                            self.last_session_meta = None
                         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
                         printer.success(conn_msg)
                         pause_stdin[0] = False
@@ -1272,7 +1302,7 @@ class ExecutionStub:
         return [[nodes_filter]]
 
     @handle_errors
-    def run_commands(self, nodes_filter, commands, variables=None, parallel=10, timeout=10, folder=None, prompt=None, **kwargs):
+    def run_commands(self, nodes_filter, commands, variables=None, parallel=10, timeout=10, folder=None, prompt=None, capture_history: bool = True, **kwargs):
         batches = self._resolve_remote_batches(nodes_filter)
         final_results = {}
         on_complete = kwargs.get("on_node_complete")
@@ -1285,7 +1315,8 @@ class ExecutionStub:
                 prompt=prompt or "",
                 parallel=parallel,
                 timeout=timeout,
-                name=kwargs.get("name", "")
+                name=kwargs.get("name", ""),
+                skip_history_capture=(not bool(capture_history)),
             )
             if variables is not None:
                 req.vars.CopyFrom(to_struct(variables))
@@ -1337,7 +1368,7 @@ class ExecutionStub:
         return final_results
 
     @handle_errors
-    def run_cli_script(self, nodes_filter, script_path, parallel=10):
+    def run_cli_script(self, nodes_filter, script_path, parallel=10, capture_history: bool = True):
         ctx_svc = self._get_context_service()
         effective_filter = nodes_filter
         if ctx_svc is not None and not ctx_svc.is_default_all_context():
@@ -1352,7 +1383,12 @@ class ExecutionStub:
             if not permitted:
                 raise ConnpyError(f"No nodes found matching filter: {nodes_filter}")
             effective_filter = "|".join(f"^{re.escape(n)}$" for n in permitted)
-        req = connpy_pb2.ScriptRequest(param1=effective_filter, param2=script_path, parallel=parallel)
+        req = connpy_pb2.ScriptRequest(
+            param1=effective_filter,
+            param2=script_path,
+            parallel=parallel,
+            skip_history_capture=(not bool(capture_history)),
+        )
         return from_struct(self.stub.run_cli_script(req).data)
 
 class ImportExportStub:
@@ -2277,3 +2313,367 @@ class SftpStub:
             "truncated": bool(resp.truncated),
             "directories_scanned": int(resp.directories_scanned),
         }
+
+
+UNIMPLEMENTED_REPROBE_TTL_SECONDS = 300.0
+
+
+def _candidate_from_pb(c) -> dict:
+    return {
+        "command": str(c.command),
+        "source": str(c.source),
+        "risk_tier": str(c.risk_tier),
+        "cli_mode": str(c.cli_mode),
+        "score": float(c.score),
+        "use_count": int(c.use_count),
+        "last_used_ms": int(c.last_used_ms),
+        "title": str(c.title),
+        "description": str(c.description),
+        "snippet_id": str(c.snippet_id),
+        "history_id": int(c.history_id),
+        "cmd_hash": str(c.cmd_hash),
+        "pinned": bool(c.pinned),
+    }
+
+
+def _snippet_from_pb(s) -> dict:
+    return {
+        "snippet_id": str(s.snippet_id),
+        "title": str(s.title),
+        "command_template": str(s.command_template),
+        "description": str(s.description),
+        "os_family": str(s.os_family),
+        "protocol": str(s.protocol),
+        "folder_scope": str(s.folder_scope),
+        "pinned": bool(s.pinned),
+        "use_count": int(s.use_count),
+        "last_used_ms": int(s.last_used_ms),
+        "updated_ms": int(s.updated_ms),
+        "risk_tier": str(s.risk_tier),
+    }
+
+
+def _empty_bootstrap_response() -> dict:
+    return {
+        "candidates": [],
+        "meta": {
+            "node_scope": "",
+            "os_family": "unknown",
+            "os_alias": "",
+            "protocol": "",
+            "prompt_regex": "",
+            "history_enabled": False,
+            "server_version": "",
+        },
+    }
+
+
+class CompletionStub:
+    """gRPC CompletionService stub with 300s TTL-reprobing UNIMPLEMENTED degradation."""
+
+    def __init__(
+        self,
+        channel,
+        remote_host,
+        on_remote_mutation=None,
+        *,
+        clock=time.monotonic,
+    ):
+        self.stub = connpy_pb2_grpc.CompletionServiceStub(channel)
+        self.remote_host = remote_host
+        self._on_remote_mutation = on_remote_mutation
+        self._clock = clock
+        self._unsupported_until_monotonic: float = 0.0
+
+    @property
+    def _remote_unsupported(self) -> bool:
+        return self._clock() < self._unsupported_until_monotonic
+
+    def reset_unsupported_latch(self) -> None:
+        self._unsupported_until_monotonic = 0.0
+
+    def _latch_unimplemented(self) -> None:
+        self._unsupported_until_monotonic = self._clock() + UNIMPLEMENTED_REPROBE_TTL_SECONDS
+
+    def _is_unimplemented(self, exc: grpc.RpcError) -> bool:
+        if hasattr(exc, "code") and callable(exc.code):
+            with suppress(Exception):
+                return exc.code() == grpc.StatusCode.UNIMPLEMENTED
+        return False
+
+    @handle_errors
+    def get_bootstrap(
+        self,
+        *,
+        node_id: str = "",
+        os_hint: str = "",
+        protocol: str = "",
+        cli_mode: str = "",
+        max_candidates: int = 0,
+        timeout: float | None = None,
+    ) -> dict:
+        if self._remote_unsupported:
+            return _empty_bootstrap_response()
+        req = connpy_pb2.CompletionBootstrapRequest(
+            node_id=node_id,
+            os_hint=os_hint,
+            protocol=protocol,
+            cli_mode=cli_mode,
+            max_candidates=int(max_candidates),
+        )
+        kw = {"timeout": timeout} if timeout is not None else {}
+        try:
+            resp = self.stub.get_bootstrap(req, **kw)
+        except grpc.RpcError as exc:
+            if self._is_unimplemented(exc):
+                self._latch_unimplemented()
+                return _empty_bootstrap_response()
+            raise
+        self.reset_unsupported_latch()
+        m = resp.meta
+        return {
+            "candidates": [_candidate_from_pb(c) for c in resp.candidates],
+            "meta": {
+                "node_scope": str(m.node_scope),
+                "os_family": str(m.os_family),
+                "os_alias": str(m.os_alias),
+                "protocol": str(m.protocol),
+                "prompt_regex": str(m.prompt_regex),
+                "history_enabled": bool(m.history_enabled),
+                "server_version": str(m.server_version),
+            },
+        }
+
+    @handle_errors
+    def suggest_commands(
+        self,
+        *,
+        query: str = "",
+        node_id: str = "",
+        os_hint: str = "",
+        protocol: str = "",
+        cli_mode: str = "",
+        limit: int = 0,
+        timeout: float | None = None,
+    ) -> list[dict]:
+        if self._remote_unsupported:
+            return []
+        req = connpy_pb2.SuggestCommandsRequest(
+            query=query,
+            node_id=node_id,
+            os_hint=os_hint,
+            protocol=protocol,
+            cli_mode=cli_mode,
+            limit=int(limit),
+        )
+        kw = {"timeout": timeout} if timeout is not None else {}
+        try:
+            resp = self.stub.suggest_commands(req, **kw)
+        except grpc.RpcError as exc:
+            if self._is_unimplemented(exc):
+                self._latch_unimplemented()
+                return []
+            raise
+        self.reset_unsupported_latch()
+        return [_candidate_from_pb(c) for c in resp.candidates]
+
+    @handle_errors
+    def record_commands(
+        self,
+        *,
+        node_id: str = "",
+        commands=(),
+        entries=(),
+        os_hint: str = "",
+        protocol: str = "",
+        cli_mode: str = "",
+        client_event_id: str = "",
+        incognito: bool = False,
+        timeout: float | None = None,
+    ) -> dict:
+        if self._remote_unsupported:
+            return {"recorded": 0, "dropped": 0, "deduplicated": False}
+        pb_entries = []
+        for ent in entries:
+            if isinstance(ent, dict):
+                pb_entries.append(
+                    connpy_pb2.RecordedCommandInput(
+                        command=str(ent.get("command") or ""),
+                        cli_mode=str(ent.get("cli_mode") or ""),
+                        timestamp_ms=int(ent.get("timestamp_ms") or 0),
+                    )
+                )
+            elif isinstance(ent, tuple) and len(ent) == 3:
+                pb_entries.append(
+                    connpy_pb2.RecordedCommandInput(
+                        command=str(ent[0]),
+                        cli_mode=str(ent[1]),
+                        timestamp_ms=int(ent[2]),
+                    )
+                )
+        req = connpy_pb2.RecordCommandsRequest(
+            node_id=node_id,
+            commands=list(commands),
+            entries=pb_entries,
+            os_hint=os_hint,
+            protocol=protocol,
+            cli_mode=cli_mode,
+            client_event_id=client_event_id,
+            incognito=bool(incognito),
+        )
+        kw = {"timeout": timeout} if timeout is not None else {}
+        try:
+            resp = self.stub.record_commands(req, **kw)
+        except grpc.RpcError as exc:
+            if self._is_unimplemented(exc):
+                self._latch_unimplemented()
+                return {"recorded": 0, "dropped": 0, "deduplicated": False}
+            raise
+        self.reset_unsupported_latch()
+        return {
+            "recorded": int(resp.recorded),
+            "dropped": int(resp.dropped),
+            "deduplicated": bool(resp.deduplicated),
+        }
+
+    @handle_errors
+    def delete_history_entry(
+        self,
+        *,
+        history_id: int = 0,
+        node_id: str = "",
+        cmd_hash: str = "",
+        command: str = "",
+        cli_mode: str = "",
+        timeout: float | None = None,
+    ) -> int:
+        if self._remote_unsupported:
+            return 0
+        req = connpy_pb2.DeleteHistoryRequest(
+            history_id=int(history_id),
+            node_id=node_id,
+            cmd_hash=cmd_hash,
+            command=command,
+            cli_mode=cli_mode,
+        )
+        kw = {"timeout": timeout} if timeout is not None else {}
+        try:
+            resp = self.stub.delete_history_entry(req, **kw)
+        except grpc.RpcError as exc:
+            if self._is_unimplemented(exc):
+                self._latch_unimplemented()
+                return 0
+            raise
+        self.reset_unsupported_latch()
+        return int(resp.deleted_count)
+
+    @handle_errors
+    def clear_history(
+        self,
+        *,
+        node_id: str = "",
+        os_family: str = "",
+        all: bool = False,
+        timeout: float | None = None,
+    ) -> int:
+        if self._remote_unsupported:
+            return 0
+        req = connpy_pb2.ClearHistoryRequest(
+            node_id=node_id,
+            os_family=os_family,
+            all=bool(all),
+        )
+        kw = {"timeout": timeout} if timeout is not None else {}
+        try:
+            resp = self.stub.clear_history(req, **kw)
+        except grpc.RpcError as exc:
+            if self._is_unimplemented(exc):
+                self._latch_unimplemented()
+                return 0
+            raise
+        self.reset_unsupported_latch()
+        return int(resp.deleted_count)
+
+    @handle_errors
+    def upsert_snippet(
+        self,
+        *,
+        snippet_id: str = "",
+        title: str,
+        command_template: str,
+        description: str = "",
+        os_family: str = "",
+        protocol: str = "",
+        folder_scope: str = "",
+        pinned: bool = False,
+        timeout: float | None = None,
+    ) -> dict:
+        # Always attempt live RPC (never short-circuit on _remote_unsupported)
+        req = connpy_pb2.UpsertSnippetRequest(
+            snippet_id=snippet_id,
+            title=title,
+            command_template=command_template,
+            description=description,
+            os_family=os_family,
+            protocol=protocol,
+            folder_scope=folder_scope,
+            pinned=bool(pinned),
+        )
+        kw = {"timeout": timeout} if timeout is not None else {}
+        resp = _run_remote_mutation_rpc(
+            self._on_remote_mutation,
+            "upsert_snippet",
+            lambda: self.stub.upsert_snippet(req, **kw),
+        )
+        self.reset_unsupported_latch()
+        return _snippet_from_pb(resp)
+
+    @handle_errors
+    def list_snippets(
+        self,
+        *,
+        os_family: str = "",
+        protocol: str = "",
+        folder_scope: str = "",
+        query: str = "",
+        timeout: float | None = None,
+    ) -> list[dict]:
+        if self._remote_unsupported:
+            return []
+        req = connpy_pb2.ListSnippetsRequest(
+            os_family=os_family,
+            protocol=protocol,
+            folder_scope=folder_scope,
+            query=query,
+        )
+        kw = {"timeout": timeout} if timeout is not None else {}
+        try:
+            resp = self.stub.list_snippets(req, **kw)
+        except grpc.RpcError as exc:
+            if self._is_unimplemented(exc):
+                self._latch_unimplemented()
+                return []
+            raise
+        self.reset_unsupported_latch()
+        return [_snippet_from_pb(s) for s in resp.snippets]
+
+    @handle_errors
+    def delete_snippet(
+        self,
+        *,
+        snippet_id: str,
+        timeout: float | None = None,
+    ) -> bool:
+        # Always attempt live RPC (never short-circuit on _remote_unsupported)
+        req = connpy_pb2.DeleteSnippetRequest(snippet_id=snippet_id)
+        kw = {"timeout": timeout} if timeout is not None else {}
+        resp = _run_remote_mutation_rpc(
+            self._on_remote_mutation,
+            "delete_snippet",
+            lambda: self.stub.delete_snippet(req, **kw),
+        )
+        self.reset_unsupported_latch()
+        return bool(resp.deleted)
+
+    def close(self) -> None:
+        """Idempotent no-op matching CompletionService.close()."""

@@ -1,0 +1,1404 @@
+"""SPEC-31: Backend & Core Completion Engine verification suite."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import hashlib
+import io
+import json
+import os
+import sqlite3
+import stat
+import threading
+import time
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import grpc
+import pytest
+import yaml
+
+from connpy.cli.run_handler import RunHandler
+from connpy.configfile import configfile
+from connpy.core import node
+from connpy.exceptions import ConnpyError, InvalidConfigurationError
+from connpy.grpc_layer import connpy_pb2, connpy_pb2_grpc, tls
+from connpy.grpc_layer.server import (
+    CompletionServicer,
+    NodeServicer,
+    _build_and_start_grpc_server,
+)
+from connpy.grpc_layer.stubs import (
+    UNIMPLEMENTED_REPROBE_TTL_SECONDS,
+    CompletionStub,
+    ExecutionStub,
+    NodeStub,
+)
+from connpy.grpc_layer.user_registry import UserRegistry
+from connpy.mcp_server import ConnpyMCPServer
+from connpy.secret_store import (
+    COMMAND_HISTORY_DB_FILENAME,
+    COMMAND_HISTORY_JOURNAL_FILENAME,
+    COMMAND_HISTORY_SHM_FILENAME,
+    COMMAND_HISTORY_WAL_FILENAME,
+    KEYBAG_FILENAME,
+    SERVER_BACKUP_BLOCKED_FILENAMES,
+    VAULT_KEYSET_FILENAME,
+    SecretStore,
+    generate_node_unique_id,
+)
+from connpy.services.completion_service import (
+    COMPLETION_SYNC_FILENAME,
+    MAX_COMPLETION_SYNC_BYTES,
+    MAX_INGEST_EVENTS,
+    MAX_NODE_SCOPE_HISTORY,
+    MAX_RECORD_BATCH_SIZE,
+    MAX_SNIPPETS,
+    MAX_SNIPPETS_JSON_BYTES,
+    MAX_TIMESTAMP_FUTURE_SKEW_MS,
+    MAX_TIMESTAMP_PAST_SKEW_MS,
+    MAX_USE_COUNT,
+    MAX_USER_HISTORY,
+    CompletionService,
+    CompletionStore,
+    CompletionStoreHub,
+    TerminalLineTracker,
+    _hub_key,
+    _StoreClosedError,
+    classify_completion_risk_tier,
+    enqueue_captured_commands_nowait,
+    is_node_history_enabled,
+    parse_and_validate_sync_snapshot,
+    should_drop_command,
+)
+from connpy.services.config_service import ConfigService
+from connpy.services.execution_service import ExecutionService
+from connpy.services.node_service import NodeService
+from connpy.services.provider import ServiceProvider
+from connpy.services.sync_service import SyncService
+from connpy.utils import (
+    ALT_SCREEN_CSI_RE,
+    KEEPALIVE_BLOCKED_TAIL_RE,
+    TRAILING_INCOMPLETE_ALT_RE,
+    TRAILING_SPACE_BEFORE_ANSI_RE,
+    VERTICAL_CURSOR_UP_RE,
+    clean_cisco_scrolling,
+)
+
+_UTC = datetime.timezone.utc  # noqa: UP017
+
+
+@pytest.fixture(autouse=True)
+def _clean_completion_hub():
+    CompletionStoreHub.evict_all(drain=False)
+    yield
+    CompletionStoreHub.evict_all(drain=False)
+
+
+def _make_config(
+    cfg_dir: Path,
+    *,
+    connections: dict | None = None,
+    profiles: dict | None = None,
+    config_section: dict | None = None,
+) -> configfile:
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(cfg_dir, 0o700)
+    conf_path = cfg_dir / "config.yaml"
+    doc = {
+        "config": config_section if config_section is not None else {},
+        "connections": connections if connections is not None else {},
+        "profiles": profiles if profiles is not None else {},
+    }
+    conf_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    os.chmod(conf_path, 0o600)
+    return configfile(conf=str(conf_path))
+
+
+def _run_bounded(fn, *, timeout: float = 15.0, label: str = "call") -> Any:
+    box: list[tuple[bool, Any]] = []
+
+    def _target() -> None:
+        try:
+            box.append((True, fn()))
+        except BaseException as exc:  # noqa: BLE001
+            box.append((False, exc))
+
+    t = threading.Thread(target=_target, daemon=True)
+    t.start()
+    t.join(timeout=timeout)
+    if t.is_alive():
+        raise TimeoutError(f"{label} did not finish within {timeout}s")
+    if not box:
+        raise RuntimeError(f"{label} exited without result")
+    ok, val = box[0]
+    if ok:
+        return val
+    raise val
+
+
+def _wait_for_rows(db_path: Path, expected_count: int, timeout: float = 3.0) -> list[tuple]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if db_path.exists():
+            conn = sqlite3.connect(str(db_path))
+            try:
+                rows = conn.execute(
+                    "SELECT id, node_scope, os_family, cli_mode, command, use_count FROM command_history ORDER BY id ASC"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+            finally:
+                conn.close()
+            if len(rows) >= expected_count:
+                return rows
+        time.sleep(0.02)
+    if not db_path.exists():
+        return []
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return conn.execute(
+            "SELECT id, node_scope, os_family, cli_mode, command, use_count FROM command_history ORDER BY id ASC"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 1. SQLite 0600, O_NOFOLLOW, Lazy Creation & Single _hub_key Symlink Identity
+# ---------------------------------------------------------------------------
+
+
+def test_lazy_creation_0600_wal_and_symlink_rejection(tmp_path: Path):
+    cfg = _make_config(
+        tmp_path / "ws",
+        connections={
+            "r1": {
+                "type": "connection",
+                "host": "10.0.0.1",
+                "protocol": "ssh",
+                "tags": {"os": "iosxe"},
+            }
+        },
+    )
+    svc = CompletionService(cfg)
+    db_path = tmp_path / "ws" / COMMAND_HISTORY_DB_FILENAME
+
+    # Read-only operations MUST NOT create command_history.db
+    boot = svc.get_bootstrap(node_id="r1")
+    assert boot["meta"]["os_family"] == "nos_cisco"
+    assert boot["candidates"]
+    assert svc.suggest_commands(query="show", node_id="r1")
+    assert svc.list_snippets() == []
+    assert svc.delete_history_entry(command="show version") == 0
+    assert svc.clear_history(all=True) == 0
+    assert svc.delete_snippet(snippet_id="missing") is False
+    assert CompletionStoreHub.export_sync_snapshot_bytes(cfg) is None
+    assert not db_path.exists()
+
+    # First write creates 0600 WAL DB
+    rec = svc.record_commands(node_id="r1", commands=["show version"])
+    assert rec == {"recorded": 1, "dropped": 0, "deduplicated": False}
+    assert db_path.exists()
+    assert stat.S_IMODE(os.lstat(db_path).st_mode) == 0o600
+    for suffix in ("-wal", "-shm"):
+        p = Path(str(db_path) + suffix)
+        if p.exists():
+            assert stat.S_IMODE(os.lstat(p).st_mode) == 0o600
+
+    # Existing 0644 DB tightened back to 0600 on reopen
+    CompletionStoreHub.evict_all(drain=True)
+    os.chmod(db_path, 0o644)
+    svc.record_commands(node_id="r1", commands=["show inventory"])
+    assert stat.S_IMODE(os.lstat(db_path).st_mode) == 0o600
+
+    # Symlink rejection on DB and sidecars (-wal, -shm, -journal)
+    target = tmp_path / "outside.db"
+    target.write_bytes(b"")
+    for fname in (
+        COMMAND_HISTORY_DB_FILENAME,
+        COMMAND_HISTORY_WAL_FILENAME,
+        COMMAND_HISTORY_SHM_FILENAME,
+        COMMAND_HISTORY_JOURNAL_FILENAME,
+    ):
+        d = tmp_path / f"sym_{fname}"
+        cfg_s = _make_config(d)
+        (d / fname).symlink_to(target)
+        svc_s = CompletionService(cfg_s)
+        with pytest.raises(InvalidConfigurationError):
+            svc_s.record_commands(commands=["show version"])
+
+
+def test_single_hub_key_symlink_defaultdir_identity(tmp_path: Path):
+    real_dir = tmp_path / "real_cfg"
+    _make_config(real_dir)
+    sym_dir = tmp_path / "link_cfg"
+    sym_dir.symlink_to(real_dir)
+
+    cfg_link = configfile(conf=str(sym_dir / "config.yaml"))
+    cfg_link_2 = SimpleNamespace(defaultdir=str(sym_dir))
+
+    assert _hub_key(cfg_link) == _hub_key(cfg_link_2)
+    store1 = CompletionStoreHub.get_store(cfg_link)
+    assert enqueue_captured_commands_nowait(
+        cfg_link_2,
+        node_id="r1",
+        commands=("show version",),
+        os_hint="iosxe",
+    ) is True
+    store2 = CompletionStoreHub.get_store(cfg_link_2)
+    assert store1 is store2
+    store1.close(drain=True)
+    # Symlinked parent_dir MUST be rejected fail-closed by _open_validated_sqlite_connection
+    assert not (real_dir / COMMAND_HISTORY_DB_FILENAME).exists()
+
+    # Non-symlinked real_dir resolves both callers to the same store and persists rows
+    cfg_real_a = configfile(conf=str(real_dir / "config.yaml"))
+    cfg_real_b = SimpleNamespace(defaultdir=str(real_dir))
+    assert _hub_key(cfg_real_a) == _hub_key(cfg_real_b)
+    sr_a = CompletionStoreHub.get_store(cfg_real_a)
+    assert enqueue_captured_commands_nowait(
+        cfg_real_b,
+        node_id="r1",
+        commands=("show version",),
+        os_hint="iosxe",
+    ) is True
+    assert sr_a is CompletionStoreHub.get_store(cfg_real_b)
+    sr_a.close(drain=True, drain_timeout=2.0)
+    rows = _wait_for_rows(real_dir / COMMAND_HISTORY_DB_FILENAME, 1)
+    assert len(rows) == 1
+    assert rows[0][4] == "show version"
+
+
+# ---------------------------------------------------------------------------
+# 2. Input Bounds & parse_and_validate_sync_snapshot Negative Tests
+# ---------------------------------------------------------------------------
+
+
+def test_input_bounds_and_snapshot_validation_negative(tmp_path: Path):
+    cfg = _make_config(tmp_path / "bounds")
+    svc = CompletionService(cfg)
+
+    with pytest.raises(InvalidConfigurationError):
+        svc.get_bootstrap(node_id="x" * 257)
+    with pytest.raises(InvalidConfigurationError):
+        svc.get_bootstrap(os_hint="x" * 65)
+    with pytest.raises(InvalidConfigurationError):
+        svc.get_bootstrap(protocol="ssh;bad")
+    with pytest.raises(InvalidConfigurationError):
+        svc.get_bootstrap(protocol="p" * 65)
+    with pytest.raises(InvalidConfigurationError):
+        svc.suggest_commands(query="q" * 257)
+    with pytest.raises(InvalidConfigurationError):
+        svc.list_snippets(folder_scope="f" * 129)
+    with pytest.raises(InvalidConfigurationError):
+        svc.get_bootstrap(cli_mode="invalid")
+    with pytest.raises(InvalidConfigurationError):
+        svc.upsert_snippet(snippet_id="bad id!", title="t", command_template="show version")
+    with pytest.raises(InvalidConfigurationError):
+        svc.record_commands(commands=["show version"] * (MAX_RECORD_BATCH_SIZE + 1))
+    with pytest.raises(InvalidConfigurationError):
+        svc.clear_history()
+    with pytest.raises(InvalidConfigurationError):
+        svc.record_commands(client_event_id="has space", commands=["show version"])
+    with pytest.raises(InvalidConfigurationError):
+        svc.record_commands(node_id="bad\x00node", commands=["show version"])
+
+    # Empty snippet_id generates UUIDv4
+    sn = svc.upsert_snippet(title="Check Ver", command_template="show version", os_family="nos_cisco")
+    assert len(sn["snippet_id"]) == 36
+    assert sn["snippet_id"].count("-") == 4
+
+    # Sync snapshot negative cases
+    now_ms = int(time.time() * 1000)
+    cmd = "show version"
+    cmd_hash = hashlib.sha256(cmd.encode("utf-8")).hexdigest()
+    good_h = {
+        "node_scope": "node:abc",
+        "last_node_id": "r1",
+        "os_family": "nos_cisco",
+        "os_alias": "iosxe",
+        "protocol": "ssh",
+        "cli_mode": "exec",
+        "command": cmd,
+        "cmd_hash": cmd_hash,
+        "use_count": 3,
+        "first_seen_ms": now_ms - 10_000,
+        "last_used_ms": now_ms - 1_000,
+    }
+    good_s = {
+        "snippet_id": "sn-1",
+        "title": "Ver",
+        "command_template": "show version",
+        "description": "ok",
+        "os_family": "nos_cisco",
+        "protocol": "ssh",
+        "folder_scope": "",
+        "pinned": False,
+        "use_count": 0,
+        "last_used_ms": 0,
+        "updated_ms": now_ms - 1_000,
+    }
+    valid_snap = parse_and_validate_sync_snapshot(
+        json.dumps({"schema_version": 1, "top_history": [good_h], "snippets": [good_s]})
+    )
+    assert valid_snap["snippets"][0]["last_used_ms"] == 0
+
+    # Timestamp clamping (past & future) and first_seen_ms <= last_used_ms
+    skewed_h = {
+        **good_h,
+        "first_seen_ms": now_ms + 999_999_999,
+        "last_used_ms": 1,
+    }
+    parsed_skew = parse_and_validate_sync_snapshot(
+        json.dumps({"schema_version": 1, "top_history": [skewed_h], "snippets": []})
+    )
+    res_h = parsed_skew["top_history"][0]
+    assert res_h["last_used_ms"] >= max(1, now_ms - MAX_TIMESTAMP_PAST_SKEW_MS - 5000)
+    assert res_h["first_seen_ms"] <= res_h["last_used_ms"]
+
+    future_h = {**good_h, "last_used_ms": now_ms + 999_999_999}
+    parsed_fut = parse_and_validate_sync_snapshot(
+        json.dumps({"schema_version": 1, "top_history": [future_h], "snippets": []})
+    )
+    assert parsed_fut["top_history"][0]["last_used_ms"] <= now_ms + MAX_TIMESTAMP_FUTURE_SKEW_MS + 5000
+
+    bad_payloads = [
+        b"{" + b" " * (MAX_COMPLETION_SYNC_BYTES + 10) + b"}",
+        json.dumps({"schema_version": 1, "extra": 1, "top_history": [], "snippets": []}),
+        json.dumps({"schema_version": 2, "top_history": [], "snippets": []}),
+        '{"schema_version": 1, "top_history": [], "snippets": [], "bad": NaN}',
+        json.dumps({"schema_version": 1, "top_history": [{**good_h, "last_used_ms": -5}], "snippets": []}),
+        json.dumps({"schema_version": 1, "top_history": [{**good_h, "use_count": True}], "snippets": []}),
+        json.dumps({"schema_version": 1, "top_history": [{**good_h, "use_count": 0}], "snippets": []}),
+        json.dumps({"schema_version": 1, "top_history": [{**good_h, "use_count": MAX_USE_COUNT + 1}], "snippets": []}),
+        json.dumps({"schema_version": 1, "top_history": [{**good_h, "cmd_hash": "0" * 64}], "snippets": []}),
+        json.dumps({"schema_version": 1, "top_history": [], "snippets": [{**good_s, "snippet_id": f"s{i}"} for i in range(MAX_SNIPPETS + 1)]}),
+        json.dumps({"schema_version": 1, "top_history": [], "snippets": [{**good_s, "snippet_id": f"b{i}", "description": "d" * 512} for i in range(420)]}),
+    ]
+    # Confirm last payload exceeds 192 KiB snippets JSON
+    assert len(json.dumps(json.loads(bad_payloads[-1])["snippets"]).encode("utf-8")) > MAX_SNIPPETS_JSON_BYTES
+    for bad in bad_payloads:
+        with pytest.raises(InvalidConfigurationError):
+            parse_and_validate_sync_snapshot(bad)
+
+
+# ---------------------------------------------------------------------------
+# 3. Fail-Closed DROP Sanitizer, Env Over-Match & Non-False-Positives
+# ---------------------------------------------------------------------------
+
+
+def test_drop_sanitizer_and_history_enabled_matrix(tmp_path: Path):
+    cfg = _make_config(
+        tmp_path / "san",
+        profiles={
+            "hist_off": {"tags": {"os": "linux", "history": False}},
+            "hist_on": {"tags": {"os": "linux", "history": "yes"}},
+            "hist_chain": {"tags": "@hist_off"},
+        },
+    )
+    assert is_node_history_enabled(None, config=cfg) is True
+    assert is_node_history_enabled("", config=cfg) is True
+    assert is_node_history_enabled("legacy_tag", config=cfg) is True
+    assert is_node_history_enabled(False, config=cfg) is False
+    assert is_node_history_enabled({"history": False}, config=cfg) is False
+    assert is_node_history_enabled({"history": 0}, config=cfg) is False
+    assert is_node_history_enabled({"history": "false"}, config=cfg) is False
+    assert is_node_history_enabled({"history": "0"}, config=cfg) is False
+    assert is_node_history_enabled({"history": "invalid"}, config=cfg) is False
+    assert is_node_history_enabled("@missing_profile", config=cfg) is False
+    assert is_node_history_enabled("@hist_off", config=None) is False
+    assert is_node_history_enabled("@hist_chain", config=cfg) is False
+    assert is_node_history_enabled("@hist_on", config=cfg) is True
+
+    must_drop = [
+        " show version",
+        "\tshow version",
+        "y",
+        "n",
+        "yes",
+        "no",
+        "exit",
+        "quit",
+        "logout",
+        "a",
+        "x" * 1025,
+        "show\x00version",
+        "echo [REDACTED]",
+        "MONKEY=1",
+        "export TURNKEY=x",
+        "PASSWORD=secret",
+        "API_TOKEN=abc123",
+        "cli --token abc",
+        "cli --password=xyz",
+        "cli --api-key=123",
+        "curl https://alice:s3cr3t@example.com/api",
+        "mysql -u root -psecret",
+        "redis-cli -a secret PING",
+        "sshpass -p hunter2 ssh user@host",
+        "curl -u admin:pass https://host",
+        "docker login -u me -p tok registry.local",
+        "vault login s.abc",
+        "openssl enc -aes-256-cbc -pass pass:foo",
+        "gpg2 --passphrase secret -d f.gpg",
+        "passwd alice",
+        "sudo chpasswd",
+        "kubectl create secret generic s --from-literal=k=v",
+        "ALTER USER u IDENTIFIED BY 'pw'",
+        "SELECT PASSWORD('abc')",
+        "SET PASSWORD FOR 'a'='b'",
+        "\\password alice",
+        "ldapsearch -x -w secret",
+        "smbclient -U alice%secret //host/share",
+        "htpasswd -nb alice secret",
+        "sqlcmd -S host -P secret",
+        "mongosh -u admin -p secret",
+        "ssh-keygen -t rsa -N secret",
+        "net user alice Secret123",
+    ]
+    for cmd in must_drop:
+        assert should_drop_command(cmd, known_secrets=("MyVaultSecret!",)) is True, cmd
+    assert should_drop_command("echo MyVaultSecret!", known_secrets=("MyVaultSecret!",)) is True
+    assert should_drop_command("show version", incognito=True) is True
+    assert should_drop_command("show version", history_enabled=False) is True
+
+    must_allow = [
+        "show ip ospf neighbor",
+        "grep -r token_count src/",
+        "cat /etc/passwd",
+        "show bgp ipv4 unicast summary",
+        "kubectl get pods -n kube-system",
+        "mysql -u root -P 3306 db",
+    ]
+    for cmd in must_allow:
+        assert should_drop_command(cmd) is False, cmd
+
+    svc = CompletionService(cfg)
+    res = svc.record_commands(commands=must_drop + must_allow, os_hint="linux")
+    assert res["recorded"] == len(must_allow)
+    assert res["dropped"] == len(must_drop)
+    db_path = tmp_path / "san" / COMMAND_HISTORY_DB_FILENAME
+    conn = sqlite3.connect(str(db_path))
+    try:
+        stored = [r[0] for r in conn.execute("SELECT command FROM command_history").fetchall()]
+    finally:
+        conn.close()
+    assert set(stored) == set(must_allow)
+    assert all("[REDACTED" not in c for c in stored)
+
+
+# ---------------------------------------------------------------------------
+# 4. Quotas, Multi-Process Count, move_node & client_event_id Idempotency
+# ---------------------------------------------------------------------------
+
+
+def test_quotas_move_node_and_idempotency(tmp_path: Path):
+    cfg = _make_config(
+        tmp_path / "q",
+        connections={
+            "f1": {"type": "folder"},
+            "r1": {
+                "type": "connection",
+                "host": "10.0.0.1",
+                "protocol": "ssh",
+                "unique_id": "uid-r1",
+                "tags": {"os": "iosxe"},
+            },
+        },
+    )
+    svc = CompletionService(cfg)
+
+    # Idempotency via client_event_id
+    r1 = svc.record_commands(node_id="r1", commands=["show version"], client_event_id="evt-1")
+    r2 = svc.record_commands(node_id="r1", commands=["show version"], client_event_id="evt-1")
+    assert r1 == {"recorded": 1, "dropped": 0, "deduplicated": False}
+    assert r2 == {"recorded": 1, "dropped": 0, "deduplicated": True}
+
+    # move_node preserves node:<unique_id> history
+    NodeService(cfg).move_node("r1", "r1@f1")
+    boot = svc.get_bootstrap(node_id="r1@f1")
+    assert boot["meta"]["node_scope"] == "node:uid-r1"
+    assert any(c["command"] == "show version" and c["source"] == "node_history" for c in boot["candidates"])
+
+    # Per-scope quota 525 -> 500
+    for batch_i in range(6):
+        cmds = [f"show item {batch_i * 100 + j}" for j in range(100) if batch_i * 100 + j < 525]
+        if cmds:
+            svc.record_commands(node_id="r1@f1", commands=cmds)
+    db_path = tmp_path / "q" / COMMAND_HISTORY_DB_FILENAME
+    conn = sqlite3.connect(str(db_path))
+    try:
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM command_history WHERE node_scope = 'node:uid-r1'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert cnt == MAX_NODE_SCOPE_HISTORY
+
+    # Global quota 5200 -> 5000 across 11 scopes
+    store = CompletionStoreHub.get_store(cfg)
+    now_ms = int(time.time() * 1000)
+    with store._db_lock:
+        c = store._ensure_conn_locked(create=True)
+        assert c is not None
+        rows = []
+        for s_idx in range(11):
+            sc = f"node:bulk-{s_idx}"
+            for i in range(473):
+                if len(rows) >= 5200:
+                    break
+                cmd = f"show bulk {s_idx} {i}"
+                ch = hashlib.sha256(cmd.encode("utf-8")).hexdigest()
+                rows.append((sc, f"n{s_idx}", "nos_cisco", "iosxe", "ssh", "exec", cmd, ch, 1, now_ms + i, now_ms + i))
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("DELETE FROM command_history")
+        c.executemany(
+            "INSERT INTO command_history (node_scope, last_node_id, os_family, os_alias, protocol, cli_mode, command, cmd_hash, use_count, first_seen_ms, last_used_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+        c.execute("COMMIT")
+        store._counts_dirty = True
+    # Trigger quota prune via a single new insert from another CompletionService handle
+    svc.record_commands(node_id="r1@f1", commands=["show final trigger"])
+    conn2 = sqlite3.connect(str(db_path))
+    try:
+        total = conn2.execute("SELECT COUNT(*) FROM command_history").fetchone()[0]
+    finally:
+        conn2.close()
+    assert total == MAX_USER_HISTORY
+
+    # Ingest event cap 1024 pruning
+    with store._db_lock:
+        c = store._ensure_conn_locked(create=True)
+        assert c is not None
+        c.execute("BEGIN IMMEDIATE")
+        c.executemany(
+            "INSERT OR REPLACE INTO completion_ingest_events (client_event_id, recorded_count, dropped_count, created_ms) VALUES (?,?,?,?)",
+            [(f"old-{i}", 1, 0, now_ms - 10000 + i) for i in range(MAX_INGEST_EVENTS + 50)],
+        )
+        c.execute("COMMIT")
+    svc.record_commands(node_id="r1@f1", commands=["show evt prune"], client_event_id="evt-cap-last")
+    conn3 = sqlite3.connect(str(db_path))
+    try:
+        evt_total = conn3.execute("SELECT COUNT(*) FROM completion_ingest_events").fetchone()[0]
+    finally:
+        conn3.close()
+    assert evt_total == MAX_INGEST_EVENTS
+
+
+# ---------------------------------------------------------------------------
+# 5. Worker Idle-Exit vs finally: Interleaving, Inline Drain & Eviction
+# ---------------------------------------------------------------------------
+
+
+def test_worker_idle_exit_vs_finally_interleaving_and_inline_drain(tmp_path: Path):
+    db_path = tmp_path / "race" / COMMAND_HISTORY_DB_FILENAME
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    store = CompletionStore(str(db_path))
+
+    entered_finally = threading.Event()
+    release_finally = threading.Event()
+
+    def _hook():
+        if not entered_finally.is_set():
+            entered_finally.set()
+            release_finally.wait(timeout=3.0)
+
+    store._test_before_finally_hook = _hook
+
+    assert store.enqueue_nowait({"node_id": "r1", "os_hint": "iosxe", "entries": [("show first", "exec")]}) is True
+    assert entered_finally.wait(timeout=3.0)
+    w1 = threading.enumerate()
+    w1_threads = [t for t in w1 if t.name == "connpy-completion-capture"]
+    assert len(w1_threads) == 1
+
+    # Enqueue B2 while W1 is paused between idle in-lock return and finally:
+    assert store.enqueue_nowait({"node_id": "r1", "os_hint": "iosxe", "entries": [("show second", "exec")]}) is True
+    w2 = store._worker_thread
+    assert w2 is not None and w2 is not w1_threads[0]
+    assert store._worker_running is True
+
+    # Release W1: W1's finally MUST NOT clobber W2!
+    release_finally.set()
+    w1_threads[0].join(timeout=3.0)
+    assert store._worker_thread in (w2, None)
+    if store._worker_thread is w2:
+        w2.join(timeout=3.0)
+
+    rows = _wait_for_rows(db_path, 2)
+    assert {r[4] for r in rows} == {"show first", "show second"}
+    store.close(drain=True)
+
+    # Inline caller drain counterexample: pending batches with NO worker alive
+    db_path2 = tmp_path / "drain" / COMMAND_HISTORY_DB_FILENAME
+    db_path2.parent.mkdir(parents=True, exist_ok=True)
+    store2 = CompletionStore(str(db_path2))
+    store2._pending_batches.append({"node_id": "r2", "os_hint": "linux", "entries": [("ip addr show", "exec")]})
+    store2._worker_running = False
+    store2._worker_thread = None
+    store2.close(drain=True, drain_timeout=1.0)
+    assert store2._conn is None
+    assert store2.enqueue_nowait({"node_id": "r2", "entries": [("uname -a", "exec")]}) is False
+    with pytest.raises(_StoreClosedError):
+        store2.record_commands(
+            meta={"node_scope": "global", "os_family": "linux", "os_alias": "linux", "protocol": "ssh", "history_enabled": True},
+            node_id="",
+            items=[("uname -a", "exec", int(time.time() * 1000))],
+        )
+    rows2 = _wait_for_rows(db_path2, 1)
+    assert [r[4] for r in rows2] == ["ip addr show"]
+
+    # drain=False drops pending batch without writing
+    db_path3 = tmp_path / "nodrain" / COMMAND_HISTORY_DB_FILENAME
+    db_path3.parent.mkdir(parents=True, exist_ok=True)
+    store3 = CompletionStore(str(db_path3))
+    store3._pending_batches.append({"node_id": "r3", "os_hint": "linux", "entries": [("uptime", "exec")]})
+    store3.close(drain=False)
+    assert not db_path3.exists()
+
+
+def test_lock_free_on_registry_evict_after_delete_user(tmp_path: Path):
+    srv_dir = tmp_path / "srv"
+    _make_config(srv_dir)
+    registry = UserRegistry(str(srv_dir))
+    registry.user_service.create_user("alice", "AlicePass123!")
+    prov = registry.get_provider("alice")
+    prov.completion.record_commands(commands=["show version"], os_hint="iosxe")
+    assert len(CompletionStoreHub._stores) == 1
+
+    servicer = CompletionServicer(
+        ServiceProvider(configfile(conf=str(srv_dir / "config.yaml")), mode="local", enforce_context=False),
+        registry=registry,
+    )
+    registry.register_evict_callback(servicer.on_registry_evict)
+    registry.user_service.delete_user("alice")
+
+    # on_registry_evict MUST NOT invoke user_service at all
+    with patch.object(registry.user_service, "get_user", side_effect=AssertionError("must not call user_service")):
+        registry.evict("alice")
+    assert len(CompletionStoreHub._stores) == 0
+
+
+# ---------------------------------------------------------------------------
+# 6. Backup Exclusion, connpy sync Top-N Merge & Non-Fatal Step B Fault
+# ---------------------------------------------------------------------------
+
+
+def test_backup_exclusion_sync_roundtrip_and_step_b_fault(tmp_path: Path):
+    for fn in (
+        COMMAND_HISTORY_DB_FILENAME,
+        COMMAND_HISTORY_WAL_FILENAME,
+        COMMAND_HISTORY_SHM_FILENAME,
+        COMMAND_HISTORY_JOURNAL_FILENAME,
+    ):
+        assert fn in SERVER_BACKUP_BLOCKED_FILENAMES
+
+    # Empty workspace backup omits completion_sync.json and does not create DB
+    ws_empty = tmp_path / "ws_empty"
+    cfg_empty = _make_config(ws_empty)
+    bundle_empty = ConfigService(cfg_empty).export_user_backup_bundle(username="bob")
+    assert not (ws_empty / COMMAND_HISTORY_DB_FILENAME).exists()
+    with zipfile.ZipFile(io.BytesIO(bundle_empty["archive_bytes"]), "r") as zf:
+        assert COMPLETION_SYNC_FILENAME not in zf.namelist()
+
+    # Populated workspace exports deterministic completion_sync.json
+    ws_src = tmp_path / "ws_src"
+    cfg_src = _make_config(
+        ws_src,
+        connections={
+            "r1": {
+                "type": "connection",
+                "host": "10.0.0.1",
+                "unique_id": "uid-sync",
+                "tags": {"os": "iosxe"},
+            }
+        },
+    )
+    svc_src = CompletionService(cfg_src)
+    svc_src.record_commands(node_id="r1", commands=["show version", "show ip route"])
+    svc_src.upsert_snippet(snippet_id="sn-sync", title="BGP", command_template="show ip bgp summary", os_family="nos_cisco", pinned=True)
+
+    b1 = ConfigService(cfg_src).export_user_backup_bundle(username="alice")
+    b2 = ConfigService(cfg_src).export_user_backup_bundle(username="alice")
+    with zipfile.ZipFile(io.BytesIO(b1["archive_bytes"]), "r") as zf1, zipfile.ZipFile(io.BytesIO(b2["archive_bytes"]), "r") as zf2:
+        c1 = zf1.read(COMPLETION_SYNC_FILENAME)
+        c2 = zf2.read(COMPLETION_SYNC_FILENAME)
+    assert c1 == c2
+    assert len(c1) <= MAX_COMPLETION_SYNC_BYTES
+
+    # Corrupt completion_sync.json fails closed BEFORE Step 1 (config.yaml intact)
+    ws_dst = tmp_path / "ws_dst"
+    cfg_dst = _make_config(ws_dst, config_section={"idletime": 42})
+    orig_yaml = (ws_dst / "config.yaml").read_text(encoding="utf-8")
+    corrupt_zip = tmp_path / "corrupt.zip"
+    with zipfile.ZipFile(corrupt_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("config.yaml", yaml.safe_dump({"config": {"idletime": 999}, "connections": {}, "profiles": {}}))
+        zf.writestr(COMPLETION_SYNC_FILENAME, b'{"schema_version": 999}')
+    assert SyncService(cfg_dst).perform_restore(str(corrupt_zip), interactive=False) is False
+    assert (ws_dst / "config.yaml").read_text(encoding="utf-8") == orig_yaml
+
+    # Step B fault injection: config.yaml stays committed, perform_restore returns True, error captured
+    good_zip = tmp_path / "good.zip"
+    with zipfile.ZipFile(good_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("config.yaml", yaml.safe_dump({"config": {"idletime": 77}, "connections": {}, "profiles": {}}))
+        zf.writestr(COMPLETION_SYNC_FILENAME, c1)
+    sync_dst = SyncService(cfg_dst)
+    with patch.object(CompletionStoreHub, "merge_sync_snapshot", side_effect=RuntimeError("disk full")):
+        ok = sync_dst.perform_restore(str(good_zip), interactive=False)
+    assert ok is True
+    assert sync_dst.last_completion_merge_error == "disk full"
+    assert yaml.safe_load((ws_dst / "config.yaml").read_text(encoding="utf-8"))["config"]["idletime"] == 77
+
+    # ConfigService.import_user_backup_bundle surfaces completion_merge_error
+    with patch.object(CompletionStoreHub, "merge_sync_snapshot", side_effect=RuntimeError("sqlite locked")):
+        imp_res = ConfigService(cfg_dst).import_user_backup_bundle(archive_bytes=good_zip.read_bytes(), username="alice")
+    assert imp_res["completion_merge_error"] == "sqlite locked"
+
+    # Normal import merges history & snippets
+    ws_ok = tmp_path / "ws_ok"
+    cfg_ok = _make_config(ws_ok)
+    res_ok = ConfigService(cfg_ok).import_user_backup_bundle(archive_bytes=b1["archive_bytes"], username="alice")
+    assert res_ok["completion_merge_error"] is None
+    assert len(CompletionService(cfg_ok).list_snippets()) == 1
+
+    # _restore_remote_user_backup_impl preserves completion_sync.json across clean_zip_buf
+    captured_import: dict = {}
+
+    class _FakeRemoteCfg:
+        def export_user_backup(self, issue_restore_challenge=False):
+            return {"restore_challenge_nonce": "nonce-1", "username": "alice", "inventory_sha256": "abc"}
+
+        def import_user_backup(self, **kwargs):
+            captured_import.update(kwargs)
+
+    fake_app = SimpleNamespace(
+        config=cfg_ok,
+        services=SimpleNamespace(config_remote=_FakeRemoteCfg(), config_svc=_FakeRemoteCfg()),
+    )
+    sync_ok = SyncService(cfg_ok)
+    with patch.object(sync_ok, "_call_list_backups_compat", return_value=[{"id": "bkp-1", "timestamp": "1"}]), patch.object(
+        sync_ok,
+        "download_file",
+        side_effect=lambda _fid, dst: Path(dst).write_bytes(good_zip.read_bytes()) or True,
+    ):
+        assert sync_ok._restore_remote_user_backup_impl(fake_app, interactive=False) is True
+    with zipfile.ZipFile(io.BytesIO(captured_import["archive_bytes"]), "r") as zf_rem:
+        assert COMPLETION_SYNC_FILENAME in zf_rem.namelist()
+
+
+# ---------------------------------------------------------------------------
+# 7. Frecency, Locked-Vault risk_tier, Scoped {var} Exclusion & @MethodHook
+# ---------------------------------------------------------------------------
+
+
+def test_frecency_locked_vault_risk_tier_and_scoped_var_exclusion(tmp_path: Path):
+    ws = tmp_path / "enc_ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    os.chmod(ws, 0o700)
+    uid_r1 = generate_node_unique_id()
+    uid_r2 = generate_node_unique_id()
+    vault_pw = "CorrectHorseVault99!"
+    bundle = SecretStore.build_initial_migration_bundle(
+        dir_hash16="0" * 16,
+        passphrase=vault_pw,
+        kdf_params={"time_cost": 1, "memory_cost": 8192, "parallelism": 1},
+        include_keyring_slot=False,
+    )
+    kb_path = ws / KEYBAG_FILENAME
+    kb_path.write_text(json.dumps(bundle["keybag_dict"], indent=2), encoding="utf-8")
+    os.chmod(kb_path, 0o600)
+    ks_path = ws / VAULT_KEYSET_FILENAME
+    ks_path.write_text(bundle["keyset_public_id"] + "\n", encoding="utf-8")
+    os.chmod(ks_path, 0o600)
+    init_store = SecretStore(str(ws))
+    init_store.unlock_with_passphrase(vault_pw, cache_session=False)
+    enc_pw = init_store.encrypt(
+        "SuperSecretRouterPw!",
+        owner_scope=f"node:{uid_r1}",
+        field_type="node.password",
+    )
+    init_store.lock(local_only=True)
+
+    cfg = _make_config(
+        ws,
+        config_section={"min_security_version": 2},
+        connections={
+            "r1": {
+                "type": "connection",
+                "host": "10.0.0.1",
+                "unique_id": uid_r1,
+                "password": enc_pw,
+                "tags": {"os": "iosxe"},
+            },
+            "r2": {
+                "type": "connection",
+                "host": "10.0.0.2",
+                "unique_id": uid_r2,
+                "tags": {"os": "iosxe"},
+            },
+        },
+    )
+    # Lock secret store so any decryption raises
+    store = cfg.secret_store
+    assert store is not None
+    store.lock(local_only=True)
+    assert store.is_unlocked() is False
+
+    svc = CompletionService(cfg)
+    with patch.object(store, "decrypt", side_effect=AssertionError("must not decrypt")):
+        svc.record_commands(node_id="r1", commands=["show ip route"])
+        svc.record_commands(node_id="r2", commands=["show bgp summary"])
+        svc.upsert_snippet(
+            title="Iface",
+            command_template="show interface {iface}",
+            os_family="nos_cisco",
+            pinned=True,
+        )
+        boot = svc.get_bootstrap(node_id="r1")
+    sources = [c["source"] for c in boot["candidates"]]
+    assert sources[0] == "node_history"
+    assert "snippet" in sources
+    assert "os_history" in sources
+    assert "catalog" in sources
+    assert sources.index("node_history") < sources.index("snippet") < sources.index("os_history") < sources.index("catalog")
+
+    assert classify_completion_risk_tier("show interface {iface}", os_family="nos_cisco") == "L0_READONLY"
+    assert classify_completion_risk_tier("show version; reload", os_family="nos_cisco") == "L2_DESTRUCTIVE"
+    assert classify_completion_risk_tier("$(evil)", os_family="linux") == "UNKNOWN_CMD"
+
+    # Scoped Option A {var} rule in ExecutionService.run_commands
+    ws_var = tmp_path / "var_ws"
+    cfg_var = _make_config(
+        ws_var,
+        connections={
+            "n1": {
+                "type": "connection",
+                "host": "10.0.0.9",
+                "protocol": "ssh",
+                "unique_id": "uid-var",
+                "tags": {"os": "linux"},
+            }
+        },
+    )
+    exec_svc = ExecutionService(cfg_var, enforce_context=False)
+
+    class _FakeNodes:
+        def __init__(self, node_data, config=None):
+            self.status = dict.fromkeys(node_data, 0)
+            self.fallback_used = {}
+            self.durations_ms = {}
+
+        def run(self, **kwargs):
+            return {k: "ok" for k in self.status}
+
+    with patch("connpy.services.execution_service.Nodes", _FakeNodes):
+        # variables=None: literal brace commands MUST be captured!
+        exec_svc.run_commands(
+            "n1",
+            ["awk '{print $1}' /etc/hosts", "find /tmp -exec stat {} \\;"],
+            variables=None,
+        )
+        CompletionStoreHub.get_store(cfg_var).close(drain=True, drain_timeout=2.0)
+        rows_lit = _wait_for_rows(ws_var / COMMAND_HISTORY_DB_FILENAME, 2)
+        assert {r[4] for r in rows_lit} == {"awk '{print $1}' /etc/hosts", "find /tmp -exec stat {} \\;"}
+
+        # Clear and test variables={...}: templates MUST be excluded!
+        CompletionService(cfg_var).clear_history(all=True)
+        exec_svc.run_commands(
+            "n1",
+            ["show version", "set-auth {custom_var}", "neighbor 10.0.0.2 password {pw}", "show interface {iface}"],
+            variables={"custom_var": "TopSecretToken99", "pw": "ab", "iface": "Gi0/1"},
+        )
+        CompletionStoreHub.get_store(cfg_var).close(drain=True, drain_timeout=2.0)
+        rows_var = _wait_for_rows(ws_var / COMMAND_HISTORY_DB_FILENAME, 1)
+        assert [r[4] for r in rows_var] == ["show version"]
+
+
+def test_method_hook_and_node_service_incognito(tmp_path: Path):
+    ws = tmp_path / "inc_ws"
+    cfg = _make_config(
+        ws,
+        connections={
+            "n1": {
+                "type": "connection",
+                "host": "127.0.0.1",
+                "protocol": "ssh",
+                "tags": {"os": "iosxe"},
+            }
+        },
+    )
+    hook_seen: list[dict] = []
+
+    def _pre_hook(*args, **kwargs):
+        hook_seen.append(dict(kwargs))
+        return args, kwargs
+
+    node.interact.register_pre_hook(_pre_hook)
+    target_cls = getattr(node, "cls", node)
+    try:
+        with patch.object(target_cls, "_connect", return_value=True), patch.object(
+            target_cls, "_setup_interact_environment"
+        ), patch.object(target_cls, "_teardown_interact_environment"), patch.object(
+            target_cls, "_async_interact_loop", new=lambda *a, **k: asyncio.sleep(0)
+        ), patch("connpy.core.LocalStream"):
+            NodeService(cfg, enforce_context=False).connect_node("n1", incognito=True)
+    finally:
+        if _pre_hook in node.interact.pre_hooks:
+            node.interact.pre_hooks.remove(_pre_hook)
+
+    assert any(kw.get("incognito") is True for kw in hook_seen)
+    assert not (ws / COMMAND_HISTORY_DB_FILENAME).exists()
+
+
+# ---------------------------------------------------------------------------
+# 8. TerminalLineTracker, Catch-All Zero-IO, E2E TLS gRPC & 300s UNIMPLEMENTED
+# ---------------------------------------------------------------------------
+
+
+def test_terminal_line_tracker_and_shared_utils_regexes():
+    assert node._TRAILING_INCOMPLETE_ALT_RE is TRAILING_INCOMPLETE_ALT_RE
+    assert node._ALT_SCREEN_CSI_RE is ALT_SCREEN_CSI_RE
+    assert node._VERTICAL_CURSOR_UP_RE is VERTICAL_CURSOR_UP_RE
+    assert node._TRAILING_SPACE_BEFORE_ANSI_RE is TRAILING_SPACE_BEFORE_ANSI_RE
+    assert node._KEEPALIVE_BLOCKED_TAIL_RE is KEEPALIVE_BLOCKED_TAIL_RE
+    assert callable(clean_cisco_scrolling)
+
+    now = [100.0]
+    tracker = TerminalLineTracker(os_family="nos_cisco", protocol="ssh", clock=lambda: now[0])
+
+    # Tab completion echoed from stdout
+    tracker.on_output(b"Router#")
+    tracker.on_input(b"show ver\t")
+    tracker.on_output(b"show version")
+    tracker.on_input(b"\r")
+    assert tracker.on_output(b"\r\nCisco IOS\r\nRouter#") == [("show version", "exec")]
+
+    # Config mode detection (Cisco)
+    tracker.on_output(b"Router(config)#")
+    tracker.on_input(b"interface Gi0/1\r")
+    assert tracker.on_output(b"interface Gi0/1\r\n") == [("interface Gi0/1", "config")]
+
+    # Single-chunk paste + delayed echo
+    tracker.on_output(b"Router#")
+    tracker.on_input(b"show ip route\r")
+    assert tracker.on_output(b"show ip route\r\nCodes: C\r\n") == [("show ip route", "exec")]
+
+    # Bash ignorespace preserved
+    linux_tr = TerminalLineTracker(os_family="linux", protocol="ssh", clock=lambda: now[0])
+    linux_tr.on_output(b"user@host:~$ ")
+    linux_tr.on_input(b" secret_cmd\r")
+    out_sp = linux_tr.on_output(b" secret_cmd\r\n")
+    assert out_sp == [(" secret_cmd", "exec")]
+    assert should_drop_command(out_sp[0][0]) is True
+
+    # Password prompt suppressed
+    linux_tr.on_output(b"Password: ")
+    linux_tr.on_input(b"mysecret\r")
+    assert linux_tr.on_output(b"\r\n") == []
+
+    # Fragmented alt_screen enter & exit
+    linux_tr.on_output(b"user@host:~$ \x1b[?10")
+    linux_tr.on_output(b"49h")
+    assert linux_tr.alt_screen_active is True
+    linux_tr.on_input(b"vim foo\r")
+    assert linux_tr.on_output(b"user@host:~$ vim foo\r\n") == []
+    linux_tr.on_output(b"\x1b[?1049l")
+    assert linux_tr.alt_screen_active is False
+
+    # Ctrl+C cancels pending enter
+    tracker.on_output(b"Router#")
+    tracker.on_input(b"reload\x03")
+    assert tracker.on_output(b"^C\r\nRouter#") == []
+
+    # Expired enter TTL (>5.0s)
+    tracker.on_output(b"Router#")
+    tracker.on_input(b"show clock\r")
+    now[0] += 6.0
+    assert tracker.on_output(b"show clock\r\n") == []
+
+    # 6WIND and Junos cli_mode
+    sw_tr = TerminalLineTracker(os_family="nos_6wind", protocol="ssh", clock=lambda: now[0])
+    sw_tr.on_output(b"vrouter running config#")
+    sw_tr.on_input(b"show interface\r")
+    assert sw_tr.on_output(b"show interface\r\n") == [("show interface", "config")]
+
+    jn_tr = TerminalLineTracker(os_family="nos_junos", protocol="ssh", clock=lambda: now[0])
+    jn_tr.on_output(b"user@junos# ")
+    jn_tr.on_input(b"show | compare\r")
+    assert jn_tr.on_output(b"show | compare\r\n") == [("show | compare", "config")]
+
+    # termios ECHO == 0 suppresses capture on local protocol
+    import termios
+
+    loc_tr = TerminalLineTracker(os_family="linux", protocol="local", child_fd=0, clock=lambda: now[0])
+    with patch.object(termios, "tcgetattr", return_value=[0, 0, 0, 0, 0, 0, []]):
+        loc_tr.on_output(b"user@host:~$ ")
+        loc_tr.on_input(b"secret_entry\r")
+    assert loc_tr.on_output(b"secret_entry\r\n") == []
+
+
+def test_catch_all_enqueue_zero_syscalls_and_mock_configs(tmp_path: Path):
+    assert enqueue_captured_commands_nowait(None, node_id="r1", commands=("show version",)) is False
+    assert enqueue_captured_commands_nowait(MagicMock(), node_id="r1", commands=("show version",)) is False
+
+    ws = tmp_path / "zero_io"
+    cfg = _make_config(ws)
+    caller_tid = threading.get_ident()
+    caller_syscalls: list[str] = []
+    real_lstat = os.lstat
+    real_connect = sqlite3.connect
+
+    def _spy_lstat(path, *args, **kwargs):
+        if threading.get_ident() == caller_tid:
+            caller_syscalls.append(f"lstat:{path}")
+        return real_lstat(path, *args, **kwargs)
+
+    def _spy_connect(database, *args, **kwargs):
+        if threading.get_ident() == caller_tid:
+            caller_syscalls.append(f"connect:{database}")
+        return real_connect(database, *args, **kwargs)
+
+    # Must execute 0 lstat/sqlite3.connect syscalls on calling thread while worker persists normally
+    with patch("os.lstat", side_effect=_spy_lstat), patch(
+        "sqlite3.connect", side_effect=_spy_connect
+    ):
+        assert enqueue_captured_commands_nowait(
+            cfg,
+            node_id="r1",
+            commands=("show version",),
+            os_hint="iosxe",
+        ) is True
+        assert caller_syscalls == []
+    CompletionStoreHub.get_store(cfg).close(drain=True, drain_timeout=2.0)
+    assert len(_wait_for_rows(ws / COMMAND_HISTORY_DB_FILENAME, 1)) == 1
+
+
+def test_e2e_tls_grpc_completion_skip_history_and_interact_branches(tmp_path: Path):
+    srv_dir = tmp_path / "grpc_srv"
+    _make_config(srv_dir, config_section={"require_auth": True})
+    (srv_dir / "server.yaml").write_text(
+        yaml.safe_dump({"require_auth": True}),
+        encoding="utf-8",
+    )
+    os.chmod(srv_dir / "server.yaml", 0o600)
+    _srv_key, _srv_crt, ca_bytes = tls.ensure_local_server_pki(str(srv_dir / "certs"))
+
+    registry = UserRegistry(str(srv_dir))
+    registry.user_service.create_user("alice", "AlicePass123!")
+    registry.user_service.create_user("bob", "BobPass123!")
+    for uname in ("alice", "bob"):
+        u_dir = srv_dir / "users" / uname
+        _make_config(
+            u_dir,
+            connections={
+                "r1": {
+                    "type": "connection",
+                    "host": "10.0.0.1",
+                    "protocol": "ssh",
+                    "unique_id": f"uid-{uname}",
+                    "tags": {"os": "iosxe"},
+                }
+            },
+        )
+
+    bound_ports: list[int] = []
+    orig_grpc_srv = grpc.server
+
+    def _cap_srv(*args, **kwargs):
+        s = orig_grpc_srv(*args, **kwargs)
+        orig_add = s.add_secure_port
+
+        def _add_cap(addr, creds):
+            p = orig_add(addr, creds)
+            bound_ports.append(p)
+            return p
+
+        s.add_secure_port = _add_cap
+        return s
+
+    cfg = configfile(conf=str(srv_dir / "config.yaml"))
+    with patch("connpy.grpc_layer.server.grpc.server", side_effect=_cap_srv):
+        server = _build_and_start_grpc_server(cfg, port=0, bind_host="127.0.0.1")
+    free_port = bound_ports[0]
+    raw_ch = None
+    try:
+        creds = grpc.ssl_channel_credentials(root_certificates=ca_bytes)
+        raw_ch = grpc.secure_channel(
+            f"127.0.0.1:{free_port}",
+            creds,
+            options=[("grpc.enable_http_proxy", 0)],
+        )
+        auth_stub = connpy_pb2_grpc.AuthServiceStub(raw_ch)
+        alice_tok = auth_stub.login(
+            connpy_pb2.LoginRequest(username="alice", password="AlicePass123!"),
+            timeout=10.0,
+        ).token
+        bob_tok = auth_stub.login(
+            connpy_pb2.LoginRequest(username="bob", password="BobPass123!"),
+            timeout=10.0,
+        ).token
+
+        class _BearerIntercept(grpc.UnaryUnaryClientInterceptor, grpc.UnaryStreamClientInterceptor):
+            def __init__(self, tok: str):
+                self._tok = tok
+
+            def _add(self, d):
+                md = list(d.metadata) if d.metadata is not None else []
+                md.append(("authorization", f"Bearer {self._tok}"))
+                return d._replace(metadata=md)
+
+            def intercept_unary_unary(self, cont, d, req):
+                return cont(self._add(d), req)
+
+            def intercept_unary_stream(self, cont, d, req):
+                return cont(self._add(d), req)
+
+        alice_ch = grpc.intercept_channel(raw_ch, _BearerIntercept(alice_tok))
+        bob_ch = grpc.intercept_channel(raw_ch, _BearerIntercept(bob_tok))
+        alice_comp = CompletionStub(alice_ch, f"127.0.0.1:{free_port}")
+        bob_comp = CompletionStub(bob_ch, f"127.0.0.1:{free_port}")
+        alice_exec = ExecutionStub(alice_ch, f"127.0.0.1:{free_port}")
+
+        # Exercise all 8 CompletionService RPCs + multi-user isolation
+        rec = alice_comp.record_commands(
+            node_id="r1",
+            commands=["show alice secretless"],
+            client_event_id="ev-a1",
+            timeout=10.0,
+        )
+        assert rec["recorded"] == 1
+        assert alice_comp.get_bootstrap(node_id="r1", timeout=10.0)["meta"]["node_scope"] == "node:uid-alice"
+        assert any(c["command"] == "show alice secretless" for c in alice_comp.suggest_commands(query="alice", node_id="r1", timeout=10.0))
+        assert not any(c["command"] == "show alice secretless" for c in bob_comp.suggest_commands(query="alice", node_id="r1", timeout=10.0))
+        sn = alice_comp.upsert_snippet(title="AliceSnip", command_template="show version", os_family="nos_cisco", pinned=True, timeout=10.0)
+        assert len(alice_comp.list_snippets(timeout=10.0)) == 1
+        assert len(bob_comp.list_snippets(timeout=10.0)) == 0
+        assert alice_comp.delete_snippet(snippet_id=sn["snippet_id"], timeout=10.0) is True
+        assert alice_comp.delete_history_entry(node_id="r1", command="show alice secretless", timeout=10.0) == 1
+        alice_comp.record_commands(node_id="r1", commands=["show ip route"], timeout=10.0)
+        assert alice_comp.clear_history(all=True, timeout=10.0) == 1
+
+        # Remote execution with skip_history_capture=True captures 0 rows on server
+        class _FakeNodes:
+            def __init__(self, node_data, config=None):
+                self.status = dict.fromkeys(node_data, 0)
+                self.fallback_used = {}
+                self.durations_ms = {}
+
+            def run(self, **kwargs):
+                return {k: "ok" for k in self.status}
+
+        with patch("connpy.services.execution_service.Nodes", _FakeNodes):
+            _run_bounded(
+                lambda: alice_exec.run_commands(["r1"], ["show automated run"], capture_history=False),
+                label="alice_exec.run_commands(capture_history=False)",
+            )
+            script_file = tmp_path / "script.txt"
+            script_file.write_text("show script cmd\n", encoding="utf-8")
+            _run_bounded(
+                lambda: alice_exec.run_cli_script("r1", str(script_file), capture_history=False),
+                label="alice_exec.run_cli_script(capture_history=False)",
+            )
+            CompletionStoreHub.evict_all(drain=True)
+            assert alice_comp.suggest_commands(query="automated", node_id="r1", timeout=10.0) == []
+            assert alice_comp.suggest_commands(query="script", node_id="r1", timeout=10.0) == []
+
+            # Direct capture_history=True DOES capture on server
+            _run_bounded(
+                lambda: alice_exec.run_commands(["r1"], ["show operator run"], capture_history=True),
+                label="alice_exec.run_commands(capture_history=True)",
+            )
+            assert len(_wait_for_rows(srv_dir / "users" / "alice" / COMMAND_HISTORY_DB_FILENAME, 1)) >= 1
+    finally:
+        try:
+            if raw_ch is not None:
+                _run_bounded(raw_ch.close, timeout=10.0, label="raw_ch.close")
+        finally:
+            _run_bounded(lambda: server.stop(0), timeout=10.0, label="server.stop(0)")
+
+    # Verify all 4 branches of NodeServicer.interact_node forward incognito + emit session_meta
+    u_cfg = _make_config(
+        tmp_path / "u_branches",
+        connections={
+            "base": {
+                "type": "connection",
+                "host": "10.0.0.5",
+                "protocol": "ssh",
+                "tags": {"os": "iosxe", "prompt": r"Router#"},
+            }
+        },
+    )
+    u_prov = ServiceProvider(u_cfg, mode="local", enforce_context=False)
+    ns = NodeServicer(u_prov)
+    branch_payloads = [
+        connpy_pb2.InteractRequest(id="base", incognito=True),
+        connpy_pb2.InteractRequest(id="dyn", incognito=True, connection_params_json=json.dumps({"base_node": "base", "host": "10.0.0.6"})),
+        connpy_pb2.InteractRequest(id="dyn", incognito=True, connection_params_json=json.dumps({"base_node": "missing", "host": "10.0.0.7"})),
+        connpy_pb2.InteractRequest(id="dyn", incognito=False, connection_params_json=json.dumps({"host": "10.0.0.8", "tags": {"os": "linux"}})),
+    ]
+    seen_incognito: list[bool] = []
+    node_cls = getattr(node, "cls", node)
+    real_node_init = node_cls.__init__
+
+    def _spy_init(self, *args, **kwargs):
+        seen_incognito.append(bool(kwargs.get("incognito", False)))
+        return real_node_init(self, *args, **kwargs)
+
+    ctx = MagicMock()
+    with patch.object(node_cls, "__init__", _spy_init), patch.object(node_cls, "_connect", return_value=True), patch.object(
+        node_cls, "_setup_interact_environment"
+    ), patch.object(node_cls, "_teardown_interact_environment"), patch.object(
+        node_cls, "_async_interact_loop", new=lambda *a, **k: asyncio.sleep(0)
+    ), patch("asyncio.run", side_effect=lambda coro: coro.close()):
+        for req in branch_payloads:
+            frames = _run_bounded(
+                lambda r=req: list(ns.interact_node(iter([r]), ctx)),
+                label=f"ns.interact_node({req.id})",
+            )
+            ok_frame = next(f for f in frames if f.success)
+            assert ok_frame.HasField("session_meta")
+            assert ok_frame.session_meta.history_enabled is (not req.incognito)
+    assert seen_incognito == [True, True, True, False]
+
+    # Verify RunHandler playbooks (:1185, :1472) & ConnpyMCPServer pass capture_history=False
+    fake_exec = MagicMock()
+
+    def _capture_run(nodes_filter, commands, variables=None, parallel=10, timeout=20, folder=None, prompt=None, on_node_complete=None, capture_history=True):
+        return {"r1": {"output": "ok", "status": 0}}
+
+    fake_exec.run_commands = MagicMock(side_effect=_capture_run)
+    app_mock = SimpleNamespace(
+        services=SimpleNamespace(
+            execution=fake_exec,
+            nodes=SimpleNamespace(list_nodes=lambda _f: ["r1"]),
+        )
+    )
+    rh = RunHandler(app_mock)
+    pb_path = tmp_path / "pb.yaml"
+    pb_path.write_text(
+        yaml.safe_dump({
+            "tasks": [{
+                "name": "t1",
+                "action": "run",
+                "nodes": ["r1"],
+                "commands": ["show version"],
+                "output": "stdout",
+            }]
+        }),
+        encoding="utf-8",
+    )
+    rh.cli_run(yaml.safe_load(pb_path.read_text())["tasks"][0], pre_resolved_nodes=["r1"])
+    assert fake_exec.run_commands.call_args.kwargs["capture_history"] is False
+    fake_exec.run_commands.reset_mock()
+    with pytest.raises(SystemExit) as exc_info:
+        rh._yaml_run_json(SimpleNamespace(data=[str(pb_path)]))
+    assert exc_info.value.code == 0
+    assert fake_exec.run_commands.call_args.kwargs["capture_history"] is False
+
+    fake_exec.run_commands.reset_mock()
+    mcp = object.__new__(ConnpyMCPServer)
+    snap = SimpleNamespace(
+        services=SimpleNamespace(execution=fake_exec),
+        config=SimpleNamespace(config={}),
+    )
+    with patch.object(mcp, "_build_mcp_results_list", return_value=([], set())), patch.object(
+        mcp, "_safe_context_name", return_value="default"
+    ), patch.object(mcp, "_compute_exec_status", return_value="success"):
+        mcp._execute_run_locked(snap=snap, pinned_filter="^r1$", commands=["show version"])
+    assert fake_exec.run_commands.call_args.kwargs["capture_history"] is False
+
+
+def test_legacy_unimplemented_300s_ttl_reprobe():
+    now = [10.0]
+
+    class _FakeUnimplErr(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.UNIMPLEMENTED
+
+        def details(self):
+            return "Method not found"
+
+    calls = {"boot": 0, "upsert": 0, "del": 0}
+    mode = {"legacy": True}
+
+    def _boot(req):
+        calls["boot"] += 1
+        if mode["legacy"]:
+            raise _FakeUnimplErr()
+        return connpy_pb2.CompletionBootstrapResponse()
+
+    def _upsert(req):
+        calls["upsert"] += 1
+        if mode["legacy"]:
+            raise _FakeUnimplErr()
+        return connpy_pb2.SnippetEntry(snippet_id="s1", title=req.title, command_template=req.command_template)
+
+    def _del(req):
+        calls["del"] += 1
+        if mode["legacy"]:
+            raise _FakeUnimplErr()
+        return connpy_pb2.DeleteSnippetResponse(deleted=True)
+
+    stub = CompletionStub(MagicMock(), "host:8048", clock=lambda: now[0])
+    stub.stub = SimpleNamespace(
+        get_bootstrap=_boot,
+        suggest_commands=_boot,
+        record_commands=_boot,
+        delete_history_entry=_boot,
+        clear_history=_boot,
+        list_snippets=_boot,
+        upsert_snippet=_upsert,
+        delete_snippet=_del,
+    )
+    mut_cb = MagicMock()
+    stub._on_remote_mutation = mut_cb
+
+    res = stub.get_bootstrap(node_id="r1")
+    assert res["candidates"] == []
+    assert calls["boot"] == 1
+    assert stub._remote_unsupported is True
+
+    # Short-circuits within 300s TTL
+    now[0] += 100.0
+    assert stub.get_bootstrap(node_id="r1")["candidates"] == []
+    assert calls["boot"] == 1
+
+    # Write RPCs ALWAYS hit live RPC and do NOT fire _on_remote_mutation on UNIMPLEMENTED
+    with pytest.raises(ConnpyError) as ei1:
+        stub.upsert_snippet(title="t", command_template="show version")
+    assert ei1.value.grpc_code == grpc.StatusCode.UNIMPLEMENTED
+    with pytest.raises(ConnpyError) as ei2:
+        stub.delete_snippet(snippet_id="s1")
+    assert ei2.value.grpc_code == grpc.StatusCode.UNIMPLEMENTED
+    assert calls["upsert"] == 1
+    assert calls["del"] == 1
+    mut_cb.assert_not_called()
+
+    # Re-probes after 300s TTL expires and clears latch on success
+    now[0] += UNIMPLEMENTED_REPROBE_TTL_SECONDS
+    mode["legacy"] = False
+    stub.get_bootstrap(node_id="r1")
+    assert calls["boot"] == 2
+    assert stub._remote_unsupported is False
+
+    # Legacy NodeStub session_meta absent -> last_session_meta is None
+    ns_stub = NodeStub(MagicMock(), "host:8048")
+    ns_stub.stub = SimpleNamespace(
+        interact_node=lambda _it: iter([connpy_pb2.InteractResponse(success=True)]),
+        get_node_details=lambda _r: connpy_pb2.StructResponse(),
+    )
+    with patch("termios.tcgetattr", return_value=[0] * 7), patch("termios.tcsetattr"), patch(
+        "tty.setraw"
+    ), patch("sys.stdin") as mock_stdin:
+        mock_stdin.fileno.return_value = 0
+        _run_bounded(lambda: ns_stub.connect_node("r1"), label="ns_stub.connect_node")
+        assert ns_stub.last_session_meta is None
+        _run_bounded(
+            lambda: ns_stub.connect_dynamic({"host": "10.0.0.1"}),
+            label="ns_stub.connect_dynamic",
+        )
+        assert ns_stub.last_session_meta is None

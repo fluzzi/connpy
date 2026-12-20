@@ -103,6 +103,16 @@ message InteractRequest {
     string copilot_action = 9;
     string copilot_context_buffer = 10;
     string copilot_node_info_json = 13;
+    bool incognito = 14;
+}
+
+message InteractSessionMeta {
+    string os_alias = 1;
+    string protocol = 2;
+    bool fallback_used = 3;
+    bool logging_active = 4;
+    bool history_enabled = 5;
+    string prompt_regex = 6;
 }
 
 message InteractResponse {
@@ -116,6 +126,7 @@ message InteractResponse {
     string copilot_node_info_json = 7;
     string copilot_stream_chunk = 8;
     string copilot_injected_command = 9;
+    InteractSessionMeta session_meta = 10;
 }
 
 message FilterRequest {
@@ -213,6 +224,7 @@ message RunRequest {
     google.protobuf.Struct vars = 6;
     int32 timeout = 7;
     string name = 8;
+    bool skip_history_capture = 9;
 }
 
 message TestRequest {
@@ -231,6 +243,7 @@ message ScriptRequest {
     string param1 = 1; // nodes_filter or playbook_path
     string param2 = 2; // script_path or ""
     int32 parallel = 3;
+    bool skip_history_capture = 4;
 }
 
 message ExportRequest {
@@ -576,4 +589,157 @@ message SftpSearchResponse {
     repeated SftpEntry entries = 2;
     bool truncated = 3;
     int32 directories_scanned = 4;
+}
+
+service CompletionService {
+    rpc get_bootstrap (CompletionBootstrapRequest) returns (CompletionBootstrapResponse) {}
+    rpc suggest_commands (SuggestCommandsRequest) returns (SuggestCommandsResponse) {}
+    rpc record_commands (RecordCommandsRequest) returns (RecordCommandsResponse) {}
+    rpc delete_history_entry (DeleteHistoryRequest) returns (DeleteHistoryResponse) {}
+    rpc clear_history (ClearHistoryRequest) returns (ClearHistoryResponse) {}
+    rpc upsert_snippet (UpsertSnippetRequest) returns (SnippetEntry) {}
+    rpc list_snippets (ListSnippetsRequest) returns (ListSnippetsResponse) {}
+    rpc delete_snippet (DeleteSnippetRequest) returns (DeleteSnippetResponse) {}
+}
+
+message ResolvedCompletionMeta {
+    string node_scope = 1;
+    string os_family = 2;
+    string os_alias = 3;
+    string protocol = 4;
+    string prompt_regex = 5;
+    bool history_enabled = 6;
+    string server_version = 7;
+}
+
+message CompletionCandidate {
+    string command = 1;
+    string source = 2;       // "node_history" | "snippet" | "os_history" | "catalog"
+    string risk_tier = 3;    // "L0_READONLY" | "L1_CONFIGURE" | "L2_DESTRUCTIVE" | "UNKNOWN_CMD"
+    string cli_mode = 4;     // "exec" | "config"
+    double score = 5;
+    int64 use_count = 6;
+    int64 last_used_ms = 7;
+    string title = 8;
+    string description = 9;
+    string snippet_id = 10;
+    int64 history_id = 11;
+    string cmd_hash = 12;
+    bool pinned = 13;
+}
+
+message CompletionBootstrapRequest {
+    string node_id = 1;
+    string os_hint = 2;
+    string protocol = 3;
+    string cli_mode = 4;
+    int32 max_candidates = 5; // 0 -> default 250, hard cap 500
+}
+
+message CompletionBootstrapResponse {
+    repeated CompletionCandidate candidates = 1;
+    ResolvedCompletionMeta meta = 2;
+}
+
+message SuggestCommandsRequest {
+    string query = 1;
+    string node_id = 2;
+    string os_hint = 3;
+    string protocol = 4;
+    string cli_mode = 5;
+    int32 limit = 6;          // 0 -> default 15, hard cap 50
+}
+
+message SuggestCommandsResponse {
+    repeated CompletionCandidate candidates = 1;
+}
+
+message RecordedCommandInput {
+    string command = 1;
+    string cli_mode = 2;
+    int64 timestamp_ms = 3;
+}
+
+message RecordCommandsRequest {
+    string node_id = 1;
+    repeated string commands = 2;
+    repeated RecordedCommandInput entries = 3;
+    string os_hint = 4;
+    string protocol = 5;
+    string cli_mode = 6;
+    string client_event_id = 7;
+    bool incognito = 8;
+}
+
+message RecordCommandsResponse {
+    int32 recorded = 1;
+    int32 dropped = 2;
+    bool deduplicated = 3;
+}
+
+message DeleteHistoryRequest {
+    int64 history_id = 1;
+    string node_id = 2;
+    string cmd_hash = 3;
+    string command = 4;
+    string cli_mode = 5;
+}
+
+message DeleteHistoryResponse {
+    int32 deleted_count = 1;
+}
+
+message ClearHistoryRequest {
+    string node_id = 1;
+    string os_family = 2;
+    bool all = 3;
+}
+
+message ClearHistoryResponse {
+    int32 deleted_count = 1;
+}
+
+message SnippetEntry {
+    string snippet_id = 1;
+    string title = 2;
+    string command_template = 3;
+    string description = 4;
+    string os_family = 5;
+    string protocol = 6;
+    string folder_scope = 7;
+    bool pinned = 8;
+    int64 use_count = 9;
+    int64 last_used_ms = 10;
+    int64 updated_ms = 11;
+    string risk_tier = 12;
+}
+
+message UpsertSnippetRequest {
+    string snippet_id = 1;
+    string title = 2;
+    string command_template = 3;
+    string description = 4;
+    string os_family = 5;
+    string protocol = 6;
+    string folder_scope = 7;
+    bool pinned = 8;
+}
+
+message ListSnippetsRequest {
+    string os_family = 1;
+    string protocol = 2;
+    string folder_scope = 3;
+    string query = 4;
+}
+
+message ListSnippetsResponse {
+    repeated SnippetEntry snippets = 1;
+}
+
+message DeleteSnippetRequest {
+    string snippet_id = 1;
+}
+
+message DeleteSnippetResponse {
+    bool deleted = 1;
 }

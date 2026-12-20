@@ -495,6 +495,7 @@ class SyncService(BaseService):
         self._spawned_sync_threads: list[threading.Thread] = []
         self._suppress_lock = threading.Lock()
         self._suppress_auto_sync_depth = 0
+        self.last_completion_merge_error: str | None = None
         if not _is_mock_obj(self.config):
             with suppress(Exception):
                 self.config._on_portable_slot_updated = self._handle_portable_slot_updated
@@ -1250,8 +1251,22 @@ class SyncService(BaseService):
                 if is_v2 and scope == "local":
                     local_host_fp = self._get_or_compute_local_host_fp()
 
+                completion_snap_bytes: bytes | None = None
+                if remote_data is None:
+                    from .completion_service import (
+                        COMPLETION_SYNC_FILENAME,
+                        CompletionStoreHub,
+                    )
+
+                    with suppress(Exception):
+                        completion_snap_bytes = CompletionStoreHub.export_sync_snapshot_bytes(
+                            self.config
+                        )
+
                 with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zipf:
                     zipf.writestr("config.yaml", snap_bytes)
+                    if completion_snap_bytes:
+                        zipf.writestr(COMPLETION_SYNC_FILENAME, completion_snap_bytes)
                     if portable_kb is not None:
                         zipf.writestr(
                             PORTABLE_KEYBAG_FILENAME,
@@ -1676,7 +1691,14 @@ class SyncService(BaseService):
             )
 
     @classmethod
-    def _read_bounded_zip_entry_text(cls, zipf: zipfile.ZipFile, entry_name: str) -> str:
+    def _read_bounded_zip_entry_text(
+        cls,
+        zipf: zipfile.ZipFile,
+        entry_name: str,
+        *,
+        max_bytes: int | None = None,
+    ) -> str:
+        eff_max = MAX_BACKUP_UNCOMPRESSED_BYTES if max_bytes is None else int(max_bytes)
         chunks: list[bytes] = []
         total_bytes = 0
         with zipf.open(entry_name, "r") as fp:
@@ -1690,9 +1712,9 @@ class SyncService(BaseService):
                         f"got {type(chunk).__name__}"
                     )
                 total_bytes += len(chunk)
-                if total_bytes > MAX_BACKUP_UNCOMPRESSED_BYTES:
+                if total_bytes > eff_max:
                     raise ValueError(
-                        f"Backup archive entry {entry_name!r} exceeded maximum uncompressed size ({MAX_BACKUP_UNCOMPRESSED_BYTES} bytes)"
+                        f"Backup archive entry {entry_name!r} exceeded maximum uncompressed size ({eff_max} bytes)"
                     )
                 chunks.append(chunk)
         return b"".join(chunks).decode("utf-8")
@@ -1915,6 +1937,7 @@ class SyncService(BaseService):
     ):
         """Execute bounded, Zero-Knowledge, 5-file CAS transactional restoration."""
         del _skip_sync_pending_lock
+        self.last_completion_merge_error = None
         self._validate_restore_pins(**(pins := self._pins(include_host_tools, allow_relaxed_unlock, expected_backup_zip_sha256, expected_host_tools_sha256, _expected_local_fp, _strip_host_local, _allow_zk_server_commit)))
         if _is_mock_obj(self.config) or not (config_dir := self._config_dir_or_none()):
             return self._perform_restore_legacy_mocked(zip_path, restore_config=restore_config, restore_nodes=restore_nodes, app_instance=app_instance, restore_ai=restore_ai, restore_mcp=restore_mcp, **pins)
@@ -1937,12 +1960,28 @@ class SyncService(BaseService):
 
         self._verify_restore_digests(zip_path, expected_backup_zip_sha256, check_zip=True)
 
+        from .completion_service import (
+            COMPLETION_SYNC_FILENAME,
+            MAX_COMPLETION_SYNC_BYTES,
+            CompletionStoreHub,
+            parse_and_validate_sync_snapshot,
+        )
+
+        parsed_completion_snapshot: dict[str, Any] | None = None
         try:
             backup_data, names, portable_kb = self._load_backup_zip_with_portable_keybag(
                 zip_path,
                 allow_high_kdf_cost=allow_high_kdf_cost,
             )
-        except (ValueError, zipfile.BadZipFile, OSError, yaml.YAMLError) as exc:
+            if COMPLETION_SYNC_FILENAME in names:
+                with zipfile.ZipFile(zip_path, "r") as zipf:
+                    raw_comp_text = self._read_bounded_zip_entry_text(
+                        zipf,
+                        COMPLETION_SYNC_FILENAME,
+                        max_bytes=MAX_COMPLETION_SYNC_BYTES,
+                    )
+                parsed_completion_snapshot = parse_and_validate_sync_snapshot(raw_comp_text)
+        except (ValueError, zipfile.BadZipFile, OSError, yaml.YAMLError, InvalidConfigurationError) as exc:
             printer.error(f"Restoration failed: {exc}")
             return False
 
@@ -2363,12 +2402,28 @@ class SyncService(BaseService):
             self.config._restore_txn_owner = None
 
         # Step 4: Strictly post-unlink in-memory reload (errors NEVER re-create .restore.journal.json!)
+        saved_owner = str(getattr(self.config, "_owner_username", "") or "")
+        saved_ws_dir = str(getattr(self.config, "_owner_workspace_dir", "") or "")
         _reload_after_journal_unlink(
             self.config,
             proven_vmk=proven_vmk,
             proven_deks=proven_deks,
             target_keybag_dict=target_keybag_dict,
         )
+        if saved_owner:
+            self.config._owner_username = saved_owner
+        if saved_ws_dir:
+            self.config._owner_workspace_dir = saved_ws_dir
+
+        # Step B: Best-effort non-fatal completion history & snippets merge after Step 4
+        if parsed_completion_snapshot is not None:
+            try:
+                CompletionStoreHub.merge_sync_snapshot(self.config, parsed_completion_snapshot)
+            except Exception as exc:  # noqa: BLE001
+                self.last_completion_merge_error = str(exc)
+                printer.warning(
+                    f"Post-restore completion history merge skipped (config restore succeeded): {exc}"
+                )
         return True
 
     def _perform_restore_legacy_mocked(
@@ -2687,6 +2742,22 @@ class SyncService(BaseService):
                 zip_path,
                 allow_high_kdf_cost=allow_high_kdf_cost,
             )
+            from .completion_service import (
+                COMPLETION_SYNC_FILENAME,
+                MAX_COMPLETION_SYNC_BYTES,
+                parse_and_validate_sync_snapshot,
+            )
+
+            preserved_completion_bytes: bytes | None = None
+            if COMPLETION_SYNC_FILENAME in _names:
+                with zipfile.ZipFile(zip_path, "r") as zf_in:
+                    raw_comp_text = self._read_bounded_zip_entry_text(
+                        zf_in,
+                        COMPLETION_SYNC_FILENAME,
+                        max_bytes=MAX_COMPLETION_SYNC_BYTES,
+                    )
+                parse_and_validate_sync_snapshot(raw_comp_text)
+                preserved_completion_bytes = raw_comp_text.encode("utf-8")
             if portable_kb is None and (restore_ai or restore_mcp):
                 raise LegacyCiphertextRejectedError(
                     "Restoring AI/MCP configuration requires an enc:v2 Zero-Knowledge backup with keybag.portable.json"
@@ -2720,6 +2791,8 @@ class SyncService(BaseService):
                 if portable_kb is not None:
                     zf.writestr(PORTABLE_KEYBAG_FILENAME, json.dumps(portable_kb, indent=2).encode("utf-8"))
                     zf.writestr(VAULT_KEYSET_FILENAME, (portable_kb["keyset_public_id"] + "\n").encode("utf-8"))
+                if preserved_completion_bytes is not None:
+                    zf.writestr(COMPLETION_SYNC_FILENAME, preserved_completion_bytes)
             clean_archive = clean_zip_buf.getvalue()
             if len(clean_archive) > MAX_GRPC_TRANSFER_PAYLOAD_BYTES:
                 raise InvalidConfigurationError(
@@ -4430,6 +4503,8 @@ def _reload_after_journal_unlink(
     target_keybag_dict: dict[str, Any] | None = None,
 ) -> bool:
     """Step-4 post-unlink reload; marks _in_memory_stale=True on reload failure (0 journal recreations)."""
+    saved_owner = getattr(config_obj, "_owner_username", None)
+    saved_ws_dir = getattr(config_obj, "_owner_workspace_dir", None)
     try:
         config_obj._in_memory_stale = True
         with config_obj._mutation_lock:
@@ -4437,6 +4512,10 @@ def _reload_after_journal_unlink(
             config_obj._allow_recovery_write = False
             config_obj._recovery_write_scope = None
             reloaded = config_obj._ensure_in_memory_fresh_unlocked()
+            if saved_owner is not None:
+                config_obj._owner_username = saved_owner
+            if saved_ws_dir is not None:
+                config_obj._owner_workspace_dir = saved_ws_dir
             store = getattr(config_obj, "secret_store", None)
             if store is not None:
                 if target_keybag_dict is not None and proven_deks is not None:
@@ -4456,6 +4535,11 @@ def _reload_after_journal_unlink(
         config_obj._in_memory_stale = True
         printer.warning(f"Post-restore RAM reload deferred (on-disk vault intact): {exc}")
         return False
+    finally:
+        if saved_owner is not None:
+            config_obj._owner_username = saved_owner
+        if saved_ws_dir is not None:
+            config_obj._owner_workspace_dir = saved_ws_dir
 
 
 def resume_restore_transaction(config_obj: Any, *, step3_hook=None) -> dict[str, Any]:

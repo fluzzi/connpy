@@ -1,6 +1,7 @@
 import inspect
 import os
 import re
+import string
 import sys
 import threading
 import time
@@ -220,6 +221,7 @@ class ExecutionService(BaseService):
         name: str | None = None,
         connect_timeout: int | None = None,
         auth_timeout: int | None = None,
+        capture_history: bool = True,
     ) -> dict[str, Any]:
         """Execute commands on a set of nodes."""
         try:
@@ -232,21 +234,27 @@ class ExecutionService(BaseService):
                 t0 = time.monotonic()
                 batches = self._build_remote_filter_batches(nodes_filter)
                 stub = self._get_remote_stub()
-                batch_results = [
-                    stub.run_commands(
-                        nodes_filter=batch,
-                        commands=commands,
-                        variables=variables,
-                        parallel=parallel,
-                        timeout=timeout if timeout is not None else 20,
-                        folder=folder,
-                        prompt=prompt,
-                        on_node_complete=on_node_complete,
-                        logger=logger,
-                        name=name or "",
-                    )
-                    for batch in batches
-                ]
+                stub_params = inspect.signature(stub.run_commands).parameters
+                supports_capture = "capture_history" in stub_params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in stub_params.values()
+                )
+                batch_results = []
+                for batch in batches:
+                    stub_kwargs: dict[str, Any] = {
+                        "nodes_filter": batch,
+                        "commands": commands,
+                        "variables": variables,
+                        "parallel": parallel,
+                        "timeout": timeout if timeout is not None else 20,
+                        "folder": folder,
+                        "prompt": prompt,
+                        "on_node_complete": on_node_complete,
+                        "logger": logger,
+                        "name": name or "",
+                    }
+                    if supports_capture:
+                        stub_kwargs["capture_history"] = bool(capture_history)
+                    batch_results.append(stub.run_commands(**stub_kwargs))
                 agg = self._aggregate_remote_results(batch_results)
                 elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
                 self.last_remote_duration_ms = elapsed_ms
@@ -309,6 +317,9 @@ class ExecutionService(BaseService):
                     "duration_ms": dur_ms,
                 }
                 self.last_fallback_used[unique] = fb_used
+
+            if bool(capture_history):
+                self._enqueue_run_history(commands, variables, full_results)
 
             return full_results
         except ConnpyError:
@@ -487,7 +498,93 @@ class ExecutionService(BaseService):
                     for item in pw
                 ]
 
-    def run_cli_script(self, nodes_filter: str, script_path: str, parallel: int = 10) -> dict[str, str]:
+    def _enqueue_run_history(
+        self,
+        commands: Any,
+        variables: dict[str, Any] | None,
+        full_results: dict[str, Any],
+    ) -> None:
+        """Enqueue eligible commands per succeeded node (Option A {var} exclusion scoped to variables is not None)."""
+        from .completion_service import (
+            enqueue_captured_commands_nowait,
+            is_node_history_enabled,
+        )
+
+        cmd_iter = [commands] if isinstance(commands, str) else list(commands or ())
+        if not cmd_iter:
+            return
+
+        eligible_cmds: list[str] = []
+        if variables is None:
+            eligible_cmds = [c for c in cmd_iter if isinstance(c, str) and c]
+        else:
+            formatter = string.Formatter()
+            for raw_cmd in cmd_iter:
+                if not isinstance(raw_cmd, str) or not raw_cmd:
+                    continue
+                try:
+                    parts = list(formatter.parse(raw_cmd))
+                except ValueError:
+                    continue
+                if any(field_name is not None for _lit, field_name, _spec, _conv in parts):
+                    continue
+                unescaped = "".join(lit for lit, _fn, _sp, _cv in parts)
+                if unescaped:
+                    eligible_cmds.append(unescaped)
+
+        if not eligible_cmds:
+            return
+
+        for unique, info in full_results.items():
+            if not isinstance(info, dict) or info.get("status") != 0:
+                continue
+            raw_entry = None
+            if callable(getattr(self.config, "getitem", None)):
+                with suppress(Exception):
+                    raw_entry = self.config.getitem(unique, extract=False)
+            raw_tags = raw_entry.get("tags") if isinstance(raw_entry, dict) else None
+            if not is_node_history_enabled(raw_tags, config=self.config):
+                continue
+
+            slc = ""
+            os_hint = ""
+            proto = ""
+            node_uid = ""
+            if isinstance(raw_entry, dict):
+                node_uid = str(raw_entry.get("unique_id") or "")
+                proto = str(raw_entry.get("protocol") or "")
+                eff_tags = raw_tags
+                if isinstance(raw_tags, str) and raw_tags.startswith("@"):
+                    profiles = getattr(self.config, "profiles", None)
+                    if isinstance(profiles, dict):
+                        with suppress(Exception):
+                            from .node_service import _resolve_tags_profile_chain
+
+                            eff_tags = _resolve_tags_profile_chain(raw_tags, profiles)
+                if isinstance(eff_tags, dict):
+                    slc = str(eff_tags.get("screen_length_command") or "")
+                    os_hint = str(eff_tags.get("os") or "")
+
+            node_cmds = [c for c in eligible_cmds if not (slc and c == slc)]
+            if not node_cmds:
+                continue
+            enqueue_captured_commands_nowait(
+                self.config,
+                node_id=unique,
+                node_unique_id=node_uid,
+                commands=node_cmds,
+                os_hint=os_hint,
+                protocol=proto,
+                tags=raw_tags,
+            )
+
+    def run_cli_script(
+        self,
+        nodes_filter: str,
+        script_path: str,
+        parallel: int = 10,
+        capture_history: bool = True,
+    ) -> dict[str, str]:
         """Run a plain-text script containing one command per line."""
         if not os.path.exists(script_path):
             raise ConnpyError(f"Script file not found: {script_path}")
@@ -498,5 +595,10 @@ class ExecutionService(BaseService):
         except OSError:
             raise ConnpyError("Failed to read script file") from None
 
-        return self.run_commands(nodes_filter, commands, parallel=parallel)
+        return self.run_commands(
+            nodes_filter,
+            commands,
+            parallel=parallel,
+            capture_history=capture_history,
+        )
 

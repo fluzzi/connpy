@@ -402,6 +402,7 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
         unique_id = first_req.id
         sftp = first_req.sftp
         debug = first_req.debug
+        incognito = bool(getattr(first_req, "incognito", False))
         
         if self.server_debug:
             self.server_console.print(f"[debug][DEBUG][/debug] gRPC interact_node request for: [bold cyan]{unique_id}[/bold cyan]")
@@ -453,7 +454,8 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
                         device["tags"] = device_tags
 
                     node_name = params.get("name", base_node_id)
-                    n = node(node_name, **device, config=user_config)
+                    device.pop("incognito", None)
+                    n = node(node_name, **device, config=user_config, incognito=incognito)
                 else:
                     # base_node not found, fall back to dynamic
                     node_name = params.get("name", fallback_id)
@@ -466,6 +468,7 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
                         node_name,
                         host=params.get("host", ""),
                         config=user_config,
+                        incognito=incognito,
                         **dyn_kwargs,
                     )
             else:
@@ -481,6 +484,7 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
                     node_name,
                     host=params.get("host", ""),
                     config=user_config,
+                    incognito=incognito,
                     **dyn_kwargs,
                 )
             n._orig_protocol = n.protocol
@@ -495,7 +499,8 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
             if not node_data:
                 context.abort(grpc.StatusCode.NOT_FOUND, f"Node {unique_id} not found")
             resolved_data = profile_service.resolve_node_data(node_data)
-            n = node(unique_id, **resolved_data, config=user_config)
+            resolved_data.pop("incognito", None)
+            n = node(unique_id, **resolved_data, config=user_config, incognito=incognito)
             if sftp:
                 n.protocol = "sftp"
 
@@ -545,8 +550,31 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
             yield connpy_pb2.InteractResponse(success=False, error_message=str(connect))
             return
 
-        # Signal successful connection to the client
-        yield connpy_pb2.InteractResponse(success=True)
+        # Signal successful connection to the client with session metadata
+        from ..mcp_core.policy import normalize_os_alias
+        from ..services.completion_service import is_node_history_enabled
+
+        n_tags = getattr(n, "tags", None)
+        raw_os = n_tags.get("os", "") if isinstance(n_tags, dict) else ""
+        os_alias = normalize_os_alias(raw_os) if raw_os else ""
+        if os_alias == "unknown":
+            os_alias = ""
+        prompt_regex = (
+            str(n_tags.get("prompt") or "")
+            if isinstance(n_tags, dict)
+            else ""
+        )
+        session_meta = connpy_pb2.InteractSessionMeta(
+            os_alias=os_alias,
+            protocol=str(getattr(n, "_orig_protocol", None) or getattr(n, "protocol", "") or ""),
+            fallback_used=bool(getattr(n, "last_fallback_used", False)),
+            logging_active=bool(hasattr(n, "logfile") and getattr(n, "logfile", "")),
+            history_enabled=bool(
+                (not incognito) and is_node_history_enabled(n_tags, config=user_config)
+            ),
+            prompt_regex=prompt_regex,
+        )
+        yield connpy_pb2.InteractResponse(success=True, session_meta=session_meta)
 
         # Set initial window size if provided
         if first_req.cols > 0 and first_req.rows > 0:
@@ -1414,6 +1442,12 @@ class ConfigServicer(connpy_pb2_grpc.ConfigServiceServicer):
                 return connpy_pb2.ExportUserBackupResponse()
             challenge_nonce = self._issue_restore_challenge(username)
         provider = self._get_provider()
+        cfg = getattr(provider, "config", None)
+        if cfg is not None and not hasattr(cfg, "assert_called"):
+            cfg._owner_username = username
+            cfg_dir = getattr(cfg, "defaultdir", "")
+            if isinstance(cfg_dir, str) and cfg_dir.strip():
+                cfg._owner_workspace_dir = os.path.normpath(os.path.abspath(cfg_dir))
         bundle = provider.config_svc.export_user_backup_bundle(
             username=username,
             include_ai_sessions=bool(getattr(request, "include_ai_sessions", False)),
@@ -1468,6 +1502,12 @@ class ConfigServicer(connpy_pb2_grpc.ConfigServiceServicer):
             )
             return Empty()
         provider = self._get_provider()
+        cfg = getattr(provider, "config", None)
+        if cfg is not None and not hasattr(cfg, "assert_called"):
+            cfg._owner_username = username
+            cfg_dir = getattr(cfg, "defaultdir", "")
+            if isinstance(cfg_dir, str) and cfg_dir.strip():
+                cfg._owner_workspace_dir = os.path.normpath(os.path.abspath(cfg_dir))
         try:
             provider.config_svc.import_user_backup_bundle(
                 archive_bytes=bytes(request.archive_bytes),
@@ -1481,6 +1521,7 @@ class ConfigServicer(connpy_pb2_grpc.ConfigServiceServicer):
                 restore_mcp=bool(request.restore_mcp),
                 allow_high_kdf_cost=bool(request.allow_high_kdf_cost),
                 adopt_vault=bool(request.adopt_vault),
+                username=username,
             )
         except InvalidConfigurationError as exc:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, sanitize_log_message(str(exc)))
@@ -1620,7 +1661,8 @@ class ExecutionServicer(connpy_pb2_grpc.ExecutionServiceServicer):
             
         def _worker():
             try:
-                execution_service.run_commands(                    nodes_filter=nodes_filter,
+                execution_service.run_commands(
+                    nodes_filter=nodes_filter,
                     commands=list(request.commands),
                     folder=request.folder if request.folder else None,
                     prompt=request.prompt if request.prompt else None,
@@ -1628,7 +1670,8 @@ class ExecutionServicer(connpy_pb2_grpc.ExecutionServiceServicer):
                     timeout=request.timeout if request.timeout > 0 else 10,
                     variables=from_struct(request.vars) if request.HasField("vars") else None,
                     on_node_complete=_on_complete,
-                    name=request.name if request.name else None
+                    name=request.name if request.name else None,
+                    capture_history=(not bool(getattr(request, "skip_history_capture", False))),
                 )
             except Exception as e:
                 # Optionally pass error to stream, but handle_errors decorator covers top-level.
@@ -1710,7 +1753,12 @@ class ExecutionServicer(connpy_pb2_grpc.ExecutionServiceServicer):
 
     @handle_errors
     def run_cli_script(self, request, context):
-        res = self.service.run_cli_script(request.param1, request.param2, request.parallel)
+        res = self.service.run_cli_script(
+            request.param1,
+            request.param2,
+            request.parallel,
+            capture_history=(not bool(getattr(request, "skip_history_capture", False))),
+        )
         return connpy_pb2.StructResponse(data=to_struct(res))
 
 class ImportExportServicer(connpy_pb2_grpc.ImportExportServiceServicer):
@@ -3125,6 +3173,263 @@ _UNARY_STREAM_METHODS = frozenset(
 _STREAM_UNARY_METHODS: frozenset[str] = frozenset({"/connpy.SftpService/upload"})
 
 
+def _completion_handle_errors(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        except grpc.RpcError:
+            raise
+        except InvalidConfigurationError as e:
+            context = kwargs.get("context") or args[-1]
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, sanitize_log_message(str(e)))
+        except (ServerConfigError, RegistryCorruptionError) as e:
+            context = kwargs.get("context") or args[-1]
+            context.abort(grpc.StatusCode.UNAVAILABLE, sanitize_log_message(str(e)))
+        except SecretStoreError as e:
+            context = kwargs.get("context") or args[-1]
+            _abort_for_secret_store_error(context, e)
+        except ConnpyError as e:
+            context = kwargs.get("context") or args[-1]
+            context.abort(grpc.StatusCode.INTERNAL, sanitize_log_message(str(e)))
+        except Exception as e:
+            if type(e) is Exception and not e.args:
+                raise
+            if e.__class__.__name__ in ("_AbortError", "RpcError"):
+                raise
+            context = kwargs.get("context") or args[-1]
+            context.abort(grpc.StatusCode.UNKNOWN, sanitize_log_message(str(e)))
+        finally:
+            printer.clear_thread_state()
+    return wrapper
+
+
+def _candidate_to_pb(cand: dict) -> connpy_pb2.CompletionCandidate:
+    return connpy_pb2.CompletionCandidate(
+        command=str(cand.get("command") or ""),
+        source=str(cand.get("source") or ""),
+        risk_tier=str(cand.get("risk_tier") or "UNKNOWN_CMD"),
+        cli_mode=str(cand.get("cli_mode") or "exec"),
+        score=float(cand.get("score") or 0.0),
+        use_count=int(cand.get("use_count") or 0),
+        last_used_ms=int(cand.get("last_used_ms") or 0),
+        title=str(cand.get("title") or ""),
+        description=str(cand.get("description") or ""),
+        snippet_id=str(cand.get("snippet_id") or ""),
+        history_id=int(cand.get("history_id") or 0),
+        cmd_hash=str(cand.get("cmd_hash") or ""),
+        pinned=bool(cand.get("pinned", False)),
+    )
+
+
+def _snippet_to_pb(sn: dict) -> connpy_pb2.SnippetEntry:
+    return connpy_pb2.SnippetEntry(
+        snippet_id=str(sn.get("snippet_id") or ""),
+        title=str(sn.get("title") or ""),
+        command_template=str(sn.get("command_template") or ""),
+        description=str(sn.get("description") or ""),
+        os_family=str(sn.get("os_family") or ""),
+        protocol=str(sn.get("protocol") or ""),
+        folder_scope=str(sn.get("folder_scope") or ""),
+        pinned=bool(sn.get("pinned", False)),
+        use_count=int(sn.get("use_count") or 0),
+        last_used_ms=int(sn.get("last_used_ms") or 0),
+        updated_ms=int(sn.get("updated_ms") or 0),
+        risk_tier=str(sn.get("risk_tier") or "UNKNOWN_CMD"),
+    )
+
+
+class CompletionServicer(connpy_pb2_grpc.CompletionServiceServicer):
+    """Auth-guarded gRPC CompletionService servicer with lock-free registry eviction."""
+
+    def __init__(self, provider, registry=None) -> None:
+        provider = _ensure_server_provider(provider)
+        self._fallback_provider = provider
+        self._registry = registry
+
+    def on_registry_evict(self, username: str | None) -> None:
+        from ..services.completion_service import CompletionStoreHub
+
+        if username is None:
+            CompletionStoreHub.evict_all()
+            return
+        # Strictly lock-free: derives default path from immutable server_config_dir, never calls user_service
+        ws_dirs: tuple[str, ...] = ()
+        if self._registry is not None:
+            srv_dir = getattr(self._registry, "server_config_dir", "")
+            if isinstance(srv_dir, str) and srv_dir:
+                default_ws = os.path.normpath(
+                    os.path.abspath(os.path.join(srv_dir, "users", username))
+                )
+                ws_dirs = (default_ws,)
+        CompletionStoreHub.evict_user(username, workspace_dirs=ws_dirs)
+
+    def close(self) -> None:
+        from ..services.completion_service import CompletionStoreHub
+
+        CompletionStoreHub.evict_all()
+
+    def _resolve_service(self, context):
+        username = _current_user.get()
+        if self._registry is not None:
+            if not username:
+                try:
+                    is_degraded = bool(
+                        getattr(self._registry, "is_degraded_fail_closed", None)
+                        and self._registry.is_degraded_fail_closed()
+                    )
+                    req_auth = bool(
+                        getattr(self._registry, "is_auth_required_fail_closed", None)
+                        and self._registry.is_auth_required_fail_closed()
+                    )
+                    has_users = bool(self._registry.has_users())
+                except (ServerConfigError, KeybagIntegrityError, RegistryCorruptionError, OSError):
+                    context.abort(grpc.StatusCode.UNAVAILABLE, "Authentication service unavailable")
+                    raise
+                if is_degraded:
+                    context.abort(
+                        grpc.StatusCode.UNAVAILABLE,
+                        "Server configuration unavailable (fail-closed State C)",
+                    )
+                if has_users or req_auth:
+                    context.abort(grpc.StatusCode.UNAUTHENTICATED, AUTH_ERR_REQUIRED)
+            if username:
+                provider = self._registry.get_provider(username)
+                cfg = getattr(provider, "config", None)
+                if cfg is not None and not hasattr(cfg, "assert_called"):
+                    cfg._owner_username = username
+                    cfg_dir = getattr(cfg, "defaultdir", "")
+                    if isinstance(cfg_dir, str) and cfg_dir.strip():
+                        cfg._owner_workspace_dir = os.path.normpath(os.path.abspath(cfg_dir))
+            else:
+                provider = self._fallback_provider
+        else:
+            provider = self._fallback_provider
+        return provider.completion
+
+    @_completion_handle_errors
+    def get_bootstrap(self, request, context):
+        svc = self._resolve_service(context)
+        res = svc.get_bootstrap(
+            node_id=str(request.node_id),
+            os_hint=str(request.os_hint),
+            protocol=str(request.protocol),
+            cli_mode=str(request.cli_mode),
+            max_candidates=int(request.max_candidates),
+        )
+        meta = res["meta"]
+        return connpy_pb2.CompletionBootstrapResponse(
+            candidates=[_candidate_to_pb(c) for c in res["candidates"]],
+            meta=connpy_pb2.ResolvedCompletionMeta(
+                node_scope=str(meta.get("node_scope") or ""),
+                os_family=str(meta.get("os_family") or "unknown"),
+                os_alias=str(meta.get("os_alias") or ""),
+                protocol=str(meta.get("protocol") or ""),
+                prompt_regex=str(meta.get("prompt_regex") or ""),
+                history_enabled=bool(meta.get("history_enabled", True)),
+                server_version=str(meta.get("server_version") or ""),
+            ),
+        )
+
+    @_completion_handle_errors
+    def suggest_commands(self, request, context):
+        svc = self._resolve_service(context)
+        cands = svc.suggest_commands(
+            query=str(request.query),
+            node_id=str(request.node_id),
+            os_hint=str(request.os_hint),
+            protocol=str(request.protocol),
+            cli_mode=str(request.cli_mode),
+            limit=int(request.limit),
+        )
+        return connpy_pb2.SuggestCommandsResponse(
+            candidates=[_candidate_to_pb(c) for c in cands]
+        )
+
+    @_completion_handle_errors
+    def record_commands(self, request, context):
+        svc = self._resolve_service(context)
+        entries = [
+            {
+                "command": str(e.command),
+                "cli_mode": str(e.cli_mode),
+                "timestamp_ms": int(e.timestamp_ms),
+            }
+            for e in request.entries
+        ]
+        res = svc.record_commands(
+            node_id=str(request.node_id),
+            commands=list(request.commands),
+            entries=entries,
+            os_hint=str(request.os_hint),
+            protocol=str(request.protocol),
+            cli_mode=str(request.cli_mode),
+            client_event_id=str(request.client_event_id),
+            incognito=bool(request.incognito),
+        )
+        return connpy_pb2.RecordCommandsResponse(
+            recorded=int(res["recorded"]),
+            dropped=int(res["dropped"]),
+            deduplicated=bool(res["deduplicated"]),
+        )
+
+    @_completion_handle_errors
+    def delete_history_entry(self, request, context):
+        svc = self._resolve_service(context)
+        deleted = svc.delete_history_entry(
+            history_id=int(request.history_id),
+            node_id=str(request.node_id),
+            cmd_hash=str(request.cmd_hash),
+            command=str(request.command),
+            cli_mode=str(request.cli_mode),
+        )
+        return connpy_pb2.DeleteHistoryResponse(deleted_count=int(deleted))
+
+    @_completion_handle_errors
+    def clear_history(self, request, context):
+        svc = self._resolve_service(context)
+        deleted = svc.clear_history(
+            node_id=str(request.node_id),
+            os_family=str(request.os_family),
+            all=bool(request.all),
+        )
+        return connpy_pb2.ClearHistoryResponse(deleted_count=int(deleted))
+
+    @_completion_handle_errors
+    def upsert_snippet(self, request, context):
+        svc = self._resolve_service(context)
+        sn = svc.upsert_snippet(
+            snippet_id=str(request.snippet_id),
+            title=str(request.title),
+            command_template=str(request.command_template),
+            description=str(request.description),
+            os_family=str(request.os_family),
+            protocol=str(request.protocol),
+            folder_scope=str(request.folder_scope),
+            pinned=bool(request.pinned),
+        )
+        return _snippet_to_pb(sn)
+
+    @_completion_handle_errors
+    def list_snippets(self, request, context):
+        svc = self._resolve_service(context)
+        items = svc.list_snippets(
+            os_family=str(request.os_family),
+            protocol=str(request.protocol),
+            folder_scope=str(request.folder_scope),
+            query=str(request.query),
+        )
+        return connpy_pb2.ListSnippetsResponse(
+            snippets=[_snippet_to_pb(s) for s in items]
+        )
+
+    @_completion_handle_errors
+    def delete_snippet(self, request, context):
+        svc = self._resolve_service(context)
+        deleted = svc.delete_snippet(snippet_id=str(request.snippet_id))
+        return connpy_pb2.DeleteSnippetResponse(deleted=bool(deleted))
+
+
 class AuthInterceptor(grpc.ServerInterceptor):
     OPEN_METHODS = OPEN_AUTH_METHODS
 
@@ -3551,6 +3856,9 @@ def _build_and_start_grpc_server(config, port=8048, debug=False, bind_host="[::]
     sftp_servicer = SftpServicer(fallback_provider, registry=registry, policy=initial_sftp_policy)
     connpy_pb2_grpc.add_SftpServiceServicer_to_server(sftp_servicer, server)
     registry.register_evict_callback(sftp_servicer.on_registry_evict)
+    completion_servicer = CompletionServicer(fallback_provider, registry=registry)
+    connpy_pb2_grpc.add_CompletionServiceServicer_to_server(completion_servicer, server)
+    registry.register_evict_callback(completion_servicer.on_registry_evict)
 
     orig_stop = server.stop
 
@@ -3560,6 +3868,8 @@ def _build_and_start_grpc_server(config, port=8048, debug=False, bind_host="[::]
         finally:
             with suppress(Exception):
                 sftp_servicer.close()
+            with suppress(Exception):
+                completion_servicer.close()
 
     server.stop = _stop_with_sftp_close
 
@@ -3574,6 +3884,8 @@ def _build_and_start_grpc_server(config, port=8048, debug=False, bind_host="[::]
     except BaseException:
         with suppress(Exception):
             sftp_servicer.close()
+        with suppress(Exception):
+            completion_servicer.close()
         raise
     return server
 
