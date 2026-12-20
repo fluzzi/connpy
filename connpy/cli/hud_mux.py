@@ -835,6 +835,7 @@ class SanitizeResult:
     alt_screen_changed: bool = False
     decsc_released: bool = False
     osc133_b_positions: tuple[int, ...] = ()
+    decsc_release_pos: int | None = None
 
 
 def _ctrl_wire_variants(key: str) -> frozenset[bytes]:
@@ -1452,6 +1453,7 @@ class HudStreamSanitizer:
         saw_vert = False
         alt_changed = False
         decsc_released = False
+        decsc_release_pos: int | None = None
         osc_positions: list[int] = []
         max_row = max(1, self.rows - 1)
 
@@ -1490,6 +1492,7 @@ class HudStreamSanitizer:
                 i += 2
                 continue
             if nxt == ord("8"):  # DECRC
+                was_saved = self.remote_cursor_saved
                 self.remote_cursor_saved = False
                 self.remote_cursor_saved_at = None
                 decsc_released = True
@@ -1498,9 +1501,12 @@ class HudStreamSanitizer:
                     self.deferred_repaint_after_decrc = False
                 if out is not None:
                     out.extend(b"\x1b8")
+                    if was_saved and decsc_release_pos is None:
+                        decsc_release_pos = len(out)
                 i += 2
                 continue
             if nxt == ord("c"):  # RIS full reset
+                was_saved = self.remote_cursor_saved
                 if self.alt_screen_active:
                     alt_changed = True
                 self.alt_screen_active = False
@@ -1510,8 +1516,12 @@ class HudStreamSanitizer:
                 self.deferred_repaint_after_decrc = False
                 need_repaint = True
                 saw_vert = True
+                if was_saved:
+                    decsc_released = True
                 if out is not None:
                     out.extend(b"\x1bc")
+                    if was_saved and decsc_release_pos is None:
+                        decsc_release_pos = len(out)
                 i += 2
                 continue
             if nxt == ord("M"):  # RI reverse index
@@ -1590,12 +1600,17 @@ class HudStreamSanitizer:
 
                 # DECSTR soft reset ESC [ ! p
                 if params_raw == b"!" and final == ord("p"):
+                    was_saved = self.remote_cursor_saved
                     self.remote_cursor_saved = False
                     self.remote_cursor_saved_at = None
                     self.deferred_repaint_after_decrc = False
                     need_repaint = True
+                    if was_saved:
+                        decsc_released = True
                     if out is not None:
                         out.extend(seq)
+                        if was_saved and decsc_release_pos is None:
+                            decsc_release_pos = len(out)
                     continue
 
                 # SCOSC / SCORC
@@ -1606,6 +1621,7 @@ class HudStreamSanitizer:
                         out.extend(seq)
                     continue
                 if params_raw == b"" and final == ord("u"):
+                    was_saved = self.remote_cursor_saved
                     self.remote_cursor_saved = False
                     self.remote_cursor_saved_at = None
                     decsc_released = True
@@ -1614,6 +1630,8 @@ class HudStreamSanitizer:
                         self.deferred_repaint_after_decrc = False
                     if out is not None:
                         out.extend(seq)
+                        if was_saved and decsc_release_pos is None:
+                            decsc_release_pos = len(out)
                     continue
 
                 # DECSTBM: ESC [ r | ESC [ ; r | ESC [ top r | ESC [ top ; bot r
@@ -1714,6 +1732,7 @@ class HudStreamSanitizer:
             alt_screen_changed=alt_changed,
             decsc_released=decsc_released,
             osc133_b_positions=tuple(osc_positions),
+            decsc_release_pos=decsc_release_pos,
         )
 
 
@@ -2296,6 +2315,8 @@ class HudTerminalMux:
         self._entered = False
         self._left = False
         self._dormant_small_tty = self.rows < MIN_HUD_ROWS or self.cols < MIN_HUD_COLS
+        self._pending_dormant_teardown = False
+        self._resize_observer: Callable[[int, int], None] | None = None
         self._hud_dirty = False
         self._stale_hud_rows: set[int] = set()
         self._needs_full_resync = False
@@ -2424,6 +2445,14 @@ class HudTerminalMux:
         with self._lock, contextlib.suppress(HudWriteStalledError):
             self._write_all_locked(payload)
 
+    def set_resize_observer(
+        self,
+        observer: Callable[[int, int], None] | None,
+    ) -> None:
+        """Register or clear a callback invoked outside _lock on every resize (rows, cols)."""
+        with self._lock:
+            self._resize_observer = observer
+
     def set_row_overlay(self, renderer: Callable[[int], bytes] | None) -> None:
         """Install or clear a pure row-R overlay renderer (int cols -> bytes)."""
         with self._lock:
@@ -2431,6 +2460,13 @@ class HudTerminalMux:
             self._hud_dirty = True
             if renderer is not None:
                 self._copilot_status_msg = ""
+                if (
+                    self._dormant_small_tty
+                    and self._pending_dormant_teardown
+                    and self._entered
+                    and not self._left
+                ):
+                    self._drain_pending_dormant_teardown_locked()
             else:
                 self._local_overlay_sanitizer.reset_tail()
             self._refresh_hud_locked(force=True)
@@ -2565,7 +2601,7 @@ class HudTerminalMux:
                     if self.sanitizer.deferred_repaint_after_decrc:
                         self.sanitizer.deferred_repaint_after_decrc = False
                         self._hud_dirty = True
-                    should_refresh = self._hud_dirty
+                    should_refresh = self._hud_dirty or bool(self._stale_hud_rows)
                 else:
                     self._arm_decsc_timer_locked(max(0.001, DECSC_ORPHAN_TTL_SECONDS - (now - saved_at)))
         if should_refresh:
@@ -2787,26 +2823,100 @@ class HudTerminalMux:
             return renderer(self.cols)
         return self._render_hud_line_locked()
 
-    def _build_repaint_block_locked(self) -> bytes:
-        hud_bytes = self._render_active_bar_locked()
-        self._last_rendered_frame = hud_bytes
+    def _build_stale_clear_prefix_locked(self) -> bytes:
+        rows_to_clear = sorted(r for r in self._stale_hud_rows if 1 <= r <= self.rows)
+        if not rows_to_clear:
+            return b""
         margin_end = max(1, self.rows - 1)
-        header = f"\x1b7\x1b[1;{margin_end}r\x1b[?6l\x1b[{self.rows};1H".encode("ascii")
-        return header + hud_bytes + b"\x1b8"
+        return (
+            f"\x1b7\x1b[0m\x1b[1;{margin_end}r\x1b[?6l".encode("ascii")
+            + b"".join(f"\x1b[{r};1H\x1b[2K".encode("ascii") for r in rows_to_clear)
+            + b"\x1b8"
+        )
+
+    def _drain_pending_dormant_teardown_locked(self) -> None:
+        if not (
+            self._dormant_small_tty
+            and self._pending_dormant_teardown
+            and self._entered
+            and not self._left
+        ):
+            return
+        rows_to_clear = sorted(r for r in self._stale_hud_rows if 1 <= r <= self.rows)
+        pre_sync = (
+            False
+            if (self._row_overlay_renderer is not None)
+            else self.sanitizer.remote_sync_output_active
+        )
+        frame = (
+            (b"\x1b[?2026h" if not pre_sync else b"")
+            + b"\x1b7\x1b[0m\x1b[r\x1b[?6l"
+            + b"".join(f"\x1b[{r};1H\x1b[2K".encode("ascii") for r in rows_to_clear)
+            + b"\x1b8"
+            + (b"\x1b[?2026l" if not pre_sync else b"")
+        )
+        try:
+            self._write_all_locked(frame)
+        except HudWriteStalledError:
+            pass
+        else:
+            self._last_rendered_frame = b""
+            self._stale_hud_rows.clear()
+            self._pending_dormant_teardown = False
+
+    def _prepare_repaint_block_locked(
+        self,
+        *,
+        force_clear_row_r: bool = False,
+        include_stale_clears: bool = True,
+    ) -> tuple[bytes, bytes]:
+        hud_bytes = self._render_active_bar_locked()
+        margin_end = max(1, self.rows - 1)
+        if include_stale_clears and (force_clear_row_r or bool(self._stale_hud_rows)):
+            rows_to_clear = sorted(r for r in self._stale_hud_rows if 1 <= r < self.rows)
+            block = (
+                f"\x1b7\x1b[0m\x1b[1;{margin_end}r\x1b[?6l".encode("ascii")
+                + b"".join(f"\x1b[{r};1H\x1b[2K".encode("ascii") for r in rows_to_clear)
+                + f"\x1b[{self.rows};1H\x1b[2K".encode("ascii")
+                + hud_bytes
+                + b"\x1b8"
+            )
+        else:
+            block = (
+                f"\x1b7\x1b[1;{margin_end}r\x1b[?6l\x1b[{self.rows};1H".encode("ascii")
+                + hud_bytes
+                + b"\x1b8"
+            )
+        return block, hud_bytes
+
+    def _commit_repaint_locked(self, hud_bytes: bytes) -> None:
+        self._last_rendered_frame = hud_bytes
+        self._hud_dirty = False
+        self._stale_hud_rows.clear()
+        self._pending_dormant_teardown = False
+
+    def _build_repaint_block_locked(self) -> bytes:
+        block, _hud_bytes = self._prepare_repaint_block_locked()
+        return block
 
     def _emit_enter_locked(self) -> None:
+        self._hud_dirty = True
         margin_end = max(1, self.rows - 1)
         hud_bytes = self._render_active_bar_locked()
-        self._last_rendered_frame = hud_bytes
         frame = (
             b"\x1b[?2026h\r\n\x1b[A\x1b7"
             + f"\x1b[1;{margin_end}r\x1b[?6l\x1b[{self.rows};1H".encode("ascii")
             + hud_bytes
             + b"\x1b8\x1b[?2026l"
         )
-        self._hud_dirty = False
-        with contextlib.suppress(HudWriteStalledError):
+        try:
             self._write_all_locked(frame)
+        except HudWriteStalledError:
+            pass
+        else:
+            self._last_rendered_frame = hud_bytes
+            self._hud_dirty = False
+            self._pending_dormant_teardown = False
 
     # --- Lifecycle & Stream I/O ---
 
@@ -2826,13 +2936,26 @@ class HudTerminalMux:
         with self._lock:
             self._cancel_decsc_timer_locked()
             self._row_overlay_renderer = None
+            self._resize_observer = None
             if self._left or not self._entered:
                 self._left = True
                 return
             self._left = True
-            frame = f"\x1b[?2026h\x1b[r\x1b[{self.rows};1H\x1b[2K\x1b[0m\x1b[?2026l".encode("ascii")
-            with contextlib.suppress(HudWriteStalledError, OSError):
-                self._write_all_locked(frame)
+            rows_to_clear = sorted(
+                {r for r in self._stale_hud_rows if 1 <= r <= self.rows}
+                | ({self.rows} if not self._dormant_small_tty else set())
+            )
+            frame = bytearray(b"\x1b[?2026h\x1b[0m\x1b[r\x1b[?6l")
+            for r in rows_to_clear:
+                frame.extend(f"\x1b[{r};1H\x1b[2K".encode("ascii"))
+            frame.extend(b"\x1b[0m\x1b[?2026l")
+            try:
+                self._write_all_locked(bytes(frame))
+            except (HudWriteStalledError, OSError):
+                pass
+            else:
+                self._stale_hud_rows.clear()
+                self._pending_dormant_teardown = False
 
     def consume_vertical_jump(self) -> bool:
         with self._lock:
@@ -2846,6 +2969,14 @@ class HudTerminalMux:
             return
         with self._lock:
             if not self._entered or self._left or self._dormant_small_tty:
+                if (
+                    self._dormant_small_tty
+                    and self._pending_dormant_teardown
+                    and self._entered
+                    and not self._left
+                    and not (self._modal_suspended and self._modal_reset_scroll_region)
+                ):
+                    self._drain_pending_dormant_teardown_locked()
                 with contextlib.suppress(HudWriteStalledError):
                     self._write_all_locked(data)
                 return
@@ -2855,15 +2986,24 @@ class HudTerminalMux:
             if not res.data:
                 return
             margin_end = max(1, self.rows - 1)
+            stale_prefix = self._build_stale_clear_prefix_locked()
+            self._hud_dirty = True
+            repaint_block, hud_bytes = self._prepare_repaint_block_locked(
+                include_stale_clears=not bool(stale_prefix)
+            )
             frame = (
                 b"\x1b[?2026h"
-                + f"\x1b7\x1b[1;{margin_end}r\x1b[?6l\x1b8".encode("ascii")
+                + (stale_prefix or f"\x1b7\x1b[1;{margin_end}r\x1b[?6l\x1b8".encode("ascii"))
                 + res.data
-                + self._build_repaint_block_locked()
+                + repaint_block
                 + b"\x1b[?2026l"
             )
-            with contextlib.suppress(HudWriteStalledError):
+            try:
                 self._write_all_locked(frame)
+            except HudWriteStalledError:
+                pass
+            else:
+                self._commit_repaint_locked(hud_bytes)
 
     def write_remote_output(self, data: bytes) -> None:
         """Thread-safe sanitized write of remote PTY output (non-blocking 256 KiB modal backlog)."""
@@ -2894,6 +3034,14 @@ class HudTerminalMux:
                 return
 
             if not self._entered or self._left or self._dormant_small_tty:
+                if (
+                    self._dormant_small_tty
+                    and self._pending_dormant_teardown
+                    and self._entered
+                    and not self._left
+                    and not (self._modal_suspended and self._modal_reset_scroll_region)
+                ):
+                    self._drain_pending_dormant_teardown_locked()
                 res_dorm = self.sanitizer.advance_state_only(data, now=self._clock())
                 if self._ingest_osc133_positions_locked(res_dorm.osc133_b_positions):
                     self._hud_dirty = True
@@ -2903,6 +3051,7 @@ class HudTerminalMux:
 
             now = self._clock()
             pre_sync = self.sanitizer.remote_sync_output_active
+            pre_decsc_blocking = self._is_decsc_blocking(now)
             res = self.sanitizer.sanitize(data, now=now)
             osc_changed = self._ingest_osc133_positions_locked(res.osc133_b_positions)
             if osc_changed:
@@ -2910,7 +3059,13 @@ class HudTerminalMux:
             if res.saw_vertical_jump:
                 self._last_saw_vertical_jump = True
             decsc_blocking = self._is_decsc_blocking(now)
-            if self.sanitizer.remote_cursor_saved:
+            want_repaint = (
+                res.need_repaint
+                or self._hud_dirty
+                or bool(self._stale_hud_rows)
+                or osc_changed
+            )
+            if self.sanitizer.remote_cursor_saved or (decsc_blocking and want_repaint):
                 self._arm_decsc_timer_locked()
             else:
                 self._cancel_decsc_timer_locked()
@@ -2918,24 +3073,54 @@ class HudTerminalMux:
             frame = bytearray()
             if not pre_sync:
                 frame.extend(b"\x1b[?2026h")
-            frame.extend(res.data)
-            if res.need_repaint or (res.decsc_released and self._hud_dirty) or (osc_changed and not decsc_blocking):
-                frame.extend(self._build_repaint_block_locked())
-                self._hud_dirty = False
+
+            prefix_emitted = False
+            if self._stale_hud_rows and not decsc_blocking:
+                stale_prefix = self._build_stale_clear_prefix_locked()
+                if stale_prefix:
+                    if not pre_decsc_blocking:
+                        frame.extend(stale_prefix)
+                        frame.extend(res.data)
+                        prefix_emitted = True
+                    elif res.decsc_released and res.decsc_release_pos is not None:
+                        pos = res.decsc_release_pos
+                        frame.extend(res.data[:pos])
+                        frame.extend(stale_prefix)
+                        frame.extend(res.data[pos:])
+                        prefix_emitted = True
+                    else:
+                        frame.extend(res.data)
+                else:
+                    frame.extend(res.data)
+            else:
+                frame.extend(res.data)
+
+            committed_hud_bytes: bytes | None = None
+            if want_repaint and not decsc_blocking:
+                self._hud_dirty = True
+                repaint_block, committed_hud_bytes = self._prepare_repaint_block_locked(
+                    include_stale_clears=not prefix_emitted
+                )
+                frame.extend(repaint_block)
             if not self.sanitizer.remote_sync_output_active:
                 frame.extend(b"\x1b[?2026l")
 
-            with contextlib.suppress(HudWriteStalledError):
+            try:
                 self._write_all_locked(bytes(frame))
+            except HudWriteStalledError:
+                pass
+            else:
+                if committed_hud_bytes is not None:
+                    self._commit_repaint_locked(committed_hud_bytes)
 
     def _refresh_hud_locked(self, *, force: bool = False) -> None:
         overlay_owns_row_r = self._row_overlay_renderer is not None
-        if (
-            not self._entered
-            or self._left
-            or self._dormant_small_tty
-            or (self._modal_suspended and not overlay_owns_row_r)
-        ):
+        if not self._entered or self._left or (self._modal_suspended and not overlay_owns_row_r):
+            self._hud_dirty = True
+            return
+        if self._dormant_small_tty:
+            if self._pending_dormant_teardown:
+                self._drain_pending_dormant_teardown_locked()
             self._hud_dirty = True
             return
         now = self._clock()
@@ -2943,23 +3128,25 @@ class HudTerminalMux:
             self._hud_dirty = True
             self._arm_decsc_timer_locked()
             return
-        hud_bytes = self._render_active_bar_locked()
-        if not force and not self._hud_dirty and hud_bytes == self._last_rendered_frame:
+        has_pending = self._hud_dirty or bool(self._stale_hud_rows)
+        self._hud_dirty = True
+        repaint_block, hud_bytes = self._prepare_repaint_block_locked()
+        if not force and not has_pending and hud_bytes == self._last_rendered_frame:
+            self._hud_dirty = False
             return
-        self._last_rendered_frame = hud_bytes
-        self._hud_dirty = False
-        margin_end = max(1, self.rows - 1)
         pre_sync = False if overlay_owns_row_r else self.sanitizer.remote_sync_output_active
         frame = bytearray()
         if not pre_sync:
             frame.extend(b"\x1b[?2026h")
-        frame.extend(f"\x1b7\x1b[1;{margin_end}r\x1b[?6l\x1b[{self.rows};1H".encode("ascii"))
-        frame.extend(hud_bytes)
-        frame.extend(b"\x1b8")
+        frame.extend(repaint_block)
         if not pre_sync:
             frame.extend(b"\x1b[?2026l")
-        with contextlib.suppress(HudWriteStalledError):
+        try:
             self._write_all_locked(bytes(frame))
+        except HudWriteStalledError:
+            pass
+        else:
+            self._commit_repaint_locked(hud_bytes)
 
     def refresh_hud(self, *, force: bool = False) -> None:
         """Event-driven repaint of row R, deferring when DECSC is active."""
@@ -2967,71 +3154,131 @@ class HudTerminalMux:
             self._refresh_hud_locked(force=force)
 
     def on_terminal_resize(self, new_rows: int, new_cols: int) -> tuple[int, int]:
-        """Handle resize atomically, clearing old_R <= new_R and managing < 8x40 dormant mode."""
+        """Handle resize atomically, clearing ghost rows and managing < 8x40 dormant mode."""
+        observer: Callable[[int, int], None] | None = None
+        obs_r = 1
+        obs_c = 1
         with self._lock:
-            old_r = self.rows
+            old_r, old_c = self.rows, self.cols
+            overlay_owns_row_r = self._row_overlay_renderer is not None
+            was_active_bar = (
+                self._entered
+                and not self._left
+                and not self._dormant_small_tty
+                and not (self._modal_suspended and self._modal_reset_scroll_region)
+            )
+            had_uncleaned_bar = was_active_bar or self._pending_dormant_teardown
+            rendered_w = (
+                _display_width(
+                    _ANSI_STRIP_RE.sub(
+                        "", self._last_rendered_frame.decode("utf-8", errors="replace")
+                    )
+                )
+                if self._last_rendered_frame
+                else 0
+            )
+            old_bar_w = max(1, old_c - 1, rendered_w)
+            sweep_grow_band = overlay_owns_row_r or (
+                self._modal_suspended and not self._modal_reset_scroll_region
+            )
+
             self.rows = max(1, int(new_rows))
             self.cols = max(1, int(new_cols))
             self.sanitizer.rows = self.rows
             self.sanitizer.cols = self.cols
             self._local_overlay_sanitizer.rows = self.rows
             self._local_overlay_sanitizer.cols = self.cols
-            overlay_owns_row_r = self._row_overlay_renderer is not None
+            observer = self._resize_observer
+            obs_r = self.rows
+            obs_c = self.cols
+
+            if had_uncleaned_bar:
+                wrap_rows = max(1, (old_bar_w + self.cols - 1) // self.cols)
+                wrap_start = max(1, self.rows - wrap_rows + 1)
+                self._stale_hud_rows.update(range(wrap_start, self.rows))
+                self._stale_hud_rows.add(self.rows)
+                if self.rows > old_r:
+                    grow_start = max(1, old_r)
+                    if sweep_grow_band:
+                        self._stale_hud_rows.update(range(grow_start, self.rows))
+                    else:
+                        self._stale_hud_rows.update(
+                            range(grow_start, min(self.rows, grow_start + wrap_rows))
+                        )
 
             if self.rows < MIN_HUD_ROWS or self.cols < MIN_HUD_COLS:
                 if not self._dormant_small_tty:
                     self._dormant_small_tty = True
                     self._cancel_decsc_timer_locked()
-                    if self._entered and not self._left and (not self._modal_suspended or overlay_owns_row_r):
-                        rows_to_clear = {r for r in self._stale_hud_rows if 1 <= r <= self.rows}
-                        if 1 <= old_r <= self.rows:
-                            rows_to_clear.add(old_r)
-                        self._stale_hud_rows.clear()
-                        frame = bytearray(b"\x1b[?2026h\x1b[r")
-                        for r in sorted(rows_to_clear):
-                            frame.extend(f"\x1b[{r};1H\x1b[2K".encode("ascii"))
-                        frame.extend(b"\x1b[0m\x1b[?2026l")
-                        with contextlib.suppress(HudWriteStalledError):
-                            self._write_all_locked(bytes(frame))
-                return self.rows, self.cols
-
-            if self._dormant_small_tty:
+                    if self._entered and not self._left:
+                        self._hud_dirty = True
+                    if had_uncleaned_bar:
+                        self._pending_dormant_teardown = True
+                if not self._modal_suspended or overlay_owns_row_r:
+                    self._drain_pending_dormant_teardown_locked()
+                ret = (self.rows, self.cols)
+            elif self._dormant_small_tty:
                 self._dormant_small_tty = False
                 if self._entered and not self._left and (not self._modal_suspended or overlay_owns_row_r):
-                    self._emit_enter_locked()
-                return self.rows - 1, self.cols
-
-            if old_r != self.rows and 1 <= old_r <= self.rows:
-                self._stale_hud_rows.add(old_r)
-            if (self._modal_suspended and not overlay_owns_row_r) or not self._entered or self._left:
+                    self._hud_dirty = True
+                    if self._stale_hud_rows or self._pending_dormant_teardown:
+                        pre_sync = (
+                            False
+                            if overlay_owns_row_r
+                            else self.sanitizer.remote_sync_output_active
+                        )
+                        repaint_block, hud_bytes = self._prepare_repaint_block_locked(
+                            force_clear_row_r=True
+                        )
+                        frame = (
+                            (b"\x1b[?2026h" if not pre_sync else b"")
+                            + repaint_block
+                            + (b"\x1b[?2026l" if not pre_sync else b"")
+                        )
+                        try:
+                            self._write_all_locked(frame)
+                        except HudWriteStalledError:
+                            pass
+                        else:
+                            self._commit_repaint_locked(hud_bytes)
+                    else:
+                        self._emit_enter_locked()
+                else:
+                    self._pending_dormant_teardown = False
+                    self._hud_dirty = True
+                ret = (self.rows - 1, self.cols)
+            elif (self._modal_suspended and not overlay_owns_row_r) or not self._entered or self._left:
                 self._hud_dirty = True
-                return self.rows - 1, self.cols
-            if not overlay_owns_row_r and self._is_decsc_blocking(self._clock()):
+                ret = (self.rows - 1, self.cols)
+            elif not overlay_owns_row_r and self._is_decsc_blocking(self._clock()):
                 self._hud_dirty = True
                 self._arm_decsc_timer_locked()
-                return self.rows - 1, self.cols
+                ret = (self.rows - 1, self.cols)
+            else:
+                self._hud_dirty = True
+                pre_sync = (
+                    False if overlay_owns_row_r else self.sanitizer.remote_sync_output_active
+                )
+                repaint_block, hud_bytes = self._prepare_repaint_block_locked(
+                    force_clear_row_r=True
+                )
+                frame = (
+                    (b"\x1b[?2026h" if not pre_sync else b"")
+                    + repaint_block
+                    + (b"\x1b[?2026l" if not pre_sync else b"")
+                )
+                try:
+                    self._write_all_locked(frame)
+                except HudWriteStalledError:
+                    pass
+                else:
+                    self._commit_repaint_locked(hud_bytes)
+                ret = (self.rows - 1, self.cols)
 
-            rows_to_clear = sorted(r for r in self._stale_hud_rows if 1 <= r <= self.rows)
-            self._stale_hud_rows.clear()
-            pre_sync = False if overlay_owns_row_r else self.sanitizer.remote_sync_output_active
-            frame = bytearray()
-            if not pre_sync:
-                frame.extend(b"\x1b[?2026h")
-            frame.extend(b"\x1b7")
-            for r in rows_to_clear:
-                frame.extend(f"\x1b[{r};1H\x1b[2K".encode("ascii"))
-            hud_bytes = self._render_active_bar_locked()
-            self._last_rendered_frame = hud_bytes
-            self._hud_dirty = False
-            margin_end = max(1, self.rows - 1)
-            frame.extend(f"\x1b[1;{margin_end}r\x1b[?6l\x1b[{self.rows};1H".encode("ascii"))
-            frame.extend(hud_bytes)
-            frame.extend(b"\x1b8")
-            if not pre_sync:
-                frame.extend(b"\x1b[?2026l")
-            with contextlib.suppress(HudWriteStalledError):
-                self._write_all_locked(bytes(frame))
-            return self.rows - 1, self.cols
+        if observer is not None:
+            with contextlib.suppress(Exception):
+                observer(obs_r, obs_c)
+        return ret
 
     def suspend_for_modal(self, *, reset_scroll_region: bool = False) -> None:
         """Pause HUD rendering and buffer incoming remote output up to 256 KiB."""
@@ -3046,10 +3293,40 @@ class HudTerminalMux:
             self._modal_output_backlog.clear()
             self._modal_backlog_truncated = False
             self._cancel_decsc_timer_locked()
-            if reset_scroll_region and self._entered and not self._left and not self._dormant_small_tty:
-                frame = f"\x1b[?2026h\x1b[r\x1b[{self.rows};1H\x1b[2K\x1b[0m\x1b[?2026l".encode("ascii")
-                with contextlib.suppress(HudWriteStalledError):
-                    self._write_all_locked(frame)
+            if (
+                reset_scroll_region
+                and self._entered
+                and not self._left
+                and (
+                    not self._dormant_small_tty
+                    or self._pending_dormant_teardown
+                    or bool(self._stale_hud_rows)
+                )
+            ):
+                rows_to_clear = sorted(
+                    {r for r in self._stale_hud_rows if 1 <= r <= self.rows}
+                    | ({self.rows} if not self._dormant_small_tty else set())
+                )
+                pre_sync = self.sanitizer.remote_sync_output_active
+                frame = bytearray()
+                if not pre_sync:
+                    frame.extend(b"\x1b[?2026h")
+                frame.extend(b"\x1b7\x1b[0m\x1b[r\x1b[?6l")
+                for r in rows_to_clear:
+                    frame.extend(f"\x1b[{r};1H\x1b[2K".encode("ascii"))
+                frame.extend(b"\x1b8")
+                if not pre_sync:
+                    frame.extend(b"\x1b[?2026l")
+                try:
+                    self._write_all_locked(bytes(frame))
+                except HudWriteStalledError:
+                    if not self._dormant_small_tty:
+                        self._stale_hud_rows.add(self.rows)
+                    self._modal_reset_scroll_region = False
+                else:
+                    self._last_rendered_frame = b""
+                    self._stale_hud_rows.clear()
+                    self._pending_dormant_teardown = False
 
     def resume_from_modal(self) -> None:
         """Reconcile dropped-prefix state, flush <= 256 KiB backlog, restore margins, and repaint."""
@@ -3073,6 +3350,18 @@ class HudTerminalMux:
 
             if self._dormant_small_tty:
                 frame = bytearray()
+                drained_dormant = False
+                if self._pending_dormant_teardown or self._stale_hud_rows:
+                    drained_dormant = True
+                    rows_to_clear = sorted(r for r in self._stale_hud_rows if 1 <= r <= self.rows)
+                    if not pre_sync:
+                        frame.extend(b"\x1b[?2026h")
+                    frame.extend(b"\x1b7\x1b[0m\x1b[r\x1b[?6l")
+                    for r in rows_to_clear:
+                        frame.extend(f"\x1b[{r};1H\x1b[2K".encode("ascii"))
+                    frame.extend(b"\x1b8")
+                    if not pre_sync:
+                        frame.extend(b"\x1b[?2026l")
                 if truncated:
                     frame.extend(_TRUNCATION_MARKER)
                 if backlog:
@@ -3081,17 +3370,29 @@ class HudTerminalMux:
                         self._hud_dirty = True
                     frame.extend(backlog)
                 if frame:
-                    with contextlib.suppress(HudWriteStalledError):
+                    try:
                         self._write_all_locked(bytes(frame))
+                    except HudWriteStalledError:
+                        pass
+                    else:
+                        if drained_dormant:
+                            self._last_rendered_frame = b""
+                            self._stale_hud_rows.clear()
+                            self._pending_dormant_teardown = False
                 return
 
             frame = bytearray()
             if not pre_sync:
                 frame.extend(b"\x1b[?2026h")
 
+            if truncated and post_drop_alt != pre_alt:
+                frame.extend(b"\x1b[?1049h" if post_drop_alt else b"\x1b[?1049l")
+
+            stale_prefix = self._build_stale_clear_prefix_locked()
+            if stale_prefix:
+                frame.extend(stale_prefix)
+
             if truncated:
-                if post_drop_alt != pre_alt:
-                    frame.extend(b"\x1b[?1049h" if post_drop_alt else b"\x1b[?1049l")
                 margin_end = max(1, self.rows - 1)
                 frame.extend(b"\x1b[0m" + f"\x1b[1;{margin_end}r".encode("ascii"))
                 frame.extend(_TRUNCATION_MARKER)
@@ -3108,10 +3409,17 @@ class HudTerminalMux:
                 if self.sanitizer.remote_cursor_saved:
                     self._arm_decsc_timer_locked()
 
-            frame.extend(self._build_repaint_block_locked())
-            self._hud_dirty = False
+            self._hud_dirty = True
+            repaint_block, hud_bytes = self._prepare_repaint_block_locked(
+                include_stale_clears=not bool(stale_prefix)
+            )
+            frame.extend(repaint_block)
             if not self.sanitizer.remote_sync_output_active:
                 frame.extend(b"\x1b[?2026l")
 
-            with contextlib.suppress(HudWriteStalledError):
+            try:
                 self._write_all_locked(bytes(frame))
+            except HudWriteStalledError:
+                pass
+            else:
+                self._commit_repaint_locked(hud_bytes)

@@ -17,9 +17,12 @@ from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
 from rich.console import Console
 from rich.panel import Panel
+from rich.style import Style
+from rich.theme import Theme
 
 from connpy.utils import log_cleaner
 
+from .. import printer as _printer_mod
 from ..printer import connpy_theme, get_active_styles
 from .hud_mux import (
     AsyncRawStdinReader,
@@ -40,6 +43,7 @@ __all__ = [
 ]
 
 _UTC = datetime.timezone.utc  # noqa: UP017
+_INITIAL_CONNPY_THEME = connpy_theme
 
 _SLASH_COMMANDS: tuple[str, ...] = (
     "/os",
@@ -122,6 +126,37 @@ def format_insert_without_enter(
     if proto == "local" or bool(os_tokens & _POSIX_OS_NAMES):
         return " && ".join(clean), ""
     return clean[0], f"✓ Inserted 1/{len(clean)} commands (use [e] for multi-line)"
+
+
+def _extract_color_hex_or_name(style: Style | None, fallback: str) -> str:
+    if style and style.color and not style.color.is_default:
+        return style.color.triplet.hex if style.color.triplet else style.color.name
+    return fallback
+
+
+def _build_active_rich_theme(config: Any = None) -> Theme:
+    # Tier 1: Explicit test monkeypatch on terminal_ui.connpy_theme
+    if connpy_theme is not _INITIAL_CONNPY_THEME:
+        return connpy_theme
+    # Tier 2: Runtime printer.apply_theme(...) active on thread
+    with contextlib.suppress(Exception):
+        local_theme = getattr(_printer_mod._get_local(), "theme", None)
+        if isinstance(local_theme, Theme) and local_theme is not _INITIAL_CONNPY_THEME:
+            return local_theme
+    # Tier 3: Per-instance config['theme'] or _global_active_styles
+    with contextlib.suppress(Exception):
+        active = get_active_styles(config)
+        if isinstance(active, dict):
+            valid_styles: dict[str, str] = {}
+            for k, v in active.items():
+                if isinstance(k, str) and isinstance(v, str) and v.strip():
+                    with contextlib.suppress(Exception):
+                        Style.parse(v.strip())
+                        valid_styles[k] = v.strip()
+            if valid_styles:
+                return Theme(valid_styles)
+    # Tier 4: Default connpy_theme
+    return connpy_theme
 
 
 def _resolve_palette(hud_mux: Any = None, config: Any = None) -> HudPalette:
@@ -446,10 +481,11 @@ class CopilotInterface:
         self.session_state.setdefault('last_total_cmds', None)
         self.session_state.setdefault('last_total_lines', None)
 
+        active_theme = _build_active_rich_theme(config)
         if rich_file:
-            self.console = Console(theme=connpy_theme, force_terminal=True, file=rich_file)
+            self.console = Console(theme=active_theme, force_terminal=True, file=rich_file)
         else:
-            self.console = Console(theme=connpy_theme)
+            self.console = Console(theme=active_theme)
 
     def _sync_session_context(self, state: dict):
         """Persist current context mode, depth, total commands, and total lines into session_state."""
@@ -460,15 +496,35 @@ class CopilotInterface:
         self.session_state['last_total_lines'] = state['total_lines']
 
     def _get_theme_color(self, style_name: str, fallback: str = "white") -> str:
-        """Extract Hex or ANSI color name from the active rich theme."""
+        """Extract Hex or ANSI color name from the active rich theme using 4-tier precedence."""
         try:
+            # Tier 1: Explicit test monkeypatch on terminal_ui.connpy_theme
+            if connpy_theme is not _INITIAL_CONNPY_THEME:
+                style = connpy_theme.styles.get(style_name)
+                if style is not None:
+                    return _extract_color_hex_or_name(style, fallback)
+                return fallback
+            # Tier 2: Runtime printer.apply_theme(...) active on thread
+            local_theme = getattr(_printer_mod._get_local(), "theme", None)
+            if isinstance(local_theme, Theme) and local_theme is not _INITIAL_CONNPY_THEME:
+                style = local_theme.styles.get(style_name)
+                if style is not None:
+                    return _extract_color_hex_or_name(style, fallback)
+            # Tier 3: Per-instance self.config["theme"] or _global_active_styles
+            active = get_active_styles(getattr(self, "config", None))
+            spec = active.get(style_name) if isinstance(active, dict) else None
+            if isinstance(spec, str) and spec.strip():
+                try:
+                    style = Style.parse(spec.strip())
+                except Exception:  # noqa: BLE001
+                    style = None
+                if style is not None:
+                    return _extract_color_hex_or_name(style, fallback)
+            # Tier 4: Default connpy_theme / fallback
             style = connpy_theme.styles.get(style_name)
-            if style and style.color:
-                # If it's a standard color like 'green', Rich might return its hex triplet
-                if style.color.is_default: return fallback
-                return style.color.triplet.hex if style.color.triplet else style.color.name
-        except: pass
-        return fallback
+            return _extract_color_hex_or_name(style, fallback)
+        except Exception:  # noqa: BLE001
+            return fallback
 
     def _init_context_state(
         self,
@@ -710,11 +766,21 @@ class CopilotInterface:
         loop = asyncio.get_running_loop()
         scroll_writer = _HudScrollRegionWriter(hud_mux)
         scroll_console = Console(
-            theme=connpy_theme,
+            theme=_build_active_rich_theme(self.config),
             force_terminal=True,
             file=scroll_writer,
             width=max(20, hud_mux.cols - 1),
         )
+
+        def _sync_scroll_console_width(cols_override: int | None = None) -> int:
+            raw_cols = cols_override if cols_override is not None else getattr(hud_mux, "cols", 80)
+            target_w = max(20, int(raw_cols or 80) - 1)
+            if scroll_console.width != target_w:
+                scroll_console.width = target_w
+            return target_w
+
+        if hasattr(hud_mux, "set_resize_observer"):
+            hud_mux.set_resize_observer(lambda _r, c: _sync_scroll_console_width(c))
 
         def _finalize_mission_hud(reason: str = "completed", final_guide: str = "") -> None:
             mission = self.session_state.get("mission", {})
@@ -1365,6 +1431,7 @@ class CopilotInterface:
                     role_label = "Architect" if active_persona == "architect" else "Engineer"
                     active_buffer = self._get_active_context_buffer(raw_bytes, buffer, blocks, state)
 
+                    _sync_scroll_console_width()
                     first_chunk = True
                     md_parser = IncrementalMarkdownParser(console=scroll_console)
 
@@ -1377,6 +1444,7 @@ class CopilotInterface:
                         nonlocal first_chunk
                         if not text:
                             return
+                        _sync_scroll_console_width()
                         if first_chunk:
                             scroll_console.print(
                                 Rule(
@@ -1450,6 +1518,7 @@ class CopilotInterface:
                             await cancel_watch_task
                         if not first_chunk:
                             with contextlib.suppress(Exception):
+                                _sync_scroll_console_width()
                                 md_parser.flush()
                         with contextlib.suppress(Exception):
                             scroll_writer.flush()
@@ -1461,11 +1530,13 @@ class CopilotInterface:
                         return "silent_cancel", None, None
 
                     if not first_chunk:
+                        _sync_scroll_console_width()
                         scroll_console.print(Rule(style=persona_color))
                         scroll_writer.flush()
 
                     if not result or result.get("error"):
                         if result and result.get("error"):
+                            _sync_scroll_console_width()
                             c_err = self._get_theme_color("error", fallback="red")
                             scroll_console.print(f"[{c_err}]Error: {result['error']}[/{c_err}]")
                             scroll_writer.flush()
@@ -1475,6 +1546,7 @@ class CopilotInterface:
                         return "silent_cancel", None, None
 
                     if first_chunk and result.get("guide"):
+                        _sync_scroll_console_width()
                         scroll_console.print(
                             Panel(
                                 Markdown(result["guide"]),
@@ -1512,6 +1584,7 @@ class CopilotInterface:
                     )
                     style_color = self._get_theme_color(risk_style, fallback="green")
                     cmd_text = "\n".join(f"  {i + 1}. {c}" for i, c in enumerate(commands))
+                    _sync_scroll_console_width()
                     scroll_console.print(
                         Panel(
                             cmd_text,
@@ -1532,17 +1605,15 @@ class CopilotInterface:
                         ecur = len(ebuf)
 
                         def _paint_edit(cur_buf: str, cur_pos: int) -> None:
-                            eprefix = "Edit [Enter ok · ^J ⏎]: " if hud_mux.cols >= 55 else "Edit: "
-
                             def _render_edit(
                                 cols: int,
-                                _p: str = eprefix,
                                 _b: str = cur_buf,
                                 _pos: int = cur_pos,
                             ) -> bytes:
                                 pal = _cur_pal()
+                                eprefix = "Edit [Enter ok · ^J ⏎]: " if cols >= 55 else "Edit: "
                                 return _render_sliding_line_overlay(
-                                    _p,
+                                    eprefix,
                                     _b,
                                     _pos,
                                     cols,
@@ -1769,6 +1840,9 @@ class CopilotInterface:
                                     _paint_range(rbuf, rcur, num_cmds=len(commands))
         finally:
             state["cancelled"] = True
+            if hasattr(hud_mux, "set_resize_observer"):
+                with contextlib.suppress(Exception):
+                    hud_mux.set_resize_observer(None)
             with contextlib.suppress(Exception):
                 scroll_writer.flush()
             if return_action not in ("send_all", "custom"):
@@ -2004,11 +2078,14 @@ class CopilotInterface:
                     return
                 mission['active'] = False
                 if reason == "completed":
-                    self.console.print("\n[bold green]🎉 Mission Completed[/bold green]")
+                    c_ok = self._get_theme_color("success", "green")
+                    self.console.print(f"\n[bold {c_ok}]🎉 Mission Completed[/bold {c_ok}]")
                 elif reason == "user_cancelled":
-                    self.console.print("\n[yellow]Mission cancelled by user.[/yellow]")
+                    c_warn = self._get_theme_color("warning", "yellow")
+                    self.console.print(f"\n[{c_warn}]Mission cancelled by user.[/{c_warn}]")
                 elif reason == "limit_reached":
-                    self.console.print("\n[yellow]Mission step limit reached.[/yellow]")
+                    c_warn = self._get_theme_color("warning", "yellow")
+                    self.console.print(f"\n[{c_warn}]Mission step limit reached.[/{c_warn}]")
 
                 final_notes = "\n".join(mission.get('scratchpad_notes', []))
                 guide = final_guide or mission.get('last_guide', '')
@@ -2058,7 +2135,8 @@ class CopilotInterface:
                             clean_question = question
                             mission['active'] = False
                             is_mission = False
-                            self.console.print(f"\n[bold cyan]🤖 Generating Final Mission Summary ({max_steps} steps reached)...[/bold cyan]")
+                            c_info_sum = self._get_theme_color("info", "cyan")
+                            self.console.print(f"\n[bold {c_info_sum}]🤖 Generating Final Mission Summary ({max_steps} steps reached)...[/bold {c_info_sum}]")
 
                 if is_mission:
                     goal = mission.get('goal', '')
@@ -2341,7 +2419,8 @@ class CopilotInterface:
                     except (KeyboardInterrupt, EOFError):
                         if mission.get('active', False):
                             mission['paused'] = True
-                            self.console.print("\n[yellow]⏸️  Mission Paused — Provide feedback to redirect, or type /cancel to abort.[/yellow]")
+                            c_warn = self._get_theme_color("warning", "yellow")
+                            self.console.print(f"\n[{c_warn}]⏸️  Mission Paused — Provide feedback to redirect, or type /cancel to abort.[/{c_warn}]")
                         self.console.print("")
                         return "continue", None, None
 
@@ -2354,7 +2433,8 @@ class CopilotInterface:
                 # User rejected/cancelled the commands
                 if mission.get('active', False):
                     mission['paused'] = True
-                    self.console.print("\n[yellow]⏸️  Mission Paused — Provide feedback to redirect, or type /cancel to abort.[/yellow]")
+                    c_warn = self._get_theme_color("warning", "yellow")
+                    self.console.print(f"\n[{c_warn}]⏸️  Mission Paused — Provide feedback to redirect, or type /cancel to abort.[/{c_warn}]")
                     
                 self.console.print("")
                 return "continue", None, None

@@ -822,7 +822,7 @@ class AIHandler:
                         rows.append([
                             name, 
                             cfg.get("url", ""), 
-                            "[green]Yes[/green]" if cfg.get("enabled", True) else "[red]No[/red]",
+                            "[success]Yes[/success]" if cfg.get("enabled", True) else "[error]No[/error]",
                             cfg.get("auto_load_on_os", "Any")
                         ])
                     printer.table("Configured MCP Servers", columns, rows)

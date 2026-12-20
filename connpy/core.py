@@ -3787,8 +3787,19 @@ class node:
                 if use_hud_micro:
                     _LOGGER.debug("HUD Copilot handler error: %s", e)
                     with suppress(Exception):
+                        pal = getattr(hud_mux, "palette", None)
+                        raw_err_sgr = (
+                            getattr(pal, "error_sgr", None) if pal is not None else None
+                        )
+                        err_sgr = (
+                            raw_err_sgr
+                            if isinstance(raw_err_sgr, str) and raw_err_sgr
+                            else "\x1b[31m"
+                        )
                         hud_mux.write_scroll_region_output(
-                            f"\r\n\x1b[31m[ERROR in Copilot Handler] {e}\x1b[39m\r\n".encode()
+                            f"\r\n{err_sgr}[ERROR in Copilot Handler] {e}\x1b[0m\r\n".encode(
+                                "utf-8", errors="replace"
+                            )
                         )
                 else:
                     import traceback
