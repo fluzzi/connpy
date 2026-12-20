@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import inspect
 import json
+import logging
 import math
 import queue
 import re
@@ -219,7 +220,21 @@ class NodeStub:
         req = connpy_pb2.FilterRequest(filter_str="")
         return from_value(self.stub.list_folders(req).data) or []
 
-    def _handle_remote_copilot(self, res, request_queue, response_queue, client_buffer_bytes, pause_generator, resume_generator, old_tty):
+    def _handle_remote_copilot(
+        self,
+        res,
+        request_queue,
+        response_queue,
+        client_buffer_bytes,
+        pause_generator,
+        resume_generator,
+        old_tty,
+        *,
+        hud_mux=None,
+        reinstall_signals_cb=None,
+        buffer_lock=None,
+        copilot_streaming_direct=None,
+    ):
         import asyncio
         import json
         import os
@@ -232,6 +247,8 @@ class NodeStub:
         from . import connpy_pb2
 
         pause_generator()
+        if hud_mux is not None:
+            hud_mux.suspend_for_modal(reset_scroll_region=True)
         
         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
         
@@ -246,6 +263,12 @@ class NodeStub:
         self.copilot_history = interface.history
         self.copilot_state = interface.session_state
         interface.session_state['banner_shown'] = False
+
+        def _snapshot_buffer() -> bytes:
+            if buffer_lock is not None:
+                with buffer_lock:
+                    return bytes(client_buffer_bytes)
+            return bytes(client_buffer_bytes)
 
         async def on_ai_call_remote(active_buffer, question, chunk_callback, merged_node_info):
             # Send request to server
@@ -271,7 +294,7 @@ class NodeStub:
             nonlocal blocks, node_info
             while True:
                 action, commands, custom_cmd = await interface.run_session(
-                    raw_bytes=bytes(client_buffer_bytes),
+                    raw_bytes=_snapshot_buffer(),
                     node_info=node_info,
                     on_ai_call=on_ai_call_remote,
                     blocks=blocks
@@ -291,305 +314,557 @@ class NodeStub:
                     request_queue.put(connpy_pb2.InteractRequest(copilot_action=action_sent))
 
                     print("\r\n\033[2m [Remote] Ejecutando comandos y esperando al prompt...\033[0m\r\n", flush=True)
-                    while True:
-                        try:
-                            prompt_res = response_queue.get(timeout=0.1)
-                            if prompt_res is None:
-                                return "cancel", None, None
-                            if prompt_res.stdout_data:
-                                os.write(sys.stdout.fileno(), prompt_res.stdout_data)
-                                client_buffer_bytes.extend(prompt_res.stdout_data)
-                            if prompt_res.copilot_prompt:
-                                if prompt_res.copilot_node_info_json:
-                                    node_info = json.loads(prompt_res.copilot_node_info_json)
-                                    blocks = node_info.get("context_blocks", [])
-                                break
-                        except queue.Empty:
-                            await asyncio.sleep(0.05)
+                    if copilot_streaming_direct is not None:
+                        copilot_streaming_direct[0] = True
+                    try:
+                        while True:
+                            try:
+                                prompt_res = response_queue.get(timeout=0.1)
+                                if prompt_res is None:
+                                    return "cancel", None, None
+                                if prompt_res.stdout_data:
+                                    os.write(sys.stdout.fileno(), prompt_res.stdout_data)
+                                    if buffer_lock is not None:
+                                        with buffer_lock:
+                                            client_buffer_bytes.extend(prompt_res.stdout_data)
+                                    else:
+                                        client_buffer_bytes.extend(prompt_res.stdout_data)
+                                if prompt_res.copilot_prompt:
+                                    if prompt_res.copilot_node_info_json:
+                                        node_info = json.loads(prompt_res.copilot_node_info_json)
+                                        blocks = node_info.get("context_blocks", [])
+                                    break
+                            except queue.Empty:
+                                await asyncio.sleep(0.05)
+                    finally:
+                        if copilot_streaming_direct is not None:
+                            copilot_streaming_direct[0] = False
                     continue
 
                 return action, commands, custom_cmd
         
-        with copilot_terminal_mode():
-            action, commands, custom_cmd = asyncio.run(run_remote_copilot())
-        
-        print("\033[2m Returning to session...\033[0m", flush=True)
-        # Prepare final action for server
-        request_queue.put(connpy_pb2.InteractRequest(copilot_action="cancel"))
-        resume_generator()
-        tty.setraw(sys.stdin.fileno())
-
-    @handle_errors
-    def connect_node(self, unique_id, sftp=False, debug=False, logger=None, incognito: bool = False):
-        self._ensure_in_active_context(unique_id, is_folder=False)
-        self.last_session_meta = None
-        import sys
-        import select
-        import tty
-        import termios
-        import queue
-        import os
-        import threading
-        
-        request_queue = queue.Queue()
-        client_buffer_bytes = bytearray()
-        pause_stdin = [False]
-        wake_r, wake_w = os.pipe()
-
-        def pause_generator():
-            pause_stdin[0] = True
-            os.write(wake_w, b'\x00')
-
-        def resume_generator():
-            pause_stdin[0] = False
-
-        def request_generator():
-            cols, rows = 80, 24
-            try:
-                size = os.get_terminal_size()
-                cols, rows = size.columns, size.lines
-            except OSError:
-                pass
-                
-            yield connpy_pb2.InteractRequest(
-                id=unique_id, sftp=sftp, debug=debug, cols=cols, rows=rows,
-                incognito=bool(incognito),
-            )
-            
-            while True:
-                try:
-                    while True:
-                        req = request_queue.get_nowait()
-                        if req is None:
-                            return
-                        yield req
-                except queue.Empty:
-                    pass
-
-                if pause_stdin[0]:
-                    import time
-                    time.sleep(0.05)
-                    continue
-
-                r, _, _ = select.select([sys.stdin.fileno(), wake_r], [], [], 0.05)
-                if wake_r in r:
-                    os.read(wake_r, 1)
-                    continue
-                if sys.stdin.fileno() in r and not pause_stdin[0]:
-                    try:
-                        data = os.read(sys.stdin.fileno(), 1024)
-                        if not data:
-                            break
-                        yield connpy_pb2.InteractRequest(stdin_data=data)
-                    except OSError:
-                        break
-
-        # Fetch node details for the connection message
         try:
-            node_details = self.get_node_details(unique_id)
-            host = node_details.get("host", "unknown")
-            port = str(node_details.get("port", ""))
-            protocol = "sftp" if sftp else node_details.get("protocol", "ssh")
-            port_str = f":{port}" if port and protocol not in ["ssm", "kubectl", "docker"] else ""
-            conn_msg = f"Connected to {unique_id} at {host}{port_str} via: {protocol}"
-        except Exception:
-            conn_msg = f"Connected to {unique_id}"
-
-        old_tty = termios.tcgetattr(sys.stdin)
-        try:
-            import time
-            tty.setraw(sys.stdin.fileno())
-            response_iterator = self.stub.interact_node(request_generator())
-            
-            import queue
-            response_queue = queue.Queue()
-            
-            def response_consumer():
-                try:
-                    for r in response_iterator:
-                        response_queue.put(r)
-                except Exception:
-                    pass
-                response_queue.put(None)
-                
-            t_consumer = threading.Thread(target=response_consumer, daemon=True)
-            t_consumer.start()
-            
-            # First phase: Wait for connection status, print early data
-            try:
-                while True:
-                    res = response_queue.get()
-                    if res is None:
-                        return
-                    if res.stdout_data:
-                        data = res.stdout_data
-                        if debug:
-                            data = data.replace(b'\x1b[H\x1b[2J', b'').replace(b'\x1bc', b'').replace(b'\x1b[3J', b'')
-                        os.write(sys.stdout.fileno(), data)
-                    
-                    if res.success:
-                        # Connection established on server, extract optional session metadata
-                        if res.HasField("session_meta"):
-                            sm = res.session_meta
-                            self.last_session_meta = {
-                                "os_alias": str(sm.os_alias),
-                                "protocol": str(sm.protocol),
-                                "fallback_used": bool(sm.fallback_used),
-                                "logging_active": bool(sm.logging_active),
-                                "history_enabled": bool(sm.history_enabled),
-                                "prompt_regex": str(sm.prompt_regex),
-                            }
-                        else:
-                            self.last_session_meta = None
-                        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
-                        printer.success(conn_msg)
-                        pause_stdin[0] = False
-                        tty.setraw(sys.stdin.fileno())
-                        break
-                    
-                    if res.error_message:
-                        # Connection failed on server
-                        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
-                        printer.error(f"Connection failed: {res.error_message}")
-                        return
-            except queue.Empty:
-                return
-            
-            # Second phase: Stream active session
-            # Clear screen filter is only applied before success (Phase 1).
-            # Once the user has a prompt, Ctrl+L must work normally.
-            while True:
-                res = response_queue.get()
-                if res is None:
-                    break
-                if res.copilot_prompt:
-                    self._handle_remote_copilot(
-                        res, request_queue, response_queue, 
-                        client_buffer_bytes, 
-                        pause_generator, resume_generator, old_tty
-                    )
-                    continue
-
-                if res.stdout_data:
-                    os.write(sys.stdout.fileno(), res.stdout_data)
-                    client_buffer_bytes.extend(res.stdout_data)
+            with copilot_terminal_mode():
+                asyncio.run(run_remote_copilot())
         finally:
-            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
-            os.close(wake_r)
-            os.close(wake_w)
+            if copilot_streaming_direct is not None:
+                copilot_streaming_direct[0] = False
+            if hud_mux is not None:
+                hud_mux.update_copilot_state(
+                    persona=str(interface.session_state.get("persona") or "engineer"),
+                    context_count=len(interface.session_state.get("memories") or []),
+                    trust=bool(interface.session_state.get("trust_mode", False)),
+                )
+            print("\033[2m Returning to session...\033[0m", flush=True)
+            # Prepare final action for server
+            request_queue.put(connpy_pb2.InteractRequest(copilot_action="cancel"))
+            if hud_mux is not None:
+                hud_mux.resume_from_modal()
+            with suppress(Exception):
+                tty.setraw(sys.stdin.fileno())
+            if callable(reinstall_signals_cb):
+                reinstall_signals_cb()
+            resume_generator()
 
-    @handle_errors
-    def connect_dynamic(self, connection_params, debug=False, incognito: bool = False):
-        self.last_session_meta = None
-        import sys
-        import select
-        import tty
-        import termios
-        import queue
-        import os
+    def _run_interactive_session(
+        self,
+        *,
+        unique_id: str,
+        sftp: bool = False,
+        debug: bool = False,
+        logger=None,
+        incognito: bool = False,
+        hud: bool | None = None,
+        connection_params: dict | None = None,
+    ):
+        import asyncio
+        import errno
+        import fcntl
         import json
-        
-        params_json = json.dumps(connection_params)
+        import os
+        import queue
+        import select
+        import signal
+        import sys
+        import termios
+        import threading
+        import tty
+
+        from ..auth_token_store import _is_mock_obj
+        from ..cli.hud_mux import (
+            WINCH_DEBOUNCE_SECONDS,
+            BootstrapCache,
+            HudHotkeyScanner,
+            HudTerminalMux,
+            LiveShadowInputTracker,
+            compile_hud_hotkeys,
+            query_terminal_winsize,
+            should_enable_hud,
+        )
+        from ..core import copilot_terminal_mode
+
+        _ = logger
+        _LOCAL_POPUP_SENTINEL = object()
+        self.last_session_meta = None
+
         request_queue = queue.Queue()
+        control_queue = queue.Queue()
+        phase2_ready_event = threading.Event()
+        session_closed = threading.Event()
+        req_gen_started = [False]
+        req_gen_done = threading.Event()
+        phase2_in_session = [False]
+        copilot_streaming_direct = [False]
+        buffer_lock = threading.Lock()
         client_buffer_bytes = bytearray()
         pause_stdin = [False]
         wake_r, wake_w = os.pipe()
+        with suppress(OSError, ValueError):
+            os.set_blocking(wake_r, False)
+            os.set_blocking(wake_w, False)
+
+        def _pulse_wake() -> None:
+            with suppress(BlockingIOError, OSError):
+                os.write(wake_w, b"\x00")
 
         def pause_generator():
             pause_stdin[0] = True
-            os.write(wake_w, b'\x00')
+            _pulse_wake()
 
         def resume_generator():
             pause_stdin[0] = False
-        
-        def request_generator():
-            cols, rows = 80, 24
+            _pulse_wake()
+
+        def _write_raw_fd_all(fd: int, data: bytes) -> None:
+            mv = memoryview(data)
+            retries = 0
+            while mv:
+                try:
+                    w = os.write(fd, mv)
+                    if w is None:
+                        return
+                    if w <= 0:
+                        retries += 1
+                        if retries >= 50:
+                            return
+                        continue
+                    mv = mv[w:]
+                except BlockingIOError:
+                    retries += 1
+                    if retries >= 50:
+                        return
+                    with suppress(OSError, ValueError):
+                        select.select([], [fd], [], 0.010)
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                        retries += 1
+                        if retries >= 50:
+                            return
+                        continue
+                    return
+
+        try:
+            stdin_fd = sys.stdin.fileno()
+        except (OSError, ValueError, AttributeError):
+            stdin_fd = 0
+        try:
+            stdout_fd = sys.stdout.fileno()
+        except (OSError, ValueError, AttributeError):
+            stdout_fd = 1
+
+        on_main_thread = threading.current_thread() is threading.main_thread()
+        sig_wake_r = -1
+        sig_wake_w = -1
+        orig_prev_sigwinch = None
+        orig_prev_sigint = None
+        orig_prev_wakeup_fd = -1
+        winch_sig_byte = bytes([signal.SIGWINCH])
+
+        def _session_sigwinch_noop(_signum, _frame):
+            return None
+
+        def _install_session_sigwinch() -> None:
+            if not on_main_thread or sig_wake_w < 0:
+                return
+            with suppress(ValueError, OSError):
+                signal.signal(signal.SIGWINCH, _session_sigwinch_noop)
+            with suppress(ValueError, OSError):
+                signal.set_wakeup_fd(sig_wake_w, warn_on_full_buffer=False)
+
+        if on_main_thread:
+            with suppress(OSError):
+                sig_wake_r, sig_wake_w = os.pipe()
+                os.set_blocking(sig_wake_r, False)
+                os.set_blocking(sig_wake_w, False)
+                fcntl.fcntl(sig_wake_r, fcntl.F_SETFD, fcntl.FD_CLOEXEC)
+                fcntl.fcntl(sig_wake_w, fcntl.F_SETFD, fcntl.FD_CLOEXEC)
+                orig_prev_sigwinch = signal.getsignal(signal.SIGWINCH)
+                orig_prev_sigint = signal.getsignal(signal.SIGINT)
+                orig_prev_wakeup_fd = signal.set_wakeup_fd(sig_wake_w, warn_on_full_buffer=False)
+                signal.signal(signal.SIGWINCH, _session_sigwinch_noop)
+
+        hud_mux = None
+        hotkey_scanner = None
+        bootstrap_cache = None
+        live_tracker = None
+        init_enabled, init_rows, init_cols = should_enable_hud(
+            self.config,
+            cli_hud=hud,
+            is_shell=False,
+            stdin_fd=stdin_fd,
+            stdout_fd=stdout_fd,
+        )
+        if init_enabled:
+            cfg_dict = getattr(self.config, "config", None)
+            raw_hk = cfg_dict.get("hud_hotkeys") if isinstance(cfg_dict, dict) else None
             try:
-                size = os.get_terminal_size()
-                cols, rows = size.columns, size.lines
-            except OSError:
-                pass
-                
-            yield connpy_pb2.InteractRequest(
-                id="dynamic", debug=debug, cols=cols, rows=rows,
-                connection_params_json=params_json,
-                incognito=bool(incognito),
-            )
-            
+                compiled_hk = compile_hud_hotkeys(raw_hk)
+            except Exception:  # noqa: BLE001
+                compiled_hk = None
+            if compiled_hk is not None:
+                bootstrap_cache = BootstrapCache()
+                live_tracker = LiveShadowInputTracker(protocol="ssh", os_family="unknown")
+                hotkey_scanner = HudHotkeyScanner(compiled_hk)
+                display_name = (
+                    str(connection_params.get("name") or unique_id)
+                    if isinstance(connection_params, dict)
+                    else str(unique_id)
+                )
+                init_proto = (
+                    "sftp"
+                    if sftp
+                    else (
+                        str(connection_params.get("protocol") or "ssh")
+                        if isinstance(connection_params, dict)
+                        else "ssh"
+                    )
+                )
+                hud_mux = HudTerminalMux(
+                    stdout_fd=stdout_fd,
+                    rows=init_rows,
+                    cols=init_cols,
+                    node_id=display_name,
+                    os_alias="",
+                    protocol=init_proto,
+                    is_remote=True,
+                    history_enabled=(not bool(incognito)),
+                    incognito=bool(incognito),
+                    hotkeys=compiled_hk,
+                    bootstrap_cache=bootstrap_cache,
+                    tracker=live_tracker,
+                )
+
+        init_pty_rows = max(1, init_rows - 1) if hud_mux is not None else init_rows
+        init_pty_cols = init_cols
+        last_sent_pty_size = [(init_pty_rows, init_pty_cols)]
+
+        def _drain_sig_wake() -> bool:
+            if sig_wake_r < 0:
+                return False
+            saw_winch = False
             while True:
                 try:
-                    while True:
-                        req = request_queue.get_nowait()
-                        if req is None:
-                            return
-                        yield req
-                except queue.Empty:
-                    pass
-
-                if pause_stdin[0]:
-                    import time
-                    time.sleep(0.05)
-                    continue
-
-                r, _, _ = select.select([sys.stdin.fileno(), wake_r], [], [], 0.05)
-                if wake_r in r:
-                    os.read(wake_r, 1)
-                    continue
-                if sys.stdin.fileno() in r and not pause_stdin[0]:
-                    try:
-                        data = os.read(sys.stdin.fileno(), 1024)
-                        if not data:
-                            break
-                        yield connpy_pb2.InteractRequest(stdin_data=data)
-                    except OSError:
+                    chunk = os.read(sig_wake_r, 256)
+                    if not chunk:
                         break
+                    if orig_prev_wakeup_fd != -1:
+                        with suppress(BlockingIOError, OSError):
+                            os.write(orig_prev_wakeup_fd, chunk)
+                    if winch_sig_byte in chunk:
+                        saw_winch = True
+                except BlockingIOError:
+                    break
+                except OSError:
+                    break
+            return saw_winch
+
+        def _reinstall_signals_and_catchup_resize() -> None:
+            if on_main_thread and orig_prev_sigint is not None:
+                with suppress(ValueError, OSError):
+                    signal.signal(signal.SIGINT, orig_prev_sigint)
+            _install_session_sigwinch()
+            _drain_sig_wake()
+            cur_r, cur_c = query_terminal_winsize(stdout_fd, (init_rows, init_cols))
+            if hud_mux is not None:
+                pty_r, pty_c = hud_mux.on_terminal_resize(cur_r, cur_c)
+            else:
+                pty_r, pty_c = cur_r, cur_c
+            if (pty_r, pty_c) != last_sent_pty_size[0]:
+                last_sent_pty_size[0] = (pty_r, pty_c)
+                request_queue.put(connpy_pb2.InteractRequest(cols=pty_c, rows=pty_r))
+                _pulse_wake()
+
+        def _handle_remote_input_events(events):
+            to_yield = []
+            for kind, action, raw in events:
+                if kind == "bytes":
+                    if live_tracker is not None and raw:
+                        if hud_mux is not None:
+                            with hud_mux._lock:
+                                observed = live_tracker.on_input(raw)
+                        else:
+                            observed = live_tracker.on_input(raw)
+                        if bootstrap_cache is not None:
+                            for ocmd in observed:
+                                bootstrap_cache.observe_session_command(
+                                    ocmd, cli_mode=live_tracker.cli_mode
+                                )
+                        if hud_mux is not None:
+                            hud_mux.refresh_hud()
+                    if raw:
+                        to_yield.append(connpy_pb2.InteractRequest(stdin_data=raw))
+                    continue
+
+                if hud_mux is None or live_tracker is None or not phase2_in_session[0]:
+                    if raw:
+                        to_yield.append(connpy_pb2.InteractRequest(stdin_data=raw))
+                    continue
+
+                base_ineligible = (
+                    hud_mux.alt_screen_active
+                    or live_tracker.is_sensitive_or_echo_off
+                    or hud_mux.dormant_small_tty
+                )
+                if action in ("accept", "next", "prev"):
+                    active_match, _, _ = hud_mux.get_active_match()
+                    ineligible = (
+                        base_ineligible
+                        or not live_tracker.shadow_line
+                        or live_tracker.mosh_conservative_active
+                        or active_match is None
+                    )
+                else:
+                    ineligible = base_ineligible
+
+                if ineligible:
+                    if raw:
+                        to_yield.append(connpy_pb2.InteractRequest(stdin_data=raw))
+                    continue
+
+                if action == "accept":
+                    active_match, _, _ = hud_mux.get_active_match()
+                    if active_match is not None:
+                        cmd_txt = str(active_match.get("command") or "")
+                        payload = live_tracker.build_accept_payload(cmd_txt)
+                        live_tracker.apply_accepted_command(cmd_txt)
+                        hud_mux.refresh_hud(force=True)
+                        if payload:
+                            to_yield.append(connpy_pb2.InteractRequest(stdin_data=payload))
+                elif action == "next":
+                    hud_mux.cycle_match(1)
+                elif action == "prev":
+                    hud_mux.cycle_match(-1)
+                elif action == "popup":
+                    pause_stdin[0] = True
+                    control_queue.put(_LOCAL_POPUP_SENTINEL)
+                elif raw:
+                    to_yield.append(connpy_pb2.InteractRequest(stdin_data=raw))
+            return to_yield
+
+        params_json = json.dumps(connection_params) if connection_params is not None else ""
+
+        def request_generator():
+            req_gen_started[0] = True
+            try:
+                if connection_params is not None:
+                    yield connpy_pb2.InteractRequest(
+                        id="dynamic",
+                        debug=debug,
+                        cols=init_pty_cols,
+                        rows=init_pty_rows,
+                        connection_params_json=params_json,
+                        incognito=bool(incognito),
+                    )
+                else:
+                    yield connpy_pb2.InteractRequest(
+                        id=unique_id,
+                        sftp=sftp,
+                        debug=debug,
+                        cols=init_pty_cols,
+                        rows=init_pty_rows,
+                        incognito=bool(incognito),
+                    )
+
+                winch_deadline: float | None = None
+                while not session_closed.is_set():
+                    try:
+                        while True:
+                            req = request_queue.get_nowait()
+                            if req is None:
+                                return
+                            yield req
+                    except queue.Empty:
+                        pass
+
+                    now = time.monotonic()
+                    if winch_deadline is not None and now >= winch_deadline:
+                        winch_deadline = None
+                        cur_r, cur_c = query_terminal_winsize(stdout_fd, (init_rows, init_cols))
+                        if hud_mux is not None:
+                            pty_r, pty_c = hud_mux.on_terminal_resize(cur_r, cur_c)
+                        else:
+                            pty_r, pty_c = cur_r, cur_c
+                        if (pty_r, pty_c) != last_sent_pty_size[0]:
+                            last_sent_pty_size[0] = (pty_r, pty_c)
+                            yield connpy_pb2.InteractRequest(cols=pty_c, rows=pty_r)
+
+                    if hotkey_scanner is not None and not pause_stdin[0] and hotkey_scanner.has_pending():
+                        expired = hotkey_scanner.flush_expired(now)
+                        if expired:
+                            for req_item in _handle_remote_input_events(expired):
+                                yield req_item
+
+                    timeout_s = 0.05
+                    if winch_deadline is not None:
+                        timeout_s = min(timeout_s, max(0.001, winch_deadline - now))
+                    if hotkey_scanner is not None and not pause_stdin[0]:
+                        esc_dl = hotkey_scanner.next_deadline()
+                        if esc_dl is not None:
+                            timeout_s = min(timeout_s, max(0.001, esc_dl - now))
+
+                    if pause_stdin[0]:
+                        watch_fds = [wake_r] + ([sig_wake_r] if sig_wake_r >= 0 else [])
+                        try:
+                            r, _, _ = select.select(watch_fds, [], [], timeout_s)
+                        except (OSError, ValueError):
+                            break
+                        if wake_r in r:
+                            with suppress(BlockingIOError, OSError):
+                                os.read(wake_r, 64)
+                        if session_closed.is_set():
+                            break
+                        if sig_wake_r >= 0 and sig_wake_r in r and _drain_sig_wake():
+                            winch_deadline = time.monotonic() + WINCH_DEBOUNCE_SECONDS
+                        continue
+
+                    watch_fds = [stdin_fd, wake_r] + ([sig_wake_r] if sig_wake_r >= 0 else [])
+                    try:
+                        r, _, _ = select.select(watch_fds, [], [], timeout_s)
+                    except (OSError, ValueError):
+                        break
+                    if wake_r in r:
+                        with suppress(BlockingIOError, OSError):
+                            os.read(wake_r, 64)
+                    if session_closed.is_set():
+                        break
+                    if sig_wake_r >= 0 and sig_wake_r in r and _drain_sig_wake():
+                        winch_deadline = time.monotonic() + WINCH_DEBOUNCE_SECONDS
+                    if stdin_fd in r and not pause_stdin[0]:
+                        try:
+                            data = os.read(stdin_fd, 1024)
+                            if not data:
+                                break
+                            if hotkey_scanner is not None:
+                                events = hotkey_scanner.feed(data, time.monotonic())
+                                for req_item in _handle_remote_input_events(events):
+                                    yield req_item
+                            else:
+                                yield connpy_pb2.InteractRequest(stdin_data=data)
+                        except OSError:
+                            break
+            finally:
+                req_gen_done.set()
 
         # Prepare connection message
-        try:
-            node_name = connection_params.get("name", "dynamic@remote")
-            host = connection_params.get("host", "dynamic")
-            port = str(connection_params.get("port", ""))
-            protocol = connection_params.get("protocol", "ssh")
-            port_str = f":{port}" if port and protocol not in ["ssm", "kubectl", "docker"] else ""
-            conn_msg = f"Connected to {node_name} at {host}{port_str} via: {protocol}"
-        except Exception:
-            node_name = connection_params.get("name", "dynamic@remote") if isinstance(connection_params, dict) else "dynamic@remote"
-            conn_msg = f"Connected to {node_name}"
+        if connection_params is not None:
+            try:
+                node_name = connection_params.get("name", "dynamic@remote")
+                host = connection_params.get("host", "dynamic")
+                port = str(connection_params.get("port", ""))
+                protocol = connection_params.get("protocol", "ssh")
+                port_str = f":{port}" if port and protocol not in ["ssm", "kubectl", "docker"] else ""
+                conn_msg = f"Connected to {node_name} at {host}{port_str} via: {protocol}"
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug(
+                    "Dynamic connection banner details unavailable (%s)", type(exc).__name__
+                )
+                node_name = connection_params.get("name", "dynamic@remote") if isinstance(connection_params, dict) else "dynamic@remote"
+                conn_msg = f"Connected to {node_name}"
+        else:
+            try:
+                node_details = self.get_node_details(unique_id)
+                host = node_details.get("host", "unknown")
+                port = str(node_details.get("port", ""))
+                protocol = "sftp" if sftp else node_details.get("protocol", "ssh")
+                port_str = f":{port}" if port and protocol not in ["ssm", "kubectl", "docker"] else ""
+                conn_msg = f"Connected to {unique_id} at {host}{port_str} via: {protocol}"
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug(
+                    "Connection banner details unavailable (%s)", type(exc).__name__
+                )
+                conn_msg = f"Connected to {unique_id}"
 
         old_tty = termios.tcgetattr(sys.stdin)
         try:
-            import time
-            tty.setraw(sys.stdin.fileno())
+            tty.setraw(stdin_fd)
             response_iterator = self.stub.interact_node(request_generator())
-            
-            import queue
-            response_queue = queue.Queue()
-            
+
             def response_consumer():
                 try:
                     for r in response_iterator:
-                        response_queue.put(r)
+                        if not phase2_in_session[0]:
+                            control_queue.put(r)
+                            if getattr(r, "success", False):
+                                phase2_ready_event.wait()
+                                if not phase2_in_session[0]:
+                                    return
+                            continue
+
+                        # Phase 2 Direct-Write Mode: stdout_data bypasses control_queue completely.
+                        if r.stdout_data:
+                            with buffer_lock:
+                                client_buffer_bytes.extend(r.stdout_data)
+                            if copilot_streaming_direct[0] or hud_mux is None:
+                                _write_raw_fd_all(stdout_fd, r.stdout_data)
+                                if live_tracker is not None and hud_mux is not None:
+                                    with hud_mux._lock:
+                                        changed = live_tracker.on_output(
+                                            r.stdout_data,
+                                            alt_screen_active=hud_mux.alt_screen_active,
+                                        )
+                                    if changed:
+                                        hud_mux.refresh_hud()
+                            else:
+                                hud_mux.write_remote_output(r.stdout_data)
+                                if live_tracker is not None:
+                                    saw_v = hud_mux.consume_vertical_jump()
+                                    with hud_mux._lock:
+                                        changed = live_tracker.on_output(
+                                            r.stdout_data,
+                                            saw_vertical_cursor_jump=saw_v,
+                                            alt_screen_active=hud_mux.alt_screen_active,
+                                        )
+                                    if changed and not hud_mux.modal_suspended:
+                                        hud_mux.refresh_hud()
+                        if (
+                            r.copilot_prompt
+                            or r.copilot_stream_chunk
+                            or r.copilot_response_json
+                            or r.copilot_injected_command
+                        ):
+                            control_queue.put(r)
                 except Exception:
                     pass
-                response_queue.put(None)
-                
+                finally:
+                    control_queue.put(None)
+
             t_consumer = threading.Thread(target=response_consumer, daemon=True)
             t_consumer.start()
-            
+
             # First phase: Wait for connection status, print early data
+            phase1_ok = False
             try:
                 while True:
-                    res = response_queue.get()
+                    res = control_queue.get()
                     if res is None:
                         return
                     if res.stdout_data:
                         data = res.stdout_data
                         if debug:
-                            data = data.replace(b'\x1b[H\x1b[2J', b'').replace(b'\x1bc', b'').replace(b'\x1b[3J', b'')
-                        os.write(sys.stdout.fileno(), data)
-                    
+                            data = data.replace(b"\x1b[H\x1b[2J", b"").replace(b"\x1bc", b"").replace(b"\x1b[3J", b"")
+                        _write_raw_fd_all(stdout_fd, data)
+
                     if res.success:
-                        # Connection established on server, extract optional session metadata
                         if res.HasField("session_meta"):
                             sm = res.session_meta
                             self.last_session_meta = {
@@ -605,37 +880,201 @@ class NodeStub:
                         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
                         printer.success(conn_msg)
                         pause_stdin[0] = False
-                        tty.setraw(sys.stdin.fileno())
+                        tty.setraw(stdin_fd)
+                        if hud_mux is not None:
+                            sm_dict = self.last_session_meta or {}
+                            if sm_dict:
+                                hud_mux.set_session_meta(
+                                    os_alias=str(sm_dict.get("os_alias") or ""),
+                                    protocol=str(sm_dict.get("protocol") or hud_mux.protocol),
+                                    fallback_used=bool(sm_dict.get("fallback_used", False)),
+                                    logging_active=bool(sm_dict.get("logging_active", False)),
+                                    history_enabled=bool(sm_dict.get("history_enabled", True)) and not bool(incognito),
+                                )
+                                if live_tracker is not None:
+                                    live_tracker.protocol = hud_mux.protocol.lower()
+                                    if sm_dict.get("os_alias"):
+                                        live_tracker.os_family = str(sm_dict["os_alias"]).lower()
+                            hud_mux.enter()
+                            if (
+                                self._channel is not None
+                                and not _is_mock_obj(self._channel)
+                                and bootstrap_cache is not None
+                            ):
+                                _meta_os = str(sm_dict.get("os_alias") or "")
+                                _meta_proto = str(sm_dict.get("protocol") or hud_mux.protocol)
+
+                                def _bg_remote_bootstrap(
+                                    meta_os: str = _meta_os,
+                                    meta_proto: str = _meta_proto,
+                                ) -> None:
+                                    try:
+                                        comp_stub = CompletionStub(self._channel, self.remote_host)
+                                        b_res = comp_stub.get_bootstrap(
+                                            node_id=unique_id,
+                                            os_hint=meta_os,
+                                            protocol=meta_proto,
+                                        )
+                                        bootstrap_cache.replace_from_bootstrap(
+                                            b_res.get("candidates") or [], meta=b_res.get("meta")
+                                        )
+                                        b_meta = b_res.get("meta") or {}
+                                        if live_tracker is not None and b_meta.get("os_family"):
+                                            live_tracker.os_family = str(b_meta["os_family"]).lower()
+                                        if b_meta.get("os_alias"):
+                                            hud_mux.set_session_meta(os_alias=str(b_meta["os_alias"]))
+                                        hud_mux.refresh_hud()
+                                    except Exception as exc:  # noqa: BLE001
+                                        logging.getLogger(__name__).debug(
+                                            "Remote completion bootstrap skipped (%s)",
+                                            type(exc).__name__,
+                                        )
+
+                                threading.Thread(target=_bg_remote_bootstrap, daemon=True).start()
+                        phase2_in_session[0] = True
+                        phase1_ok = True
                         break
-                    
+
                     if res.error_message:
-                        # Connection failed on server
                         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
                         printer.error(f"Connection failed: {res.error_message}")
                         return
             except queue.Empty:
                 return
-                
-            # Second phase: Stream active session
+            finally:
+                phase2_ready_event.set()
+
+            if not phase1_ok:
+                return
+
+            # Second phase: Control events only (stdout_data handled directly by response_consumer)
             while True:
-                res = response_queue.get()
+                try:
+                    res = control_queue.get(timeout=0.05)
+                except queue.Empty:
+                    continue
                 if res is None:
                     break
-                if res.copilot_prompt:
-                    self._handle_remote_copilot(
-                        res, request_queue, response_queue, 
-                        client_buffer_bytes, 
-                        pause_generator, resume_generator, old_tty
-                    )
+                if res is _LOCAL_POPUP_SENTINEL:
+                    if hud_mux is None or bootstrap_cache is None or live_tracker is None:
+                        resume_generator()
+                        continue
+                    popup_res = None
+                    pause_generator()
+                    try:
+                        hud_mux.suspend_for_modal(reset_scroll_region=False)
+                        try:
+                            with copilot_terminal_mode():
+                                try:
+                                    from ..cli.completion_popup import (
+                                        run_completion_popup_async,
+                                    )
+                                except ImportError:
+                                    popup_res = None
+                                else:
+                                    comp_backend = (
+                                        CompletionStub(self._channel, self.remote_host)
+                                        if self._channel is not None
+                                        else None
+                                    )
+                                    cur_r, cur_c = query_terminal_winsize(stdout_fd, (hud_mux.rows, hud_mux.cols))
+                                    popup_res = asyncio.run(
+                                        run_completion_popup_async(
+                                            bootstrap_cache=bootstrap_cache,
+                                            initial_query=live_tracker.shadow_line,
+                                            cli_mode=live_tracker.cli_mode,
+                                            os_family=live_tracker.os_family,
+                                            completion_backend=comp_backend,
+                                            node_id=unique_id,
+                                            rows=cur_r,
+                                            cols=cur_c,
+                                            handle_sigint=False,
+                                        )
+                                    )
+                        except Exception as exc:  # noqa: BLE001
+                            logging.getLogger(__name__).debug(
+                                "Completion popup failed (%s)", type(exc).__name__
+                            )
+                            popup_res = None
+                        finally:
+                            hud_mux.resume_from_modal()
+                            with suppress(Exception):
+                                tty.setraw(stdin_fd)
+                            _reinstall_signals_and_catchup_resize()
+                        if popup_res is not None and popup_res.action == "accept" and popup_res.command:
+                            payload = live_tracker.build_accept_payload(popup_res.command)
+                            live_tracker.apply_accepted_command(popup_res.command)
+                            hud_mux.refresh_hud(force=True)
+                            if payload:
+                                request_queue.put(connpy_pb2.InteractRequest(stdin_data=payload))
+                                _pulse_wake()
+                    finally:
+                        resume_generator()
                     continue
 
-                if res.stdout_data:
-                    os.write(sys.stdout.fileno(), res.stdout_data)
-                    client_buffer_bytes.extend(res.stdout_data)
+                if res.copilot_prompt:
+                    self._handle_remote_copilot(
+                        res,
+                        request_queue,
+                        control_queue,
+                        client_buffer_bytes,
+                        pause_generator,
+                        resume_generator,
+                        old_tty,
+                        hud_mux=hud_mux,
+                        reinstall_signals_cb=_reinstall_signals_and_catchup_resize,
+                        buffer_lock=buffer_lock,
+                        copilot_streaming_direct=copilot_streaming_direct,
+                    )
+                    continue
         finally:
-            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
-            os.close(wake_r)
-            os.close(wake_w)
+            phase2_ready_event.set()
+            session_closed.set()
+            request_queue.put(None)
+            _pulse_wake()
+            if req_gen_started[0]:
+                req_gen_done.wait(timeout=0.5)
+            if hud_mux is not None:
+                with suppress(Exception):
+                    hud_mux.leave()
+            with suppress(Exception):
+                termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
+            if on_main_thread:
+                with suppress(ValueError, OSError):
+                    signal.set_wakeup_fd(orig_prev_wakeup_fd)
+                if orig_prev_sigwinch is not None:
+                    with suppress(ValueError, OSError):
+                        signal.signal(signal.SIGWINCH, orig_prev_sigwinch)
+                if orig_prev_sigint is not None:
+                    with suppress(ValueError, OSError):
+                        signal.signal(signal.SIGINT, orig_prev_sigint)
+            for fd in (sig_wake_r, sig_wake_w, wake_r, wake_w):
+                if isinstance(fd, int) and fd >= 0:
+                    with suppress(OSError):
+                        os.close(fd)
+
+    @handle_errors
+    def connect_node(self, unique_id, sftp=False, debug=False, logger=None, incognito: bool = False, hud: bool | None = None):
+        self._ensure_in_active_context(unique_id, is_folder=False)
+        return self._run_interactive_session(
+            unique_id=unique_id,
+            sftp=sftp,
+            debug=debug,
+            logger=logger,
+            incognito=incognito,
+            hud=hud,
+        )
+
+    @handle_errors
+    def connect_dynamic(self, connection_params, debug=False, incognito: bool = False, hud: bool | None = None):
+        return self._run_interactive_session(
+            unique_id="dynamic",
+            sftp=False,
+            debug=debug,
+            incognito=incognito,
+            hud=hud,
+            connection_params=connection_params,
+        )
 
     @MethodHook
     @handle_errors
@@ -2353,6 +2792,24 @@ def _snippet_from_pb(s) -> dict:
     }
 
 
+def _history_entry_from_pb(e) -> dict:
+    return {
+        "history_id": int(e.history_id),
+        "node_scope": str(e.node_scope),
+        "last_node_id": str(e.last_node_id),
+        "os_family": str(e.os_family),
+        "os_alias": str(e.os_alias),
+        "protocol": str(e.protocol),
+        "cli_mode": str(e.cli_mode),
+        "command": str(e.command),
+        "cmd_hash": str(e.cmd_hash),
+        "use_count": int(e.use_count),
+        "first_seen_ms": int(e.first_seen_ms),
+        "last_used_ms": int(e.last_used_ms),
+        "risk_tier": str(e.risk_tier),
+    }
+
+
 def _empty_bootstrap_response() -> dict:
     return {
         "candidates": [],
@@ -2384,6 +2841,7 @@ class CompletionStub:
         self._on_remote_mutation = on_remote_mutation
         self._clock = clock
         self._unsupported_until_monotonic: float = 0.0
+        self._list_history_unsupported_until_monotonic: float = 0.0
 
     @property
     def _remote_unsupported(self) -> bool:
@@ -2674,6 +3132,40 @@ class CompletionStub:
         )
         self.reset_unsupported_latch()
         return bool(resp.deleted)
+
+    @handle_errors
+    def list_history(
+        self,
+        *,
+        query: str = "",
+        node_id: str = "",
+        os_family: str = "",
+        cli_mode: str = "",
+        limit: int = 0,
+        timeout: float | None = None,
+    ) -> list[dict]:
+        """List history with isolated UNIMPLEMENTED TTL latch (never affects get_bootstrap)."""
+        if self._clock() < self._list_history_unsupported_until_monotonic:
+            return []
+        req = connpy_pb2.ListHistoryRequest(
+            query=query,
+            node_id=node_id,
+            os_family=os_family,
+            cli_mode=cli_mode,
+            limit=int(limit),
+        )
+        kw = {"timeout": timeout} if timeout is not None else {}
+        try:
+            resp = self.stub.list_history(req, **kw)
+        except grpc.RpcError as exc:
+            if self._is_unimplemented(exc):
+                self._list_history_unsupported_until_monotonic = (
+                    self._clock() + UNIMPLEMENTED_REPROBE_TTL_SECONDS
+                )
+                return []
+            raise
+        self._list_history_unsupported_until_monotonic = 0.0
+        return [_history_entry_from_pb(e) for e in resp.entries]
 
     def close(self) -> None:
         """Idempotent no-op matching CompletionService.close()."""

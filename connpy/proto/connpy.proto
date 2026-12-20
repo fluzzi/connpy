@@ -600,6 +600,7 @@ service CompletionService {
     rpc upsert_snippet (UpsertSnippetRequest) returns (SnippetEntry) {}
     rpc list_snippets (ListSnippetsRequest) returns (ListSnippetsResponse) {}
     rpc delete_snippet (DeleteSnippetRequest) returns (DeleteSnippetResponse) {}
+    rpc list_history (ListHistoryRequest) returns (ListHistoryResponse) {}
 }
 
 message ResolvedCompletionMeta {
@@ -742,4 +743,32 @@ message DeleteSnippetRequest {
 
 message DeleteSnippetResponse {
     bool deleted = 1;
+}
+
+message HistoryEntry {
+    int64 history_id = 1;
+    string node_scope = 2;
+    string last_node_id = 3;
+    string os_family = 4;
+    string os_alias = 5;
+    string protocol = 6;
+    string cli_mode = 7;
+    string command = 8;
+    string cmd_hash = 9;
+    int64 use_count = 10;
+    int64 first_seen_ms = 11;
+    int64 last_used_ms = 12;
+    string risk_tier = 13;
+}
+
+message ListHistoryRequest {
+    string query = 1;
+    string node_id = 2;
+    string os_family = 3;
+    string cli_mode = 4;
+    int32 limit = 5;          // 0 -> default 50, hard cap 500
+}
+
+message ListHistoryResponse {
+    repeated HistoryEntry entries = 1;
 }

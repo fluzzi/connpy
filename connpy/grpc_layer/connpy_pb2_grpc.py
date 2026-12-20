@@ -3547,6 +3547,11 @@ class CompletionServiceStub:
                 request_serializer=connpy__pb2.DeleteSnippetRequest.SerializeToString,
                 response_deserializer=connpy__pb2.DeleteSnippetResponse.FromString,
                 _registered_method=True)
+        self.list_history = channel.unary_unary(
+                '/connpy.CompletionService/list_history',
+                request_serializer=connpy__pb2.ListHistoryRequest.SerializeToString,
+                response_deserializer=connpy__pb2.ListHistoryResponse.FromString,
+                _registered_method=True)
 
 
 class CompletionServiceServicer:
@@ -3600,6 +3605,12 @@ class CompletionServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def list_history(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_CompletionServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -3642,6 +3653,11 @@ def add_CompletionServiceServicer_to_server(servicer, server):
                     servicer.delete_snippet,
                     request_deserializer=connpy__pb2.DeleteSnippetRequest.FromString,
                     response_serializer=connpy__pb2.DeleteSnippetResponse.SerializeToString,
+            ),
+            'list_history': grpc.unary_unary_rpc_method_handler(
+                    servicer.list_history,
+                    request_deserializer=connpy__pb2.ListHistoryRequest.FromString,
+                    response_serializer=connpy__pb2.ListHistoryResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -3860,6 +3876,33 @@ class CompletionService:
             '/connpy.CompletionService/delete_snippet',
             connpy__pb2.DeleteSnippetRequest.SerializeToString,
             connpy__pb2.DeleteSnippetResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def list_history(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/connpy.CompletionService/list_history',
+            connpy__pb2.ListHistoryRequest.SerializeToString,
+            connpy__pb2.ListHistoryResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -66,6 +66,17 @@ def get_help(type, parsers=None):
             "(0=ok, 2=invalid arg, 3=not found, 4=denied, 5=exists, 6=precondition, 7=resource limit, "
             "8=timeout, 9=transport error, 130=cancelled). Interactive OpenSSH PTY SFTP remains preserved via 'connpy -t / --sftp <node>'."
         )
+    if type == "history":
+        return (
+            "Inspect, search, delete, or clear recorded command completion history "
+            "('list', 'search <query>', 'delete', 'clear') across local SQLite or remote gRPC. "
+            "Supports '--json' UTF-8 stdout purity. Note: pre-existing nodes named 'history' remain accessible via 'connpy node history'."
+        )
+    if type == "snippet":
+        return (
+            "Manage reusable command snippets ('list', 'add', 'delete') surfaced in the fixed bottom HUD bar and Ctrl+/ completion popup. "
+            "Supports '--json' UTF-8 stdout purity. Note: pre-existing nodes named 'snippet' remain accessible via 'connpy node snippet'."
+        )
     if type == "node":
         return "node\\[@subfolder]\\[@folder]\nConnect to specific node or show all matching nodes\n\\[@subfolder]\\[@folder]\nShow all available connections globally or in specified path"
     if type == "usage":

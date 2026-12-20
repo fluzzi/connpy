@@ -95,8 +95,20 @@ _ALLOW_INSECURE_SKIP_NEXT_FLAGS = frozenset(
         "--max-depth",
         "--max-results",
         "--timeout",
+        "--hud-default",
+        "--shell-hud",
+        "--hud-hotkeys",
+        "--node",
+        "--os",
+        "--limit",
+        "--id",
+        "--hash",
+        "--title",
+        "--desc",
+        "--proto",
     }
 )
+_LEADING_SESSION_FLAGS = frozenset({"--hud", "--no-hud", "--incognito"})
 
 
 def _parse_non_negative_int(raw: str) -> int:
@@ -228,6 +240,7 @@ class connapp:
         
         from .cli.ai_handler import AIHandler
         from .cli.api_handler import APIHandler
+        from .cli.completion_cli_handler import HistoryHandler, SnippetHandler
         from .cli.config_handler import ConfigHandler
         from .cli.context_handler import ContextHandler
         from .cli.import_export_handler import ImportExportHandler
@@ -264,6 +277,8 @@ class connapp:
         self._security = SecurityHandler(self)
         self._server = ServerHandler(self)
         self._sso = SSOHandler(self)
+        self._history = HistoryHandler(self)
+        self._snippet = SnippetHandler(self)
 
         # Register auto-sync hook to trigger after config saves (disabled during recovery)
         if not self.recovery_mode:
@@ -484,6 +499,10 @@ class connapp:
         defaultparser.add_argument("-s","--show", dest="action", action="store_const", help="Show node[@subfolder][@folder]", const="show", default="connect")
         defaultparser.add_argument("-d","--debug", dest="debug", action="store_true", help="Display all conections steps")
         defaultparser.add_argument("-t","--sftp", dest="sftp", action="store_true", help="Connects using sftp instead of ssh")
+        default_hud = defaultparser.add_mutually_exclusive_group()
+        default_hud.add_argument("--hud", dest="hud", action="store_const", const=True, default=None, help="Force bottom HUD bar on for this session")
+        default_hud.add_argument("--no-hud", dest="hud", action="store_const", const=False, default=None, help="Disable bottom HUD bar for this session")
+        defaultparser.add_argument("--incognito", dest="incognito", action="store_true", default=False, help="Do not record commands to completion history for this session")
         defaultparser.add_argument("--config-dir", dest="config_dir", nargs=1, default=None, metavar="DIR", help=get_help("config-dir"))
         defaultparser.add_argument("--allow-insecure-legacy", dest="allow_insecure_legacy", action="store_true", default=False, help="Allow plaintext grpc:// connections to non-loopback hosts during migration")
         
@@ -501,6 +520,10 @@ class connapp:
         nodecrud.add_argument("-s","--show", dest="action", action="store_const", help="Show node[@subfolder][@folder]", const="show", default="connect")
         nodecrud.add_argument("-d","--debug", dest="debug", action="store_true", help="Display all conections steps")
         nodeparser.add_argument("-t","--sftp", dest="sftp", action="store_true", help="Connects using sftp instead of ssh")
+        node_hud = nodeparser.add_mutually_exclusive_group()
+        node_hud.add_argument("--hud", dest="hud", action="store_const", const=True, default=None, help="Force bottom HUD bar on for this session")
+        node_hud.add_argument("--no-hud", dest="hud", action="store_const", const=False, default=None, help="Disable bottom HUD bar for this session")
+        nodeparser.add_argument("--incognito", dest="incognito", action="store_true", default=False, help="Do not record commands to completion history for this session")
         nodeparser.set_defaults(func=self._node.dispatch)
         #PROFILEPARSER
         profileparser = subparsers.add_parser("profile", help="Manage profiles", description="Manage profiles", formatter_class=RichHelpFormatter) 
@@ -695,6 +718,9 @@ class connapp:
         configcrud.add_argument("--sync-instance", dest="sync_instance", nargs=1, action=self._store_type, help="Set host-local named Drive sync instance", metavar="NAME")
         configcrud.add_argument("--sync-retention", dest="sync_retention", nargs=1, action=self._store_type, type=int, help="Set host-local per-bucket Drive backup retention count (1-500)", metavar="INT")
         configcrud.add_argument("--ca-cert", dest="tls_ca_cert", nargs=1, action=self._store_type, help="Set client TLS CA certificate PEM path (or 'none'/'clear' to unset; use './none' for a literal file named none)", metavar="FILE")
+        configcrud.add_argument("--hud-default", dest="hud_enabled", nargs=1, action=self._store_type, choices=["true", "false"], help="Enable or disable bottom HUD bar by default on node sessions")
+        configcrud.add_argument("--shell-hud", dest="shell_hud_enabled", nargs=1, action=self._store_type, choices=["true", "false"], help="Enable or disable bottom HUD bar by default on 'connpy shell'")
+        configcrud.add_argument("--hud-hotkeys", dest="hud_hotkeys", nargs=1, action=self._store_type, metavar="SPEC", help="Set HUD hotkeys (inline JSON/YAML, file <=16 KiB, or 'default'/'clear'/'none')")
         configparser.add_argument("--trusted-commands", dest="trusted_commands", nargs=1, action=self._store_type, help="Set custom trusted commands regexes (comma separated)", metavar="REGEX,REGEX")
         configparser.set_defaults(func=self._config.dispatch)
 
@@ -809,6 +835,10 @@ class connapp:
         shellparser.add_argument("--command", "-c", dest="command_override", help="Override shell command")
         shellparser.add_argument("--capture", dest="capture_file", help="Capture session to file")
         shellparser.add_argument("-d", "--debug", action="store_true", help="Debug mode")
+        shell_hud = shellparser.add_mutually_exclusive_group()
+        shell_hud.add_argument("--hud", dest="hud", action="store_const", const=True, default=None, help="Force bottom HUD bar on for this session")
+        shell_hud.add_argument("--no-hud", dest="hud", action="store_const", const=False, default=None, help="Disable bottom HUD bar for this session")
+        shellparser.add_argument("--incognito", dest="incognito", action="store_true", default=False, help="Do not record commands to completion history for this session")
         shellparser.set_defaults(func=self._shell.dispatch)
         userparser = subparsers.add_parser("user", help="Manage server users", description=get_help("user"), formatter_class=RichHelpFormatter)
         userparser.error = self._custom_error
@@ -1078,6 +1108,97 @@ class connapp:
         sftp_mv.add_argument("--overwrite", action="store_true", default=False, help="Allow overwriting existing destination")
         sftp_mv.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output result as single-line UTF-8 JSON")
 
+        # HISTORYPARSER
+        historyparser = subparsers.add_parser(
+            "history",
+            help="Manage command completion history",
+            description=get_help("history"),
+            formatter_class=RichHelpFormatter,
+            allow_abbrev=False,
+        )
+        historyparser.error = self._custom_error
+        historyparser.set_defaults(func=self._history.dispatch)
+        hist_sub = historyparser.add_subparsers(
+            dest="history_action",
+            required=True,
+            metavar="{list,search,delete,clear}",
+        )
+
+        hist_list = hist_sub.add_parser("list", help="List recent command history", formatter_class=RichHelpFormatter, allow_abbrev=False)
+        hist_list.error = self._custom_error
+        hist_list.add_argument("--node", dest="node", default="", help="Filter by node identifier")
+        hist_list.add_argument("--os", dest="os_family", default="", help="Filter by OS family or alias")
+        hist_list.add_argument("--mode", dest="cli_mode", choices=["exec", "config"], default="", help="Filter by CLI mode")
+        hist_list.add_argument("--limit", dest="limit", type=_parse_non_negative_int, default=0, help="Maximum entries (default 50, cap 500)")
+        hist_list.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output single-line UTF-8 JSON")
+
+        hist_search = hist_sub.add_parser("search", help="Search command history", formatter_class=RichHelpFormatter, allow_abbrev=False)
+        hist_search.error = self._custom_error
+        hist_search.add_argument("query", help="Substring query to match")
+        hist_search.add_argument("--node", dest="node", default="", help="Filter by node identifier")
+        hist_search.add_argument("--os", dest="os_family", default="", help="Filter by OS family or alias")
+        hist_search.add_argument("--mode", dest="cli_mode", choices=["exec", "config"], default="", help="Filter by CLI mode")
+        hist_search.add_argument("--limit", dest="limit", type=_parse_non_negative_int, default=0, help="Maximum entries (default 50, cap 500)")
+        hist_search.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output single-line UTF-8 JSON")
+
+        hist_delete = hist_sub.add_parser("delete", help="Delete a command history entry", formatter_class=RichHelpFormatter, allow_abbrev=False)
+        hist_delete.error = self._custom_error
+        hist_delete.add_argument("--id", dest="history_id", type=_parse_non_negative_int, default=0, help="History entry ID")
+        hist_delete.add_argument("--hash", dest="cmd_hash", default="", help="Command SHA-256 hash")
+        hist_delete.add_argument("--cmd", dest="cmd", default="", help="Exact command text")
+        hist_delete.add_argument("--node", dest="node", default="", help="Restrict deletion to node")
+        hist_delete.add_argument("--mode", dest="cli_mode", choices=["exec", "config"], default="", help="Restrict deletion to CLI mode")
+        hist_delete.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output single-line UTF-8 JSON")
+
+        hist_clear = hist_sub.add_parser("clear", help="Clear command history", formatter_class=RichHelpFormatter, allow_abbrev=False)
+        hist_clear.error = self._custom_error
+        hist_clear.add_argument("--node", dest="node", default="", help="Clear history for a node")
+        hist_clear.add_argument("--os", dest="os_family", default="", help="Clear history for an OS family")
+        hist_clear.add_argument("--all", dest="clear_all", action="store_true", default=False, help="Clear all command history")
+        hist_clear.add_argument("-y", "--yes", dest="yes", action="store_true", default=False, help="Skip confirmation prompt")
+        hist_clear.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output single-line UTF-8 JSON")
+
+        # SNIPPETPARSER
+        snippetparser = subparsers.add_parser(
+            "snippet",
+            help="Manage reusable command snippets",
+            description=get_help("snippet"),
+            formatter_class=RichHelpFormatter,
+            allow_abbrev=False,
+        )
+        snippetparser.error = self._custom_error
+        snippetparser.set_defaults(func=self._snippet.dispatch)
+        snip_sub = snippetparser.add_subparsers(
+            dest="snippet_action",
+            required=True,
+            metavar="{list,add,delete}",
+        )
+
+        snip_list = snip_sub.add_parser("list", help="List saved command snippets", formatter_class=RichHelpFormatter, allow_abbrev=False)
+        snip_list.error = self._custom_error
+        snip_list.add_argument("--os", dest="os_family", default="", help="Filter by OS family or alias")
+        snip_list.add_argument("--proto", dest="protocol", default="", help="Filter by protocol")
+        snip_list.add_argument("--folder", dest="folder_scope", default="", help="Filter by folder scope")
+        snip_list.add_argument("-q", "--query", dest="query", default="", help="Filter by substring")
+        snip_list.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output single-line UTF-8 JSON")
+
+        snip_add = snip_sub.add_parser("add", help="Add or update a command snippet", formatter_class=RichHelpFormatter, allow_abbrev=False)
+        snip_add.error = self._custom_error
+        snip_add.add_argument("--title", dest="title", required=True, help="Snippet title")
+        snip_add.add_argument("--cmd", dest="cmd", required=True, help="Command template")
+        snip_add.add_argument("--id", dest="snippet_id", default="", help="Optional snippet ID")
+        snip_add.add_argument("--desc", dest="desc", default="", help="Snippet description")
+        snip_add.add_argument("--os", dest="os_family", default="", help="Optional OS family")
+        snip_add.add_argument("--proto", dest="protocol", default="", help="Optional protocol")
+        snip_add.add_argument("--folder", dest="folder_scope", default="", help="Optional folder scope")
+        snip_add.add_argument("--pin", dest="pin", action="store_true", default=False, help="Pin snippet to top")
+        snip_add.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output single-line UTF-8 JSON")
+
+        snip_delete = snip_sub.add_parser("delete", help="Delete a command snippet", formatter_class=RichHelpFormatter, allow_abbrev=False)
+        snip_delete.error = self._custom_error
+        snip_delete.add_argument("snippet_id", help="Snippet ID to delete")
+        snip_delete.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output single-line UTF-8 JSON")
+
         #Add plugins
 
         self.plugins = Plugins()
@@ -1216,21 +1337,29 @@ class connapp:
             argv[1] = argv[0]
             argv[0] = "profile"
 
-        # Skip leading global flags (e.g. --allow-insecure-legacy, --config-dir) before default 'node' insertion
+        # Skip leading global flags and 0-arg session flags before routing or default 'node' insertion
+        leading_globals = []
+        leading_session_flags = []
         first_cmd_idx = 0
         while first_cmd_idx < len(argv):
             tok = argv[first_cmd_idx]
             if tok == "--allow-insecure-legacy" or tok.startswith("--config-dir="):
+                leading_globals.append(tok)
                 first_cmd_idx += 1
             elif tok == "--config-dir":
+                leading_globals.extend(argv[first_cmd_idx : first_cmd_idx + 2])
                 first_cmd_idx += 2
+            elif tok in _LEADING_SESSION_FLAGS:
+                leading_session_flags.append(tok)
+                first_cmd_idx += 1
             else:
                 break
-        if (
-            first_cmd_idx >= len(argv)
-            or (argv[first_cmd_idx] not in self.commands and argv[first_cmd_idx] not in ["-h", "--help"])
-        ):
-            argv.insert(first_cmd_idx, "node")
+        if first_cmd_idx < len(argv) and argv[first_cmd_idx] in self.commands:
+            if leading_session_flags:
+                cmd_tok = argv[first_cmd_idx]
+                argv = leading_globals + [cmd_tok] + leading_session_flags + argv[first_cmd_idx + 1 :]
+        elif first_cmd_idx >= len(argv) or argv[first_cmd_idx] not in ("-h", "--help"):
+            argv = leading_globals + ["node"] + leading_session_flags + argv[first_cmd_idx:]
         args, unknown_args = defaultparser.parse_known_args(argv)
         if hasattr(args, "unknown_args"):
             args.unknown_args = unknown_args
@@ -1290,7 +1419,13 @@ class connapp:
                             data = _json.loads(chunk.strip())
                             params = data.get("__interact__")
                             if params:
-                                self.services.nodes.connect_dynamic(params, debug=getattr(args, 'debug', False))
+                                dyn_kwargs = {"debug": getattr(args, "debug", False)}
+                                if getattr(args, "incognito", False) is True:
+                                    dyn_kwargs["incognito"] = True
+                                raw_hud = getattr(args, "hud", None)
+                                if type(raw_hud) is bool:
+                                    dyn_kwargs["hud"] = raw_hud
+                                self.services.nodes.connect_dynamic(params, **dyn_kwargs)
                                 break
                         except (ValueError, KeyError):
                             print(chunk, end="", flush=True)

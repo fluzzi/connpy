@@ -1,6 +1,7 @@
 import datetime
 import os
 import re
+import stat
 import sys
 
 import yaml
@@ -70,6 +71,9 @@ class ConfigHandler:
             "unlock_ttl_seconds": self.set_unlock_ttl,
             "auto_cache_interactive_unlock": self.set_auto_cache_unlock,
             "tls_ca_cert": self.set_ca_cert,
+            "hud_enabled": self.set_hud_enabled,
+            "shell_hud_enabled": self.set_shell_hud_enabled,
+            "hud_hotkeys": self.set_hud_hotkeys,
         }
         handler = actions.get(getattr(args, "command", None))
         if handler:
@@ -438,6 +442,114 @@ class ConfigHandler:
             printer.error(msg)
             raise InvalidConfigurationError(msg)
         self.app.services.config_svc.update_setting("auto_cache_interactive_unlock", val)
+        printer.success("Config saved")
+
+    def set_hud_enabled(self, args):
+        self._set_hud_bool_setting("hud_enabled", args)
+
+    def set_shell_hud_enabled(self, args):
+        self._set_hud_bool_setting("shell_hud_enabled", args)
+
+    def _set_hud_bool_setting(self, key: str, args) -> None:
+        raw_val = args.data[0] if isinstance(args.data, list) else args.data
+        if isinstance(raw_val, bool):
+            val = raw_val
+        elif isinstance(raw_val, str) and raw_val.strip().lower() in ("true", "false"):
+            val = raw_val.strip().lower() == "true"
+        else:
+            msg = f"Invalid {key}: expected 'true' or 'false'"
+            printer.error(msg)
+            raise InvalidConfigurationError(msg)
+        self.app.services.config_svc.update_setting(key, val)
+        printer.success("Config saved")
+
+    def set_hud_hotkeys(self, args):
+        from .hud_mux import MAX_HUD_HOTKEYS_FILE_BYTES, validate_hud_settings
+
+        raw_val = args.data[0] if isinstance(args.data, list) else args.data
+        val = "" if raw_val is None else str(raw_val).strip()
+        if val.lower() in ("default", "clear", "none", ""):
+            cfg_obj = self.app.config
+            if not _is_mock_obj(cfg_obj) and callable(
+                getattr(cfg_obj, "transactional_update", None)
+            ):
+                cfg_obj.transactional_update(lambda c: c.config.pop("hud_hotkeys", None))
+            else:
+                if isinstance(getattr(cfg_obj, "config", None), dict):
+                    cfg_obj.config.pop("hud_hotkeys", None)
+                if callable(getattr(cfg_obj, "_saveconfig", None)):
+                    cfg_obj._saveconfig(cfg_obj.file)
+            printer.success("Config saved")
+            return
+
+        if os.path.lexists(val):
+            open_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            try:
+                fd = os.open(val, open_flags)
+            except OSError as exc:
+                msg = f"Failed to open hud_hotkeys file '{val}': {exc}"
+                printer.error(msg)
+                raise InvalidConfigurationError(msg) from None
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    msg = f"Refusing non-regular hud_hotkeys file: '{val}'"
+                    printer.error(msg)
+                    raise InvalidConfigurationError(msg)
+                if st.st_size > MAX_HUD_HOTKEYS_FILE_BYTES:
+                    msg = (
+                        f"hud_hotkeys file '{val}' exceeds {MAX_HUD_HOTKEYS_FILE_BYTES} byte limit"
+                    )
+                    printer.error(msg)
+                    raise InvalidConfigurationError(msg)
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_HUD_HOTKEYS_FILE_BYTES:
+                        msg = (
+                            f"hud_hotkeys file '{val}' exceeds "
+                            f"{MAX_HUD_HOTKEYS_FILE_BYTES} byte limit"
+                        )
+                        printer.error(msg)
+                        raise InvalidConfigurationError(msg)
+                    chunks.append(chunk)
+                raw_text = b"".join(chunks).decode("utf-8")
+            except InvalidConfigurationError:
+                raise
+            except (OSError, UnicodeDecodeError) as exc:
+                msg = f"Failed to read hud_hotkeys file '{val}': {exc}"
+                printer.error(msg)
+                raise InvalidConfigurationError(msg) from None
+            finally:
+                os.close(fd)
+        else:
+            if len(val.encode("utf-8")) > MAX_HUD_HOTKEYS_FILE_BYTES:
+                msg = f"Inline hud_hotkeys exceeds {MAX_HUD_HOTKEYS_FILE_BYTES} byte limit"
+                printer.error(msg)
+                raise InvalidConfigurationError(msg)
+            raw_text = val
+
+        try:
+            parsed = yaml.safe_load(raw_text)
+        except yaml.YAMLError as exc:
+            msg = f"Invalid hud_hotkeys YAML/JSON: {exc}"
+            printer.error(msg)
+            raise InvalidConfigurationError(msg) from None
+
+        try:
+            validate_hud_settings({"hud_hotkeys": parsed})
+        except InvalidConfigurationError as exc:
+            printer.error(str(exc))
+            raise
+        self.app.services.config_svc.update_setting("hud_hotkeys", parsed)
         printer.success("Config saved")
 
     def set_ca_cert(self, args):

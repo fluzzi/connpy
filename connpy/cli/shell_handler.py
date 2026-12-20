@@ -1,10 +1,14 @@
+import inspect
 import os
-import sys
-import shutil
 import shlex
+import shutil
 import socket
+import sys
+
 from .. import printer
 from ..core import node
+from .hud_mux import resolve_effective_hud_enabled
+
 
 class ShellHandler:
     def __init__(self, app):
@@ -30,13 +34,23 @@ class ShellHandler:
             "prompt": node_info["prompt"]
         }
 
-        n = node(
-            unique=node_info["name"],
-            host=command,
-            protocol="local",
-            config=self.app.config,
-            tags=tags
+        incognito = getattr(args, "incognito", False) is True
+        eff_hud = resolve_effective_hud_enabled(
+            self.app.config,
+            cli_hud=getattr(args, "hud", None),
+            is_shell=True,
         )
+
+        node_kwargs = {
+            "unique": node_info["name"],
+            "host": command,
+            "protocol": "local",
+            "config": self.app.config,
+            "tags": tags,
+        }
+        if incognito:
+            node_kwargs["incognito"] = True
+        n = node(**node_kwargs)
 
         capture_file = getattr(args, 'capture_file', None)
         if capture_file:
@@ -45,7 +59,16 @@ class ShellHandler:
             n.logs = shell_config.get("log_path", os.path.expanduser("~/.config/conn/shell_logs/session.log"))
 
         ai_service = getattr(getattr(self.app, "services", None), "ai", None)
-        n.interact(debug=getattr(args, 'debug', False), ai_service=ai_service)
+        interact_kwargs = {"debug": getattr(args, 'debug', False), "ai_service": ai_service}
+        try:
+            interact_params = inspect.signature(n.interact).parameters
+        except (TypeError, ValueError):
+            interact_params = {}
+        if incognito and "incognito" in interact_params:
+            interact_kwargs["incognito"] = True
+        if "hud" in interact_params:
+            interact_kwargs["hud"] = eff_hud
+        n.interact(**interact_kwargs)
 
     def _build_local_identity(self, shell_config):
         return {

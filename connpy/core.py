@@ -2460,10 +2460,13 @@ class node:
             sleep(1)
 
 
-    def _setup_interact_environment(self, debug=False, logger=None, async_mode=False):
+    def _setup_interact_environment(self, debug=False, logger=None, async_mode=False, hud_mux=None):
         try:
-            size = re.search('columns=([0-9]+).*lines=([0-9]+)',str(os.get_terminal_size()))
-            self.child.setwinsize(int(size.group(2)),int(size.group(1)))
+            if hud_mux is not None and not hud_mux.dormant_small_tty:
+                self.child.setwinsize(max(1, hud_mux.rows - 1), hud_mux.cols)
+            else:
+                size = re.search('columns=([0-9]+).*lines=([0-9]+)',str(os.get_terminal_size()))
+                self.child.setwinsize(int(size.group(2)),int(size.group(1)))
         except OSError:
             pass
         if logger and self.protocol != "local":
@@ -2530,12 +2533,30 @@ class node:
             _LOGGER.debug("Failed checking active connpy process: %s", exc)
         return False
 
-    async def _async_interact_loop(self, local_stream, resize_callback, copilot_handler=None):
+    async def _async_interact_loop(self, local_stream, resize_callback, copilot_handler=None, hud_mux=None):
+        use_hud = hud_mux is not None and isinstance(local_stream, LocalStream)
         local_stream.setup(resize_callback=resize_callback)
         self.current_local_stream = local_stream
+        hotkey_scanner = None
+        active_timer_cancels: list = []
         try:
             child_fd = self.child.child_fd
-            
+            loop = asyncio.get_running_loop()
+
+            if use_hud:
+                from .cli.hud_mux import HudHotkeyScanner
+
+                hotkey_scanner = HudHotkeyScanner(hud_mux.hotkeys)
+                hud_mux.tracker.child_fd = child_fd
+
+                def _loop_timer_scheduler(delay: float, cb):
+                    handle = loop.call_later(max(0.0, float(delay)), cb)
+                    active_timer_cancels.append(handle.cancel)
+                    return handle.cancel
+
+                hud_mux.set_timer_scheduler(_loop_timer_scheduler)
+                hud_mux.enter()
+
             # 1. Flush ghost buffer (Clean UX)
             ghost_buffer = b''
             if getattr(self, 'missingtext', False):
@@ -2613,60 +2634,216 @@ class node:
             loop.add_reader(child_fd, _child_read_ready)
             self.lastinput = time()
             
+            async def _run_completion_popup():
+                import tty as _tty
+
+                from .cli.hud_mux import query_terminal_winsize
+
+                cur_r, cur_c = query_terminal_winsize(local_stream.stdout_fd, (hud_mux.rows, hud_mux.cols))
+                popup_res = None
+                local_stream.stop_reading()
+                try:
+                    hud_mux.suspend_for_modal(reset_scroll_region=False)
+                    try:
+                        with copilot_terminal_mode():
+                            try:
+                                from .cli.completion_popup import (
+                                    run_completion_popup_async,
+                                )
+                            except ImportError:
+                                popup_res = None
+                            else:
+                                from .services.completion_service import (
+                                    CompletionService,
+                                )
+
+                                backend = None
+                                if getattr(self, "config", None) not in ("", None):
+                                    with suppress(Exception):
+                                        backend = CompletionService(self.config)
+                                popup_res = await run_completion_popup_async(
+                                    bootstrap_cache=hud_mux.bootstrap_cache,
+                                    initial_query=hud_mux.tracker.shadow_line,
+                                    cli_mode=hud_mux.tracker.cli_mode,
+                                    os_family=hud_mux.os_alias or "unknown",
+                                    completion_backend=backend,
+                                    node_id=str(getattr(self, "unique", "") or ""),
+                                    rows=cur_r,
+                                    cols=cur_c,
+                                    handle_sigint=False,
+                                )
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("Completion popup failed: %s", exc)
+                    finally:
+                        hud_mux.resume_from_modal()
+                        with suppress(Exception):
+                            _tty.setraw(local_stream.stdin_fd)
+                    if popup_res is not None and popup_res.action == "accept" and popup_res.command:
+                        payload = hud_mux.tracker.build_accept_payload(popup_res.command)
+                        if payload:
+                            with suppress(OSError):
+                                os.write(child_fd, payload)
+                        hud_mux.tracker.apply_accepted_command(popup_res.command)
+                        hud_mux.refresh_hud(force=True)
+                finally:
+                    local_stream.start_reading()
+
+            async def _forward_pty_bytes(raw_bytes: bytes) -> bool:
+                if not raw_bytes:
+                    return True
+                # Copilot interception
+                if copilot_handler and b'\x00' in raw_bytes:
+                    if self._is_child_connpy_active(child_fd):
+                        try:
+                            os.write(child_fd, raw_bytes)
+                        except OSError:
+                            return False
+                        self.lastinput = time()
+                        return True
+
+                    def to_str(val):
+                        if isinstance(val, bytes):
+                            return val.decode(errors='replace')
+                        return str(val) if val is not None else "unknown"
+
+                    node_info = {
+                        "name": to_str(getattr(self, 'unique', 'unknown')),
+                        "host": to_str(getattr(self, 'host', 'unknown')),
+                    }
+                    if isinstance(getattr(self, 'tags', None), dict):
+                        node_info["os"] = to_str(self.tags.get("os", "unknown"))
+                        node_info["prompt"] = to_str(self.tags.get("prompt", r'>$|#$|\$$|>.$|#.$|\$.$'))
+
+                    if use_hud:
+                        with hud_mux.modal_overlay_scope(reset_scroll_region=True):
+                            try:
+                                await copilot_handler(self.mylog.getvalue(), node_info, local_stream, child_fd, self.cmd_byte_positions)
+                            finally:
+                                cstate = getattr(local_stream, "copilot_state", None)
+                                if isinstance(cstate, dict):
+                                    hud_mux.update_copilot_state(
+                                        persona=str(cstate.get("persona") or "engineer"),
+                                        context_count=len(cstate.get("memories") or []),
+                                        trust=bool(cstate.get("trust_mode", False)),
+                                    )
+                    else:
+                        await copilot_handler(self.mylog.getvalue(), node_info, local_stream, child_fd, self.cmd_byte_positions)
+                    return True
+
+                clean_data = raw_bytes.replace(b'\x00', b'')
+                if clean_data:
+                    if hasattr(self, 'mylog') and (b'\r' in clean_data or b'\n' in clean_data or b'\x03' in clean_data):
+                        pos = self.mylog.tell()
+                        marker_cmd = "CANCELLED" if b'\x03' in clean_data else None
+                        self.cmd_byte_positions.append((pos, marker_cmd))
+                        if hasattr(self, 'current_local_stream') and self.current_local_stream is not None:
+                            try:
+                                await self.current_local_stream.write(f'\x1b]133;B;{pos}\x07'.encode())
+                            except Exception as exc:  # noqa: BLE001
+                                _LOGGER.debug("Failed writing OSC 133 marker: %s", exc)
+
+                    try:
+                        os.write(child_fd, clean_data)
+                    except OSError:
+                        return False
+                    _line_tracker.on_input(clean_data)
+                    if use_hud:
+                        observed_cmds = hud_mux.tracker.on_input(clean_data)
+                        for ocmd in observed_cmds:
+                            hud_mux.bootstrap_cache.observe_session_command(
+                                ocmd, cli_mode=hud_mux.tracker.cli_mode
+                            )
+                        hud_mux.refresh_hud()
+                    self.lastinput = time()
+                return True
+
+            async def _dispatch_hud_events(events) -> bool:
+                for kind, action, raw in events:
+                    if kind == "bytes":
+                        if not await _forward_pty_bytes(raw):
+                            return False
+                        continue
+                    # Hotkey eligibility gate (strict pass-through when ineligible)
+                    nested_connpy = self._is_child_connpy_active(child_fd)
+                    if use_hud:
+                        hud_mux.tracker.refresh_echo_state()
+                    base_ineligible = (
+                        nested_connpy
+                        or hud_mux.alt_screen_active
+                        or hud_mux.tracker.is_sensitive_or_echo_off
+                        or hud_mux.dormant_small_tty
+                    )
+                    if action in ("accept", "next", "prev"):
+                        active_match, _, _ = hud_mux.get_active_match()
+                        ineligible = (
+                            base_ineligible
+                            or not hud_mux.tracker.shadow_line
+                            or hud_mux.tracker.mosh_conservative_active
+                            or active_match is None
+                        )
+                    else:
+                        ineligible = base_ineligible
+
+                    if ineligible:
+                        if not await _forward_pty_bytes(raw):
+                            return False
+                        continue
+
+                    if action == "accept":
+                        active_match, _, _ = hud_mux.get_active_match()
+                        if active_match is not None:
+                            cmd_txt = str(active_match.get("command") or "")
+                            payload = hud_mux.tracker.build_accept_payload(cmd_txt)
+                            if payload:
+                                try:
+                                    os.write(child_fd, payload)
+                                except OSError:
+                                    return False
+                            hud_mux.tracker.apply_accepted_command(cmd_txt)
+                            hud_mux.refresh_hud(force=True)
+                    elif action == "next":
+                        hud_mux.cycle_match(1)
+                    elif action == "prev":
+                        hud_mux.cycle_match(-1)
+                    elif action == "popup":
+                        await _run_completion_popup()
+                    else:
+                        ext_cb = hud_mux.get_hotkey_callback(action)
+                        if ext_cb is not None:
+                            ext_cb()
+                        elif not await _forward_pty_bytes(raw):
+                            return False
+                return True
+
             async def ingress_task():
                 while True:
-                    data = await local_stream.read()
+                    if use_hud and hotkey_scanner is not None and hotkey_scanner.has_pending():
+                        deadline = hotkey_scanner.next_deadline()
+                        wait_s = max(0.001, (deadline - _time_mod.monotonic()) if deadline is not None else 0.025)
+                        try:
+                            data = await asyncio.wait_for(local_stream.read(), timeout=wait_s)
+                        except (asyncio.TimeoutError, TimeoutError):  # noqa: UP041
+                            expired_events = hotkey_scanner.flush_expired(_time_mod.monotonic())
+                            if expired_events and not await _dispatch_hud_events(expired_events):
+                                break
+                            continue
+                    else:
+                        data = await local_stream.read()
                     if not data:
                         break
-                    
-                    # Copilot interception
-                    if copilot_handler and b'\x00' in data:
+
+                    if use_hud and hotkey_scanner is not None:
                         if self._is_child_connpy_active(child_fd):
-                            try:
-                                os.write(child_fd, data)
-                            except OSError:
+                            if not await _forward_pty_bytes(data):
                                 break
-                            self.lastinput = time()
-                            continue
-
-                        # Build node info from available metadata and ensure values are strings (not bytes)
-                        def to_str(val):
-                            if isinstance(val, bytes):
-                                return val.decode(errors='replace')
-                            return str(val) if val is not None else "unknown"
-                            
-                        node_info = {
-                            "name": to_str(getattr(self, 'unique', 'unknown')), 
-                            "host": to_str(getattr(self, 'host', 'unknown'))
-                        }
-                        if isinstance(getattr(self, 'tags', None), dict):
-                            node_info["os"] = to_str(self.tags.get("os", "unknown"))
-                            node_info["prompt"] = to_str(self.tags.get("prompt", r'>$|#$|\$$|>.$|#.$|\$.$'))
-                        
-                        # Invoke copilot (async callback handles UI)
-                        await copilot_handler(self.mylog.getvalue(), node_info, local_stream, child_fd, self.cmd_byte_positions)
+                        else:
+                            events = hotkey_scanner.feed(data, _time_mod.monotonic())
+                            if not await _dispatch_hud_events(events):
+                                break
                         continue
-                    
-                    # Remove any stray \x00 bytes and forward normally
-                    clean_data = data.replace(b'\x00', b'')
-                    if clean_data:
-                        # Track command boundaries when user hits Enter or presses Ctrl+C
-                        if hasattr(self, 'mylog') and (b'\r' in clean_data or b'\n' in clean_data or b'\x03' in clean_data):
-                            pos = self.mylog.tell()
-                            marker_cmd = "CANCELLED" if b'\x03' in clean_data else None
-                            self.cmd_byte_positions.append((pos, marker_cmd))
-                            if hasattr(self, 'current_local_stream') and self.current_local_stream is not None:
-                                try:
-                                    await self.current_local_stream.write(f'\x1b]133;B;{pos}\x07'.encode())
-                                except Exception as exc:  # noqa: BLE001
-                                    _LOGGER.debug("Failed writing OSC 133 marker: %s", exc)
 
-                        try:
-                            os.write(child_fd, clean_data)
-                        except OSError:
-                            break
-                        _line_tracker.on_input(clean_data)
-                        self.lastinput = time()
+                    if not await _forward_pty_bytes(data):
+                        break
                     
             async def egress_task():
                 # Continue stripping newlines from the live stream until we hit real text
@@ -2706,6 +2883,14 @@ class node:
                                 continue
                                 
                         await local_stream.write(combined_data)
+                        if use_hud:
+                            saw_v = hud_mux.consume_vertical_jump()
+                            if hud_mux.tracker.on_output(
+                                combined_data,
+                                saw_vertical_cursor_jump=saw_v,
+                                alt_screen_active=hud_mux.alt_screen_active,
+                            ):
+                                hud_mux.refresh_hud()
                         if hasattr(self, 'mylog'):
                             self.mylog.write(combined_data)
                         captured_cmds = _line_tracker.on_output(combined_data)
@@ -2838,6 +3023,14 @@ class node:
                 except Exception as exc:  # noqa: BLE001
                     _LOGGER.debug("Failed restoring blocking mode on child_fd: %s", exc)
         finally:
+            for _cancel_fn in active_timer_cancels:
+                with suppress(Exception):
+                    _cancel_fn()
+            if use_hud:
+                with suppress(Exception):
+                    hud_mux.set_timer_scheduler(None)
+                with suppress(Exception):
+                    hud_mux.leave()
             self.current_local_stream = None
             local_stream.teardown()
 
@@ -2907,7 +3100,7 @@ class node:
             await asyncio.sleep(0.8)
 
     @MethodHook
-    def interact(self, debug=False, logger=None, ai_service=None, incognito: bool = False):
+    def interact(self, debug=False, logger=None, ai_service=None, incognito: bool = False, hud: bool | None = None):
         '''
         Asynchronous interactive session using Smart Tunnel architecture.
         Allows multiplexing I/O and handling SIGWINCH events locally without blocking.
@@ -2918,14 +3111,111 @@ class node:
         connect = self._connect(debug=debug, logger=logger)
         if connect is True:
             owned_providers: list = []
+            hud_mux = None
             try:
-                self._setup_interact_environment(debug=debug, logger=logger, async_mode=True)
-                
-                local_stream = LocalStream()
+                is_shell = (
+                    self._is_local_protocol()
+                    and str(getattr(self, "unique", "") or "") == "local-shell"
+                )
+                try:
+                    stdin_fd = sys.stdin.fileno()
+                    stdout_fd = sys.stdout.fileno()
+                except (OSError, ValueError, AttributeError, io.UnsupportedOperation):
+                    stdin_fd = stdout_fd = None
+
+                from .cli.hud_mux import (
+                    WINCH_DEBOUNCE_SECONDS,
+                    BootstrapCache,
+                    HudTerminalMux,
+                    LiveShadowInputTracker,
+                    compile_hud_hotkeys,
+                    should_enable_hud,
+                )
+                from .services.completion_service import (
+                    CompletionService,
+                    is_node_history_enabled,
+                )
+
+                hud_ok, cur_rows, cur_cols = should_enable_hud(
+                    getattr(self, "config", None),
+                    cli_hud=hud,
+                    is_shell=is_shell,
+                    stdin_fd=stdin_fd,
+                    stdout_fd=stdout_fd,
+                )
+                if hud_ok and stdout_fd is not None:
+                    cfg_dict = getattr(getattr(self, "config", None), "config", None)
+                    raw_hk = cfg_dict.get("hud_hotkeys") if isinstance(cfg_dict, dict) else None
+                    try:
+                        compiled_hk = compile_hud_hotkeys(raw_hk)
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("Invalid hud_hotkeys, disabling HUD: %s", exc)
+                        compiled_hk = None
+                    if compiled_hk is not None:
+                        tags_dict = self.tags if isinstance(self.tags, dict) else {}
+                        raw_os = str(tags_dict.get("os") or "")
+                        eff_proto = str(getattr(self, "_orig_protocol", None) or getattr(self, "protocol", "ssh") or "ssh")
+                        cache = BootstrapCache()
+                        tracker = LiveShadowInputTracker(protocol=eff_proto, os_family=raw_os)
+                        hud_mux = HudTerminalMux(
+                            stdout_fd=stdout_fd,
+                            rows=cur_rows,
+                            cols=cur_cols,
+                            node_id=str(getattr(self, "unique", "") or ""),
+                            os_alias=raw_os,
+                            protocol=eff_proto,
+                            is_remote=False,
+                            fallback_used=bool(getattr(self, "last_fallback_used", False)),
+                            logging_active=bool(hasattr(self, "logfile") and getattr(self, "logfile", "")),
+                            history_enabled=bool(
+                                (not getattr(self, "incognito", False))
+                                and is_node_history_enabled(getattr(self, "tags", None), config=getattr(self, "config", None))
+                            ),
+                            incognito=bool(getattr(self, "incognito", False)),
+                            hotkeys=compiled_hk,
+                            bootstrap_cache=cache,
+                            tracker=tracker,
+                        )
+                        if getattr(self, "config", None) not in ("", None):
+                            _cfg_ref = self.config
+                            _nid = str(getattr(self, "unique", "") or "")
+
+                            def _bg_bootstrap() -> None:
+                                try:
+                                    res = CompletionService(_cfg_ref).get_bootstrap(
+                                        node_id=_nid,
+                                        os_hint=raw_os,
+                                        protocol=eff_proto,
+                                    )
+                                    cache.replace_from_bootstrap(res.get("candidates") or [], meta=res.get("meta"))
+                                    meta = res.get("meta") or {}
+                                    if meta.get("os_family"):
+                                        tracker.os_family = str(meta["os_family"]).lower()
+                                    if meta.get("os_alias"):
+                                        hud_mux.set_session_meta(os_alias=str(meta["os_alias"]))
+                                    hud_mux.refresh_hud()
+                                except Exception as exc:  # noqa: BLE001
+                                    _LOGGER.debug("Background HUD bootstrap skipped: %s", exc)
+
+                            threading.Thread(target=_bg_bootstrap, daemon=True).start()
+
+                if hud_mux is not None:
+                    self._setup_interact_environment(debug=debug, logger=logger, async_mode=True, hud_mux=hud_mux)
+                    local_stream = LocalStream(
+                        winch_debounce_seconds=WINCH_DEBOUNCE_SECONDS,
+                        output_writer=hud_mux.write_remote_output,
+                    )
+                else:
+                    self._setup_interact_environment(debug=debug, logger=logger, async_mode=True)
+                    local_stream = LocalStream()
                 
                 def resize_callback(rows, cols):
                     try:
-                        self.child.setwinsize(rows, cols)
+                        if hud_mux is not None:
+                            pty_r, pty_c = hud_mux.on_terminal_resize(rows, cols)
+                            self.child.setwinsize(pty_r, pty_c)
+                        else:
+                            self.child.setwinsize(rows, cols)
                     except Exception as exc:  # noqa: BLE001
                         _LOGGER.debug("Failed resizing child window: %s", exc)
                 
@@ -2935,8 +3225,14 @@ class node:
                     _owned_providers=owned_providers,
                 )
                 
-                asyncio.run(self._async_interact_loop(local_stream, resize_callback, copilot_handler=copilot_handler))
+                if hud_mux is not None:
+                    asyncio.run(self._async_interact_loop(local_stream, resize_callback, copilot_handler=copilot_handler, hud_mux=hud_mux))
+                else:
+                    asyncio.run(self._async_interact_loop(local_stream, resize_callback, copilot_handler=copilot_handler))
             finally:
+                if hud_mux is not None:
+                    with suppress(Exception):
+                        hud_mux.leave()
                 self.incognito = prev_incognito
                 for prov in owned_providers:
                     with suppress(Exception):

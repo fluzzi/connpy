@@ -1307,7 +1307,7 @@ class NodeService(BaseService):
         self.config._saveconfig(self.config.file)
         return meta
 
-    def connect_node(self, unique_id, sftp=False, debug=False, logger=None, incognito: bool = False):
+    def connect_node(self, unique_id, sftp=False, debug=False, logger=None, incognito: bool = False, hud: bool | None = None):
         """Interact with a node directly."""
         self._ensure_in_active_context(unique_id, is_folder=False)
         from connpy.core import node
@@ -1347,10 +1347,12 @@ class NodeService(BaseService):
             n.protocol = "sftp"
 
         interact_params = inspect.signature(n.interact).parameters
+        interact_kwargs: dict[str, Any] = {"debug": debug, "logger": logger}
         if "incognito" in interact_params:
-            n.interact(debug=debug, logger=logger, incognito=bool(incognito))
-        else:
-            n.interact(debug=debug, logger=logger)
+            interact_kwargs["incognito"] = bool(incognito)
+        if type(hud) is bool and "hud" in interact_params:
+            interact_kwargs["hud"] = hud
+        n.interact(**interact_kwargs)
 
     def move_node(self, src_id, dst_id, copy=False, strip_secrets=False):
         """Move or copy a node (copy=True delegates to clone_node)."""

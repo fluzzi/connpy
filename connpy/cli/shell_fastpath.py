@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 _VALUE_FLAGS = frozenset({"-c", "--command", "--capture", "--config-dir"})
+_LEADING_SESSION_FLAGS = frozenset({"--hud", "--no-hud", "--incognito"})
 
 
 def _scan_leading_shell_prefix(argv: Sequence[str]) -> int | None:
@@ -33,7 +34,7 @@ def _scan_leading_shell_prefix(argv: Sequence[str]) -> int | None:
         tok = tokens[idx]
         if tok == "--":
             return None
-        if tok == "--allow-insecure-legacy":
+        if tok == "--allow-insecure-legacy" or tok in _LEADING_SESSION_FLAGS:
             idx += 1
             continue
         if tok.startswith("--config-dir="):
@@ -67,18 +68,22 @@ def _extract_shell_subargs(argv: Sequence[str]) -> tuple[list[str], bool]:
         return list(tokens), False
 
     allow_insecure = False
+    leading_session_flags: list[str] = []
     i = 0
     while i < shell_idx:
         tok = tokens[i]
         if tok == "--allow-insecure-legacy":
             allow_insecure = True
             i += 1
+        elif tok in _LEADING_SESSION_FLAGS:
+            leading_session_flags.append(tok)
+            i += 1
         elif tok == "--config-dir":
             i += 2
         else:
             i += 1
 
-    shell_argv = tokens[shell_idx + 1 :]
+    shell_argv = leading_session_flags + tokens[shell_idx + 1 :]
     skip_next = False
     for tok in shell_argv:
         if skip_next:
@@ -127,6 +132,10 @@ def build_shell_parser(*, use_rich_help: bool = False, error_handler=None) -> ar
     parser.add_argument("--command", "-c", dest="command_override", help="Override shell command")
     parser.add_argument("--capture", dest="capture_file", help="Capture session to file")
     parser.add_argument("-d", "--debug", action="store_true", help="Debug mode")
+    hud_grp = parser.add_mutually_exclusive_group()
+    hud_grp.add_argument("--hud", dest="hud", action="store_const", const=True, default=None, help="Force bottom HUD bar on for this session")
+    hud_grp.add_argument("--no-hud", dest="hud", action="store_const", const=False, default=None, help="Disable bottom HUD bar for this session")
+    parser.add_argument("--incognito", dest="incognito", action="store_true", default=False, help="Do not record commands to completion history for this session")
     parser.add_argument(
         "--allow-insecure-legacy",
         dest="allow_insecure_legacy",

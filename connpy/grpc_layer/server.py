@@ -588,7 +588,7 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
 
         def run_async_loop():
             try:
-                n._setup_interact_environment(debug=debug, logger=None, async_mode=True)
+                n._setup_interact_environment(debug=debug, logger=None, async_mode=True, hud_mux=None)
                 def resize_callback(rows, cols):
                     try:
                         n.child.setwinsize(rows, cols)
@@ -893,7 +893,7 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
                         ))
                         continue
 
-                asyncio.run(n._async_interact_loop(remote_stream, resize_callback, copilot_handler=remote_copilot_handler))
+                asyncio.run(n._async_interact_loop(remote_stream, resize_callback, copilot_handler=remote_copilot_handler, hud_mux=None))
             except Exception as e:  # noqa: BLE001
                 sanitized_err = sanitize_exception(e, code="TRANSPORT_ERROR", context_label="interact stream")
                 print(f"[ERROR in run_async_loop] {sanitized_err}")
@@ -3239,6 +3239,24 @@ def _snippet_to_pb(sn: dict) -> connpy_pb2.SnippetEntry:
     )
 
 
+def _history_entry_to_pb(ent: dict) -> connpy_pb2.HistoryEntry:
+    return connpy_pb2.HistoryEntry(
+        history_id=int(ent.get("history_id") or 0),
+        node_scope=str(ent.get("node_scope") or ""),
+        last_node_id=str(ent.get("last_node_id") or ""),
+        os_family=str(ent.get("os_family") or ""),
+        os_alias=str(ent.get("os_alias") or ""),
+        protocol=str(ent.get("protocol") or ""),
+        cli_mode=str(ent.get("cli_mode") or "exec"),
+        command=str(ent.get("command") or ""),
+        cmd_hash=str(ent.get("cmd_hash") or ""),
+        use_count=int(ent.get("use_count") or 0),
+        first_seen_ms=int(ent.get("first_seen_ms") or 0),
+        last_used_ms=int(ent.get("last_used_ms") or 0),
+        risk_tier=str(ent.get("risk_tier") or "UNKNOWN_CMD"),
+    )
+
+
 class CompletionServicer(connpy_pb2_grpc.CompletionServiceServicer):
     """Auth-guarded gRPC CompletionService servicer with lock-free registry eviction."""
 
@@ -3428,6 +3446,20 @@ class CompletionServicer(connpy_pb2_grpc.CompletionServiceServicer):
         svc = self._resolve_service(context)
         deleted = svc.delete_snippet(snippet_id=str(request.snippet_id))
         return connpy_pb2.DeleteSnippetResponse(deleted=bool(deleted))
+
+    @_completion_handle_errors
+    def list_history(self, request, context):
+        svc = self._resolve_service(context)
+        entries = svc.list_history(
+            query=str(request.query),
+            node_id=str(request.node_id),
+            os_family=str(request.os_family),
+            cli_mode=str(request.cli_mode),
+            limit=int(request.limit),
+        )
+        return connpy_pb2.ListHistoryResponse(
+            entries=[_history_entry_to_pb(e) for e in entries]
+        )
 
 
 class AuthInterceptor(grpc.ServerInterceptor):

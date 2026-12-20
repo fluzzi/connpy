@@ -138,6 +138,10 @@ class ConfigService(BaseService):
             value = parse_unlock_ttl(value)
         elif key == "auto_cache_interactive_unlock" and value is not None and not isinstance(value, bool):
             raise InvalidConfigurationError("auto_cache_interactive_unlock must be a boolean")
+        elif key in ("hud_enabled", "shell_hud_enabled", "hud_hotkeys") and value is not None:
+            from ..cli.hud_mux import validate_hud_settings
+
+            validate_hud_settings({key: value})
         cfg = self.config
         if (
             cfg is not None

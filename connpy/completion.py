@@ -500,17 +500,17 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
     ai_dict["*"] = ai_dict
 
     config_dict = _loop()
-    for ch, ks in ((["true", "false"], ("--allow-uppercase", "--fzf", "--sync-remote", "--disable-fallback-on-insecure-hostkey", "--auto-cache-unlock")), (["bash", "zsh"], ("--completion", "--fzf-wrapper")), (["local", "remote"], ("--service-mode",))):
+    for ch, ks in ((["true", "false"], ("--allow-uppercase", "--fzf", "--sync-remote", "--disable-fallback-on-insecure-hostkey", "--auto-cache-unlock", "--hud-default", "--shell-hud")), (["bash", "zsh"], ("--completion", "--fzf-wrapper")), (["local", "remote"], ("--service-mode",))):
         for opt in ks:
             config_dict[opt] = C(ch, config_dict)
-    _vl(config_dict, "--keepalive", "--engineer-model", "--engineer-api-key", "--architect-model", "--architect-api-key", "--theme", "--remote", "--trusted-commands", "--shell-command", "--shell-prompt", "--shell-os", "--max-auth-prompts", "--max-total-auth-attempts", "--max-hop-host-attempts", "--max-global-user-attempts", "--unlock-ttl", "--sync-instance", "--sync-retention")
+    _vl(config_dict, "--keepalive", "--engineer-model", "--engineer-api-key", "--architect-model", "--architect-api-key", "--theme", "--remote", "--trusted-commands", "--shell-command", "--shell-prompt", "--shell-os", "--max-auth-prompts", "--max-total-auth-attempts", "--max-hop-host-attempts", "--max-global-user-attempts", "--unlock-ttl", "--sync-instance", "--sync-retention", "--hud-hotkeys")
     _dl(config_dict, "--configfolder", folderonly=True)
     _dl(config_dict, "--engineer-auth", "--architect-auth", "--ca-cert")
 
-    shell_dict = _loop([("--command", "-c"), ("--debug", "-d")])
+    shell_dict = _loop([("--command", "-c"), ("--debug", "-d"), ("--hud", "--no-hud")])
     _vl(shell_dict, "--command", "-c")
     _dl(shell_dict, "--capture")
-    _bl(shell_dict, "--debug", "-d")
+    _bl(shell_dict, "--debug", "-d", "--hud", "--no-hud", "--incognito")
 
     _users = lambda w=None: _get_users(configdir)
 
@@ -641,29 +641,29 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
     profile_after = {"__takes_value__": False, "--help": None, "-h": None, **{k: _done for k in ("--add", "--rm", "--del", "--edit", "--mod", "--show", "-a", "-r", "-e", "-s")}}
     profile_dict = {"__extra__": _profiles, "*": profile_after, "--help": None, "-h": None, "--add": {"__takes_value__": False, "*": _done}, "-a": {"__takes_value__": False, "*": _done}, **{k: profile_pos for k in ("--rm", "--del", "-r", "--edit", "--mod", "-e", "--show", "-s")}}
 
-    node_after = _loop([("--debug", "-d"), ("--sftp", "-t")])
-    node_conn = {**_loop([("--debug", "-d"), ("--sftp", "-t")]), "__extra__": _nodes_folders, "*": node_after}
-    _bl(node_after, "--debug", "-d", "--sftp", "-t")
-    _bl(node_conn, "--debug", "-d", "--sftp", "-t")
+    node_after = _loop([("--debug", "-d"), ("--sftp", "-t"), ("--hud", "--no-hud")])
+    node_conn = {**_loop([("--debug", "-d"), ("--sftp", "-t"), ("--hud", "--no-hud")]), "__extra__": _nodes_folders, "*": node_after}
+    _bl(node_after, "--debug", "-d", "--sftp", "-t", "--hud", "--no-hud", "--incognito")
+    _bl(node_conn, "--debug", "-d", "--sftp", "-t", "--hud", "--no-hud", "--incognito")
     node_dict = {
-        **_loop([("--debug", "-d"), ("--sftp", "-t"), ("--version", "-v")]),
+        **_loop([("--debug", "-d"), ("--sftp", "-t"), ("--version", "-v"), ("--hud", "--no-hud")]),
         "__extra__": _nodes_folders, "*": node_after, "--version": None, "-v": None,
         **{k: {"__takes_value__": False, "__extra__": _folders, "*": _done} for k in ("--add", "-a")},
         **{k: {"__takes_value__": False, "__extra__": _nodes_folders, "*": _done} for k in ("--del", "--rm", "-r")},
         **{k: {"__takes_value__": False, "__extra__": _nodes, "*": _done} for k in ("--mod", "--edit", "-e", "--show", "-s")},
-        **{k: node_conn for k in ("--debug", "-d", "--sftp", "-t")},
+        **{k: node_conn for k in ("--debug", "-d", "--sftp", "-t", "--hud", "--no-hud", "--incognito")},
     }
 
     # --- Connect (default command) ---
-    connect_flags_all  = ["--debug", "-d", "--sftp", "-t"]
+    connect_flags_all  = ["--debug", "-d", "--sftp", "-t", "--hud", "--no-hud", "--incognito"]
 
     # Post-node: only offer remaining long flags
-    connect_after_node = _loop([("--debug", "-d"), ("--sftp", "-t")])
+    connect_after_node = _loop([("--debug", "-d"), ("--sftp", "-t"), ("--hud", "--no-hud")])
     for f in connect_flags_all:
         connect_after_node[f] = connect_after_node
 
     # Pre-node: offer nodes + remaining long flags, consume node → post-node state
-    connect_dict = _loop([("--debug", "-d"), ("--sftp", "-t")])
+    connect_dict = _loop([("--debug", "-d"), ("--sftp", "-t"), ("--hud", "--no-hud")])
     connect_dict["__extra__"] = lambda w: (
         list(nodes) + list(folders) + (list(plugins.keys()) if plugins else [])
     )
@@ -680,15 +680,18 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
 
     # --- Main Tree ---
     root_dict = {
-        **_loop([("--debug", "-d"), ("--sftp", "-t"), ("--version", "-v")]),
+        **_loop([("--debug", "-d"), ("--sftp", "-t"), ("--version", "-v"), ("--hud", "--no-hud")]),
         # Root: offer nodes + long flags; after a node go to post-node state
         "__extra__": lambda w: list(nodes) + list(folders) + (list(plugins.keys()) if plugins else []),
         "*": connect_after_node,
 
-        "--debug": connect_dict,
-        "-d":      connect_dict,
-        "--sftp":  connect_dict,
-        "-t":      connect_dict,
+        "--debug":     connect_dict,
+        "-d":          connect_dict,
+        "--sftp":      connect_dict,
+        "-t":          connect_dict,
+        "--hud":       connect_dict,
+        "--no-hud":    connect_dict,
+        "--incognito": connect_dict,
 
         "--version": None, "-v": None,
         "--add": root_add, "-a": root_add,
@@ -753,6 +756,71 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
         "mv": _sftp_chain(("--overwrite", "--json"), (), (_nodes, None, None)),
     }
     root_dict["sftp"] = sftp_dict
+
+    hist_list = _loop()
+    hist_list["--node"] = V(hist_list, extra=_nodes)
+    hist_list["--os"] = V(hist_list, extra=lambda w=None: list(_os_choices))
+    hist_list["--mode"] = C(["exec", "config"], hist_list)
+    hist_list["--limit"] = V(hist_list)
+    _bl(hist_list, "--json")
+
+    hist_search = _loop()
+    hist_search["--node"] = V(hist_search, extra=_nodes)
+    hist_search["--os"] = V(hist_search, extra=lambda w=None: list(_os_choices))
+    hist_search["--mode"] = C(["exec", "config"], hist_search)
+    hist_search["--limit"] = V(hist_search)
+    _bl(hist_search, "--json")
+    hist_search["*"] = hist_search
+
+    hist_delete = _loop()
+    hist_delete["--id"] = V(hist_delete)
+    hist_delete["--hash"] = V(hist_delete)
+    hist_delete["--cmd"] = V(hist_delete)
+    hist_delete["--node"] = V(hist_delete, extra=_nodes)
+    hist_delete["--mode"] = C(["exec", "config"], hist_delete)
+    _bl(hist_delete, "--json")
+
+    hist_clear = _loop([("--yes", "-y")])
+    hist_clear["--node"] = V(hist_clear, extra=_nodes)
+    hist_clear["--os"] = V(hist_clear, extra=lambda w=None: list(_os_choices))
+    _bl(hist_clear, "--all", "--yes", "-y", "--json")
+
+    history_dict = {
+        "--help": None,
+        "-h": None,
+        "list": hist_list,
+        "search": hist_search,
+        "delete": hist_delete,
+        "clear": hist_clear,
+    }
+    root_dict["history"] = history_dict
+
+    snip_list = _loop([("--query", "-q")])
+    snip_list["--os"] = V(snip_list, extra=lambda w=None: list(_os_choices))
+    snip_list["--proto"] = V(snip_list)
+    snip_list["--folder"] = V(snip_list, extra=_folders)
+    _vl(snip_list, "--query", "-q")
+    _bl(snip_list, "--json")
+
+    snip_add = _loop()
+    _vl(snip_add, "--title", "--cmd", "--id", "--desc", "--proto")
+    snip_add["--os"] = V(snip_add, extra=lambda w=None: list(_os_choices))
+    snip_add["--folder"] = V(snip_add, extra=_folders)
+    _bl(snip_add, "--pin", "--json")
+
+    snip_delete = _loop()
+    _bl(snip_delete, "--json")
+    snip_delete["*"] = snip_delete
+
+    snippet_dict = {
+        "--help": None,
+        "-h": None,
+        "list": snip_list,
+        "add": snip_add,
+        "delete": snip_delete,
+    }
+    root_dict["snippet"] = snippet_dict
+
     root_dict["--config-dir"] = D("--config-dir", root_dict, folderonly=True)
     root_dict["--allow-insecure-legacy"] = root_dict
     return root_dict

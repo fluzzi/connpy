@@ -419,10 +419,12 @@ def _parser_ctx(populated_config, tmp_path, monkeypatch):
     dp, _ = (app := connapp(populated_config)).get_parser()
     builtins = {k: v for k, v in _sub_act(dp).choices.items() if k not in app.plugins.plugin_parsers}
     tree = _build_tree(["router1"], ["@office"], ["default"], {}, str(tmp_path))
-    sec, srv, sftp_sub = (
+    sec, srv, sftp_sub, hist_sub, snip_sub = (
         _sub_act(builtins["security"]),
         _sub_act(builtins["server"]),
         _sub_act(builtins["sftp"]),
+        _sub_act(builtins["history"]),
+        _sub_act(builtins["snippet"]),
     )
     parsers = [
         (dp, [], ()),
@@ -431,6 +433,8 @@ def _parser_ctx(populated_config, tmp_path, monkeypatch):
         *[(sp, ["server", c], ()) for c, sp in srv.choices.items()],
         *[(sp, ["sftp", c], ()) for c, sp in sftp_sub.choices.items()],
         *[(sp, ["sftp", c, "router1"], ()) for c, sp in sftp_sub.choices.items()],
+        *[(sp, ["history", c], ()) for c, sp in hist_sub.choices.items()],
+        *[(sp, ["snippet", c], ()) for c, sp in snip_sub.choices.items()],
         (_ServeArgumentParser(), ["ai", "--mcp", "serve"], ()),
         (_ServeArgumentParser(), ["ai", "--mcp", "print-config"], ()),
         (_ExplainArgumentParser(), ["ai", "--mcp", "explain"], ()),
@@ -444,13 +448,18 @@ class TestArgparseCompletionParity:
     def test_subcommand_alias_and_short_flag_parity(self, populated_config, tmp_path, monkeypatch):
         builtins, sec, srv, parsers, tree = _parser_ctx(populated_config, tmp_path, monkeypatch)
         rc, aliases = resolve_completion, {"mv", "cp", "ls"}
-        assert len(set(builtins) - aliases) == 24
+        assert len(set(builtins) - aliases) == 26
         root_c = rc([""], tree)
         assert set(builtins) - aliases <= set(root_c) and all(a in tree and a not in root_c for a in aliases)
         sftp_sub = _sub_act(builtins["sftp"])
+        hist_sub = _sub_act(builtins["history"])
+        snip_sub = _sub_act(builtins["snippet"])
         assert len(sec.choices) == 12 and len(srv.choices) == 6 and len(sftp_sub.choices) == 8
+        assert len(hist_sub.choices) == 4 and len(snip_sub.choices) == 3
         assert set(sec.choices) <= set(rc(["security", ""], tree)) and set(srv.choices) <= set(rc(["server", ""], tree))
         assert set(sftp_sub.choices) <= set(rc(["sftp", ""], tree))
+        assert set(hist_sub.choices) <= set(rc(["history", ""], tree))
+        assert set(snip_sub.choices) <= set(rc(["snippet", ""], tree))
         for p, pfx, incl in parsers:
             comp, nd = rc(pfx + [""], tree), _walk(tree, pfx)
             assert all(sf in nd and sf not in comp for sf in _flags(p, incl)[2])

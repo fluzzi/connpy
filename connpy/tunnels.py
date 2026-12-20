@@ -1,22 +1,28 @@
 import asyncio
+import fcntl
 import os
-import sys
-import termios
-import tty
 import signal
 import struct
-import fcntl
+import sys
+import termios
+import threading
+import tty
+from contextlib import suppress
+
 
 class LocalStream:
     """
     Asynchronous stream wrapper for local stdin/stdout.
     Handles terminal raw mode, async I/O, and SIGWINCH signals.
     """
-    def __init__(self):
+    def __init__(self, *, winch_debounce_seconds: float = 0.0, output_writer=None):
         self.stdin_fd = sys.stdin.fileno()
         self.stdout_fd = sys.stdout.fileno()
         self.original_tty_settings = None
         self.resize_callback = None
+        self.winch_debounce_seconds = max(0.0, float(winch_debounce_seconds or 0.0))
+        self.output_writer = output_writer
+        self._winch_timer_handle = None
         self._reader_queue = asyncio.Queue()
         self._loop = None
 
@@ -66,6 +72,10 @@ class LocalStream:
             self._loop.add_reader(self.stdin_fd, self._read_ready)
 
     def teardown(self):
+        if self._winch_timer_handle is not None:
+            with suppress(RuntimeError, AttributeError):
+                self._winch_timer_handle.cancel()
+            self._winch_timer_handle = None
         if self._loop:
             try:
                 self._loop.remove_reader(self.stdin_fd)
@@ -114,26 +124,38 @@ class LocalStream:
             return
         
         try:
-            os.write(self.stdout_fd, data)
+            if self.output_writer is not None:
+                self.output_writer(data)
+            else:
+                os.write(self.stdout_fd, data)
         except OSError:
             pass
 
-    def _handle_winch(self):
+    def _emit_winch_resize(self):
+        self._winch_timer_handle = None
         if self.resize_callback:
             try:
                 # Use ioctl to get the current window size
                 s = struct.pack("HHHH", 0, 0, 0, 0)
                 a = fcntl.ioctl(self.stdout_fd, termios.TIOCGWINSZ, s)
                 rows, cols, _, _ = struct.unpack("HHHH", a)
-                
-                # We schedule the callback safely inside the asyncio loop
-                # instead of running it raw in the signal handler
-                self._loop.call_soon(self.resize_callback, rows, cols)
+                self.resize_callback(rows, cols)
             except Exception:
                 pass
 
+    def _handle_winch(self):
+        if self.resize_callback and self._loop is not None:
+            if self.winch_debounce_seconds > 0.0:
+                if self._winch_timer_handle is not None:
+                    with suppress(RuntimeError, AttributeError):
+                        self._winch_timer_handle.cancel()
+                self._winch_timer_handle = self._loop.call_later(
+                    self.winch_debounce_seconds,
+                    self._emit_winch_resize,
+                )
+            else:
+                self._loop.call_soon(self._emit_winch_resize)
 
-import threading
 
 class RemoteStream:
     """

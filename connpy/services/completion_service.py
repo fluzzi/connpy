@@ -73,6 +73,8 @@ DEFAULT_BOOTSTRAP_MAX_CANDIDATES = 250
 HARD_CAP_BOOTSTRAP_MAX_CANDIDATES = 500
 DEFAULT_SUGGEST_LIMIT = 15
 HARD_CAP_SUGGEST_LIMIT = 50
+DEFAULT_LIST_HISTORY_LIMIT = 50
+HARD_CAP_LIST_HISTORY_LIMIT = 500
 
 DEFAULT_DRAIN_TIMEOUT_SECONDS = 0.25
 PENDING_ENTER_TTL_SECONDS = 5.0
@@ -1649,6 +1651,67 @@ class CompletionStore:
         )
         return ranked[:limit]
 
+    def list_history(
+        self,
+        *,
+        query: str = "",
+        node_scope: str = "",
+        os_family: str = "",
+        cli_mode: str = "",
+        limit: int = DEFAULT_LIST_HISTORY_LIMIT,
+    ) -> list[dict[str, Any]]:
+        """Read-only history query (create=False) ordered by recency."""
+        q_low = query.strip().lower()
+        with self._db_lock:
+            self._assert_open_public_locked()
+            conn = self._ensure_conn_locked(create=False)
+            if conn is None:
+                return []
+            clauses: list[str] = []
+            params: list[Any] = []
+            if node_scope and node_scope != "global":
+                clauses.append("node_scope = ?")
+                params.append(node_scope)
+            if os_family:
+                clauses.append("os_family = ?")
+                params.append(os_family)
+            if cli_mode:
+                clauses.append("cli_mode = ?")
+                params.append(cli_mode)
+            if q_low:
+                escaped = q_low.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                clauses.append("LOWER(command) LIKE ? ESCAPE '\\'")
+                params.append(f"%{escaped}%")
+            where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(int(limit))
+            rows = conn.execute(
+                "SELECT id, node_scope, last_node_id, os_family, os_alias, protocol, "
+                "cli_mode, command, cmd_hash, use_count, first_seen_ms, last_used_ms "
+                f"FROM command_history{where_sql} "
+                "ORDER BY last_used_ms DESC, id DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            hid, sc, last_nid, row_os_fam, row_os_alias, proto, mode, cmd, chash, ucnt, first_ms, last_ms = r
+            out.append({
+                "history_id": int(hid),
+                "node_scope": str(sc),
+                "last_node_id": str(last_nid),
+                "os_family": str(row_os_fam),
+                "os_alias": str(row_os_alias),
+                "protocol": str(proto),
+                "cli_mode": str(mode),
+                "command": str(cmd),
+                "cmd_hash": str(chash),
+                "use_count": min(MAX_USE_COUNT, int(ucnt)),
+                "first_seen_ms": int(first_ms),
+                "last_used_ms": int(last_ms),
+                "risk_tier": classify_completion_risk_tier(str(cmd), os_family=str(row_os_fam)),
+            })
+        return out
+
     def delete_history_entry(
         self,
         *,
@@ -2597,6 +2660,46 @@ class CompletionService:
                 client_event_id=v_evt,
                 incognito=bool(incognito),
                 known_secrets=known_secrets,
+            )
+        )
+
+    def list_history(
+        self,
+        *,
+        query: str = "",
+        node_id: str = "",
+        os_family: str = "",
+        cli_mode: str = "",
+        limit: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Read-only filtered history listing (empty cli_mode returns both exec and config)."""
+        v_query = _validate_query(query)
+        v_node = _validate_node_id(node_id)
+        v_os = _validate_os_token(os_family, "os_family")
+        v_mode = ""
+        if cli_mode:
+            v_mode = _validate_cli_mode(cli_mode, allow_empty=False)
+        if type(limit) is not int or limit < 0:
+            raise InvalidConfigurationError("limit must be a non-negative integer")
+        eff_limit = (
+            DEFAULT_LIST_HISTORY_LIMIT
+            if limit == 0
+            else min(HARD_CAP_LIST_HISTORY_LIMIT, limit)
+        )
+        node_scope = ""
+        if v_node:
+            meta = _resolve_public_target_meta(self.config, v_node)
+            node_scope = meta["node_scope"]
+        eff_os = resolve_os_family(v_os) if v_os else ""
+        if eff_os == "unknown" and v_os:
+            eff_os = v_os.strip().lower()
+        return self._call_with_retry(
+            lambda st: st.list_history(
+                query=v_query,
+                node_scope=node_scope,
+                os_family=eff_os,
+                cli_mode=v_mode,
+                limit=eff_limit,
             )
         )
 

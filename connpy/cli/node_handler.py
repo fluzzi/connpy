@@ -87,12 +87,17 @@ class NodeHandler:
             sys.exit(7)
             
         try:
-            self.app.services.nodes.connect_node(
-                matches[0], 
-                sftp=args.sftp, 
-                debug=args.debug, 
-                logger=self.app._service_logger
-            )
+            connect_kwargs = {
+                "sftp": args.sftp,
+                "debug": args.debug,
+                "logger": self.app._service_logger,
+            }
+            if getattr(args, "incognito", False) is True:
+                connect_kwargs["incognito"] = True
+            raw_hud = getattr(args, "hud", None)
+            if type(raw_hud) is bool:
+                connect_kwargs["hud"] = raw_hud
+            self.app.services.nodes.connect_node(matches[0], **connect_kwargs)
         except (ConnpyError, ValueError) as e:
             printer.error(str(e))
             sys.exit(1)

@@ -1303,6 +1303,9 @@ class configfile:
             validate_sync_instance(cfg_sec["sync_instance"])
         if "sync_retention" in cfg_sec and cfg_sec["sync_retention"] is not None:
             validate_sync_retention(cfg_sec["sync_retention"])
+        from .cli.hud_mux import validate_hud_settings
+
+        validate_hud_settings(cfg_sec)
         validate_config_auth_settings(cfg_sec)
         self._walk_connections_validate_unlocked(
             data["connections"],
@@ -1321,7 +1324,7 @@ class configfile:
                 data,
                 allow_dup_diag=bool(getattr(self, "_recovery_mode", False)),
             )
-        except (ValueError, TypeError, SanitizedAuthError):
+        except (ValueError, TypeError, SanitizedAuthError, InvalidConfigurationError):
             return False
         return True
 
