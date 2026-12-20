@@ -335,6 +335,22 @@ _SAFE_SSH_O_VALUE_RE = re.compile(r"^[A-Za-z0-9._/@:,+~=-]+$", re.ASCII)
 _LEGACY_SSH_UNSAFE_RE = re.compile(r'[\s\x00-\x1f\x7f;|&$`><"\']')
 
 #functions and classes
+def _trigger_local_mosh_repaint(child_fd: int | None, child_pid: int | None) -> None:
+    """Best-effort SIGCONT to local mosh-client foreground pgrp to force screen repaint."""
+    import signal as _signal
+
+    sent = False
+    if isinstance(child_fd, int) and child_fd >= 0:
+        with suppress(OSError, ValueError, TypeError):
+            fg_pgid = os.tcgetpgrp(child_fd)
+            if fg_pgid > 0 and fg_pgid != os.getpgrp():
+                os.killpg(fg_pgid, _signal.SIGCONT)
+                sent = True
+    if not sent and isinstance(child_pid, int) and child_pid > 0 and child_pid != os.getpid():
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.kill(child_pid, _signal.SIGCONT)
+
+
 @ClassHook
 class node:
     ''' This class generates a node object. Containts all the information and methods to connect and interact with a device using ssh or telnet.
@@ -2683,33 +2699,38 @@ class node:
                 try:
                     hud_mux.suspend_for_modal(reset_scroll_region=False)
                     try:
-                        with copilot_terminal_mode():
-                            try:
-                                from .cli.completion_popup import (
-                                    run_completion_popup_async,
-                                )
-                            except ImportError:
-                                popup_res = None
-                            else:
-                                from .services.completion_service import (
-                                    CompletionService,
-                                )
+                        try:
+                            from .cli.completion_popup import (
+                                run_completion_popup_async,
+                            )
+                        except ImportError:
+                            popup_res = None
+                        else:
+                            from .services.completion_service import (
+                                CompletionService,
+                            )
 
-                                backend = None
-                                if getattr(self, "config", None) not in ("", None):
-                                    with suppress(Exception):
-                                        backend = CompletionService(self.config)
-                                popup_res = await run_completion_popup_async(
-                                    bootstrap_cache=hud_mux.bootstrap_cache,
-                                    initial_query=hud_mux.tracker.shadow_line,
-                                    cli_mode=hud_mux.tracker.cli_mode,
-                                    os_family=hud_mux.os_alias or "unknown",
-                                    completion_backend=backend,
-                                    node_id=str(getattr(self, "unique", "") or ""),
-                                    rows=cur_r,
-                                    cols=cur_c,
-                                    handle_sigint=False,
-                                )
+                            backend = None
+                            if getattr(self, "config", None) not in ("", None):
+                                with suppress(Exception):
+                                    backend = CompletionService(self.config)
+                            popup_res = await run_completion_popup_async(
+                                bootstrap_cache=hud_mux.bootstrap_cache,
+                                initial_query=hud_mux.tracker.shadow_line,
+                                cli_mode=hud_mux.tracker.cli_mode,
+                                os_family=hud_mux.os_alias or "unknown",
+                                completion_backend=backend,
+                                node_id=str(getattr(self, "unique", "") or ""),
+                                rows=cur_r,
+                                cols=cur_c,
+                                handle_sigint=False,
+                                protocol=_eff_proto,
+                                alt_screen_active=hud_mux.alt_screen_active,
+                                hud_mux=hud_mux,
+                                stdin_fd=local_stream.stdin_fd,
+                                stdout_fd=local_stream.stdout_fd,
+                                theme=hud_mux.palette,
+                            )
                     except Exception as exc:  # noqa: BLE001
                         _LOGGER.debug("Completion popup failed: %s", exc)
                     finally:
@@ -2718,6 +2739,12 @@ class node:
                             _tty.setraw(local_stream.stdin_fd)
                         if hasattr(local_stream, "reinstall_sigwinch_and_catchup"):
                             local_stream.reinstall_sigwinch_and_catchup()
+                        if _eff_proto.lower() == "mosh":
+                            _trigger_local_mosh_repaint(
+                                child_fd,
+                                getattr(getattr(self, "child", None), "pid", None),
+                            )
+                    # R1: Inject accepted command strictly AFTER teardown & mosh repaint.
                     if popup_res is not None and popup_res.action == "accept" and popup_res.command:
                         payload = hud_mux.tracker.build_accept_payload(popup_res.command)
                         if payload:
@@ -3269,6 +3296,10 @@ class node:
                         eff_proto = str(getattr(self, "_orig_protocol", None) or getattr(self, "protocol", "ssh") or "ssh")
                         cache = BootstrapCache()
                         tracker = LiveShadowInputTracker(protocol=eff_proto, os_family=raw_os)
+                        self._hud_os_refresh_lock = threading.Lock()
+                        self._hud_os_refresh_seq = [0]
+                        os_refresh_lock = self._hud_os_refresh_lock
+                        os_refresh_seq = self._hud_os_refresh_seq
                         hud_mux = HudTerminalMux(
                             stdout_fd=stdout_fd,
                             rows=cur_rows,
@@ -3287,6 +3318,7 @@ class node:
                             hotkeys=compiled_hk,
                             bootstrap_cache=cache,
                             tracker=tracker,
+                            theme=printer.get_active_styles(getattr(self, "config", None)),
                         )
                         if getattr(self, "config", None) not in ("", None):
                             _cfg_ref = self.config
@@ -3294,18 +3326,34 @@ class node:
 
                             def _bg_bootstrap() -> None:
                                 try:
+                                    with os_refresh_lock:
+                                        my_seq = os_refresh_seq[0]
+                                        with hud_mux._lock:
+                                            already_left = hud_mux._left
+                                        if already_left:
+                                            return
                                     res = CompletionService(_cfg_ref).get_bootstrap(
                                         node_id=_nid,
                                         os_hint=raw_os,
                                         protocol=eff_proto,
                                     )
-                                    cache.replace_from_bootstrap(res.get("candidates") or [], meta=res.get("meta"))
-                                    meta = res.get("meta") or {}
-                                    if meta.get("os_family"):
-                                        tracker.os_family = str(meta["os_family"]).lower()
-                                    if meta.get("os_alias"):
-                                        hud_mux.set_session_meta(os_alias=str(meta["os_alias"]))
-                                    hud_mux.refresh_hud()
+                                    with os_refresh_lock:
+                                        with hud_mux._lock:
+                                            torn_down = hud_mux._left or (
+                                                hud_mux._entered and hud_mux._dormant_small_tty
+                                            )
+                                        if my_seq != os_refresh_seq[0] or torn_down:
+                                            return
+                                        cache.replace_from_bootstrap(
+                                            res.get("candidates") or [], meta=res.get("meta")
+                                        )
+                                        meta = res.get("meta") or {}
+                                        if meta.get("os_family"):
+                                            with hud_mux._lock:
+                                                tracker.os_family = str(meta["os_family"]).lower()
+                                        if meta.get("os_alias"):
+                                            hud_mux.set_session_meta(os_alias=str(meta["os_alias"]))
+                                        hud_mux.refresh_hud()
                                 except Exception as exc:  # noqa: BLE001
                                     _LOGGER.debug("Background HUD bootstrap skipped: %s", exc)
 
@@ -3451,22 +3499,98 @@ class node:
                 
                 try:
                     if use_hud_micro:
-                        supports_hud_kwargs = False
                         try:
-                            run_session_params = inspect.signature(interface.run_session).parameters
-                            supports_hud_kwargs = "hud_mux" in run_session_params or any(
-                                p.kind == inspect.Parameter.VAR_KEYWORD
-                                for p in run_session_params.values()
-                            )
+                            sig_target = interface.run_session
+                            sig_se = getattr(sig_target, "side_effect", None)
+                            if callable(sig_se) and not isinstance(sig_se, type):
+                                sig_target = sig_se
+                            run_session_params = inspect.signature(sig_target).parameters
                         except (TypeError, ValueError):
-                            supports_hud_kwargs = False
+                            run_session_params = {}
+                        has_var_kw = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in run_session_params.values()
+                        )
                         import tty as _tty
 
-                        from .cli.hud_mux import display_width, truncate_to_width
+                        from .cli.hud_mux import sanitize_hud_text
                         from .cli.terminal_ui import (
                             count_captured_command_blocks,
                             format_insert_without_enter,
                         )
+
+                        os_refresh_lock = getattr(self, "_hud_os_refresh_lock", None)
+                        if os_refresh_lock is None:
+                            os_refresh_lock = threading.Lock()
+                            self._hud_os_refresh_lock = os_refresh_lock
+                        os_refresh_seq = getattr(self, "_hud_os_refresh_seq", None)
+                        if os_refresh_seq is None:
+                            os_refresh_seq = [0]
+                            self._hud_os_refresh_seq = os_refresh_seq
+
+                        def _on_local_os_change(new_os: str) -> None:
+                            clean_os = sanitize_hud_text(new_os).strip()
+                            if not clean_os:
+                                return
+                            node_info["os"] = clean_os
+                            lt = getattr(self, "_completion_line_tracker", None)
+                            if lt is not None:
+                                lt.os_family = clean_os.lower()
+                            with os_refresh_lock:
+                                os_refresh_seq[0] += 1
+                                my_seq = os_refresh_seq[0]
+                                hud_mux.set_session_meta(os_alias=clean_os)
+                                with hud_mux._lock:
+                                    hud_mux.tracker.os_family = clean_os.lower()
+                                hud_mux.refresh_hud()
+                            if config not in ("", None):
+                                _cfg_ref = config
+                                _nid = str(getattr(self, "unique", "") or "")
+                                _proto = str(
+                                    getattr(self, "_orig_protocol", None)
+                                    or getattr(self, "protocol", "ssh")
+                                    or "ssh"
+                                )
+
+                                def _bg_os_refresh(
+                                    seq: int = my_seq,
+                                    os_hint: str = clean_os[:64],
+                                    raw_clean: str = clean_os,
+                                ) -> None:
+                                    try:
+                                        if not hud_mux.active:
+                                            return
+                                        from .services.completion_service import (
+                                            CompletionService,
+                                        )
+
+                                        res = CompletionService(_cfg_ref).get_bootstrap(
+                                            node_id=_nid,
+                                            os_hint=os_hint,
+                                            protocol=_proto,
+                                        )
+                                        with os_refresh_lock:
+                                            if seq != os_refresh_seq[0] or not hud_mux.active:
+                                                return
+                                            hud_mux.bootstrap_cache.replace_from_bootstrap(
+                                                res.get("candidates") or [],
+                                                meta=res.get("meta"),
+                                            )
+                                            meta = res.get("meta") or {}
+                                            with hud_mux._lock:
+                                                hud_mux.tracker.os_family = str(
+                                                    meta.get("os_family") or os_hint
+                                                ).lower()
+                                            hud_mux.set_session_meta(
+                                                os_alias=str(meta.get("os_alias") or raw_clean)
+                                            )
+                                            hud_mux.refresh_hud()
+                                    except Exception as exc:  # noqa: BLE001
+                                        _LOGGER.debug(
+                                            "Background OS completion refresh skipped: %s", exc
+                                        )
+
+                                threading.Thread(target=_bg_os_refresh, daemon=True).start()
 
                         hud_mux.suspend_for_modal(reset_scroll_region=False)
                         try:
@@ -3489,22 +3613,21 @@ class node:
 
                             raw_bytes = init_raw
                             while True:
-                                if supports_hud_kwargs:
-                                    action, commands, custom_cmd = await interface.run_session(
-                                        raw_bytes=raw_bytes,
-                                        cmd_byte_positions=cmd_byte_positions,
-                                        node_info=node_info,
-                                        on_ai_call=on_ai_call,
-                                        hud_mux=hud_mux,
-                                        stdin_fd=getattr(stream, "stdin_fd", None),
-                                    )
-                                else:
-                                    action, commands, custom_cmd = await interface.run_session(
-                                        raw_bytes=raw_bytes,
-                                        cmd_byte_positions=cmd_byte_positions,
-                                        node_info=node_info,
-                                        on_ai_call=on_ai_call,
-                                    )
+                                run_kwargs = {
+                                    "raw_bytes": raw_bytes,
+                                    "cmd_byte_positions": cmd_byte_positions,
+                                    "node_info": node_info,
+                                    "on_ai_call": on_ai_call,
+                                }
+                                if has_var_kw or "hud_mux" in run_session_params:
+                                    run_kwargs["hud_mux"] = hud_mux
+                                if has_var_kw or "stdin_fd" in run_session_params:
+                                    run_kwargs["stdin_fd"] = getattr(stream, "stdin_fd", None)
+                                if has_var_kw or "on_os_change" in run_session_params:
+                                    run_kwargs["on_os_change"] = _on_local_os_change
+                                action, commands, custom_cmd = await interface.run_session(
+                                    **run_kwargs
+                                )
 
                                 if action == "silent_cancel":
                                     break
@@ -3528,13 +3651,9 @@ class node:
                                     exec_msg = f"⚙ Executing ({len(cmds_to_send)})..."
 
                                     def _exec_overlay(cols: int, _m: str = exec_msg) -> bytes:
-                                        max_vis = max(1, cols - 1)
-                                        fit = truncate_to_width(_m, max_vis)
-                                        pad = max(0, max_vis - display_width(fit))
-                                        return (
-                                            f"\x1b[48;5;236m\x1b[1;33m{fit}\x1b[22;39m"
-                                            f"{' ' * pad}\x1b[48;5;236m\x1b[K\x1b[0m"
-                                        ).encode()
+                                        return hud_mux.render_static_bar(
+                                            _m, cols, fg_sgr=hud_mux.palette.bold_warning_sgr
+                                        )
 
                                     hud_mux.set_row_overlay(_exec_overlay)
                                     hud_mux.resume_from_modal()
@@ -3584,9 +3703,14 @@ class node:
                         finally:
                             hud_mux.set_row_overlay(None)
                             if interface.session_state.get("os"):
-                                os_val = str(interface.session_state["os"])
-                                hud_mux.set_session_meta(os_alias=os_val)
-                                hud_mux.tracker.os_family = os_val.lower()
+                                os_val = sanitize_hud_text(
+                                    str(interface.session_state["os"])
+                                ).strip()
+                                if os_val:
+                                    with os_refresh_lock:
+                                        hud_mux.set_session_meta(os_alias=os_val)
+                                        with hud_mux._lock:
+                                            hud_mux.tracker.os_family = os_val.lower()
                             cur_raw = self.mylog.getvalue()
                             eff_positions = (
                                 self.cmd_byte_positions

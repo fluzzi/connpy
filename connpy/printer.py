@@ -1,5 +1,6 @@
 import contextlib
 import json
+import re
 import sys
 import threading
 
@@ -162,6 +163,8 @@ STYLES = {
     "user_prompt": "bold #00afd7", # Deep Sky Blue / Soft Cyan
     "unavailable": "#d78700",
     "contrast": "#bbbbbb",
+    "hud_bg": "#262626",
+    "hud_fg": "#e4e4e4",
 }
 
 LIGHT_THEME = {
@@ -181,7 +184,243 @@ LIGHT_THEME = {
     "user_prompt": "bold #00008b",
     "unavailable": "#666666",
     "contrast": "#777777",
+    "hud_bg": "#e4e4e4",
+    "hud_fg": "#1c1c1c",
 }
+
+LUMINANCE_SAMPLE_KEYS = (
+    "info",
+    "user_prompt",
+    "engineer",
+    "architect",
+    "header",
+    "success",
+)
+
+_STYLE_MODIFIERS = frozenset({
+    "bold",
+    "dim",
+    "italic",
+    "underline",
+    "underline2",
+    "blink",
+    "blink2",
+    "reverse",
+    "conceal",
+    "strike",
+    "frame",
+    "encircle",
+    "overline",
+    "not",
+    "default",
+    "none",
+})
+
+_NAMED_COLOR_RGB = {
+    "black": (0, 0, 0),
+    "red": (128, 0, 0),
+    "green": (0, 128, 0),
+    "yellow": (128, 128, 0),
+    "blue": (0, 0, 128),
+    "magenta": (128, 0, 128),
+    "cyan": (0, 128, 128),
+    "white": (192, 192, 192),
+    "bright_black": (128, 128, 128),
+    "bright_red": (255, 0, 0),
+    "bright_green": (0, 255, 0),
+    "bright_yellow": (255, 255, 0),
+    "bright_blue": (0, 0, 255),
+    "bright_magenta": (255, 0, 255),
+    "bright_cyan": (0, 255, 255),
+    "bright_white": (255, 255, 255),
+    "grey": (128, 128, 128),
+    "gray": (128, 128, 128),
+    "navy_blue": (0, 0, 135),
+    "navy": (0, 0, 128),
+    "dark_blue": (0, 0, 139),
+    "dark_green": (0, 100, 0),
+    "dark_red": (135, 0, 0),
+    "dark_magenta": (139, 0, 139),
+    "dark_cyan": (0, 139, 139),
+    "dark_orange": (255, 135, 0),
+    "orange": (215, 135, 0),
+    "orange3": (215, 135, 0),
+    "orange1": (255, 175, 0),
+    "gold1": (255, 215, 0),
+    "purple": (128, 0, 128),
+    "medium_purple": (147, 112, 219),
+    "sky_blue": (95, 175, 255),
+    "sky_blue1": (95, 175, 255),
+    "deep_sky_blue3": (0, 175, 215),
+}
+
+_STYLE_TOKEN_RE = re.compile(r"rgb\([^)]*\)|color\([^)]*\)|\S+")
+_HEX6_RE = re.compile(r"^#([0-9a-f]{6})$")
+_HEX3_RE = re.compile(r"^#([0-9a-f]{3})$")
+_GREY_NN_RE = re.compile(r"^gr[ea]y(\d{1,3})$")
+_COLOR_IDX_RE = re.compile(r"^color\(\s*(\d{1,3})\s*\)$")
+_RGB_FUNC_RE = re.compile(r"^rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)$")
+_ANSI_16_RGB = (
+    (0, 0, 0),
+    (128, 0, 0),
+    (0, 128, 0),
+    (128, 128, 0),
+    (0, 0, 128),
+    (128, 0, 128),
+    (0, 128, 128),
+    (192, 192, 192),
+    (128, 128, 128),
+    (255, 0, 0),
+    (0, 255, 0),
+    (255, 255, 0),
+    (0, 0, 255),
+    (255, 0, 255),
+    (0, 255, 255),
+    (255, 255, 255),
+)
+_CUBE_LEVELS = (0, 95, 135, 175, 215, 255)
+
+
+def _xterm256_to_rgb(idx: int) -> tuple[int, int, int]:
+    if idx < 16:
+        return _ANSI_16_RGB[idx]
+    if idx < 232:
+        n = idx - 16
+        r = _CUBE_LEVELS[n // 36]
+        g = _CUBE_LEVELS[(n // 6) % 6]
+        b = _CUBE_LEVELS[n % 6]
+        return (r, g, b)
+    v = 8 + 10 * (idx - 232)
+    return (v, v, v)
+
+
+def _resolve_color_token_rgb(token: str) -> tuple[int, int, int] | None:
+    if token in _NAMED_COLOR_RGB:
+        return _NAMED_COLOR_RGB[token]
+    m6 = _HEX6_RE.match(token)
+    if m6:
+        hx = m6.group(1)
+        return (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
+    m3 = _HEX3_RE.match(token)
+    if m3:
+        hx = m3.group(1)
+        return (int(hx[0] * 2, 16), int(hx[1] * 2, 16), int(hx[2] * 2, 16))
+    mg = _GREY_NN_RE.match(token)
+    if mg:
+        pct = int(mg.group(1))
+        if 0 <= pct <= 100:
+            v = round(pct * 255 / 100)
+            return (v, v, v)
+        return None
+    mc = _COLOR_IDX_RE.match(token)
+    if mc:
+        idx = int(mc.group(1))
+        if 0 <= idx <= 255:
+            return _xterm256_to_rgb(idx)
+        return None
+    mr = _RGB_FUNC_RE.match(token)
+    if mr:
+        r, g, b = int(mr.group(1)), int(mr.group(2)), int(mr.group(3))
+        if 0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255:
+            return (r, g, b)
+        return None
+    return None
+
+
+def _parse_style_rgb(spec: str, *, mode: str = "fg") -> tuple[int, int, int] | None:
+    """Pure-stdlib Rich style foreground/background RGB parser."""
+    if not isinstance(spec, str) or not spec.strip():
+        return None
+    tokens = _STYLE_TOKEN_RE.findall(spec.strip().lower())
+    if mode == "bg":
+        for i, tok in enumerate(tokens):
+            if tok == "on" and i + 1 < len(tokens):
+                return _resolve_color_token_rgb(tokens[i + 1])
+        for tok in tokens:
+            if tok in _STYLE_MODIFIERS or tok == "on":
+                continue
+            rgb = _resolve_color_token_rgb(tok)
+            if rgb is not None:
+                return rgb
+        return None
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "on":
+            i += 2
+            continue
+        if tok in _STYLE_MODIFIERS:
+            i += 1
+            continue
+        rgb = _resolve_color_token_rgb(tok)
+        if rgb is not None:
+            return rgb
+        i += 1
+    return None
+
+
+def _relative_luminance(rgb: tuple[int, int, int]) -> float:
+    return (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255.0
+
+
+def compute_theme_styles(user_styles=None) -> dict[str, str]:
+    """Compute complete theme style dict with luminance-based HUD surface auto-derivation."""
+    if (
+        user_styles is None
+        or user_styles == ""
+        or user_styles == {}
+        or (isinstance(user_styles, str) and user_styles.strip().lower() == "dark")
+    ):
+        return STYLES.copy()
+    if isinstance(user_styles, str) and user_styles.strip().lower() == "light":
+        return LIGHT_THEME.copy()
+    if not isinstance(user_styles, dict):
+        return STYLES.copy()
+
+    # Seed without premature hud_bg/hud_fg defaults so omitted hud_bg triggers derivation.
+    active = {k: v for k, v in STYLES.items() if k not in ("hud_bg", "hud_fg")}
+    for key, value in user_styles.items():
+        if key in STYLES and isinstance(value, str) and value.strip():
+            active[key] = value.strip()
+
+    if "hud_bg" not in active:
+        samples: list[tuple[int, int, int]] = []
+        for sample_key in LUMINANCE_SAMPLE_KEYS:
+            spec = active.get(sample_key)
+            if spec:
+                rgb = _parse_style_rgb(spec, mode="fg")
+                if rgb is not None:
+                    samples.append(rgb)
+        if samples and (sum(_relative_luminance(rgb) for rgb in samples) / len(samples)) < 0.42:
+            active["hud_bg"] = "#e4e4e4"
+            active.setdefault("hud_fg", "#1c1c1c")
+        else:
+            active["hud_bg"] = "#262626"
+            active.setdefault("hud_fg", "#e4e4e4")
+    elif "hud_fg" not in active:
+        bg_rgb = _parse_style_rgb(active["hud_bg"], mode="bg")
+        active["hud_fg"] = (
+            "#1c1c1c"
+            if (bg_rgb is not None and _relative_luminance(bg_rgb) >= 0.50)
+            else "#e4e4e4"
+        )
+    return active
+
+
+def get_active_styles(config=None) -> dict[str, str]:
+    """Resolve active theme styles from config['theme'] or _global_active_styles."""
+    cfg_dict = config if isinstance(config, dict) else getattr(config, "config", None)
+    if isinstance(cfg_dict, dict):
+        raw_theme = cfg_dict.get("theme")
+        if (isinstance(raw_theme, dict) and bool(raw_theme)) or (
+            isinstance(raw_theme, str) and raw_theme.strip().lower() in ("light", "dark")
+        ):
+            return compute_theme_styles(raw_theme)
+    if "hud_bg" in _global_active_styles and "hud_fg" in _global_active_styles:
+        return _global_active_styles.copy()
+    return compute_theme_styles(_global_active_styles)
+
 
 _global_active_styles = STYLES.copy()
 
@@ -301,20 +540,13 @@ def connpy_theme():
 def apply_theme(user_styles=None):
     """
     Updates the global console themes with user-defined styles.
-    If a style is missing in user_styles, it falls back to the default in STYLES.
+    Supports dicts, 'dark', 'light', None, or invalid values safely.
     """
     global _global_active_styles
     local = _get_local()
     from rich.theme import Theme
-    
-    # Start with a copy of defaults
-    active_styles = STYLES.copy()
-    if user_styles:
-        # Merge user styles (only if they are valid keys)
-        for key, value in user_styles.items():
-            if key in active_styles:
-                active_styles[key] = value
-                
+
+    active_styles = compute_theme_styles(user_styles)
     _global_active_styles = active_styles
     local.theme = Theme(active_styles)
     if local.console:

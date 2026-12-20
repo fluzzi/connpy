@@ -6,6 +6,8 @@ Strictly event-driven: zero clocks, uptime timers, byte counters, or background 
 
 from __future__ import annotations
 
+import asyncio
+import codecs
 import contextlib
 import datetime
 import errno
@@ -14,10 +16,14 @@ import os
 import re
 import select
 import struct
+import sys
 import termios
 import threading
 import time
+import tty
 import unicodedata
+from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -90,6 +96,727 @@ except ImportError:  # pragma: no cover - standalone spec_from_file_location saf
 
 class HudWriteStalledError(OSError):
     """Raised internally by _write_all_locked after retry exhaustion on EAGAIN/BlockingIOError."""
+
+
+# Pure-stdlib theme engine (mirrors connpy.printer without importing printer or rich).
+_DEFAULT_DARK_STYLES: dict[str, str] = {
+    "info": "#00ffff",
+    "warning": "#ffff00",
+    "error": "#ff0000",
+    "success": "#00ff00",
+    "debug": "#888888",
+    "header": "bold #00ffff",
+    "key": "bold #00ffff",
+    "border": "#00ffff",
+    "pass": "bold #00ff00",
+    "fail": "bold #ff0000",
+    "engineer": "#5fafff",
+    "architect": "#9370db",
+    "ai_status": "bold #00ff00",
+    "user_prompt": "bold #00afd7",
+    "unavailable": "#d78700",
+    "contrast": "#bbbbbb",
+    "hud_bg": "#262626",
+    "hud_fg": "#e4e4e4",
+}
+
+_DEFAULT_LIGHT_STYLES: dict[str, str] = {
+    "info": "#00008b",
+    "warning": "#d78700",
+    "error": "#cd0000",
+    "success": "#006400",
+    "debug": "#777777",
+    "header": "bold #00008b",
+    "key": "bold #00008b",
+    "border": "#00008b",
+    "pass": "bold #006400",
+    "fail": "bold #cd0000",
+    "engineer": "#00008b",
+    "architect": "#8b008b",
+    "ai_status": "bold #006400",
+    "user_prompt": "bold #00008b",
+    "unavailable": "#666666",
+    "contrast": "#777777",
+    "hud_bg": "#e4e4e4",
+    "hud_fg": "#1c1c1c",
+}
+
+LUMINANCE_SAMPLE_KEYS: tuple[str, ...] = (
+    "info",
+    "user_prompt",
+    "engineer",
+    "architect",
+    "header",
+    "success",
+)
+
+_STYLE_MODIFIERS: frozenset[str] = frozenset({
+    "bold",
+    "dim",
+    "italic",
+    "underline",
+    "underline2",
+    "blink",
+    "blink2",
+    "reverse",
+    "conceal",
+    "strike",
+    "frame",
+    "encircle",
+    "overline",
+    "not",
+    "default",
+    "none",
+})
+
+_NAMED_COLOR_RGB: dict[str, tuple[int, int, int]] = {
+    "black": (0, 0, 0),
+    "red": (128, 0, 0),
+    "green": (0, 128, 0),
+    "yellow": (128, 128, 0),
+    "blue": (0, 0, 128),
+    "magenta": (128, 0, 128),
+    "cyan": (0, 128, 128),
+    "white": (192, 192, 192),
+    "bright_black": (128, 128, 128),
+    "bright_red": (255, 0, 0),
+    "bright_green": (0, 255, 0),
+    "bright_yellow": (255, 255, 0),
+    "bright_blue": (0, 0, 255),
+    "bright_magenta": (255, 0, 255),
+    "bright_cyan": (0, 255, 255),
+    "bright_white": (255, 255, 255),
+    "grey": (128, 128, 128),
+    "gray": (128, 128, 128),
+    "navy_blue": (0, 0, 135),
+    "navy": (0, 0, 128),
+    "dark_blue": (0, 0, 139),
+    "dark_green": (0, 100, 0),
+    "dark_red": (135, 0, 0),
+    "dark_magenta": (139, 0, 139),
+    "dark_cyan": (0, 139, 139),
+    "dark_orange": (255, 135, 0),
+    "orange": (215, 135, 0),
+    "orange3": (215, 135, 0),
+    "orange1": (255, 175, 0),
+    "gold1": (255, 215, 0),
+    "purple": (128, 0, 128),
+    "medium_purple": (147, 112, 219),
+    "sky_blue": (95, 175, 255),
+    "sky_blue1": (95, 175, 255),
+    "deep_sky_blue3": (0, 175, 215),
+}
+
+_STYLE_TOKEN_RE = re.compile(r"rgb\([^)]*\)|color\([^)]*\)|\S+")
+_HEX6_RE = re.compile(r"^#([0-9a-f]{6})$")
+_HEX3_RE = re.compile(r"^#([0-9a-f]{3})$")
+_GREY_NN_RE = re.compile(r"^gr[ea]y(\d{1,3})$")
+_COLOR_IDX_RE = re.compile(r"^color\(\s*(\d{1,3})\s*\)$")
+_RGB_FUNC_RE = re.compile(r"^rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)$")
+_ANSI_16_RGB: tuple[tuple[int, int, int], ...] = (
+    (0, 0, 0),
+    (128, 0, 0),
+    (0, 128, 0),
+    (128, 128, 0),
+    (0, 0, 128),
+    (128, 0, 128),
+    (0, 128, 128),
+    (192, 192, 192),
+    (128, 128, 128),
+    (255, 0, 0),
+    (0, 255, 0),
+    (255, 255, 0),
+    (0, 0, 255),
+    (255, 0, 255),
+    (0, 255, 255),
+    (255, 255, 255),
+)
+_CUBE_LEVELS: tuple[int, ...] = (0, 95, 135, 175, 215, 255)
+
+
+def _xterm256_to_rgb(idx: int) -> tuple[int, int, int]:
+    if idx < 16:
+        return _ANSI_16_RGB[idx]
+    if idx < 232:
+        n = idx - 16
+        return (
+            _CUBE_LEVELS[n // 36],
+            _CUBE_LEVELS[(n // 6) % 6],
+            _CUBE_LEVELS[n % 6],
+        )
+    v = 8 + 10 * (idx - 232)
+    return (v, v, v)
+
+
+def _rgb_to_xterm256(r: int, g: int, b: int) -> int:
+    def _nearest_cube(val: int) -> int:
+        best_i = 0
+        best_d = 10**9
+        for i, lvl in enumerate(_CUBE_LEVELS):
+            d = (val - lvl) ** 2
+            if d < best_d:
+                best_d = d
+                best_i = i
+        return best_i
+
+    ri, gi, bi = _nearest_cube(r), _nearest_cube(g), _nearest_cube(b)
+    cr, cg, cb = _CUBE_LEVELS[ri], _CUBE_LEVELS[gi], _CUBE_LEVELS[bi]
+    cube_dist = (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2
+    cube_idx = 16 + 36 * ri + 6 * gi + bi
+
+    avg = (r + g + b) / 3.0
+    gray_i = max(0, min(23, round((avg - 8.0) / 10.0)))
+    gv = 8 + 10 * gray_i
+    gray_dist = (r - gv) ** 2 + (g - gv) ** 2 + (b - gv) ** 2
+    gray_idx = 232 + gray_i
+    return gray_idx if gray_dist < cube_dist else cube_idx
+
+
+def _rgb_to_hex(rgb: tuple[int, int, int]) -> str:
+    return f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+
+
+def _resolve_color_token_rgb(token: str) -> tuple[int, int, int] | None:
+    if token in _NAMED_COLOR_RGB:
+        return _NAMED_COLOR_RGB[token]
+    m6 = _HEX6_RE.match(token)
+    if m6:
+        hx = m6.group(1)
+        return (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
+    m3 = _HEX3_RE.match(token)
+    if m3:
+        hx = m3.group(1)
+        return (int(hx[0] * 2, 16), int(hx[1] * 2, 16), int(hx[2] * 2, 16))
+    mg = _GREY_NN_RE.match(token)
+    if mg:
+        pct = int(mg.group(1))
+        if 0 <= pct <= 100:
+            v = round(pct * 255 / 100)
+            return (v, v, v)
+        return None
+    mc = _COLOR_IDX_RE.match(token)
+    if mc:
+        idx = int(mc.group(1))
+        if 0 <= idx <= 255:
+            return _xterm256_to_rgb(idx)
+        return None
+    mr = _RGB_FUNC_RE.match(token)
+    if mr:
+        r, g, b = int(mr.group(1)), int(mr.group(2)), int(mr.group(3))
+        if 0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255:
+            return (r, g, b)
+        return None
+    return None
+
+
+def _parse_style_rgb(spec: str, *, mode: str = "fg") -> tuple[int, int, int] | None:
+    """Pure-stdlib Rich style foreground/background RGB parser."""
+    if not isinstance(spec, str) or not spec.strip():
+        return None
+    tokens = _STYLE_TOKEN_RE.findall(spec.strip().lower())
+    if mode == "bg":
+        for i, tok in enumerate(tokens):
+            if tok == "on" and i + 1 < len(tokens):
+                return _resolve_color_token_rgb(tokens[i + 1])
+        for tok in tokens:
+            if tok in _STYLE_MODIFIERS or tok == "on":
+                continue
+            rgb = _resolve_color_token_rgb(tok)
+            if rgb is not None:
+                return rgb
+        return None
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "on":
+            i += 2
+            continue
+        if tok in _STYLE_MODIFIERS:
+            i += 1
+            continue
+        rgb = _resolve_color_token_rgb(tok)
+        if rgb is not None:
+            return rgb
+        i += 1
+    return None
+
+
+def _relative_luminance(rgb: tuple[int, int, int]) -> float:
+    return (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255.0
+
+
+def _fg_sgr(rgb: tuple[int, int, int], *, bold: bool = False, truecolor: bool = False) -> str:
+    if truecolor:
+        color = f"38;2;{rgb[0]};{rgb[1]};{rgb[2]}"
+    else:
+        color = f"38;5;{_rgb_to_xterm256(rgb[0], rgb[1], rgb[2])}"
+    return f"\x1b[1;{color}m" if bold else f"\x1b[{color}m"
+
+
+def _bg_sgr(rgb: tuple[int, int, int], *, truecolor: bool = False) -> str:
+    if truecolor:
+        return f"\x1b[48;2;{rgb[0]};{rgb[1]};{rgb[2]}m"
+    return f"\x1b[48;5;{_rgb_to_xterm256(rgb[0], rgb[1], rgb[2])}m"
+
+
+@dataclass(frozen=True)
+class HudPalette:
+    """Theme-compiled SGR palette for HUD, Copilot Row-R overlays, and completion popup."""
+
+    is_light_bg: bool
+    bg_hex: str
+    fg_hex: str
+    bg_sgr: str
+    fg_sgr: str
+    reset_span_sgr: str
+    bce_tail: bytes
+    dim_sgr: str
+    info_sgr: str
+    bold_info_sgr: str
+    success_sgr: str
+    bold_success_sgr: str
+    warning_sgr: str
+    bold_warning_sgr: str
+    error_sgr: str
+    bold_error_sgr: str
+    engineer_sgr: str
+    bold_engineer_sgr: str
+    architect_sgr: str
+    bold_architect_sgr: str
+    user_prompt_sgr: str
+    border_sgr: str
+    selected_sgr: str = "\x1b[1;7m"
+
+
+def compile_hud_palette(
+    styles: Mapping[str, str] | HudPalette | str | None = None,
+    *,
+    truecolor: bool | None = None,
+) -> HudPalette:
+    """Compile a connpy theme mapping (or preset name) into a pure-stdlib HudPalette."""
+    if isinstance(styles, HudPalette):
+        return styles
+
+    if isinstance(styles, str):
+        active = (
+            _DEFAULT_LIGHT_STYLES.copy()
+            if styles.strip().lower() == "light"
+            else _DEFAULT_DARK_STYLES.copy()
+        )
+    elif isinstance(styles, Mapping) and styles:
+        active = {k: v for k, v in _DEFAULT_DARK_STYLES.items() if k not in ("hud_bg", "hud_fg")}
+        for key, value in styles.items():
+            if key in _DEFAULT_DARK_STYLES and isinstance(value, str) and value.strip():
+                active[key] = value.strip()
+    else:
+        active = _DEFAULT_DARK_STYLES.copy()
+
+    if "hud_bg" not in active:
+        samples: list[tuple[int, int, int]] = []
+        for sample_key in LUMINANCE_SAMPLE_KEYS:
+            spec = active.get(sample_key)
+            if spec:
+                rgb = _parse_style_rgb(spec, mode="fg")
+                if rgb is not None:
+                    samples.append(rgb)
+        if samples and (sum(_relative_luminance(rgb) for rgb in samples) / len(samples)) < 0.42:
+            active["hud_bg"] = "#e4e4e4"
+            active.setdefault("hud_fg", "#1c1c1c")
+        else:
+            active["hud_bg"] = "#262626"
+            active.setdefault("hud_fg", "#e4e4e4")
+    elif "hud_fg" not in active:
+        bg_check = _parse_style_rgb(active["hud_bg"], mode="bg")
+        active["hud_fg"] = (
+            "#1c1c1c"
+            if (bg_check is not None and _relative_luminance(bg_check) >= 0.50)
+            else "#e4e4e4"
+        )
+
+    bg_rgb = _parse_style_rgb(active.get("hud_bg", ""), mode="bg") or (38, 38, 38)
+    is_light_bg = _relative_luminance(bg_rgb) >= 0.50
+    default_fg = (28, 28, 28) if is_light_bg else (228, 228, 228)
+    fg_rgb = _parse_style_rgb(active.get("hud_fg", ""), mode="fg") or default_fg
+    use_tc = (
+        os.environ.get("COLORTERM", "").strip().lower() in ("truecolor", "24bit")
+        if truecolor is None
+        else bool(truecolor)
+    )
+
+    bg_sgr = _bg_sgr(bg_rgb, truecolor=use_tc)
+    fg_sgr = _fg_sgr(fg_rgb, truecolor=use_tc)
+
+    def _sem(key: str, fallback: tuple[int, int, int], *, bold: bool = False) -> str:
+        rgb = _parse_style_rgb(active.get(key, ""), mode="fg") or fallback
+        return _fg_sgr(rgb, bold=bold, truecolor=use_tc)
+
+    user_prompt_spec = active.get("user_prompt", "")
+    user_prompt_bold = "bold" in _STYLE_TOKEN_RE.findall(user_prompt_spec.lower())
+
+    return HudPalette(
+        is_light_bg=is_light_bg,
+        bg_hex=_rgb_to_hex(bg_rgb),
+        fg_hex=_rgb_to_hex(fg_rgb),
+        bg_sgr=bg_sgr,
+        fg_sgr=fg_sgr,
+        reset_span_sgr=f"\x1b[22m{fg_sgr}",
+        bce_tail=f"{bg_sgr}\x1b[K\x1b[0m".encode("ascii"),
+        dim_sgr=f"\x1b[2m{fg_sgr}",
+        info_sgr=_sem("info", (0, 255, 255)),
+        bold_info_sgr=_sem("info", (0, 255, 255), bold=True),
+        success_sgr=_sem("success", (0, 255, 0)),
+        bold_success_sgr=_sem("success", (0, 255, 0), bold=True),
+        warning_sgr=_sem("warning", (255, 255, 0)),
+        bold_warning_sgr=_sem("warning", (255, 255, 0), bold=True),
+        error_sgr=_sem("error", (255, 0, 0)),
+        bold_error_sgr=_sem("error", (255, 0, 0), bold=True),
+        engineer_sgr=_sem("engineer", (95, 175, 255)),
+        bold_engineer_sgr=_sem("engineer", (95, 175, 255), bold=True),
+        architect_sgr=_sem("architect", (147, 112, 219)),
+        bold_architect_sgr=_sem("architect", (147, 112, 219), bold=True),
+        user_prompt_sgr=_sem("user_prompt", (0, 175, 215), bold=user_prompt_bold),
+        border_sgr=_sem("border", (0, 255, 255)),
+        selected_sgr="\x1b[1;7m",
+    )
+
+
+@dataclass(frozen=True)
+class KeyEvent:
+    kind: str
+    text: str = ""
+
+
+class AsyncRawStdinReader:
+    """Single turn-scoped raw-TTY asyncio stdin reader with incremental UTF-8 and EOF guard."""
+
+    def __init__(
+        self,
+        stdin_fd: int,
+        loop: asyncio.AbstractEventLoop | None = None,
+        *,
+        esc_timeout: float = ESC_PENDING_TIMEOUT_SECONDS,
+    ) -> None:
+        self.stdin_fd = stdin_fd
+        self._loop = loop
+        self._esc_timeout = esc_timeout
+        self._queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self._pending_buf = bytearray()
+        self._unconsumed_events: deque[KeyEvent] = deque()
+        self._utf8_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._reader_attached = False
+        self._eof = False
+        self._orig_fl: int | None = None
+        self._orig_termios: list | None = None
+
+    def __enter__(self) -> AsyncRawStdinReader:  # noqa: PYI034
+        if self._loop is None:
+            self._loop = asyncio.get_running_loop()
+        with contextlib.suppress(OSError, ValueError):
+            self._orig_fl = fcntl.fcntl(self.stdin_fd, fcntl.F_GETFL)
+            fcntl.fcntl(self.stdin_fd, fcntl.F_SETFL, self._orig_fl | os.O_NONBLOCK)
+        is_tty = False
+        with contextlib.suppress(OSError, ValueError):
+            is_tty = os.isatty(self.stdin_fd)
+        if is_tty:
+            with contextlib.suppress(OSError, termios.error, ValueError):
+                self._orig_termios = termios.tcgetattr(self.stdin_fd)
+                tty.setraw(self.stdin_fd, when=termios.TCSANOW)
+        self._loop.add_reader(self.stdin_fd, self._on_read_ready)
+        self._reader_attached = True
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._reader_attached and self._loop is not None:
+            with contextlib.suppress(Exception):
+                self._loop.remove_reader(self.stdin_fd)
+            self._reader_attached = False
+        if self._orig_fl is not None:
+            with contextlib.suppress(OSError, ValueError):
+                fcntl.fcntl(self.stdin_fd, fcntl.F_SETFL, self._orig_fl)
+            self._orig_fl = None
+        if self._orig_termios is not None:
+            with contextlib.suppress(OSError, termios.error, ValueError):
+                termios.tcsetattr(self.stdin_fd, termios.TCSANOW, self._orig_termios)
+            self._orig_termios = None
+
+    def _detach_reader_eof(self) -> None:
+        self._eof = True
+        if self._reader_attached and self._loop is not None:
+            with contextlib.suppress(Exception):
+                self._loop.remove_reader(self.stdin_fd)
+            self._reader_attached = False
+
+    def _on_read_ready(self) -> None:
+        try:
+            data = os.read(self.stdin_fd, 1024)
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                return
+            data = b""
+        if not data:
+            self._detach_reader_eof()
+            self._queue.put_nowait(b"")
+            return
+        self._queue.put_nowait(data)
+
+    def _drain_queue_nowait(self) -> None:
+        while True:
+            try:
+                chunk = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if not chunk:
+                self._eof = True
+            else:
+                self._pending_buf.extend(chunk)
+
+    @staticmethod
+    def _classify_esc_sequence(seq: bytes) -> KeyEvent | None:
+        exact: dict[bytes, str] = {
+            b"\x1b\r": "newline",
+            b"\x1b\n": "newline",
+            b"\x1b[13u": "enter",
+            b"\x1b[13;1u": "enter",
+            b"\x1b[10;5u": "newline",
+            b"\x1b[13;2u": "newline",
+            b"\x1b[13;3u": "newline",
+            b"\x1b[13;5u": "newline",
+            b"\x1b[27;2;13~": "newline",
+            b"\x1b[27;3;13~": "newline",
+            b"\x1b[27;5;13~": "newline",
+            b"\x1b[47;5u": "c-slash",
+            b"\x1b[31;5u": "c-slash",
+            b"\x1b[27;5;47~": "c-slash",
+            b"\x1b[27;5;31~": "c-slash",
+            b"\x1b[27u": "escape",
+            b"\x1b[27;1u": "escape",
+            b"\x1b[9u": "tab",
+            b"\x1b[9;1u": "tab",
+            b"\x1b[1;5A": "c-up",
+            b"\x1b[5A": "c-up",
+            b"\x1b[1;5B": "c-down",
+            b"\x1b[5B": "c-down",
+            b"\x1b[A": "up",
+            b"\x1bOA": "up",
+            b"\x1b[B": "down",
+            b"\x1bOB": "down",
+            b"\x1b[C": "right",
+            b"\x1bOC": "right",
+            b"\x1b[D": "left",
+            b"\x1bOD": "left",
+            b"\x1b[H": "home",
+            b"\x1bOH": "home",
+            b"\x1b[1~": "home",
+            b"\x1b[7~": "home",
+            b"\x1b[F": "end",
+            b"\x1bOF": "end",
+            b"\x1b[4~": "end",
+            b"\x1b[8~": "end",
+            b"\x1b[3~": "delete",
+            b"\x1b[5~": "pageup",
+            b"\x1b[6~": "pagedown",
+        }
+        kind = exact.get(seq)
+        return KeyEvent(kind) if kind is not None else None
+
+    @staticmethod
+    def _inspect_esc_prefix(buf: bytearray) -> tuple[str, int]:
+        """Return (status, length): 'complete', 'incomplete', or 'paste_start'."""
+        n = len(buf)
+        if n == 0:
+            return "incomplete", 0
+        if n == 1:
+            return "incomplete", 1
+        second = buf[1]
+        if second == 0x1B:
+            return "complete", 1
+        if second == ord("["):
+            if buf.startswith(_BRACKETED_PASTE_START):
+                return "paste_start", len(_BRACKETED_PASTE_START)
+            if n < len(_BRACKETED_PASTE_START) and _BRACKETED_PASTE_START.startswith(buf):
+                return "incomplete", n
+            j = 2
+            while j < n and 0x20 <= buf[j] <= 0x3F:
+                j += 1
+            if j >= n:
+                return ("incomplete", n) if n < 64 else ("complete", n)
+            return "complete", j + 1
+        if second == ord("O"):
+            return ("incomplete", n) if n < 3 else ("complete", 3)
+        if second == ord("]"):
+            bel = buf.find(b"\x07", 2)
+            st = buf.find(b"\x1b\\", 2)
+            if bel != -1 and (st == -1 or bel < st):
+                return "complete", bel + 1
+            if st != -1:
+                return "complete", st + 2
+            return ("incomplete", n) if n < 128 else ("complete", n)
+        return "complete", 2
+
+    def _flush_pending_utf8(self) -> KeyEvent | None:
+        flushed = self._utf8_decoder.decode(b"", final=True)
+        self._utf8_decoder.reset()
+        if flushed:
+            return KeyEvent("char", flushed)
+        return None
+
+    async def _read_next_wire_key(self) -> KeyEvent:
+        """Read strictly fresh wire events without popping _unconsumed_events."""
+        while True:
+            self._drain_queue_nowait()
+
+            if not self._pending_buf:
+                if self._eof:
+                    flushed = self._flush_pending_utf8()
+                    if flushed is not None:
+                        return flushed
+                    return KeyEvent("eof")
+                chunk = await self._queue.get()
+                if not chunk:
+                    self._eof = True
+                else:
+                    self._pending_buf.extend(chunk)
+                continue
+
+            b = self._pending_buf[0]
+            if b < 0x20 or b == 0x7F:
+                flushed = self._flush_pending_utf8()
+                if flushed is not None:
+                    return flushed
+
+            if b == 0x1B:
+                status, seq_len = self._inspect_esc_prefix(self._pending_buf)
+                if status == "incomplete":
+                    if self._eof:
+                        raw_esc = bytes(self._pending_buf)
+                        self._pending_buf.clear()
+                        return KeyEvent("escape") if len(raw_esc) == 1 else (
+                            self._classify_esc_sequence(raw_esc) or KeyEvent("escape")
+                        )
+                    # Keep partial ESC bytes intact in _pending_buf across cancellation.
+                    try:
+                        chunk = await asyncio.wait_for(
+                            self._queue.get(),
+                            timeout=self._esc_timeout,
+                        )
+                    except (asyncio.TimeoutError, TimeoutError):  # noqa: UP041
+                        raw_esc = bytes(self._pending_buf)
+                        self._pending_buf.clear()
+                        if raw_esc == b"\x1b":
+                            return KeyEvent("escape")
+                        ev = self._classify_esc_sequence(raw_esc)
+                        if ev is not None:
+                            return ev
+                        continue
+                    if not chunk:
+                        self._eof = True
+                    else:
+                        self._pending_buf.extend(chunk)
+                    continue
+
+                if status == "paste_start":
+                    del self._pending_buf[:seq_len]
+                    paste_bytes = bytearray()
+                    while True:
+                        self._drain_queue_nowait()
+                        end_pos = self._pending_buf.find(_BRACKETED_PASTE_END)
+                        if end_pos != -1:
+                            paste_bytes.extend(self._pending_buf[:end_pos])
+                            del self._pending_buf[: end_pos + len(_BRACKETED_PASTE_END)]
+                            break
+                        if self._eof:
+                            paste_bytes.extend(self._pending_buf)
+                            self._pending_buf.clear()
+                            break
+                        keep = min(len(self._pending_buf), len(_BRACKETED_PASTE_END) - 1)
+                        if keep < len(self._pending_buf):
+                            paste_bytes.extend(self._pending_buf[:-keep])
+                            del self._pending_buf[:-keep]
+                        chunk = await self._queue.get()
+                        if not chunk:
+                            self._eof = True
+                        else:
+                            self._pending_buf.extend(chunk)
+                    return KeyEvent("paste", paste_bytes.decode("utf-8", errors="replace"))
+
+                seq = bytes(self._pending_buf[:seq_len])
+                del self._pending_buf[:seq_len]
+                ev = self._classify_esc_sequence(seq)
+                if ev is not None:
+                    return ev
+                continue
+
+            if b == 0x0D:
+                del self._pending_buf[0]
+                return KeyEvent("enter")
+            if b == 0x0A:
+                del self._pending_buf[0]
+                return KeyEvent("newline")
+            if b == 0x03:
+                del self._pending_buf[0]
+                return KeyEvent("c-c")
+            if b == 0x04:
+                del self._pending_buf[0]
+                return KeyEvent("c-d")
+            if b == 0x09:
+                del self._pending_buf[0]
+                return KeyEvent("tab")
+            if b in (0x7F, 0x08):
+                del self._pending_buf[0]
+                return KeyEvent("backspace")
+            if b == 0x01:
+                del self._pending_buf[0]
+                return KeyEvent("home")
+            if b == 0x05:
+                del self._pending_buf[0]
+                return KeyEvent("end")
+            if b == 0x0E:
+                del self._pending_buf[0]
+                return KeyEvent("c-n")
+            if b == 0x10:
+                del self._pending_buf[0]
+                return KeyEvent("c-p")
+            if b == 0x15:
+                del self._pending_buf[0]
+                return KeyEvent("c-u")
+            if b == 0x17:
+                del self._pending_buf[0]
+                return KeyEvent("c-w")
+            if b == 0x0B:
+                del self._pending_buf[0]
+                return KeyEvent("c-k")
+            if b == 0x1F:
+                del self._pending_buf[0]
+                return KeyEvent("c-slash")
+            if b < 0x20:
+                del self._pending_buf[0]
+                continue
+
+            # Printable / UTF-8 byte: decode incrementally one byte at a time
+            del self._pending_buf[0]
+            decoded = self._utf8_decoder.decode(bytes([b]), final=False)
+            if decoded:
+                return KeyEvent("char", decoded)
+
+    async def read_key(self) -> KeyEvent:
+        if self._unconsumed_events:
+            return self._unconsumed_events.popleft()
+        return await self._read_next_wire_key()
+
+    async def wait_cancel_key(self) -> bool:
+        """Await fresh wire input for Esc/Ctrl+C/EOF while queuing pipelined non-cancel keys."""
+        while True:
+            ev = await self._read_next_wire_key()
+            if ev.kind in ("escape", "c-c", "eof"):
+                self._unconsumed_events.clear()
+                return True
+            self._unconsumed_events.append(ev)
 
 
 @dataclass(frozen=True)
@@ -1506,9 +2233,7 @@ class LiveShadowInputTracker:
 class HudTerminalMux:
     """Thread-safe single-lock VT100 DECSTBM 1-line fixed bottom HUD multiplexer."""
 
-    _BG_SGR = "\x1b[48;5;236m"
     _RESET = "\x1b[0m"
-    _BCE_TAIL = b"\x1b[48;5;236m\x1b[K\x1b[0m"
 
     def __init__(
         self,
@@ -1531,8 +2256,19 @@ class HudTerminalMux:
         clock: Callable[[], float] = time.monotonic,
         write_fn: Callable[[int, memoryview | bytes], int] | None = None,
         wait_writable_fn: Callable[[int], None] | None = None,
+        theme: Mapping[str, str] | HudPalette | None = None,
     ) -> None:
         self._lock = threading.RLock()
+        if theme is None:
+            printer_mod = sys.modules.get("connpy.printer")
+            raw_styles = (
+                getattr(printer_mod, "_global_active_styles", None)
+                if printer_mod is not None
+                else None
+            )
+            self.palette = compile_hud_palette(raw_styles)
+        else:
+            self.palette = compile_hud_palette(theme)
         self.stdout_fd = stdout_fd
         self.rows = max(1, int(rows))
         self.cols = max(1, int(cols))
@@ -1653,6 +2389,40 @@ class HudTerminalMux:
             self._copilot_status_msg = ""
             self._hud_dirty = True
             return True
+
+    def set_theme(self, styles: Mapping[str, str] | HudPalette | None) -> None:
+        """Update active HUD palette and force an event-driven refresh."""
+        with self._lock:
+            self.palette = compile_hud_palette(styles)
+            self._hud_dirty = True
+            self._refresh_hud_locked(force=True)
+
+    def render_static_bar(
+        self,
+        text: str,
+        cols: int | None = None,
+        *,
+        fg_sgr: str = "",
+    ) -> bytes:
+        """Render a themed single-row bar strictly within cols - 1 without locking."""
+        pal = self.palette
+        eff_cols = self.cols if cols is None else cols
+        max_vis = max(1, eff_cols - 1)
+        clean = _sanitize_hud_text(text)
+        fit = _truncate_to_width(clean, max_vis)
+        pad = max(0, max_vis - _display_width(fit))
+        eff_fg = fg_sgr or pal.info_sgr
+        return (
+            f"{pal.bg_sgr}{pal.fg_sgr}{eff_fg}{fit}{pal.reset_span_sgr}{' ' * pad}".encode()
+            + pal.bce_tail
+        )
+
+    def write_modal_frame(self, payload: bytes) -> None:
+        """Write raw modal popup VT100 bytes serialized through the HUD writer lock."""
+        if not payload:
+            return
+        with self._lock, contextlib.suppress(HudWriteStalledError):
+            self._write_all_locked(payload)
 
     def set_row_overlay(self, renderer: Callable[[int], bytes] | None) -> None:
         """Install or clear a pure row-R overlay renderer (int cols -> bytes)."""
@@ -1875,29 +2645,31 @@ class HudTerminalMux:
 
     def _render_hud_line_locked(self) -> bytes:
         max_vis = max(1, self.cols - 1)
-        dot_color = "\x1b[33m" if self.fallback_used else "\x1b[32m"
-        bg = self._BG_SGR
+        pal = self.palette
+        dot_color = pal.warning_sgr if self.fallback_used else pal.success_sgr
+        rst = pal.reset_span_sgr
 
         # Zone 1 segments: (plain_text, ansi_prefix, ansi_suffix)
-        z1_parts: list[tuple[str, str, str]] = [("●", dot_color, "\x1b[39m")]
+        z1_parts: list[tuple[str, str, str]] = [("●", dot_color, rst)]
         if self.is_remote:
-            z1_parts.append((" R", "\x1b[1;36m", "\x1b[22;39m"))
+            z1_parts.append((" R", pal.bold_info_sgr, rst))
         node_label = _sanitize_hud_text(self.node_id) or "session"
         proto_label = (
             f"{self.os_alias}:{self.protocol}" if self.os_alias else self.protocol
         )
         mode_badge = " CONF" if self.tracker.cli_mode == "config" else ""
 
-        # Zone 3 segments
+        # Zone 3 segments (^Space lives exclusively in Zone 2 idle)
         z3_parts: list[tuple[str, str, str]] = []
         if self.logging_active:
-            z3_parts.append(("📝LOG", "\x1b[33m", "\x1b[39m"))
+            z3_parts.append(("📝LOG", pal.warning_sgr, rst))
         if self.incognito or not self.history_enabled:
-            z3_parts.append(("🕶INC", "\x1b[35m", "\x1b[39m"))
+            z3_parts.append(("🕶INC", pal.architect_sgr, rst))
         if self._copilot_trust:
-            z3_parts.append(("⚡TRUST", "\x1b[1;33m", "\x1b[22;39m"))
+            z3_parts.append(("⚡TRUST", pal.bold_warning_sgr, rst))
         persona_short = "Arch" if self._copilot_persona.startswith("arch") else "Eng"
-        z3_parts.append((f"🤖{persona_short}({self._copilot_context_count}) ^Space", "\x1b[36m", "\x1b[39m"))
+        persona_sgr = pal.architect_sgr if persona_short == "Arch" else pal.engineer_sgr
+        z3_parts.append((f"🤖{persona_short}({self._copilot_context_count})", persona_sgr, rst))
 
         def _fmt_parts(parts: list[tuple[str, str, str]], sep: str = "") -> tuple[str, str]:
             plain_s = sep.join(p[0] for p in parts)
@@ -1908,7 +2680,7 @@ class HudTerminalMux:
         z1_plain = f"{z1_head_plain} {node_label} {proto_label}{mode_badge}"
         z1_ansi = (
             f"{z1_head_ansi} \x1b[1m{node_label}\x1b[22m \x1b[2m{proto_label}\x1b[22m"
-            + (f"\x1b[1;33m{mode_badge}\x1b[22;39m" if mode_badge else "")
+            + (f"{pal.bold_warning_sgr}{mode_badge}{rst}" if mode_badge else "")
         )
         z3_plain, z3_ansi = _fmt_parts(z3_parts, " ")
 
@@ -1916,7 +2688,6 @@ class HudTerminalMux:
         z1_w = _display_width(z1_plain)
         z3_w = _display_width(z3_plain)
         if z1_w + 1 + z3_w > max_vis:
-            # Drop node_label length first
             avail_node = max(0, max_vis - z3_w - 1 - _display_width(f"{z1_head_plain}  {proto_label}{mode_badge}"))
             short_node = _truncate_to_width(node_label, max(4, avail_node)) if avail_node >= 4 else ""
             z1_plain = (
@@ -1930,17 +2701,16 @@ class HudTerminalMux:
                 else f"{z1_head_ansi} \x1b[2m{proto_label}\x1b[22m"
             )
             if mode_badge:
-                z1_ansi += f"\x1b[1;33m{mode_badge}\x1b[22;39m"
+                z1_ansi += f"{pal.bold_warning_sgr}{mode_badge}{rst}"
             z1_w = _display_width(z1_plain)
 
         if z1_w + 1 + z3_w > max_vis:
-            # Keep compact Copilot badge only
             z3_plain = f"🤖{persona_short}({self._copilot_context_count})"
-            z3_ansi = f"\x1b[36m{z3_plain}\x1b[39m"
+            z3_ansi = f"{persona_sgr}{z3_plain}{rst}"
             z3_w = _display_width(z3_plain)
         if z1_w + 1 + z3_w > max_vis:
             z3_plain = _truncate_to_width(z3_plain, max(0, max_vis - z1_w - 1))
-            z3_ansi = f"\x1b[36m{z3_plain}\x1b[39m" if z3_plain else ""
+            z3_ansi = f"{persona_sgr}{z3_plain}{rst}" if z3_plain else ""
             z3_w = _display_width(z3_plain)
         if z1_w > max_vis:
             z1_plain = _truncate_to_width(z1_plain, max_vis)
@@ -1963,13 +2733,13 @@ class HudTerminalMux:
         if z2_budget > 0:
             if self.sanitizer.alt_screen_active:
                 z2_plain = _truncate_to_width("🖥 Alt-Screen", z2_budget)
-                z2_ansi = f"\x1b[36m{z2_plain}\x1b[39m"
+                z2_ansi = f"{pal.info_sgr}{z2_plain}{rst}"
             elif self.tracker.is_sensitive_or_echo_off:
                 z2_plain = _truncate_to_width("🔒 Entrada oculta", z2_budget)
-                z2_ansi = f"\x1b[33m{z2_plain}\x1b[39m"
+                z2_ansi = f"{pal.warning_sgr}{z2_plain}{rst}"
             elif self._copilot_status_msg:
                 z2_plain = _truncate_to_width(self._copilot_status_msg, z2_budget)
-                z2_ansi = f"\x1b[33m{z2_plain}\x1b[39m"
+                z2_ansi = f"{pal.warning_sgr}{z2_plain}{rst}"
             else:
                 matches, idx = self._current_matches_locked()
                 if matches:
@@ -1977,13 +2747,13 @@ class HudTerminalMux:
                     tier = str(top.get("risk_tier") or "UNKNOWN_CMD")
                     cmd_clean = _sanitize_hud_text(top.get("command") or "")
                     if tier == "L0_READONLY":
-                        badge, color = "⚡ ", "\x1b[32m"
+                        badge, color = "⚡ ", pal.success_sgr
                     elif tier == "L1_CONFIGURE":
-                        badge, color = "⚙ CFG ", "\x1b[33m"
+                        badge, color = "⚙ CFG ", pal.warning_sgr
                     elif tier == "L2_DESTRUCTIVE":
-                        badge, color = "⚠ DESTRUCTIVE ", "\x1b[1;31m"
+                        badge, color = "⚠ DESTRUCTIVE ", pal.bold_error_sgr
                     else:
-                        badge, color = "", "\x1b[37m"
+                        badge, color = "", pal.fg_sgr
                     count_txt = f" {idx + 1}/{len(matches)}" if len(matches) > 1 and idx > 0 else (f" (+{len(matches) - 1})" if len(matches) > 1 else "")
                     suffix = f"{count_txt} [{accept_hint}]"
                     fixed_w = _display_width(badge) + _display_width(suffix)
@@ -1992,11 +2762,11 @@ class HudTerminalMux:
                         z2_plain = f"{badge}{cmd_fit}{suffix}"
                     else:
                         z2_plain = _truncate_to_width(f"{badge}{cmd_clean}{suffix}", z2_budget)
-                    z2_ansi = f"{color}{z2_plain}\x1b[22;39m"
+                    z2_ansi = f"{color}{z2_plain}{rst}"
                 else:
                     idle = f"{popup_hint} Completions · ^Space Copilot"
                     z2_plain = _truncate_to_width(idle, z2_budget)
-                    z2_ansi = f"\x1b[2m{z2_plain}\x1b[22m"
+                    z2_ansi = f"{pal.dim_sgr}{z2_plain}{rst}"
 
         z2_w = _display_width(z2_plain)
         gap_total = max(0, max_vis - z1_w - z2_w - z3_w)
@@ -2007,9 +2777,9 @@ class HudTerminalMux:
         assert z1_w + left_gap + z2_w + right_gap + z3_w <= max_vis
 
         line = (
-            f"{bg}{z1_ansi}{' ' * left_gap}{z2_ansi}{' ' * right_gap}{z3_ansi}"
+            f"{pal.bg_sgr}{pal.fg_sgr}{z1_ansi}{' ' * left_gap}{z2_ansi}{' ' * right_gap}{z3_ansi}"
         )
-        return line.encode("utf-8") + self._BCE_TAIL
+        return line.encode("utf-8") + pal.bce_tail
 
     def _render_active_bar_locked(self) -> bytes:
         renderer = self._row_overlay_renderer

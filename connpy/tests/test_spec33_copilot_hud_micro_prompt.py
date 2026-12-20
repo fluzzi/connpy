@@ -204,7 +204,7 @@ def test_c2_and_r2_pipelined_raw_keys_edit_newline_vs_enter_and_esc_clear():
                 stdin_fd=r_fd,
             )
 
-        action, cmds, custom_cmds = asyncio.run(_run())
+        action, cmds, custom_cmds = asyncio.run(asyncio.wait_for(_run(), timeout=5.0))
         assert ai_started.is_set()
         assert action == "custom"
         assert cmds is None
@@ -252,7 +252,7 @@ def test_r2_r2_wait_cancel_key_reads_fresh_wire_and_esc_clears_unconsumed():
                 assert cancelled is True
                 assert len(reader._unconsumed_events) == 0
 
-        asyncio.run(_run())
+        asyncio.run(asyncio.wait_for(_run(), timeout=5.0))
     finally:
         os.close(r_fd)
         os.close(w_fd)
@@ -285,7 +285,7 @@ def test_r3_split_multibyte_utf8_and_c2c_eof_anti_spin():
                 assert "".join(chars) == phrase
                 assert "\ufffd" not in "".join(chars)
 
-        asyncio.run(_run())
+        asyncio.run(asyncio.wait_for(_run(), timeout=5.0))
     finally:
         os.close(r_fd)
         os.close(w_fd)
@@ -592,7 +592,7 @@ def test_r2_c1_multiturn_grpc_state_preservation_clear_cancel_and_r2_r3_bounds()
             turn_calls += 1
             if turn_calls == 2 and send_on_second_turn is not None:
                 os.write(in_w, send_on_second_turn)
-            return await orig_run_session(*args, **kwargs)
+            return await asyncio.wait_for(orig_run_session(*args, **kwargs), timeout=5.0)
 
         try:
             os.write(in_w, raw_keys)
@@ -635,6 +635,8 @@ def test_r2_c1_multiturn_grpc_state_preservation_clear_cancel_and_r2_r3_bounds()
                 pkt = resp_q.get(timeout=0.2)
             except queue.Empty:
                 continue
+            if pkt is None:
+                raise AssertionError(f"Server worker exited early; errors={server_errors!r}")
             if pkt.copilot_prompt:
                 return pkt
         raise AssertionError(f"Timed out waiting for copilot_prompt; errors={server_errors!r}")
@@ -651,6 +653,8 @@ def test_r2_c1_multiturn_grpc_state_preservation_clear_cancel_and_r2_r3_bounds()
                         resp_q.put(pkt)
         except Exception as exc:  # noqa: BLE001
             server_errors.append(exc)
+        finally:
+            resp_q.put(None)
 
     t_srv = threading.Thread(target=_server_worker, daemon=True)
     t_srv.start()
@@ -664,7 +668,7 @@ def test_r2_c1_multiturn_grpc_state_preservation_clear_cancel_and_r2_r3_bounds()
             b"/architect\r",
         ):
             _start_copilot_turn()
-            _run_client_turn(_next_prompt_pkt(), cmd)
+            _run_client_turn(_next_prompt_pkt(), cmd + b"\x1b")
             _wait_copilot_done()
 
         # Turn 1f: AI query populates copilot_chat_history and ↑ history (send Esc on continue turn)
@@ -724,7 +728,7 @@ def test_r2_c1_multiturn_grpc_state_preservation_clear_cancel_and_r2_r3_bounds()
 
         # Turn 4: /clear wipes both memories and copilot_chat_history on server
         _start_copilot_turn()
-        _run_client_turn(_next_prompt_pkt(), b"/clear\r")
+        _run_client_turn(_next_prompt_pkt(), b"/clear\r\x1b")
         _wait_copilot_done()
         assert srv_state["memories"] == []
         assert srv_state["copilot_chat_history"] == []
@@ -782,7 +786,8 @@ def test_c4a_transient_status_cleared_on_next_user_byte_zero_timers():
     )
     rendered = _strip_ansi(frames[-1])
     assert "⚡TRUST" in rendered
-    assert "🤖Arch(3) ^Space" in rendered
+    assert "🤖Arch(3)" in rendered
+    assert "🤖Arch(3) ^Space" not in rendered
     assert "OS context changed to iosxr" in rendered
 
     assert mux.clear_transient_status() is True
@@ -867,13 +872,16 @@ def test_spinner_esc_cancel_and_trust_mode_destructive_gate():
                 return {"guide": "g", "commands": ["reload"], "risk_level": _risk, "notes": ""}
 
             act, cmds, _ = asyncio.run(
-                iface_t.run_session(
-                    raw_bytes=b"router# ",
-                    node_info={"name": "r1"},
-                    on_ai_call=_ai_risk,
-                    blocks=[(0, 8, "router#")],
-                    hud_mux=mux,
-                    stdin_fd=r2,
+                asyncio.wait_for(
+                    iface_t.run_session(
+                        raw_bytes=b"router# ",
+                        node_info={"name": "r1"},
+                        on_ai_call=_ai_risk,
+                        blocks=[(0, 8, "router#")],
+                        hud_mux=mux,
+                        stdin_fd=r2,
+                    ),
+                    timeout=5.0,
                 )
             )
             if expected_auto:
@@ -1093,7 +1101,7 @@ def test_core_hud_copilot_handler_stays_raw_and_no_ctrl_c_osc133_marker():
     # Also verify HUD _copilot_handler does NOT invoke copilot_terminal_mode() (C2a)
     r_in, w_in = os.pipe()
     try:
-        asyncio.run(_run_non_hud_ctrl_c_and_split_paste())
+        asyncio.run(asyncio.wait_for(_run_non_hud_ctrl_c_and_split_paste(), timeout=5.0))
         os.write(w_in, b"\x1b")
 
         class _HudMockStream:
@@ -1111,13 +1119,16 @@ def test_core_hud_copilot_handler_stays_raw_and_no_ctrl_c_osc133_marker():
         handler = n._build_local_copilot_handler(ai_service=AIService(None))
         with patch("connpy.core.copilot_terminal_mode", side_effect=AssertionError("cooked mode forbidden in HUD")):
             asyncio.run(
-                handler(
-                    n.mylog.getvalue(),
-                    {"name": "local-shell", "protocol": "local"},
-                    _HudMockStream(),
-                    master_fd,
-                    n.cmd_byte_positions,
-                    hud_mux=mux,
+                asyncio.wait_for(
+                    handler(
+                        n.mylog.getvalue(),
+                        {"name": "local-shell", "protocol": "local"},
+                        _HudMockStream(),
+                        master_fd,
+                        n.cmd_byte_positions,
+                        hud_mux=mux,
+                    ),
+                    timeout=5.0,
                 )
             )
         assert reinstall_calls[0] == 1

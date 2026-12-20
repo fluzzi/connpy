@@ -1,20 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-import codecs
 import contextlib
+import copy
 import datetime
-import errno
-import fcntl
-import os
 import re
 import sys
-import termios
 import time
-import tty
-from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Any
 
 from prompt_toolkit import PromptSession
@@ -27,8 +20,24 @@ from rich.panel import Panel
 
 from connpy.utils import log_cleaner
 
-from ..printer import connpy_theme
-from .hud_mux import display_width, sanitize_hud_text, truncate_to_width
+from ..printer import connpy_theme, get_active_styles
+from .hud_mux import (
+    AsyncRawStdinReader,
+    HudPalette,
+    KeyEvent,
+    compile_hud_palette,
+    display_width,
+    sanitize_hud_text,
+    truncate_to_width,
+)
+
+__all__ = [
+    "AsyncRawStdinReader",
+    "CopilotInterface",
+    "KeyEvent",
+    "count_captured_command_blocks",
+    "format_insert_without_enter",
+]
 
 _UTC = datetime.timezone.utc  # noqa: UP017
 
@@ -62,11 +71,6 @@ _POSIX_OS_NAMES: frozenset[str] = frozenset({
     "zsh",
     "sh",
 })
-_BRACKETED_PASTE_START = b"\x1b[200~"
-_BRACKETED_PASTE_END = b"\x1b[201~"
-_HUD_BG_SGR = "\x1b[48;5;236m"
-_HUD_BCE_TAIL = b"\x1b[48;5;236m\x1b[K\x1b[0m"
-_ESC_SEQ_TIMEOUT_SECONDS = 0.025
 
 
 def count_captured_command_blocks(
@@ -120,319 +124,60 @@ def format_insert_without_enter(
     return clean[0], f"✓ Inserted 1/{len(clean)} commands (use [e] for multi-line)"
 
 
-@dataclass(frozen=True)
-class KeyEvent:
-    kind: str
-    text: str = ""
+def _resolve_palette(hud_mux: Any = None, config: Any = None) -> HudPalette:
+    if hud_mux is not None and isinstance(getattr(hud_mux, "palette", None), HudPalette):
+        return hud_mux.palette
+    return compile_hud_palette(get_active_styles(config))
 
 
-class AsyncRawStdinReader:
-    """Single turn-scoped raw-TTY asyncio stdin reader with incremental UTF-8 and EOF guard."""
+def _parse_command_indices(text: str, max_len: int) -> list[int]:
+    """Parse 1-based command indices/ranges (e.g. '1-3,5') into sorted 0-based indices."""
+    if max_len <= 0 or not text:
+        return []
+    cleaned = text.strip()
+    if not cleaned or not re.match(r"^[0-9,\-\s]+$", cleaned):
+        return []
+    indices: list[int] = []
+    for part in cleaned.replace(",", " ").split():
+        if "-" in part:
+            bounds = part.split("-")
+            if len(bounds) != 2 or not bounds[0].isdigit() or not bounds[1].isdigit():
+                return []
+            start_i, end_i = int(bounds[0]), int(bounds[1])
+            if start_i > end_i or start_i < 1:
+                return []
+            indices.extend(range(start_i - 1, end_i))
+        elif part.isdigit():
+            val = int(part)
+            if val < 1:
+                return []
+            indices.append(val - 1)
+        else:
+            return []
+    return [i for i in sorted(set(indices)) if 0 <= i < max_len]
 
-    def __init__(
-        self,
-        stdin_fd: int,
-        loop: asyncio.AbstractEventLoop | None = None,
-        *,
-        esc_timeout: float = _ESC_SEQ_TIMEOUT_SECONDS,
-    ) -> None:
-        self.stdin_fd = stdin_fd
-        self._loop = loop
-        self._esc_timeout = esc_timeout
-        self._queue: asyncio.Queue[bytes] = asyncio.Queue()
-        self._pending_buf = bytearray()
-        self._unconsumed_events: deque[KeyEvent] = deque()
-        self._utf8_decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        self._reader_attached = False
-        self._eof = False
-        self._orig_fl: int | None = None
-        self._orig_termios: list | None = None
 
-    def __enter__(self) -> AsyncRawStdinReader:  # noqa: PYI034
-        if self._loop is None:
-            self._loop = asyncio.get_running_loop()
-        with contextlib.suppress(OSError, ValueError):
-            self._orig_fl = fcntl.fcntl(self.stdin_fd, fcntl.F_GETFL)
-            fcntl.fcntl(self.stdin_fd, fcntl.F_SETFL, self._orig_fl | os.O_NONBLOCK)
-        is_tty = False
-        with contextlib.suppress(OSError, ValueError):
-            is_tty = os.isatty(self.stdin_fd)
-        if is_tty:
-            with contextlib.suppress(OSError, termios.error, ValueError):
-                self._orig_termios = termios.tcgetattr(self.stdin_fd)
-                tty.setraw(self.stdin_fd, when=termios.TCSANOW)
-        self._loop.add_reader(self.stdin_fd, self._on_read_ready)
-        self._reader_attached = True
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
-
-    def close(self) -> None:
-        if self._reader_attached and self._loop is not None:
-            with contextlib.suppress(Exception):
-                self._loop.remove_reader(self.stdin_fd)
-            self._reader_attached = False
-        if self._orig_fl is not None:
-            with contextlib.suppress(OSError, ValueError):
-                fcntl.fcntl(self.stdin_fd, fcntl.F_SETFL, self._orig_fl)
-            self._orig_fl = None
-        if self._orig_termios is not None:
-            with contextlib.suppress(OSError, termios.error, ValueError):
-                termios.tcsetattr(self.stdin_fd, termios.TCSANOW, self._orig_termios)
-            self._orig_termios = None
-
-    def _detach_reader_eof(self) -> None:
-        self._eof = True
-        if self._reader_attached and self._loop is not None:
-            with contextlib.suppress(Exception):
-                self._loop.remove_reader(self.stdin_fd)
-            self._reader_attached = False
-
-    def _on_read_ready(self) -> None:
-        try:
-            data = os.read(self.stdin_fd, 1024)
-        except BlockingIOError:
-            return
-        except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
-                return
-            data = b""
-        if not data:
-            self._detach_reader_eof()
-            self._queue.put_nowait(b"")
-            return
-        self._queue.put_nowait(data)
-
-    def _drain_queue_nowait(self) -> None:
-        while True:
-            try:
-                chunk = self._queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            if not chunk:
-                self._eof = True
-            else:
-                self._pending_buf.extend(chunk)
-
-    @staticmethod
-    def _classify_esc_sequence(seq: bytes) -> KeyEvent | None:
-        exact: dict[bytes, str] = {
-            b"\x1b\r": "newline",
-            b"\x1b\n": "newline",
-            b"\x1b[13u": "enter",
-            b"\x1b[13;1u": "enter",
-            b"\x1b[10;5u": "newline",
-            b"\x1b[13;2u": "newline",
-            b"\x1b[27u": "escape",
-            b"\x1b[27;1u": "escape",
-            b"\x1b[9u": "tab",
-            b"\x1b[9;1u": "tab",
-            b"\x1b[1;5A": "c-up",
-            b"\x1b[5A": "c-up",
-            b"\x1b[1;5B": "c-down",
-            b"\x1b[5B": "c-down",
-            b"\x1b[A": "up",
-            b"\x1bOA": "up",
-            b"\x1b[B": "down",
-            b"\x1bOB": "down",
-            b"\x1b[C": "right",
-            b"\x1bOC": "right",
-            b"\x1b[D": "left",
-            b"\x1bOD": "left",
-            b"\x1b[H": "home",
-            b"\x1bOH": "home",
-            b"\x1b[1~": "home",
-            b"\x1b[7~": "home",
-            b"\x1b[F": "end",
-            b"\x1bOF": "end",
-            b"\x1b[4~": "end",
-            b"\x1b[8~": "end",
-            b"\x1b[3~": "delete",
-        }
-        kind = exact.get(seq)
-        return KeyEvent(kind) if kind is not None else None
-
-    @staticmethod
-    def _inspect_esc_prefix(buf: bytearray) -> tuple[str, int]:
-        """Return (status, length): 'complete', 'incomplete', or 'paste_start'."""
-        n = len(buf)
-        if n == 0:
-            return "incomplete", 0
-        if n == 1:
-            return "incomplete", 1
-        second = buf[1]
-        if second == 0x1B:
-            return "complete", 1
-        if second == ord("["):
-            if buf.startswith(_BRACKETED_PASTE_START):
-                return "paste_start", len(_BRACKETED_PASTE_START)
-            if n < len(_BRACKETED_PASTE_START) and _BRACKETED_PASTE_START.startswith(buf):
-                return "incomplete", n
-            j = 2
-            while j < n and 0x20 <= buf[j] <= 0x3F:
-                j += 1
-            if j >= n:
-                return ("incomplete", n) if n < 64 else ("complete", n)
-            return "complete", j + 1
-        if second == ord("O"):
-            return ("incomplete", n) if n < 3 else ("complete", 3)
-        if second == ord("]"):
-            bel = buf.find(b"\x07", 2)
-            st = buf.find(b"\x1b\\", 2)
-            if bel != -1 and (st == -1 or bel < st):
-                return "complete", bel + 1
-            if st != -1:
-                return "complete", st + 2
-            return ("incomplete", n) if n < 128 else ("complete", n)
-        return "complete", 2
-
-    def _flush_pending_utf8(self) -> KeyEvent | None:
-        flushed = self._utf8_decoder.decode(b"", final=True)
-        self._utf8_decoder.reset()
-        if flushed:
-            return KeyEvent("char", flushed)
-        return None
-
-    async def _read_next_wire_key(self) -> KeyEvent:
-        """Read strictly fresh wire events without popping _unconsumed_events."""
-        while True:
-            self._drain_queue_nowait()
-
-            if not self._pending_buf:
-                if self._eof:
-                    flushed = self._flush_pending_utf8()
-                    if flushed is not None:
-                        return flushed
-                    return KeyEvent("eof")
-                chunk = await self._queue.get()
-                if not chunk:
-                    self._eof = True
-                else:
-                    self._pending_buf.extend(chunk)
-                continue
-
-            b = self._pending_buf[0]
-            if b < 0x20 or b == 0x7F:
-                flushed = self._flush_pending_utf8()
-                if flushed is not None:
-                    return flushed
-
-            if b == 0x1B:
-                status, seq_len = self._inspect_esc_prefix(self._pending_buf)
-                if status == "incomplete":
-                    if self._eof:
-                        raw_esc = bytes(self._pending_buf)
-                        self._pending_buf.clear()
-                        return KeyEvent("escape") if len(raw_esc) == 1 else (
-                            self._classify_esc_sequence(raw_esc) or KeyEvent("escape")
-                        )
-                    # Keep partial ESC bytes intact in _pending_buf across cancellation.
-                    try:
-                        chunk = await asyncio.wait_for(
-                            self._queue.get(),
-                            timeout=self._esc_timeout,
-                        )
-                    except (asyncio.TimeoutError, TimeoutError):  # noqa: UP041
-                        raw_esc = bytes(self._pending_buf)
-                        self._pending_buf.clear()
-                        if raw_esc == b"\x1b":
-                            return KeyEvent("escape")
-                        ev = self._classify_esc_sequence(raw_esc)
-                        if ev is not None:
-                            return ev
-                        continue
-                    if not chunk:
-                        self._eof = True
-                    else:
-                        self._pending_buf.extend(chunk)
-                    continue
-
-                if status == "paste_start":
-                    del self._pending_buf[:seq_len]
-                    paste_bytes = bytearray()
-                    while True:
-                        self._drain_queue_nowait()
-                        end_pos = self._pending_buf.find(_BRACKETED_PASTE_END)
-                        if end_pos != -1:
-                            paste_bytes.extend(self._pending_buf[:end_pos])
-                            del self._pending_buf[: end_pos + len(_BRACKETED_PASTE_END)]
-                            break
-                        if self._eof:
-                            paste_bytes.extend(self._pending_buf)
-                            self._pending_buf.clear()
-                            break
-                        keep = min(len(self._pending_buf), len(_BRACKETED_PASTE_END) - 1)
-                        if keep < len(self._pending_buf):
-                            paste_bytes.extend(self._pending_buf[:-keep])
-                            del self._pending_buf[:-keep]
-                        chunk = await self._queue.get()
-                        if not chunk:
-                            self._eof = True
-                        else:
-                            self._pending_buf.extend(chunk)
-                    return KeyEvent("paste", paste_bytes.decode("utf-8", errors="replace"))
-
-                seq = bytes(self._pending_buf[:seq_len])
-                del self._pending_buf[:seq_len]
-                ev = self._classify_esc_sequence(seq)
-                if ev is not None:
-                    return ev
-                continue
-
-            if b == 0x0D:
-                del self._pending_buf[0]
-                return KeyEvent("enter")
-            if b == 0x0A:
-                del self._pending_buf[0]
-                return KeyEvent("newline")
-            if b == 0x03:
-                del self._pending_buf[0]
-                return KeyEvent("c-c")
-            if b == 0x09:
-                del self._pending_buf[0]
-                return KeyEvent("tab")
-            if b in (0x7F, 0x08):
-                del self._pending_buf[0]
-                return KeyEvent("backspace")
-            if b == 0x01:
-                del self._pending_buf[0]
-                return KeyEvent("home")
-            if b == 0x05:
-                del self._pending_buf[0]
-                return KeyEvent("end")
-            if b == 0x15:
-                del self._pending_buf[0]
-                return KeyEvent("c-u")
-            if b == 0x17:
-                del self._pending_buf[0]
-                return KeyEvent("c-w")
-            if b == 0x0B:
-                del self._pending_buf[0]
-                return KeyEvent("c-k")
-            if b < 0x20:
-                del self._pending_buf[0]
-                continue
-
-            # Printable / UTF-8 byte: decode incrementally one byte at a time
-            del self._pending_buf[0]
-            decoded = self._utf8_decoder.decode(bytes([b]), final=False)
-            if decoded:
-                return KeyEvent("char", decoded)
-
-    async def read_key(self) -> KeyEvent:
-        if self._unconsumed_events:
-            return self._unconsumed_events.popleft()
-        return await self._read_next_wire_key()
-
-    async def wait_cancel_key(self) -> bool:
-        """Await fresh wire input for Esc/Ctrl+C/EOF while queuing pipelined non-cancel keys."""
-        while True:
-            ev = await self._read_next_wire_key()
-            if ev.kind in ("escape", "c-c", "eof"):
-                self._unconsumed_events.clear()
-                return True
-            self._unconsumed_events.append(ev)
+def _format_slash_hint(matches: list[str], budget: int) -> str:
+    if not matches or budget <= 0:
+        return ""
+    full = "Available: " + " ".join(matches)
+    if display_width(full) <= budget:
+        return full
+    fitted: list[str] = []
+    cur_prefix = "Available: "
+    for idx, cmd in enumerate(matches):
+        rem_cnt = len(matches) - idx - 1
+        tail = f" (+{rem_cnt})" if rem_cnt > 0 else ""
+        candidate = cur_prefix + (" " if fitted else "") + cmd + tail
+        if display_width(candidate) <= budget:
+            fitted.append(cmd)
+            cur_prefix += (" " if len(fitted) > 1 else "") + cmd
+        else:
+            break
+    if fitted:
+        rem = len(matches) - len(fitted)
+        return f"Available: {' '.join(fitted)}" + (f" (+{rem})" if rem > 0 else "")
+    return truncate_to_width(full, budget)
 
 
 class _HudScrollRegionWriter:
@@ -472,24 +217,71 @@ class _HudScrollRegionWriter:
         return True
 
 
-def _render_static_overlay(text: str, cols: int, *, fg_ansi: str = "\x1b[36m") -> bytes:
+def _render_static_overlay(
+    text: str,
+    cols: int,
+    *,
+    fg_ansi: str = "",
+    palette: HudPalette | None = None,
+) -> bytes:
+    pal = palette if palette is not None else compile_hud_palette(get_active_styles())
+    eff_fg = fg_ansi or pal.info_sgr
     max_vis = max(1, cols - 1)
     clean = sanitize_hud_text(text)
     fit = truncate_to_width(clean, max_vis)
     pad = max(0, max_vis - display_width(fit))
-    return f"{_HUD_BG_SGR}{fg_ansi}{fit}\x1b[22;39m{' ' * pad}".encode() + _HUD_BCE_TAIL
+    return (
+        f"{pal.bg_sgr}{pal.fg_sgr}{eff_fg}{fit}{pal.reset_span_sgr}{' ' * pad}".encode()
+        + pal.bce_tail
+    )
 
 
-def _render_confirm_bar(cols: int, risk: str) -> bytes:
+def _render_confirm_bar(
+    cols: int,
+    risk: str,
+    *,
+    allow_range: bool = False,
+    notice: str = "",
+    palette: HudPalette | None = None,
+) -> bytes:
+    pal = palette if palette is not None else compile_hud_palette(get_active_styles())
     max_vis = max(1, cols - 1)
-    full_text = "[y] Ejecutar · [i] Insertar sin Enter · [e] Editar · [n] Volver"
-    if display_width(full_text) <= max_vis:
-        text = full_text
+    if allow_range:
+        full_text = "[y] Ejecutar · [i] Insertar · [e] Editar · [1-N] Rango · [n] Volver"
+        text = full_text if display_width(full_text) <= max_vis else "[y] [i] [e] [1-N] [n]"
     else:
-        med_text = "[y] Ejec · [i] Ins · [e] Edit · [n] Volver"
-        text = med_text if display_width(med_text) <= max_vis else "[y] [i] [e] [n]"
-    fg = "\x1b[1;31m" if risk == "destructive" else "\x1b[1;33m" if risk == "high" else "\x1b[1;32m"
-    return _render_static_overlay(text, cols, fg_ansi=fg)
+        full_text = "[y] Ejecutar · [i] Insertar sin Enter · [e] Editar · [n] Volver"
+        if display_width(full_text) <= max_vis:
+            text = full_text
+        else:
+            med_text = "[y] Ejec · [i] Ins · [e] Edit · [n] Volver"
+            text = med_text if display_width(med_text) <= max_vis else "[y] [i] [e] [n]"
+    if notice:
+        clean_notice = sanitize_hud_text(notice)
+        combined = f"{clean_notice} · {text}"
+        if display_width(combined) <= max_vis:
+            fit_bar = text
+            pad = max(0, max_vis - display_width(clean_notice) - 3 - display_width(fit_bar))
+            fg = (
+                pal.bold_error_sgr
+                if risk == "destructive"
+                else pal.bold_warning_sgr
+                if risk == "high"
+                else pal.bold_success_sgr
+            )
+            return (
+                f"{pal.bg_sgr}{pal.fg_sgr}{pal.bold_warning_sgr}{clean_notice}{pal.reset_span_sgr}"
+                f"{pal.dim_sgr} · {pal.reset_span_sgr}{fg}{fit_bar}{pal.reset_span_sgr}{' ' * pad}"
+            ).encode() + pal.bce_tail
+        return _render_static_overlay(clean_notice, cols, fg_ansi=pal.bold_warning_sgr, palette=pal)
+    fg = (
+        pal.bold_error_sgr
+        if risk == "destructive"
+        else pal.bold_warning_sgr
+        if risk == "high"
+        else pal.bold_success_sgr
+    )
+    return _render_static_overlay(text, cols, fg_ansi=fg, palette=pal)
 
 
 def _render_sliding_line_overlay(
@@ -498,15 +290,46 @@ def _render_sliding_line_overlay(
     cursor_pos: int,
     cols: int,
     *,
-    prefix_ansi: str = "\x1b[1;36m",
+    prefix_ansi: str = "",
+    prefix_formatted: str = "",
     show_newline_glyph: bool = False,
+    suffix: str = "",
+    suffix_ansi: str = "",
+    prioritize_suffix: bool = False,
+    palette: HudPalette | None = None,
 ) -> bytes:
+    pal = palette if palette is not None else compile_hud_palette(get_active_styles())
+    eff_prefix_ansi = prefix_ansi or pal.bold_info_sgr
+    eff_suffix_ansi = suffix_ansi or pal.dim_sgr
     max_vis = max(1, cols - 1)
-    safe_prefix = sanitize_hud_text(prefix)
-    if display_width(safe_prefix) > max(1, max_vis - 4):
-        safe_prefix = truncate_to_width(safe_prefix, max(1, max_vis - 4))
+    suffix_text = sanitize_hud_text(suffix)
+
+    raw_safe_prefix = sanitize_hud_text(prefix)
+    max_prefix_w = (
+        max(4, max_vis - 18) if (suffix_text and max_vis >= 22) else max(1, max_vis - 4)
+    )
+    if display_width(raw_safe_prefix) > max_prefix_w:
+        safe_prefix = truncate_to_width(raw_safe_prefix, max_prefix_w)
+        rendered_prefix = f"{eff_prefix_ansi}{safe_prefix}{pal.reset_span_sgr}"
+    else:
+        safe_prefix = raw_safe_prefix
+        rendered_prefix = (
+            prefix_formatted
+            if prefix_formatted
+            else f"{eff_prefix_ansi}{safe_prefix}{pal.reset_span_sgr}"
+        )
+
     prefix_w = display_width(safe_prefix)
-    avail = max(1, max_vis - prefix_w)
+    if prefix_w >= max_vis:
+        trimmed = truncate_to_width(safe_prefix, max_vis)
+        pad_tail = max(0, max_vis - display_width(trimmed))
+        return (
+            f"{pal.bg_sgr}{pal.fg_sgr}{eff_prefix_ansi}{trimmed}{pal.reset_span_sgr}{' ' * pad_tail}"
+        ).encode() + pal.bce_tail
+
+    body_avail = max(1, max_vis - prefix_w)
+    sep = " │ " if cols >= 60 else " "
+    sep_w = display_width(sep)
 
     disp_chars = [
         ("⏎" if show_newline_glyph else " ")
@@ -516,38 +339,88 @@ def _render_sliding_line_overlay(
     ]
     n = len(disp_chars)
     cur = max(0, min(cursor_pos, n))
+    nat_input_w = sum(display_width(ch) for ch in disp_chars) + (1 if cur >= n else 0)
+
+    if not suffix_text or body_avail < 18:
+        eff_sep = ""
+        eff_suffix = ""
+        input_avail = body_avail
+    elif nat_input_w + sep_w + display_width(suffix_text) <= body_avail:
+        eff_sep = sep
+        eff_suffix = suffix_text
+        input_avail = body_avail - sep_w - display_width(eff_suffix)
+    elif prioritize_suffix:
+        min_input_w = max(8, min(18, body_avail * 2 // 5))
+        suffix_budget = body_avail - min_input_w - sep_w
+        if suffix_budget >= 6:
+            eff_suffix = truncate_to_width(suffix_text, suffix_budget)
+            eff_sep = sep
+            input_avail = body_avail - sep_w - display_width(eff_suffix)
+        else:
+            eff_sep = ""
+            eff_suffix = ""
+            input_avail = body_avail
+    else:
+        suffix_budget = (
+            min(22, body_avail // 4, body_avail - 12 - sep_w)
+            if (cols >= 64 and body_avail >= 32)
+            else 0
+        )
+        if suffix_budget >= 6:
+            eff_suffix = truncate_to_width(suffix_text, suffix_budget)
+            eff_sep = sep
+            input_avail = body_avail - sep_w - display_width(eff_suffix)
+        else:
+            eff_sep = ""
+            eff_suffix = ""
+            input_avail = body_avail
+
     cur_ch = disp_chars[cur] if cur < n else "█"
     cur_w = max(1, display_width(cur_ch))
-
     left = 0
     before_w = sum(display_width(ch) for ch in disp_chars[:cur])
-    while left < cur and before_w + cur_w > avail:
+    while left < cur and before_w + cur_w > input_avail:
         before_w -= display_width(disp_chars[left])
         left += 1
 
-    right = cur + 1 if cur < n else cur
-    used_w = before_w + cur_w
-    while right < n:
-        ch_w = display_width(disp_chars[right])
-        if used_w + ch_w > avail:
-            break
-        used_w += ch_w
-        right += 1
-
-    before_s = "".join(disp_chars[left:cur])
-    if cur < n:
-        cur_s = f"\x1b[7m{disp_chars[cur]}\x1b[27m"
-        after_s = "".join(disp_chars[cur + 1 : right])
-    else:
-        cur_s = "█"
+    if cur_w > input_avail and cur < n:
+        clipped_cur = truncate_to_width(disp_chars[cur], input_avail)
+        cur_s = f"\x1b[7m{clipped_cur}\x1b[27m"
+        before_s = ""
         after_s = ""
+        used_w = display_width(clipped_cur)
+    else:
+        right = cur + 1 if cur < n else cur
+        used_w = before_w + cur_w
+        while right < n:
+            ch_w = display_width(disp_chars[right])
+            if used_w + ch_w > input_avail:
+                break
+            used_w += ch_w
+            right += 1
+        before_s = "".join(disp_chars[left:cur])
+        if cur < n:
+            cur_s = f"\x1b[7m{disp_chars[cur]}\x1b[27m"
+            after_s = "".join(disp_chars[cur + 1 : right])
+        else:
+            cur_s = "█"
+            after_s = ""
 
-    pad = max(0, max_vis - prefix_w - used_w)
-    line = (
-        f"{_HUD_BG_SGR}{prefix_ansi}{safe_prefix}\x1b[22;39m"
-        f"{before_s}{cur_s}{after_s}{' ' * pad}"
+    pad_mid = max(
+        0,
+        max_vis - prefix_w - used_w - display_width(eff_sep) - display_width(eff_suffix),
     )
-    return line.encode("utf-8") + _HUD_BCE_TAIL
+    tail_s = ""
+    if eff_suffix:
+        tail_s = (
+            f"{pal.dim_sgr}{eff_sep}{pal.reset_span_sgr}"
+            f"{eff_suffix_ansi}{eff_suffix}{pal.reset_span_sgr}"
+        )
+    line = (
+        f"{pal.bg_sgr}{pal.fg_sgr}{rendered_prefix}"
+        f"{before_s}{cur_s}{after_s}{' ' * pad_mid}{tail_s}"
+    )
+    return line.encode("utf-8") + pal.bce_tail
 
 class CopilotInterface:
     def __init__(self, config, history=None, pt_input=None, pt_output=None, rich_file=None, session_state=None):
@@ -708,6 +581,109 @@ class CopilotInterface:
         mode_str = {self.mode_range: "Range", self.mode_single: "Cmd"}[state["context_mode"]]
         return f"Ask [{mode_str} {state['context_cmd']} ~{lines_count}L]: "
 
+    def _format_prompt_segments(
+        self,
+        raw_bytes: bytes,
+        buffer: str,
+        blocks: list[tuple],
+        state: dict[str, Any],
+        cols: int,
+        palette: HudPalette,
+    ) -> tuple[str, str]:
+        """Return (plain_prefix, ansi_prefix) bounded for narrow terminals (C3)."""
+        max_vis = max(1, cols - 1)
+        is_arch = str(self.session_state.get("persona") or "engineer").lower().startswith("arch")
+        role_tag = "Arch" if is_arch else "Eng"
+        role_sgr = palette.bold_architect_sgr if is_arch else palette.bold_engineer_sgr
+        trust_on = bool(self.session_state.get("trust_mode", False))
+
+        if cols >= 60:
+            trust_plain = " ⚡TRUST" if trust_on else ""
+            if state["context_mode"] == self.mode_lines:
+                ctx_plain = f" [Ctx: {state['context_lines']}/{state['total_lines']}L]: "
+            else:
+                active = self._get_active_context_buffer(raw_bytes, buffer, blocks, state)
+                lines_count = len(active.split("\n"))
+                mode_str = {self.mode_range: "Range", self.mode_single: "Cmd"}.get(
+                    state["context_mode"], "Range"
+                )
+                ctx_plain = f" [{mode_str} {state['context_cmd']} ~{lines_count}L]: "
+        else:
+            trust_plain = "⚡" if trust_on else ""
+            if state["context_mode"] == self.mode_lines:
+                ctx_plain = f"[{state['context_lines']}L]: "
+            else:
+                mode_char = "R" if state["context_mode"] == self.mode_range else "C"
+                ctx_plain = f"[{mode_char}{state['context_cmd']}]: "
+
+        max_prefix_w = max(4, max_vis - 18) if max_vis >= 22 else max(1, max_vis - 4)
+        total_w = display_width(role_tag) + display_width(trust_plain) + display_width(ctx_plain)
+        if total_w > max_prefix_w:
+            rem = max(0, max_prefix_w - display_width(role_tag) - display_width(trust_plain))
+            if rem >= 2 and ctx_plain.endswith(": "):
+                ctx_plain = truncate_to_width(ctx_plain[:-2], rem - 2) + ": "
+            else:
+                ctx_plain = truncate_to_width(ctx_plain, rem)
+            if display_width(role_tag) + display_width(trust_plain) + display_width(ctx_plain) > max_prefix_w:
+                full_plain = truncate_to_width(role_tag + trust_plain + ctx_plain, max_prefix_w)
+                return full_plain, f"{role_sgr}{full_plain}{palette.reset_span_sgr}"
+
+        plain_prefix = f"{role_tag}{trust_plain}{ctx_plain}"
+        rst = palette.reset_span_sgr
+        ansi_parts = [f"{role_sgr}{role_tag}{rst}"]
+        if trust_plain:
+            ansi_parts.append(f"{palette.bold_warning_sgr}{trust_plain}{rst}")
+        if ctx_plain:
+            ansi_parts.append(f"{palette.user_prompt_sgr}{ctx_plain}{rst}")
+        return plain_prefix, "".join(ansi_parts)
+
+    def _format_context_preview(
+        self,
+        blocks: list[tuple],
+        state: dict[str, Any],
+        *,
+        compact: bool = False,
+    ) -> str:
+        """Format prompt-cleaned live context preview for RANGE, SINGLE, or LINES mode."""
+        if state["context_mode"] == self.mode_lines:
+            if compact:
+                return f"▶ {state['context_lines']}/{state['total_lines']}L"
+            return f"▶ [Tab: LINES] {state['context_lines']}/{state['total_lines']}L"
+        if not blocks:
+            return "▶ (empty)" if compact else "▶ [Tab: RANGE] (empty)"
+
+        m_label = {self.mode_range: "RANGE", self.mode_single: "SINGLE"}.get(
+            state["context_mode"], "RANGE"
+        )
+        idx = max(0, min(len(blocks) - 1, state["total_cmds"] - state["context_cmd"]))
+
+        def _clean_preview(text: str) -> str:
+            original = str(text).strip().replace("\r", "").replace("\n", " ")
+            cleaned = re.sub(r"^.*?[#>$%]\s*", "", original)
+            return cleaned if cleaned else original
+
+        if state["context_mode"] == self.mode_range:
+            range_blocks = blocks[idx:]
+            if len(range_blocks) > 1:
+                range_blocks = range_blocks[:-1]
+            previews: list[str] = []
+            for blk in range_blocks:
+                p = _clean_preview(blk[2])
+                if p:
+                    if len(p) > 25:
+                        p = p[:22].rstrip(" .,-_") + "…"
+                    previews.append(p)
+            if not previews:
+                desc = _clean_preview(blocks[idx][2])
+            elif len(previews) <= 3:
+                desc = " + ".join(previews)
+            else:
+                desc = f"{previews[0]} + {previews[1]} + {previews[2]} (+{len(previews) - 3})"
+        else:
+            desc = _clean_preview(blocks[idx][2])
+
+        return f"▶ {desc}" if compact else f"▶ [Tab: {m_label}] {desc}"
+
     async def _run_hud_session(
         self,
         *,
@@ -718,11 +694,15 @@ class CopilotInterface:
         blocks: list[tuple] | None = None,
         hud_mux: Any,
         stdin_fd: int,
+        on_os_change: Callable[[str], None] | None = None,
     ):
         from rich.markdown import Markdown
         from rich.rule import Rule
 
         from connpy.printer import IncrementalMarkdownParser
+
+        def _cur_pal() -> HudPalette:
+            return _resolve_palette(hud_mux, self.config)
 
         buffer, blocks, state = self._init_context_state(
             raw_bytes, node_info, cmd_byte_positions=cmd_byte_positions, blocks=blocks
@@ -756,7 +736,106 @@ class CopilotInterface:
             hist.append({"role": "assistant", "content": asst_msg})
             self.session_state["copilot_chat_history"] = hist[-10:]
 
+        def _paint_prompt(
+            cur_buf: str,
+            cur_pos: int,
+            *,
+            fb: tuple[str, str],
+            blks: list[tuple],
+            st: dict[str, Any],
+            pflag: bool,
+            doc_buf: str,
+        ) -> None:
+            fb_txt, fb_sgr = fb
+            is_slash = (
+                cur_buf.startswith("/")
+                and " " not in cur_buf
+                and "\n" not in cur_buf
+            )
+            slash_matches = (
+                [cmd for cmd in _SLASH_COMMANDS if cmd.startswith(cur_buf.lower())]
+                if is_slash
+                else []
+            )
+            _blocks_snap = list(blks)
+            _state_snap = dict(st)
+
+            def _render_prompt(
+                cols: int,
+                _b: str = cur_buf,
+                _pos: int = cur_pos,
+                _fb_t: str = fb_txt,
+                _fb_s: str = fb_sgr,
+                _smatches: list[str] = slash_matches,
+                _blks: list[tuple] = _blocks_snap,
+                _st: dict[str, Any] = _state_snap,
+                _pflag: bool = pflag,
+                _doc_buf: str = doc_buf,
+            ) -> bytes:
+                pal = _cur_pal()
+                plain_p, ansi_p = self._format_prompt_segments(
+                    raw_bytes, _doc_buf, _blks, _st, cols, pal
+                )
+                if _smatches:
+                    hint_budget = max(8, cols - 1 - display_width(plain_p) - 4)
+                    suffix_txt = _format_slash_hint(_smatches, hint_budget)
+                    suffix_sgr = pal.warning_sgr
+                    prio = True
+                elif _fb_t:
+                    suffix_txt = _fb_t
+                    suffix_sgr = _fb_s or pal.success_sgr
+                    prio = True
+                else:
+                    suffix_txt = self._format_context_preview(
+                        _blks, _st, compact=(cols < 60)
+                    )
+                    suffix_sgr = pal.info_sgr if _pflag else pal.dim_sgr
+                    prio = _pflag
+                return _render_sliding_line_overlay(
+                    plain_p,
+                    _b,
+                    _pos,
+                    cols,
+                    prefix_formatted=ansi_p,
+                    show_newline_glyph=True,
+                    suffix=suffix_txt,
+                    suffix_ansi=suffix_sgr,
+                    prioritize_suffix=prio,
+                    palette=pal,
+                )
+
+            hud_mux.set_row_overlay(_render_prompt)
+
+        def _pause_mission_for_insert(cur_mission: Any) -> None:
+            if isinstance(cur_mission, dict) and cur_mission.get("active", False):
+                cur_mission["paused"] = True
+                self.session_state["last_hud_status_msg"] = (
+                    "⏸ Mission paused (^Space feedback / /cancel)"
+                )
+
+        def _paint_range(cur_rbuf: str, cur_rcur: int, *, num_cmds: int) -> None:
+            rprefix = f"Range [1-{num_cmds}]: "
+
+            def _render_range(
+                cols: int,
+                _p: str = rprefix,
+                _b: str = cur_rbuf,
+                _pos: int = cur_rcur,
+            ) -> bytes:
+                pal = _cur_pal()
+                return _render_sliding_line_overlay(
+                    _p,
+                    _b,
+                    _pos,
+                    cols,
+                    prefix_ansi=pal.bold_info_sgr,
+                    palette=pal,
+                )
+
+            hud_mux.set_row_overlay(_render_range)
+
         return_action = "silent_cancel"
+        inline_feedback: tuple[str, str] = ("", "")
         try:
             with AsyncRawStdinReader(stdin_fd, loop) as reader:
                 pending_summary_prompt: str | None = None
@@ -784,7 +863,9 @@ class CopilotInterface:
                         if step > max_steps:
                             limit_msg = f"[Mission Limit ({max_steps})] Extend +10? [y/n]: "
                             hud_mux.set_row_overlay(
-                                lambda c, _m=limit_msg: _render_static_overlay(_m, c, fg_ansi="\x1b[1;33m")
+                                lambda c, _m=limit_msg: _render_static_overlay(
+                                    _m, c, fg_ansi=_cur_pal().bold_warning_sgr, palette=_cur_pal()
+                                )
                             )
                             ev = await reader.read_key()
                             if ev.kind in ("enter", "newline") or (
@@ -821,45 +902,80 @@ class CopilotInterface:
                         saved_draft = ""
                         tab_matches: list[str] = []
                         tab_idx = 0
+                        ctx_preview_active = False
 
-                        def _paint_prompt(cur_buf: str, cur_pos: int) -> None:
-                            prefix = self._format_prompt_prefix(raw_bytes, buffer, blocks, state)
-
-                            def _render_prompt(
-                                cols: int,
-                                _p: str = prefix,
-                                _b: str = cur_buf,
-                                _pos: int = cur_pos,
-                            ) -> bytes:
-                                return _render_sliding_line_overlay(_p, _b, _pos, cols)
-
-                            hud_mux.set_row_overlay(_render_prompt)
-
-                        _paint_prompt(buf, cursor_pos)
+                        _paint_prompt(
+                            buf,
+                            cursor_pos,
+                            fb=inline_feedback,
+                            blks=blocks,
+                            st=state,
+                            pflag=ctx_preview_active,
+                            doc_buf=buffer,
+                        )
                         submitted: str | None = None
                         while True:
                             ev = await reader.read_key()
                             if ev.kind in ("escape", "c-c", "eof"):
                                 state["cancelled"] = True
                                 break
-                            if ev.kind in ("enter", "newline"):
+                            if ev.kind == "enter":
                                 submitted = buf
                                 break
+                            if ev.kind == "newline":
+                                tab_matches = []
+                                ctx_preview_active = False
+                                inline_feedback = ("", "")
+                                buf = buf[:cursor_pos] + "\n" + buf[cursor_pos:]
+                                cursor_pos += 1
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
+                                continue
                             if ev.kind == "c-up":
+                                ctx_preview_active = True
+                                inline_feedback = ("", "")
                                 self._adjust_context(state, 1)
-                                _paint_prompt(buf, cursor_pos)
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
                                 continue
                             if ev.kind == "c-down":
+                                ctx_preview_active = True
+                                inline_feedback = ("", "")
                                 self._adjust_context(state, -1)
-                                _paint_prompt(buf, cursor_pos)
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
                                 continue
                             if ev.kind == "tab":
-                                if buf.startswith("/") and " " not in buf:
+                                inline_feedback = ("", "")
+                                if buf.startswith("/") and " " not in buf and "\n" not in buf:
                                     if tab_matches and buf == tab_matches[tab_idx]:
                                         tab_idx = (tab_idx + 1) % len(tab_matches)
                                     else:
                                         tab_matches = [
-                                            cmd for cmd in _SLASH_COMMANDS if cmd.startswith(buf.lower())
+                                            cmd
+                                            for cmd in _SLASH_COMMANDS
+                                            if cmd.startswith(buf.lower())
                                         ]
                                         tab_idx = 0
                                     if tab_matches:
@@ -867,11 +983,22 @@ class CopilotInterface:
                                         cursor_pos = len(buf)
                                 else:
                                     tab_matches = []
+                                    ctx_preview_active = True
                                     self._cycle_context_mode(state)
-                                _paint_prompt(buf, cursor_pos)
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
                                 continue
                             if ev.kind == "up":
                                 tab_matches = []
+                                ctx_preview_active = False
+                                inline_feedback = ("", "")
                                 if hist_items:
                                     if hist_idx is None:
                                         saved_draft = buf
@@ -880,10 +1007,20 @@ class CopilotInterface:
                                         hist_idx -= 1
                                     buf = hist_items[hist_idx]
                                     cursor_pos = len(buf)
-                                _paint_prompt(buf, cursor_pos)
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
                                 continue
                             if ev.kind == "down":
                                 tab_matches = []
+                                ctx_preview_active = False
+                                inline_feedback = ("", "")
                                 if hist_idx is not None:
                                     if hist_idx < len(hist_items) - 1:
                                         hist_idx += 1
@@ -892,75 +1029,184 @@ class CopilotInterface:
                                         hist_idx = None
                                         buf = saved_draft
                                     cursor_pos = len(buf)
-                                _paint_prompt(buf, cursor_pos)
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
                                 continue
                             if ev.kind == "left":
                                 tab_matches = []
                                 if cursor_pos > 0:
                                     cursor_pos -= 1
-                                _paint_prompt(buf, cursor_pos)
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
                                 continue
                             if ev.kind == "right":
                                 tab_matches = []
                                 if cursor_pos < len(buf):
                                     cursor_pos += 1
-                                _paint_prompt(buf, cursor_pos)
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
                                 continue
                             if ev.kind == "home":
                                 tab_matches = []
                                 cursor_pos = 0
-                                _paint_prompt(buf, cursor_pos)
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
                                 continue
                             if ev.kind == "end":
                                 tab_matches = []
                                 cursor_pos = len(buf)
-                                _paint_prompt(buf, cursor_pos)
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
                                 continue
                             if ev.kind == "backspace":
                                 tab_matches = []
+                                inline_feedback = ("", "")
                                 if cursor_pos > 0:
                                     buf = buf[: cursor_pos - 1] + buf[cursor_pos:]
                                     cursor_pos -= 1
-                                _paint_prompt(buf, cursor_pos)
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
                                 continue
                             if ev.kind == "delete":
                                 tab_matches = []
+                                inline_feedback = ("", "")
                                 if cursor_pos < len(buf):
                                     buf = buf[:cursor_pos] + buf[cursor_pos + 1 :]
-                                _paint_prompt(buf, cursor_pos)
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
                                 continue
                             if ev.kind == "c-u":
                                 tab_matches = []
+                                inline_feedback = ("", "")
                                 buf = buf[cursor_pos:]
                                 cursor_pos = 0
-                                _paint_prompt(buf, cursor_pos)
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
                                 continue
                             if ev.kind == "c-k":
                                 tab_matches = []
+                                inline_feedback = ("", "")
                                 buf = buf[:cursor_pos]
-                                _paint_prompt(buf, cursor_pos)
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
                                 continue
                             if ev.kind == "c-w":
                                 tab_matches = []
+                                inline_feedback = ("", "")
                                 if cursor_pos > 0:
-                                    before = buf[:cursor_pos].rstrip(" \t")
-                                    cut = max(before.rfind(" "), before.rfind("\t")) + 1
+                                    before = buf[:cursor_pos].rstrip(" \t\n")
+                                    cut = max(
+                                        before.rfind(" "),
+                                        before.rfind("\t"),
+                                        before.rfind("\n"),
+                                    ) + 1
                                     buf = buf[:cut] + buf[cursor_pos:]
                                     cursor_pos = cut
-                                _paint_prompt(buf, cursor_pos)
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
                                 continue
                             if ev.kind == "paste":
                                 tab_matches = []
-                                flat = re.sub(r"[\r\n]+", " ", ev.text)
-                                buf = buf[:cursor_pos] + flat + buf[cursor_pos:]
-                                cursor_pos += len(flat)
-                                _paint_prompt(buf, cursor_pos)
+                                ctx_preview_active = False
+                                inline_feedback = ("", "")
+                                norm_p = ev.text.replace("\r\n", "\n").replace("\r", "\n")
+                                buf = buf[:cursor_pos] + norm_p + buf[cursor_pos:]
+                                cursor_pos += len(norm_p)
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
                                 continue
                             if ev.kind == "char":
                                 tab_matches = []
+                                ctx_preview_active = False
+                                inline_feedback = ("", "")
                                 buf = buf[:cursor_pos] + ev.text + buf[cursor_pos:]
                                 cursor_pos += len(ev.text)
-                                _paint_prompt(buf, cursor_pos)
+                                _paint_prompt(
+                                    buf,
+                                    cursor_pos,
+                                    fb=inline_feedback,
+                                    blks=blocks,
+                                    st=state,
+                                    pflag=ctx_preview_active,
+                                    doc_buf=buffer,
+                                )
 
                         if (
                             state["cancelled"]
@@ -978,15 +1224,83 @@ class CopilotInterface:
                         directive = self.ai_service.process_copilot_input(question, self.session_state)
 
                         if directive["action"] in ("state_update", "mission_cancel"):
-                            msg = str(directive.get("message") or "")
-                            if msg:
-                                prefix_icon = "⚠ " if msg.startswith("Usage:") else "✓ "
-                                self.session_state["last_hud_status_msg"] = f"{prefix_icon}{msg}"
+                            pal_now = _cur_pal()
+                            if directive["action"] == "mission_cancel":
+                                _finalize_mission_hud("user_cancelled")
+                                inline_feedback = ("✓ Mission cancelled", pal_now.warning_sgr)
                             else:
-                                self.session_state["last_hud_status_msg"] = ""
-                            return_action = "silent_cancel"
-                            return "silent_cancel", None, None
+                                msg = str(directive.get("message") or "")
+                                is_warn = msg.startswith(("Usage:", "No active"))
+                                if msg:
+                                    prefix_icon = "⚠ " if is_warn else "✓ "
+                                    inline_feedback = (
+                                        f"{prefix_icon}{msg}",
+                                        pal_now.warning_sgr if is_warn else pal_now.success_sgr,
+                                    )
+                                else:
+                                    inline_feedback = ("", "")
 
+                                stripped_q = question.strip()
+                                if not is_warn and stripped_q.lower().startswith("/prompt "):
+                                    new_prompt = self.session_state.get("prompt")
+                                    if new_prompt:
+                                        try:
+                                            re.compile(str(new_prompt))
+                                        except re.error as regex_exc:
+                                            inline_feedback = (
+                                                f"⚠ Invalid regex: {regex_exc}",
+                                                pal_now.warning_sgr,
+                                            )
+                                        else:
+                                            node_info["prompt"] = str(new_prompt)
+                                            if cmd_byte_positions is not None:
+                                                buffer, blocks, state = self._init_context_state(
+                                                    raw_bytes,
+                                                    node_info,
+                                                    cmd_byte_positions=cmd_byte_positions,
+                                                    blocks=None,
+                                                )
+                                            else:
+                                                last_line = (
+                                                    buffer.split("\n")[-1].strip()
+                                                    if buffer.strip()
+                                                    else "(prompt)"
+                                                )
+                                                rebuilt = self.ai_service.build_context_blocks(
+                                                    raw_bytes,
+                                                    None,
+                                                    node_info,
+                                                    last_line=last_line,
+                                                )
+                                                buffer, blocks, state = self._init_context_state(
+                                                    raw_bytes,
+                                                    node_info,
+                                                    cmd_byte_positions=None,
+                                                    blocks=rebuilt,
+                                                )
+                                elif not is_warn and stripped_q.lower().startswith("/os "):
+                                    new_os = sanitize_hud_text(
+                                        str(self.session_state.get("os") or "")
+                                    ).strip()
+                                    if new_os:
+                                        node_info["os"] = new_os
+                                        if callable(on_os_change):
+                                            on_os_change(new_os)
+                                        else:
+                                            hud_mux.set_session_meta(os_alias=new_os)
+                                            with hud_mux._lock:
+                                                hud_mux.tracker.os_family = new_os.lower()
+
+                            hud_mux.update_copilot_state(
+                                persona=str(self.session_state.get("persona") or "engineer"),
+                                context_count=count_captured_command_blocks(blocks, raw_bytes),
+                                trust=bool(self.session_state.get("trust_mode", False)),
+                                status_msg=inline_feedback[0],
+                            )
+                            self.session_state["last_hud_status_msg"] = inline_feedback[0]
+                            continue
+
+                        inline_feedback = ("", "")
                         if directive["action"] == "mission_start":
                             mission = self.session_state.get("mission", {})
                             mission["start_block_idx"] = state["total_cmds"]
@@ -1009,6 +1323,11 @@ class CopilotInterface:
                                 clean_question = directive.get("clean_prompt", question)
                             overrides = directive.get("overrides", {})
 
+                    # R2: Clear stale transient status before starting Step-2 AI call.
+                    self.session_state["last_hud_status_msg"] = ""
+                    if hasattr(hud_mux, "clear_transient_status"):
+                        hud_mux.clear_transient_status()
+
                     # Step 2: AI execution with active-only spinner + cursor-preserving scroll output
                     merged_node_info = node_info.copy()
                     if self.session_state["os"]:
@@ -1017,10 +1336,22 @@ class CopilotInterface:
                         merged_node_info["prompt"] = self.session_state["prompt"]
                     merged_node_info["persona"] = self.session_state["persona"]
                     merged_node_info["trust"] = self.session_state["trust_mode"]
+                    merged_node_info["trust_mode"] = self.session_state["trust_mode"]
                     merged_node_info["memories"] = list(self.session_state["memories"])
-                    merged_node_info["chat_history"] = list(
-                        self.session_state.get("copilot_chat_history", [])
+                    chat_hist = list(self.session_state.get("copilot_chat_history", []))
+                    merged_node_info["chat_history"] = chat_hist
+                    merged_node_info["copilot_chat_history"] = chat_hist
+                    merged_node_info["context_mode"] = self.session_state.get(
+                        "context_mode", state["context_mode"]
                     )
+                    merged_node_info["context_cmd"] = self.session_state.get(
+                        "context_cmd", state["context_cmd"]
+                    )
+                    merged_node_info["context_lines"] = self.session_state.get(
+                        "context_lines", state["context_lines"]
+                    )
+                    if isinstance(self.session_state.get("mission"), dict):
+                        merged_node_info["mission"] = copy.deepcopy(self.session_state["mission"])
                     for k, v in overrides.items():
                         merged_node_info[k] = v
 
@@ -1061,6 +1392,7 @@ class CopilotInterface:
                     async def _spinner_loop(
                         _stop: asyncio.Event = spinner_stop,
                         _role: str = role_label,
+                        _is_arch: bool = (active_persona == "architect"),
                     ) -> None:
                         idx = 0
                         while not _stop.is_set():
@@ -1068,8 +1400,14 @@ class CopilotInterface:
                             idx += 1
                             msg = f"{frame} 🤖 {_role}: Thinking... (Esc cancel)"
 
-                            def _render_spin(cols: int, _m: str = msg) -> bytes:
-                                return _render_static_overlay(_m, cols, fg_ansi="\x1b[1;36m")
+                            def _render_spin(
+                                cols: int,
+                                _m: str = msg,
+                                _arch: bool = _is_arch,
+                            ) -> bytes:
+                                pal = _cur_pal()
+                                fg = pal.bold_architect_sgr if _arch else pal.bold_engineer_sgr
+                                return _render_static_overlay(_m, cols, fg_ansi=fg, palette=pal)
 
                             hud_mux.set_row_overlay(_render_spin)
                             try:
@@ -1128,7 +1466,8 @@ class CopilotInterface:
 
                     if not result or result.get("error"):
                         if result and result.get("error"):
-                            scroll_console.print(f"[red]Error: {result['error']}[/red]")
+                            c_err = self._get_theme_color("error", fallback="red")
+                            scroll_console.print(f"[{c_err}]Error: {result['error']}[/{c_err}]")
                             scroll_writer.flush()
                             self.session_state["last_hud_status_msg"] = f"⚠ {result['error']}"
                         _finalize_mission_hud("user_cancelled")
@@ -1188,12 +1527,122 @@ class CopilotInterface:
                         return_action = "send_all"
                         return "send_all", commands, None
 
-                    # Quick bar confirmation: [y] / [i] / [e] / [n]
+                    async def _edit_commands_overlay(initial_cmds: list[str]) -> list[str] | None:
+                        ebuf = "\n".join(initial_cmds)
+                        ecur = len(ebuf)
+
+                        def _paint_edit(cur_buf: str, cur_pos: int) -> None:
+                            eprefix = "Edit [Enter ok · ^J ⏎]: " if hud_mux.cols >= 55 else "Edit: "
+
+                            def _render_edit(
+                                cols: int,
+                                _p: str = eprefix,
+                                _b: str = cur_buf,
+                                _pos: int = cur_pos,
+                            ) -> bytes:
+                                pal = _cur_pal()
+                                return _render_sliding_line_overlay(
+                                    _p,
+                                    _b,
+                                    _pos,
+                                    cols,
+                                    prefix_ansi=pal.bold_warning_sgr,
+                                    show_newline_glyph=True,
+                                    palette=pal,
+                                )
+
+                            hud_mux.set_row_overlay(_render_edit)
+
+                        _paint_edit(ebuf, ecur)
+                        while True:
+                            eev = await reader.read_key()
+                            if eev.kind == "eof":
+                                return None
+                            if eev.kind in ("escape", "c-c"):
+                                return []
+                            if eev.kind == "newline":
+                                ebuf = ebuf[:ecur] + "\n" + ebuf[ecur:]
+                                ecur += 1
+                                _paint_edit(ebuf, ecur)
+                                continue
+                            if eev.kind == "enter":
+                                edited_lines = [
+                                    ln.strip() for ln in ebuf.split("\n") if ln.strip()
+                                ]
+                                return edited_lines if edited_lines else []
+                            if eev.kind == "left":
+                                if ecur > 0:
+                                    ecur -= 1
+                                _paint_edit(ebuf, ecur)
+                                continue
+                            if eev.kind == "right":
+                                if ecur < len(ebuf):
+                                    ecur += 1
+                                _paint_edit(ebuf, ecur)
+                                continue
+                            if eev.kind == "home":
+                                ecur = 0
+                                _paint_edit(ebuf, ecur)
+                                continue
+                            if eev.kind == "end":
+                                ecur = len(ebuf)
+                                _paint_edit(ebuf, ecur)
+                                continue
+                            if eev.kind == "backspace":
+                                if ecur > 0:
+                                    ebuf = ebuf[: ecur - 1] + ebuf[ecur:]
+                                    ecur -= 1
+                                _paint_edit(ebuf, ecur)
+                                continue
+                            if eev.kind == "delete":
+                                if ecur < len(ebuf):
+                                    ebuf = ebuf[:ecur] + ebuf[ecur + 1 :]
+                                _paint_edit(ebuf, ecur)
+                                continue
+                            if eev.kind == "c-u":
+                                ebuf = ebuf[ecur:]
+                                ecur = 0
+                                _paint_edit(ebuf, ecur)
+                                continue
+                            if eev.kind == "c-k":
+                                ebuf = ebuf[:ecur]
+                                _paint_edit(ebuf, ecur)
+                                continue
+                            if eev.kind == "c-w":
+                                if ecur > 0:
+                                    before = ebuf[:ecur].rstrip(" \t\n")
+                                    cut = max(
+                                        before.rfind(" "),
+                                        before.rfind("\t"),
+                                        before.rfind("\n"),
+                                    ) + 1
+                                    ebuf = ebuf[:cut] + ebuf[ecur:]
+                                    ecur = cut
+                                _paint_edit(ebuf, ecur)
+                                continue
+                            if eev.kind == "paste":
+                                norm_p = eev.text.replace("\r\n", "\n").replace("\r", "\n")
+                                ebuf = ebuf[:ecur] + norm_p + ebuf[ecur:]
+                                ecur += len(norm_p)
+                                _paint_edit(ebuf, ecur)
+                                continue
+                            if eev.kind == "char":
+                                ebuf = ebuf[:ecur] + eev.text + ebuf[ecur:]
+                                ecur += len(eev.text)
+                                _paint_edit(ebuf, ecur)
+
+                    # Quick bar confirmation: [y] / [i] / [e] / [1-N] / [r] / [n]
+                    allow_range = len(commands) > 1
+                    confirm_notice = ""
                     while True:
+                        _notice_snap = confirm_notice
                         hud_mux.set_row_overlay(
-                            lambda c, _r=risk: _render_confirm_bar(c, _r)
+                            lambda c, _r=risk, _ar=allow_range, _nt=_notice_snap: _render_confirm_bar(
+                                c, _r, allow_range=_ar, notice=_nt, palette=_cur_pal()
+                            )
                         )
                         ev = await reader.read_key()
+                        confirm_notice = ""
                         if ev.kind in ("escape", "c-c", "eof"):
                             if isinstance(mission, dict) and mission.get("active", False):
                                 mission["paused"] = True
@@ -1208,8 +1657,7 @@ class CopilotInterface:
                             return_action = "send_all"
                             return "send_all", commands, None
                         if ch == "i":
-                            if isinstance(mission, dict) and mission.get("active", False):
-                                mission["paused"] = True
+                            _pause_mission_for_insert(mission)
                             return_action = "insert"
                             return "insert", commands, None
                         if ch == "n":
@@ -1218,114 +1666,107 @@ class CopilotInterface:
                             return_action = "cancel"
                             return "cancel", None, None
                         if ch == "e":
-                            ebuf = "\n".join(commands)
-                            ecur = len(ebuf)
-
-                            def _paint_edit(cur_buf: str, cur_pos: int) -> None:
-                                eprefix = "Edit [Enter ok · ^J ⏎]: " if hud_mux.cols >= 55 else "Edit: "
-
-                                def _render_edit(
-                                    cols: int,
-                                    _p: str = eprefix,
-                                    _b: str = cur_buf,
-                                    _pos: int = cur_pos,
-                                ) -> bytes:
-                                    return _render_sliding_line_overlay(
-                                        _p,
-                                        _b,
-                                        _pos,
-                                        cols,
-                                        prefix_ansi="\x1b[1;33m",
-                                        show_newline_glyph=True,
-                                    )
-
-                                hud_mux.set_row_overlay(_render_edit)
-
-                            _paint_edit(ebuf, ecur)
+                            edited = await _edit_commands_overlay(commands)
+                            if edited is None:
+                                if isinstance(mission, dict) and mission.get("active", False):
+                                    mission["paused"] = True
+                                return_action = "cancel"
+                                return "cancel", None, None
+                            if edited:
+                                if isinstance(mission, dict) and mission.get("active", False):
+                                    mission["step"] = mission.get("step", 1) + 1
+                                return_action = "custom"
+                                return "custom", None, edited
+                            continue
+                        if allow_range and (ch in "123456789" or ch == "r"):
+                            # R3.1: 'r'/'R' opens empty buffer; digit pre-loads digit.
+                            rbuf = "" if ch == "r" else ch
+                            rcur = len(rbuf)
+                            _paint_range(rbuf, rcur, num_cmds=len(commands))
                             while True:
-                                eev = await reader.read_key()
-                                if eev.kind == "eof":
+                                rev = await reader.read_key()
+                                if rev.kind == "eof":
                                     if isinstance(mission, dict) and mission.get("active", False):
                                         mission["paused"] = True
                                     return_action = "cancel"
                                     return "cancel", None, None
-                                if eev.kind in ("escape", "c-c"):
+                                if rev.kind in ("escape", "c-c"):
                                     break
-                                if eev.kind == "newline":
-                                    ebuf = ebuf[:ecur] + "\n" + ebuf[ecur:]
-                                    ecur += 1
-                                    _paint_edit(ebuf, ecur)
-                                    continue
-                                if eev.kind == "enter":
-                                    edited_lines = [
-                                        ln.strip() for ln in ebuf.split("\n") if ln.strip()
-                                    ]
-                                    if edited_lines:
+                                if rev.kind in ("enter", "newline"):
+                                    sel_idxs = _parse_command_indices(rbuf, len(commands))
+                                    if not sel_idxs:
+                                        confirm_notice = "⚠ Invalid range"
+                                        break
+                                    selected_cmds = [commands[i] for i in sel_idxs]
+                                    if isinstance(mission, dict) and mission.get("active", False):
+                                        mission["step"] = mission.get("step", 1) + 1
+                                    return_action = "send_all"
+                                    return "send_all", selected_cmds, None
+                                if rev.kind == "char" and rev.text.lower() == "i":
+                                    sel_idxs = _parse_command_indices(rbuf, len(commands))
+                                    if not sel_idxs:
+                                        confirm_notice = "⚠ Invalid range"
+                                        break
+                                    selected_cmds = [commands[i] for i in sel_idxs]
+                                    _pause_mission_for_insert(mission)
+                                    return_action = "insert"
+                                    return "insert", selected_cmds, None
+                                if rev.kind == "char" and rev.text.lower() == "e":
+                                    sel_idxs = _parse_command_indices(rbuf, len(commands))
+                                    if not sel_idxs:
+                                        confirm_notice = "⚠ Invalid range"
+                                        break
+                                    selected_cmds = [commands[i] for i in sel_idxs]
+                                    edited = await _edit_commands_overlay(selected_cmds)
+                                    if edited is None:
+                                        if isinstance(mission, dict) and mission.get("active", False):
+                                            mission["paused"] = True
+                                        return_action = "cancel"
+                                        return "cancel", None, None
+                                    if edited:
                                         if isinstance(mission, dict) and mission.get("active", False):
                                             mission["step"] = mission.get("step", 1) + 1
                                         return_action = "custom"
-                                        return "custom", None, edited_lines
+                                        return "custom", None, edited
                                     break
-                                if eev.kind == "left":
-                                    if ecur > 0:
-                                        ecur -= 1
-                                    _paint_edit(ebuf, ecur)
+                                if rev.kind == "left":
+                                    if rcur > 0:
+                                        rcur -= 1
+                                    _paint_range(rbuf, rcur, num_cmds=len(commands))
                                     continue
-                                if eev.kind == "right":
-                                    if ecur < len(ebuf):
-                                        ecur += 1
-                                    _paint_edit(ebuf, ecur)
+                                if rev.kind == "right":
+                                    if rcur < len(rbuf):
+                                        rcur += 1
+                                    _paint_range(rbuf, rcur, num_cmds=len(commands))
                                     continue
-                                if eev.kind == "home":
-                                    ecur = 0
-                                    _paint_edit(ebuf, ecur)
+                                if rev.kind == "home":
+                                    rcur = 0
+                                    _paint_range(rbuf, rcur, num_cmds=len(commands))
                                     continue
-                                if eev.kind == "end":
-                                    ecur = len(ebuf)
-                                    _paint_edit(ebuf, ecur)
+                                if rev.kind == "end":
+                                    rcur = len(rbuf)
+                                    _paint_range(rbuf, rcur, num_cmds=len(commands))
                                     continue
-                                if eev.kind == "backspace":
-                                    if ecur > 0:
-                                        ebuf = ebuf[: ecur - 1] + ebuf[ecur:]
-                                        ecur -= 1
-                                    _paint_edit(ebuf, ecur)
+                                if rev.kind == "backspace":
+                                    if rcur > 0:
+                                        rbuf = rbuf[: rcur - 1] + rbuf[rcur:]
+                                        rcur -= 1
+                                    _paint_range(rbuf, rcur, num_cmds=len(commands))
                                     continue
-                                if eev.kind == "delete":
-                                    if ecur < len(ebuf):
-                                        ebuf = ebuf[:ecur] + ebuf[ecur + 1 :]
-                                    _paint_edit(ebuf, ecur)
+                                if rev.kind == "delete":
+                                    if rcur < len(rbuf):
+                                        rbuf = rbuf[:rcur] + rbuf[rcur + 1 :]
+                                    _paint_range(rbuf, rcur, num_cmds=len(commands))
                                     continue
-                                if eev.kind == "c-u":
-                                    ebuf = ebuf[ecur:]
-                                    ecur = 0
-                                    _paint_edit(ebuf, ecur)
+                                if rev.kind == "c-u":
+                                    rbuf = rbuf[rcur:]
+                                    rcur = 0
+                                    _paint_range(rbuf, rcur, num_cmds=len(commands))
                                     continue
-                                if eev.kind == "c-k":
-                                    ebuf = ebuf[:ecur]
-                                    _paint_edit(ebuf, ecur)
-                                    continue
-                                if eev.kind == "c-w":
-                                    if ecur > 0:
-                                        before = ebuf[:ecur].rstrip(" \t\n")
-                                        cut = max(
-                                            before.rfind(" "),
-                                            before.rfind("\t"),
-                                            before.rfind("\n"),
-                                        ) + 1
-                                        ebuf = ebuf[:cut] + ebuf[ecur:]
-                                        ecur = cut
-                                    _paint_edit(ebuf, ecur)
-                                    continue
-                                if eev.kind == "paste":
-                                    norm_p = eev.text.replace("\r\n", "\n").replace("\r", "\n")
-                                    ebuf = ebuf[:ecur] + norm_p + ebuf[ecur:]
-                                    ecur += len(norm_p)
-                                    _paint_edit(ebuf, ecur)
-                                    continue
-                                if eev.kind == "char":
-                                    ebuf = ebuf[:ecur] + eev.text + ebuf[ecur:]
-                                    ecur += len(eev.text)
-                                    _paint_edit(ebuf, ecur)
+                                if rev.kind == "char" and rev.text in "0123456789,- ":
+                                    rbuf = rbuf[:rcur] + rev.text + rbuf[rcur:]
+                                    rcur += len(rev.text)
+                                    _paint_range(rbuf, rcur, num_cmds=len(commands))
         finally:
             state["cancelled"] = True
             with contextlib.suppress(Exception):
@@ -1342,7 +1783,8 @@ class CopilotInterface:
                           blocks: list[tuple] | None = None,
                           *,
                           hud_mux: Any = None,
-                          stdin_fd: int | None = None):
+                          stdin_fd: int | None = None,
+                          on_os_change: Callable[[str], None] | None = None):
         """
         Runs the interactive Copilot session.
         on_ai_call: async function(active_buffer, question) -> result_dict
@@ -1363,6 +1805,7 @@ class CopilotInterface:
                     blocks=blocks,
                     hud_mux=hud_mux,
                     stdin_fd=eff_fd,
+                    on_os_change=on_os_change,
                 )
 
         from rich.rule import Rule
@@ -1374,13 +1817,15 @@ class CopilotInterface:
             )
             
             # 1. Visual Separation (Only show help banner on initial entry)
+            c_info = self._get_theme_color("info", "cyan")
+            c_border = self._get_theme_color("border", c_info)
             self.console.print("") # Real line break
-            self.console.print(Rule(title="[bold cyan] AI TERMINAL COPILOT [/bold cyan]", style="cyan"))
+            self.console.print(Rule(title=f"[bold {c_info}] AI TERMINAL COPILOT [/bold {c_info}]", style=c_info))
             if not self.session_state.get('banner_shown', False):
                 self.console.print(Panel(
                     "[dim]Type your question. Enter to send, Escape/Ctrl+C to cancel. Type / for commands.\n"
                     "Tab to change context mode. Ctrl+\u2191/\u2193 to adjust context. \u2191\u2193 for question history.[/dim]",
-                    border_style="cyan"
+                    border_style=c_border
                 ))
                 self.session_state['banner_shown'] = True
             self.console.print("") # Small space before the copilot prompt
@@ -1626,7 +2071,7 @@ class CopilotInterface:
                         question += f"\n\nPast Mission Notes:\n{notes_text}"
                         
                     clean_question = question
-                    self.console.print(f"\n[bold cyan]🤖 Executing Mission Step {step}: {goal}[/bold cyan]")
+                    self.console.print(f"\n[bold {c_info}]🤖 Executing Mission Step {step}: {goal}[/bold {c_info}]")
                 elif not is_mission and 'clean_question' in locals() and clean_question.startswith("[MISSION SUMMARY]"):
                     # Pass-through to AI execution for generating final summary
                     pass
@@ -1673,7 +2118,7 @@ class CopilotInterface:
                         self.session_state['context_cmd'] = 1
                         clean_question = f"[MISSION STEP 1]: {directive['clean_prompt']}"
                         overrides = directive.get("overrides", {})
-                        self.console.print(f"\n[bold cyan]🤖 Starting Mission: {directive['clean_prompt']}[/bold cyan]")
+                        self.console.print(f"\n[bold {c_info}]🤖 Starting Mission: {directive['clean_prompt']}[/bold {c_info}]")
                     elif directive["action"] == "mission_cancel":
                         _finalize_mission("user_cancelled")
                         state['toolbar_msg'] = 'Mission cancelled'
@@ -1704,7 +2149,7 @@ class CopilotInterface:
                             step = mission.get('step', 1)
                             goal = mission.get('goal', '')
                             clean_question = f"[MISSION FEEDBACK (Step {step})]: User provided guidance: {question}. Continue the mission for goal: {goal}"
-                            self.console.print(f"\n[bold cyan]🤖 Continuing Mission with User Feedback: {question}[/bold cyan]")
+                            self.console.print(f"\n[bold {c_info}]🤖 Continuing Mission with User Feedback: {question}[/bold {c_info}]")
                             overrides = directive.get("overrides", {})
                         else:
                             clean_question = directive.get("clean_prompt", question)
@@ -1716,8 +2161,16 @@ class CopilotInterface:
                 if self.session_state['prompt']: merged_node_info['prompt'] = self.session_state['prompt']
                 merged_node_info['persona'] = self.session_state['persona']
                 merged_node_info['trust'] = self.session_state['trust_mode']
+                merged_node_info['trust_mode'] = self.session_state['trust_mode']
                 merged_node_info['memories'] = list(self.session_state['memories'])
-                merged_node_info['chat_history'] = list(self.session_state.get('copilot_chat_history', []))
+                chat_hist = list(self.session_state.get('copilot_chat_history', []))
+                merged_node_info['chat_history'] = chat_hist
+                merged_node_info['copilot_chat_history'] = chat_hist
+                merged_node_info['context_mode'] = self.session_state.get('context_mode', state['context_mode'])
+                merged_node_info['context_cmd'] = self.session_state.get('context_cmd', state['context_cmd'])
+                merged_node_info['context_lines'] = self.session_state.get('context_lines', state['context_lines'])
+                if isinstance(self.session_state.get('mission'), dict):
+                    merged_node_info['mission'] = copy.deepcopy(self.session_state['mission'])
                 
                 for k, v in overrides.items():
                     merged_node_info[k] = v
@@ -1782,7 +2235,8 @@ class CopilotInterface:
                 
                 if not result or result.get("error"):
                     if result and result.get("error"):
-                        self.console.print(f"[red]Error: {result['error']}[/red]")
+                        c_err = self._get_theme_color("error", "red")
+                        self.console.print(f"[{c_err}]Error: {result['error']}[/{c_err}]")
                     _finalize_mission("user_cancelled")
                     return "cancel", None, None
 
@@ -1844,17 +2298,7 @@ class CopilotInterface:
                     return "continue", None, None
 
                 def parse_indices(text, max_len):
-                    indices = []
-                    parts = text.replace(',', ' ').split()
-                    for part in parts:
-                        if '-' in part:
-                            try:
-                                start, end = map(int, part.split('-'))
-                                indices.extend(range(start-1, end))
-                            except: continue
-                        elif part.isdigit():
-                            indices.append(int(part)-1)
-                    return [i for i in sorted(set(indices)) if 0 <= i < max_len]
+                    return _parse_command_indices(text, max_len)
 
                 action_l = (action or "n").lower().strip()
                 if action_l in ('y', 'yes', 'all'):

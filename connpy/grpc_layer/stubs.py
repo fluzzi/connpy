@@ -236,6 +236,9 @@ class NodeStub:
         copilot_streaming_direct=None,
         pulse_wake_cb=None,
         copilot_interface=None,
+        os_refresh_lock=None,
+        os_refresh_seq=None,
+        node_id: str = "",
     ):
         import asyncio
         import copy
@@ -244,9 +247,11 @@ class NodeStub:
         import os
         import sys
         import termios
+        import threading
         import tty
 
-        from ..cli.hud_mux import display_width, truncate_to_width
+        from ..auth_token_store import _is_mock_obj
+        from ..cli.hud_mux import sanitize_hud_text
         from ..cli.terminal_ui import (
             CopilotInterface,
             count_captured_command_blocks,
@@ -254,6 +259,9 @@ class NodeStub:
         )
         from ..core import copilot_terminal_mode
         from . import connpy_pb2
+
+        eff_os_lock = os_refresh_lock if os_refresh_lock is not None else threading.Lock()
+        eff_os_seq = os_refresh_seq if os_refresh_seq is not None else [0]
 
         def _pulse() -> None:
             if callable(pulse_wake_cb):
@@ -393,32 +401,97 @@ class NodeStub:
                 _pulse()
                 raise
 
-        supports_hud_kwargs = False
+        run_session_params = {}
+        has_var_kw = False
         if use_hud_micro:
             try:
-                run_session_params = inspect.signature(interface.run_session).parameters
-                supports_hud_kwargs = "hud_mux" in run_session_params or any(
+                sig_target = interface.run_session
+                sig_se = getattr(sig_target, "side_effect", None)
+                if callable(sig_se) and not isinstance(sig_se, type):
+                    sig_target = sig_se
+                run_session_params = inspect.signature(sig_target).parameters
+                has_var_kw = any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in run_session_params.values()
                 )
             except (TypeError, ValueError):
-                supports_hud_kwargs = False
+                run_session_params = {}
+                has_var_kw = False
         try:
             cur_stdin_fd = sys.stdin.fileno()
         except (OSError, ValueError, AttributeError):
             cur_stdin_fd = 0
 
+        def _on_remote_os_change(new_os: str) -> None:
+            clean_os = sanitize_hud_text(new_os).strip()
+            if not clean_os:
+                return
+            node_info["os"] = clean_os
+            if hud_mux is None:
+                return
+            with eff_os_lock:
+                eff_os_seq[0] += 1
+                my_seq = eff_os_seq[0]
+                hud_mux.set_session_meta(os_alias=clean_os)
+                with hud_mux._lock:
+                    hud_mux.tracker.os_family = clean_os.lower()
+                hud_mux.refresh_hud()
+            if self._channel is not None and not _is_mock_obj(self._channel):
+                eff_nid = node_id or str(node_info.get("name") or "")
+                eff_proto = str(node_info.get("protocol") or hud_mux.protocol)
+
+                def _bg_remote_os_refresh(
+                    seq: int = my_seq,
+                    os_hint: str = clean_os[:64],
+                    raw_clean: str = clean_os,
+                ) -> None:
+                    try:
+                        if not hud_mux.active:
+                            return
+                        comp_stub = CompletionStub(self._channel, self.remote_host)
+                        b_res = comp_stub.get_bootstrap(
+                            node_id=eff_nid,
+                            os_hint=os_hint,
+                            protocol=eff_proto,
+                        )
+                        with eff_os_lock:
+                            if seq != eff_os_seq[0] or not hud_mux.active:
+                                return
+                            hud_mux.bootstrap_cache.replace_from_bootstrap(
+                                b_res.get("candidates") or [], meta=b_res.get("meta")
+                            )
+                            b_meta = b_res.get("meta") or {}
+                            with hud_mux._lock:
+                                hud_mux.tracker.os_family = str(
+                                    b_meta.get("os_family") or os_hint
+                                ).lower()
+                            hud_mux.set_session_meta(
+                                os_alias=str(b_meta.get("os_alias") or raw_clean)
+                            )
+                            hud_mux.refresh_hud()
+                    except Exception as exc:  # noqa: BLE001
+                        logging.getLogger(__name__).debug(
+                            "Remote OS completion refresh skipped (%s)", type(exc).__name__
+                        )
+
+                threading.Thread(target=_bg_remote_os_refresh, daemon=True).start()
+
         async def run_remote_copilot():
             nonlocal blocks, node_info, server_awaiting_msg, cancel_already_sent, server_has_hud_v1
             while True:
-                if use_hud_micro and supports_hud_kwargs:
-                    action, commands, custom_cmd = await interface.run_session(
-                        raw_bytes=_snapshot_buffer(),
-                        node_info=node_info,
-                        on_ai_call=on_ai_call_remote,
-                        blocks=blocks,
-                        hud_mux=hud_mux,
-                        stdin_fd=cur_stdin_fd,
-                    )
+                if use_hud_micro:
+                    run_kwargs = {
+                        "raw_bytes": _snapshot_buffer(),
+                        "node_info": node_info,
+                        "on_ai_call": on_ai_call_remote,
+                        "blocks": blocks,
+                    }
+                    if has_var_kw or "hud_mux" in run_session_params:
+                        run_kwargs["hud_mux"] = hud_mux
+                    if has_var_kw or "stdin_fd" in run_session_params:
+                        run_kwargs["stdin_fd"] = cur_stdin_fd
+                    if has_var_kw or "on_os_change" in run_session_params:
+                        run_kwargs["on_os_change"] = _on_remote_os_change
+                    action, commands, custom_cmd = await interface.run_session(**run_kwargs)
                 else:
                     action, commands, custom_cmd = await interface.run_session(
                         raw_bytes=_snapshot_buffer(),
@@ -486,13 +559,9 @@ class NodeStub:
                         exec_msg = f"⚙ Executing ({len(cmds)})..."
 
                         def _exec_overlay(cols: int, _m: str = exec_msg) -> bytes:
-                            max_vis = max(1, cols - 1)
-                            fit = truncate_to_width(_m, max_vis)
-                            pad = max(0, max_vis - display_width(fit))
-                            return (
-                                f"\x1b[48;5;236m\x1b[1;33m{fit}\x1b[22;39m"
-                                f"{' ' * pad}\x1b[48;5;236m\x1b[K\x1b[0m"
-                            ).encode()
+                            return hud_mux.render_static_bar(
+                                _m, cols, fg_sgr=hud_mux.palette.bold_warning_sgr
+                            )
 
                         hud_mux.set_row_overlay(_exec_overlay)
                         hud_mux.resume_from_modal()
@@ -558,9 +627,12 @@ class NodeStub:
             if use_hud_micro:
                 hud_mux.set_row_overlay(None)
                 if interface.session_state.get("os"):
-                    os_val = str(interface.session_state["os"])
-                    hud_mux.set_session_meta(os_alias=os_val)
-                    hud_mux.tracker.os_family = os_val.lower()
+                    os_val = sanitize_hud_text(str(interface.session_state["os"])).strip()
+                    if os_val:
+                        with eff_os_lock:
+                            hud_mux.set_session_meta(os_alias=os_val)
+                            with hud_mux._lock:
+                                hud_mux.tracker.os_family = os_val.lower()
                 final_buf = _snapshot_buffer()
                 final_cnt = (
                     int(node_info["valid_cmd_count"])
@@ -637,7 +709,6 @@ class NodeStub:
             query_terminal_winsize,
             should_enable_hud,
         )
-        from ..core import copilot_terminal_mode
 
         _ = logger
         _LOCAL_POPUP_SENTINEL = object()
@@ -740,6 +811,8 @@ class NodeStub:
                 orig_prev_wakeup_fd = signal.set_wakeup_fd(sig_wake_w, warn_on_full_buffer=False)
                 signal.signal(signal.SIGWINCH, _session_sigwinch_noop)
 
+        os_refresh_lock = threading.Lock()
+        os_refresh_seq = [0]
         hud_mux = None
         hotkey_scanner = None
         bootstrap_cache = None
@@ -789,6 +862,7 @@ class NodeStub:
                     hotkeys=compiled_hk,
                     bootstrap_cache=bootstrap_cache,
                     tracker=live_tracker,
+                    theme=printer.get_active_styles(self.config),
                 )
 
         init_pty_rows = max(1, init_rows - 1) if hud_mux is not None else init_rows
@@ -1162,21 +1236,29 @@ class NodeStub:
                                     meta_proto: str = _meta_proto,
                                 ) -> None:
                                     try:
+                                        with os_refresh_lock:
+                                            my_seq = os_refresh_seq[0]
+                                        if not hud_mux.active:
+                                            return
                                         comp_stub = CompletionStub(self._channel, self.remote_host)
                                         b_res = comp_stub.get_bootstrap(
                                             node_id=unique_id,
                                             os_hint=meta_os,
                                             protocol=meta_proto,
                                         )
-                                        bootstrap_cache.replace_from_bootstrap(
-                                            b_res.get("candidates") or [], meta=b_res.get("meta")
-                                        )
-                                        b_meta = b_res.get("meta") or {}
-                                        if live_tracker is not None and b_meta.get("os_family"):
-                                            live_tracker.os_family = str(b_meta["os_family"]).lower()
-                                        if b_meta.get("os_alias"):
-                                            hud_mux.set_session_meta(os_alias=str(b_meta["os_alias"]))
-                                        hud_mux.refresh_hud()
+                                        with os_refresh_lock:
+                                            if my_seq != os_refresh_seq[0] or not hud_mux.active:
+                                                return
+                                            bootstrap_cache.replace_from_bootstrap(
+                                                b_res.get("candidates") or [], meta=b_res.get("meta")
+                                            )
+                                            b_meta = b_res.get("meta") or {}
+                                            if live_tracker is not None and b_meta.get("os_family"):
+                                                with hud_mux._lock:
+                                                    live_tracker.os_family = str(b_meta["os_family"]).lower()
+                                            if b_meta.get("os_alias"):
+                                                hud_mux.set_session_meta(os_alias=str(b_meta["os_alias"]))
+                                            hud_mux.refresh_hud()
                                     except Exception as exc:  # noqa: BLE001
                                         logging.getLogger(__name__).debug(
                                             "Remote completion bootstrap skipped (%s)",
@@ -1217,33 +1299,38 @@ class NodeStub:
                     try:
                         hud_mux.suspend_for_modal(reset_scroll_region=False)
                         try:
-                            with copilot_terminal_mode():
-                                try:
-                                    from ..cli.completion_popup import (
-                                        run_completion_popup_async,
+                            try:
+                                from ..cli.completion_popup import (
+                                    run_completion_popup_async,
+                                )
+                            except ImportError:
+                                popup_res = None
+                            else:
+                                comp_backend = (
+                                    CompletionStub(self._channel, self.remote_host)
+                                    if self._channel is not None
+                                    else None
+                                )
+                                cur_r, cur_c = query_terminal_winsize(stdout_fd, (hud_mux.rows, hud_mux.cols))
+                                popup_res = asyncio.run(
+                                    run_completion_popup_async(
+                                        bootstrap_cache=bootstrap_cache,
+                                        initial_query=live_tracker.shadow_line,
+                                        cli_mode=live_tracker.cli_mode,
+                                        os_family=live_tracker.os_family,
+                                        completion_backend=comp_backend,
+                                        node_id=unique_id,
+                                        rows=cur_r,
+                                        cols=cur_c,
+                                        handle_sigint=False,
+                                        protocol=hud_mux.protocol,
+                                        alt_screen_active=hud_mux.alt_screen_active,
+                                        hud_mux=hud_mux,
+                                        stdin_fd=stdin_fd,
+                                        stdout_fd=stdout_fd,
+                                        theme=hud_mux.palette,
                                     )
-                                except ImportError:
-                                    popup_res = None
-                                else:
-                                    comp_backend = (
-                                        CompletionStub(self._channel, self.remote_host)
-                                        if self._channel is not None
-                                        else None
-                                    )
-                                    cur_r, cur_c = query_terminal_winsize(stdout_fd, (hud_mux.rows, hud_mux.cols))
-                                    popup_res = asyncio.run(
-                                        run_completion_popup_async(
-                                            bootstrap_cache=bootstrap_cache,
-                                            initial_query=live_tracker.shadow_line,
-                                            cli_mode=live_tracker.cli_mode,
-                                            os_family=live_tracker.os_family,
-                                            completion_backend=comp_backend,
-                                            node_id=unique_id,
-                                            rows=cur_r,
-                                            cols=cur_c,
-                                            handle_sigint=False,
-                                        )
-                                    )
+                                )
                         except Exception as exc:  # noqa: BLE001
                             logging.getLogger(__name__).debug(
                                 "Completion popup failed (%s)", type(exc).__name__
@@ -1254,6 +1341,17 @@ class NodeStub:
                             with suppress(Exception):
                                 tty.setraw(stdin_fd)
                             _reinstall_signals_and_catchup_resize()
+                            if hud_mux.protocol.lower() == "mosh":
+                                cur_pty_r, cur_pty_c = last_sent_pty_size[0]
+                                if cur_pty_c > 2:
+                                    request_queue.put(
+                                        connpy_pb2.InteractRequest(cols=cur_pty_c - 1, rows=cur_pty_r)
+                                    )
+                                    request_queue.put(
+                                        connpy_pb2.InteractRequest(cols=cur_pty_c, rows=cur_pty_r)
+                                    )
+                                    _pulse_wake()
+                        # R1: Inject accepted command strictly AFTER teardown & mosh resize bounce.
                         if popup_res is not None and popup_res.action == "accept" and popup_res.command:
                             payload = live_tracker.build_accept_payload(popup_res.command)
                             live_tracker.apply_accepted_command(popup_res.command)
@@ -1290,6 +1388,9 @@ class NodeStub:
                         copilot_streaming_direct=copilot_streaming_direct,
                         pulse_wake_cb=_pulse_wake,
                         copilot_interface=session_copilot_interface[0],
+                        os_refresh_lock=os_refresh_lock,
+                        os_refresh_seq=os_refresh_seq,
+                        node_id=unique_id,
                     )
                     continue
         finally:
