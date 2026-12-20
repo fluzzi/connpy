@@ -596,60 +596,204 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
                         pass
 
                 async def remote_copilot_handler(buffer, node_info, stream, child_fd, cmd_byte_positions=None):
-                    import json
                     import asyncio
+                    import copy
+                    import json
                     import os
-                    
+                    import re
+                    import uuid
+
+                    from ..cli.terminal_ui import count_captured_command_blocks
+
                     service = ai_service
+                    MAX_COPILOT_SYNC_JSON_BYTES = 131_072
+                    MAX_MEMORIES = 100
+                    MAX_MEMORY_CHARS = 2048
+                    MAX_CHAT_ITEMS = 10
+                    MAX_CHAT_CONTENT_CHARS = 16_384
+                    MAX_MISSION_NOTES = 50
+                    MAX_MISSION_NOTE_CHARS = 4096
 
                     if node_info is None:
                         node_info = {}
-                    
+
                     # Calculate real command blocks from history using the central service
-                    raw_bytes = n.mylog.getvalue() if hasattr(n, 'mylog') else buffer
+                    raw_bytes = n.mylog.getvalue() if hasattr(n, "mylog") else buffer
                     if not isinstance(raw_bytes, bytes):
                         raw_bytes = str(raw_bytes).encode()
-                    
+
                     from connpy.utils import log_cleaner
-                    cleaned_buffer = log_cleaner(raw_bytes.decode(errors='replace'))
-                    last_line = cleaned_buffer.split('\n')[-1].strip() if cleaned_buffer.strip() else "(prompt)"
+
+                    cleaned_buffer = log_cleaner(raw_bytes.decode(errors="replace"))
+                    last_line = cleaned_buffer.split("\n")[-1].strip() if cleaned_buffer.strip() else "(prompt)"
                     blocks = service.build_context_blocks(raw_bytes, n.cmd_byte_positions, node_info, last_line=last_line)
-                    node_info["context_blocks"] = blocks
 
                     total_cmds = len(blocks)
-                    total_lines = len(cleaned_buffer.split('\n'))
+                    total_lines = len(cleaned_buffer.split("\n"))
 
-                    if not hasattr(remote_stream, 'copilot_state') or remote_stream.copilot_state is None:
+                    if not hasattr(remote_stream, "copilot_state") or remote_stream.copilot_state is None:
                         remote_stream.copilot_state = {}
                     session_state = remote_stream.copilot_state
 
+                    def _sync_remote_copilot_state(raw_node_info_json: str) -> dict | None:
+                        if not raw_node_info_json or not isinstance(raw_node_info_json, str):
+                            return None
+                        if len(raw_node_info_json.encode("utf-8")) > MAX_COPILOT_SYNC_JSON_BYTES:
+                            return None
+                        try:
+                            parsed = json.loads(raw_node_info_json)
+                        except (ValueError, TypeError):
+                            return None
+                        if not isinstance(parsed, dict):
+                            return None
+                        persona_val = parsed.get("persona")
+                        if isinstance(persona_val, str) and persona_val in ("engineer", "architect"):
+                            session_state["persona"] = persona_val
+                        if "trust_mode" in parsed and type(parsed["trust_mode"]) is bool:
+                            session_state["trust_mode"] = parsed["trust_mode"]
+                            session_state["trust"] = parsed["trust_mode"]
+                        elif "trust" in parsed and type(parsed["trust"]) is bool:
+                            session_state["trust_mode"] = parsed["trust"]
+                            session_state["trust"] = parsed["trust"]
+                        if "os" in parsed:
+                            os_val = parsed["os"]
+                            if os_val is None or (isinstance(os_val, str) and len(os_val) <= 64):
+                                session_state["os"] = os_val
+                        if "prompt" in parsed:
+                            pr_val = parsed["prompt"]
+                            if pr_val is None:
+                                session_state["prompt"] = None
+                            elif isinstance(pr_val, str) and len(pr_val) <= 512:
+                                try:
+                                    re.compile(pr_val)
+                                except re.error:
+                                    pass
+                                else:
+                                    session_state["prompt"] = pr_val
+                        if "memories" in parsed and isinstance(parsed["memories"], list):
+                            session_state["memories"] = [
+                                item[:MAX_MEMORY_CHARS]
+                                for item in parsed["memories"][:MAX_MEMORIES]
+                                if isinstance(item, str)
+                            ]
+                        if "copilot_chat_history" in parsed and isinstance(parsed["copilot_chat_history"], list):
+                            cleaned_hist = []
+                            for entry in parsed["copilot_chat_history"][-MAX_CHAT_ITEMS:]:
+                                if (
+                                    isinstance(entry, dict)
+                                    and entry.get("role") in ("user", "assistant")
+                                    and isinstance(entry.get("content"), str)
+                                ):
+                                    cleaned_hist.append({
+                                        "role": entry["role"],
+                                        "content": entry["content"][:MAX_CHAT_CONTENT_CHARS],
+                                    })
+                            session_state["copilot_chat_history"] = cleaned_hist
+                        if "context_mode" in parsed and type(parsed["context_mode"]) is int and 0 <= parsed["context_mode"] <= 2:
+                            session_state["context_mode"] = parsed["context_mode"]
+                        if "context_cmd" in parsed and type(parsed["context_cmd"]) is int and 1 <= parsed["context_cmd"] <= 10_000:
+                            session_state["context_cmd"] = parsed["context_cmd"]
+                        if "context_lines" in parsed and type(parsed["context_lines"]) is int and 1 <= parsed["context_lines"] <= 100_000:
+                            session_state["context_lines"] = parsed["context_lines"]
+                        if "mission" in parsed and isinstance(parsed["mission"], dict):
+                            m_in = parsed["mission"]
+                            m_out: dict[str, Any] = {}
+                            if type(m_in.get("active")) is bool:
+                                m_out["active"] = m_in["active"]
+                            if type(m_in.get("paused")) is bool:
+                                m_out["paused"] = m_in["paused"]
+                            if isinstance(m_in.get("goal"), str):
+                                m_out["goal"] = m_in["goal"][:2048]
+                            if type(m_in.get("step")) is int and 0 <= m_in["step"] <= 10_000:
+                                m_out["step"] = m_in["step"]
+                            if type(m_in.get("max_steps")) is int and 1 <= m_in["max_steps"] <= 10_000:
+                                m_out["max_steps"] = m_in["max_steps"]
+                            if "start_block_idx" in m_in:
+                                sbi = m_in["start_block_idx"]
+                                if sbi is None or (type(sbi) is int and 0 <= sbi <= 100_000):
+                                    m_out["start_block_idx"] = sbi
+                            if isinstance(m_in.get("scratchpad_notes"), list):
+                                m_out["scratchpad_notes"] = [
+                                    note[:MAX_MISSION_NOTE_CHARS]
+                                    for note in m_in["scratchpad_notes"][:MAX_MISSION_NOTES]
+                                    if isinstance(note, str)
+                                ]
+                            if isinstance(m_in.get("last_guide"), str):
+                                m_out["last_guide"] = m_in["last_guide"][:MAX_CHAT_CONTENT_CHARS]
+                            session_state["mission"] = m_out
+                        return parsed
+
+                    def _populate_outbound_node_info(
+                        target_info: dict,
+                        raw_buf: bytes,
+                        ctx_blocks: list,
+                        n_lines: int,
+                    ) -> None:
+                        eff_trust = bool(
+                            session_state.get("trust_mode", session_state.get("trust", False))
+                        )
+                        target_info["context_blocks"] = ctx_blocks
+                        target_info["hud_micro_v1"] = True
+                        target_info["valid_cmd_count"] = count_captured_command_blocks(
+                            ctx_blocks, raw_buf
+                        )
+                        target_info["persona"] = str(session_state.get("persona") or "engineer")
+                        target_info["trust"] = eff_trust
+                        target_info["trust_mode"] = eff_trust
+                        if session_state.get("os") is not None:
+                            target_info["os"] = session_state["os"]
+                        else:
+                            target_info.setdefault("os", None)
+                        if session_state.get("prompt") is not None:
+                            target_info["prompt"] = session_state["prompt"]
+                        else:
+                            target_info.setdefault("prompt", None)
+                        target_info["memories"] = list(session_state.get("memories") or [])
+                        target_info["copilot_chat_history"] = list(
+                            session_state.get("copilot_chat_history") or []
+                        )
+                        target_info["context_mode"] = session_state.get("context_mode", 0)
+                        target_info["context_cmd"] = min(
+                            session_state.get("context_cmd", 1), max(1, len(ctx_blocks))
+                        )
+                        target_info["context_lines"] = min(
+                            session_state.get("context_lines", 50), max(1, n_lines)
+                        )
+                        if isinstance(session_state.get("mission"), dict):
+                            target_info["mission"] = copy.deepcopy(session_state["mission"])
+
                     if isinstance(node_info, dict):
-                        for k, v in node_info.items():
-                            if k in ('context_mode', 'context_cmd', 'context_lines', 'persona', 'trust', 'os', 'prompt'):
-                                session_state[k] = v
+                        for k in ("context_mode", "context_cmd", "context_lines", "persona", "trust", "trust_mode", "os", "prompt"):
+                            if k in node_info and k not in session_state:
+                                if k in ("trust", "trust_mode"):
+                                    if type(node_info[k]) is bool:
+                                        session_state["trust"] = node_info[k]
+                                        session_state["trust_mode"] = node_info[k]
+                                else:
+                                    session_state[k] = node_info[k]
 
-                    saved_mode = session_state.get('context_mode', 0)
-                    saved_cmd = session_state.get('context_cmd', 1)
-                    saved_lines = session_state.get('context_lines', 50)
-                    last_total_cmds = session_state.get('last_total_cmds', None)
-                    last_total_lines = session_state.get('last_total_lines', None)
+                    saved_mode = session_state.get("context_mode", 0)
+                    saved_cmd = session_state.get("context_cmd", 1)
+                    saved_lines = session_state.get("context_lines", 50)
+                    last_total_cmds = session_state.get("last_total_cmds", None)
+                    last_total_lines = session_state.get("last_total_lines", None)
 
-                    is_range = saved_mode in (0, 'RANGE', 'range')
-                    is_lines = saved_mode in (2, 'LINES', 'lines')
-                    is_single = saved_mode in (1, 'SINGLE', 'single')
+                    is_range = saved_mode in (0, "RANGE", "range")
+                    is_lines = saved_mode in (2, "LINES", "lines")
+                    is_single = saved_mode in (1, "SINGLE", "single")
 
                     if is_range or is_single:
-                        is_mission = session_state.get('mission', {}).get('active', False) or (isinstance(node_info, dict) and node_info.get('mission', {}).get('active', False))
+                        is_mission = session_state.get("mission", {}).get("active", False) or (
+                            isinstance(node_info, dict) and node_info.get("mission", {}).get("active", False)
+                        )
                         if last_total_cmds is not None and total_cmds > last_total_cmds and (saved_cmd > 1 or is_mission):
-                            new_cmds = total_cmds - last_total_cmds
-                            initial_cmd = saved_cmd + new_cmds
+                            initial_cmd = saved_cmd + (total_cmds - last_total_cmds)
                         else:
                             initial_cmd = saved_cmd
                         initial_lines = saved_lines
                     elif is_lines:
                         if last_total_lines is not None and total_lines > last_total_lines and saved_lines > 50:
-                            new_lines = total_lines - last_total_lines
-                            initial_lines = saved_lines + new_lines
+                            initial_lines = saved_lines + (total_lines - last_total_lines)
                         else:
                             initial_lines = saved_lines
                         initial_cmd = saved_cmd
@@ -657,82 +801,94 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
                         initial_cmd = saved_cmd
                         initial_lines = saved_lines
 
-                    session_state['context_cmd'] = max(1, initial_cmd)
-                    session_state['context_lines'] = max(1, initial_lines)
-                    session_state['last_total_cmds'] = total_cmds
-                    session_state['last_total_lines'] = total_lines
+                    session_state["context_cmd"] = max(1, initial_cmd)
+                    session_state["context_lines"] = max(1, initial_lines)
+                    session_state["last_total_cmds"] = total_cmds
+                    session_state["last_total_lines"] = total_lines
 
-                    node_info.update(session_state)
-                    node_info['context_cmd'] = min(session_state['context_cmd'], max(1, total_cmds))
-                    node_info['context_lines'] = min(session_state['context_lines'], max(1, total_lines))
-                    node_info_json = json.dumps(node_info)
-                    
-                    # Convert buffer to string if it's bytes for the preview
-                    preview_str = buffer[-200:].decode(errors='replace') if isinstance(buffer, bytes) else str(buffer)[-200:]
-                    
-                    # Generate a unique session ID for this copilot interaction to prevent race conditions
-                    import uuid
                     copilot_session_id = str(uuid.uuid4())
+                    _populate_outbound_node_info(node_info, raw_bytes, blocks, total_lines)
                     node_info["session_id"] = copilot_session_id
                     node_info_json = json.dumps(node_info)
-                    
+
+                    preview_str = buffer[-200:].decode(errors="replace") if isinstance(buffer, bytes) else str(buffer)[-200:]
+
+                    # Drain stale messages from any previous session BEFORE emitting copilot_prompt
+                    while not remote_stream.copilot_queue.empty():
+                        try:
+                            remote_stream.copilot_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+
                     # 1. Send prompt to client
                     response_queue.put(connpy_pb2.InteractResponse(
                         copilot_prompt=True,
                         copilot_buffer_preview=preview_str,
-                        copilot_node_info_json=node_info_json
+                        copilot_node_info_json=node_info_json,
                     ))
 
                     while True:
-                        # Refresh latest buffer from terminal log
-                        raw_bytes = n.mylog.getvalue() if hasattr(n, 'mylog') else buffer
+                        raw_bytes = n.mylog.getvalue() if hasattr(n, "mylog") else buffer
                         if not isinstance(raw_bytes, bytes):
                             raw_bytes = str(raw_bytes).encode()
                         from connpy.utils import log_cleaner
-                        cleaned_buffer = log_cleaner(raw_bytes.decode(errors='replace'))
+
+                        cleaned_buffer = log_cleaner(raw_bytes.decode(errors="replace"))
                         buffer = cleaned_buffer
 
-                        # 0. Drain the queue of any stale messages before starting a new interaction
-                        while not remote_stream.copilot_queue.empty():
-                            try:
-                                remote_stream.copilot_queue.get_nowait()
-                            except:
-                                break
-
-                        # 2. Await the question from client via the copilot_queue
                         import threading
+
                         def preload_ai_deps():
                             try:
-                                import litellm
+                                import litellm  # noqa: F401
                             except Exception:
                                 pass
+
                         threading.Thread(target=preload_ai_deps, daemon=True).start()
-                        
+
                         try:
                             req_data = await asyncio.wait_for(remote_stream.copilot_queue.get(), timeout=120)
-                            if not req_data: return
-                            
-                            # Validate session ID if provided by client (skip validation if not provided for CLI compatibility)
+                            if not req_data:
+                                return
+
                             req_session_id = req_data.get("session_id")
                             if req_session_id and req_session_id != copilot_session_id:
-                                continue # Ignore stale request from a previous session
+                                continue
 
-                            merged_node_info_str = req_data.get("node_info_json", "")
-                            if merged_node_info_str:
-                                try:
-                                    merged_node_info = json.loads(merged_node_info_str)
-                                    node_info.update(merged_node_info)
-                                    # Sync context state from frontend into session_state for persistence
-                                    for k in ('context_mode', 'context_cmd', 'context_lines'):
-                                        if k in merged_node_info:
-                                            session_state[k] = merged_node_info[k]
-                                except: pass
+                            merged_node_info = _sync_remote_copilot_state(req_data.get("node_info_json", ""))
+                            if isinstance(merged_node_info, dict):
+                                for k, v in merged_node_info.items():
+                                    if k in (
+                                        "persona",
+                                        "trust",
+                                        "trust_mode",
+                                        "os",
+                                        "prompt",
+                                        "memories",
+                                        "copilot_chat_history",
+                                        "context_mode",
+                                        "context_cmd",
+                                        "context_lines",
+                                        "mission",
+                                    ):
+                                        if k in session_state:
+                                            node_info[k] = session_state[k]
+                                    else:
+                                        node_info[k] = v
 
-                            if "question" not in req_data or not req_data["question"] or req_data["question"] == "CANCEL" or req_data.get("action") in ("cancel", "web_cancel"):
-                                if req_data.get("action") == "web_cancel":
-                                    os.write(child_fd, b'\x05')
+                            req_action = req_data.get("action", "")
+                            if req_action == "silent_cancel":
+                                return
+                            if (
+                                "question" not in req_data
+                                or not req_data["question"]
+                                or req_data["question"] == "CANCEL"
+                                or req_action in ("cancel", "web_cancel")
+                            ):
+                                if req_action == "web_cancel":
+                                    os.write(child_fd, b"\x05")
                                 else:
-                                    os.write(child_fd, b'\x15\r')
+                                    os.write(child_fd, b"\x15\r")
                                 return
                             question = req_data["question"]
 
@@ -742,83 +898,94 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
                                     parsed = json.loads(context_buffer)
                                     start_pos = parsed["context_start_pos"]
                                     selected_raw = raw_bytes[start_pos:]
-                                    context_buffer = n._logclean(selected_raw.decode(errors='replace'), var=True)
+                                    context_buffer = n._logclean(selected_raw.decode(errors="replace"), var=True)
                                 except Exception:
                                     context_buffer = buffer
                             elif not context_buffer:
                                 context_buffer = buffer
                         except asyncio.TimeoutError:
-                            os.write(child_fd, b'\x15\r')
+                            os.write(child_fd, b"\x15\r")
                             return
-                            
+
                         # 3. Call AI Service with streaming
                         def chunk_callback(chunk_text):
                             if chunk_text:
                                 response_queue.put(connpy_pb2.InteractResponse(
-                                    copilot_stream_chunk=chunk_text
+                                    copilot_stream_chunk=chunk_text,
                                 ))
-                                
-                        # Create a clean version of node_info for the AI to save tokens and match local CLI behavior
-                        ai_node_info = {k: v for k, v in node_info.items() if k not in ("context_blocks", "full_buffer")}
-                        
-                        ai_task = asyncio.create_task(service.aask_copilot(context_buffer, question, ai_node_info, chunk_callback=chunk_callback))
+
+                        ai_node_info = {
+                            k: v for k, v in node_info.items() if k not in ("context_blocks", "full_buffer")
+                        }
+
+                        ai_task = asyncio.create_task(
+                            service.aask_copilot(context_buffer, question, ai_node_info, chunk_callback=chunk_callback)
+                        )
                         wait_action_task = asyncio.create_task(remote_stream.copilot_queue.get())
-                        
+
                         done, _pending = await asyncio.wait(
                             [ai_task, wait_action_task],
-                            return_when=asyncio.FIRST_COMPLETED
+                            return_when=asyncio.FIRST_COMPLETED,
                         )
-                        
+
                         if wait_action_task in done:
                             req_data = wait_action_task.result()
                             ai_task.cancel()
-                            if req_data.get("action") in ("cancel", "web_cancel") or req_data.get("question") == "CANCEL":
-                                if req_data.get("action") == "web_cancel":
-                                    os.write(child_fd, b'\x05')
-                                else:
-                                    os.write(child_fd, b'\x15\r')
+                            with suppress(asyncio.CancelledError, Exception):
+                                await ai_task
+                            _sync_remote_copilot_state(req_data.get("node_info_json", ""))
+                            act = req_data.get("action", "")
+                            if act == "silent_cancel":
                                 return
-                            continue # Loop back instead of returning to keep session alive
+                            if act in ("cancel", "web_cancel") or req_data.get("question") == "CANCEL":
+                                if act == "web_cancel":
+                                    os.write(child_fd, b"\x05")
+                                else:
+                                    os.write(child_fd, b"\x15\r")
+                                return
+                            continue
                         else:
                             wait_action_task.cancel()
+                            with suppress(asyncio.CancelledError, Exception):
+                                await wait_action_task
                             result = ai_task.result()
                             if not result:
-                                os.write(child_fd, b'\x15\r')
+                                os.write(child_fd, b"\x15\r")
                                 return
-                        
+
                         # 4. Send response back to client
                         response_queue.put(connpy_pb2.InteractResponse(
-                            copilot_response_json=json.dumps(result)
+                            copilot_response_json=json.dumps(result),
                         ))
-                        
+
                         # 5. Wait for user action
                         try:
                             action_data = await asyncio.wait_for(remote_stream.copilot_queue.get(), timeout=60)
-                            if not action_data: return
+                            if not action_data:
+                                return
                             action = action_data.get("action", "cancel")
-                            
-                            merged_node_info_str = action_data.get("node_info_json", "")
-                            if merged_node_info_str:
-                                try:
-                                    merged_node_info = json.loads(merged_node_info_str)
-                                    for k in ('context_mode', 'context_cmd', 'context_lines'):
-                                        if k in merged_node_info:
-                                            session_state[k] = merged_node_info[k]
-                                except: pass
+
+                            _sync_remote_copilot_state(action_data.get("node_info_json", ""))
 
                             if action == "continue":
-                                continue # Loop back for next question
-                                
+                                continue
+                            if action == "silent_cancel":
+                                return
                             if action in ("cancel", "web_cancel"):
                                 if action == "web_cancel":
-                                    os.write(child_fd, b'\x05')
+                                    os.write(child_fd, b"\x05")
                                 else:
-                                    os.write(child_fd, b'\x15\r')
+                                    os.write(child_fd, b"\x15\r")
+                                return
+                            if action.startswith("insert:"):
+                                insert_str = action[7:].replace("\r", "").replace("\n", "")
+                                if insert_str:
+                                    os.write(child_fd, b"\x05\x15" + insert_str.encode("utf-8"))
                                 return
                         except asyncio.TimeoutError:
-                            os.write(child_fd, b'\x15\r')
+                            os.write(child_fd, b"\x15\r")
                             return
-                            
+
                         def on_inject(cmd):
                             response_queue.put(connpy_pb2.InteractResponse(copilot_injected_command=cmd))
 
@@ -827,16 +994,21 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
                             await n.inject_commands(commands, child_fd, on_inject=on_inject)
                         elif action.startswith("custom:"):
                             custom_cmds_raw = action[7:]
-                            custom_cmds = [cmd.strip() for cmd in custom_cmds_raw.split('\n') if cmd.strip()]
+                            custom_cmds = [cmd.strip() for cmd in custom_cmds_raw.split("\n") if cmd.strip()]
                             await n.inject_commands(custom_cmds, child_fd, on_inject=on_inject)
                         else:
-                            os.write(child_fd, b'\x15\r')
+                            os.write(child_fd, b"\x15\r")
                             return
 
                         # Dynamic Wait for Device Prompt Settle
-                        prompt_pattern = node_info.get("prompt", r'>$|#$|\$$|>.$|#.$|\$.$')
+                        default_prompt_pat = r'>$|#$|\$$|>.$|#.$|\$.$'
+                        prompt_pattern = session_state.get("prompt") or node_info.get("prompt") or default_prompt_pat
+                        try:
+                            compiled_prompt_re = re.compile(prompt_pattern)
+                        except re.error:
+                            compiled_prompt_re = re.compile(default_prompt_pat)
                         import time
-                        import re
+
                         start_t = time.time()
                         last_len = 0
                         quiet_count = 0
@@ -848,48 +1020,47 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
                             else:
                                 quiet_count = 0
                                 last_len = len(cur_bytes)
-                            
-                            clean_txt = n._logclean(cur_bytes.decode(errors='replace'), True).strip()
-                            lines = [l.strip() for l in clean_txt.split('\n') if l.strip()]
+
+                            clean_txt = n._logclean(cur_bytes.decode(errors="replace"), True).strip()
+                            lines = [line.strip() for line in clean_txt.split("\n") if line.strip()]
                             last_line = lines[-1] if lines else ""
-                            if quiet_count >= 2 and re.search(prompt_pattern, last_line):
+                            if quiet_count >= 2 and compiled_prompt_re.search(last_line):
                                 break
 
                         # Recalculate context blocks with updated buffer
                         raw_bytes = n.mylog.getvalue()
                         from connpy.utils import log_cleaner
-                        cleaned_buffer = log_cleaner(raw_bytes.decode(errors='replace'))
-                        last_line = cleaned_buffer.split('\n')[-1].strip() if cleaned_buffer.strip() else "(prompt)"
+
+                        cleaned_buffer = log_cleaner(raw_bytes.decode(errors="replace"))
+                        last_line = cleaned_buffer.split("\n")[-1].strip() if cleaned_buffer.strip() else "(prompt)"
                         blocks = service.build_context_blocks(raw_bytes, n.cmd_byte_positions, node_info, last_line=last_line)
-                        node_info["context_blocks"] = blocks
 
                         total_cmds = len(blocks)
-                        total_lines = len(cleaned_buffer.split('\n'))
+                        total_lines = len(cleaned_buffer.split("\n"))
 
-                        last_total_cmds = session_state.get('last_total_cmds', None)
-                        saved_cmd = session_state.get('context_cmd', 1)
-                        is_mission = session_state.get('mission', {}).get('active', False) or (isinstance(node_info, dict) and node_info.get('mission', {}).get('active', False))
+                        last_total_cmds = session_state.get("last_total_cmds", None)
+                        saved_cmd = session_state.get("context_cmd", 1)
+                        is_mission = session_state.get("mission", {}).get("active", False) or (
+                            isinstance(node_info, dict) and node_info.get("mission", {}).get("active", False)
+                        )
                         if last_total_cmds is not None and total_cmds > last_total_cmds and (saved_cmd > 1 or is_mission):
-                            new_cmds = total_cmds - last_total_cmds
-                            initial_cmd = saved_cmd + new_cmds
+                            initial_cmd = saved_cmd + (total_cmds - last_total_cmds)
                         else:
                             initial_cmd = saved_cmd
 
-                        session_state['context_cmd'] = max(1, initial_cmd)
-                        session_state['last_total_cmds'] = total_cmds
-                        session_state['last_total_lines'] = total_lines
+                        session_state["context_cmd"] = max(1, initial_cmd)
+                        session_state["last_total_cmds"] = total_cmds
+                        session_state["last_total_lines"] = total_lines
 
-                        node_info['context_cmd'] = min(session_state['context_cmd'], max(1, total_cmds))
-                        node_info['context_lines'] = min(session_state.get('context_lines', 50), max(1, total_lines))
+                        _populate_outbound_node_info(node_info, raw_bytes, blocks, total_lines)
                         node_info_json = json.dumps(node_info)
-
-                        preview_str = raw_bytes[-200:].decode(errors='replace') if isinstance(raw_bytes, bytes) else str(raw_bytes)[-200:]
+                        preview_str = raw_bytes[-200:].decode(errors="replace") if isinstance(raw_bytes, bytes) else str(raw_bytes)[-200:]
 
                         # Signal prompt settle and send updated blocks to client
                         response_queue.put(connpy_pb2.InteractResponse(
                             copilot_prompt=True,
                             copilot_buffer_preview=preview_str,
-                            copilot_node_info_json=node_info_json
+                            copilot_node_info_json=node_info_json,
                         ))
                         continue
 

@@ -139,9 +139,29 @@ class LocalStream:
                 s = struct.pack("HHHH", 0, 0, 0, 0)
                 a = fcntl.ioctl(self.stdout_fd, termios.TIOCGWINSZ, s)
                 rows, cols, _, _ = struct.unpack("HHHH", a)
-                self.resize_callback(rows, cols)
+                if rows > 0 and cols > 0:
+                    self.resize_callback(rows, cols)
             except Exception:
                 pass
+
+    def reinstall_sigwinch_and_catchup(self):
+        """Reinstall SIGWINCH on the active loop and emit an immediate TIOCGWINSZ catch-up."""
+        if not self.resize_callback:
+            return
+        if self._winch_timer_handle is not None:
+            with suppress(RuntimeError, AttributeError):
+                self._winch_timer_handle.cancel()
+            self._winch_timer_handle = None
+        if (
+            self._loop is not None
+            and not self._loop.is_closed()
+            and threading.current_thread() is threading.main_thread()
+        ):
+            with suppress(NotImplementedError, RuntimeError, ValueError, OSError):
+                self._loop.remove_signal_handler(signal.SIGWINCH)
+            with suppress(NotImplementedError, RuntimeError, ValueError, OSError):
+                self._loop.add_signal_handler(signal.SIGWINCH, self._handle_winch)
+        self._emit_winch_resize()
 
     def _handle_winch(self):
         if self.resize_callback and self._loop is not None:

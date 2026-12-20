@@ -142,17 +142,21 @@ class AIService(BaseService):
             if args:
                 session_state['os'] = args
                 return {"action": "state_update", "message": f"OS context changed to {args}"}
+            return {"action": "state_update", "message": "Usage: /os <os_name>"}
         elif cmd == "/prompt":
             if args:
                 session_state['prompt'] = args
                 return {"action": "state_update", "message": f"Prompt regex changed to {args}"}
+            return {"action": "state_update", "message": "Usage: /prompt <regex>"}
         elif cmd == "/memorize":
             if args:
-                session_state['memories'].append(args)
+                session_state.setdefault('memories', []).append(args)
                 return {"action": "state_update", "message": f"Memory added: {args}"}
+            return {"action": "state_update", "message": "Usage: /memorize <fact>"}
         elif cmd == "/clear":
             session_state['memories'] = []
-            return {"action": "state_update", "message": "Memory cleared"}
+            session_state['copilot_chat_history'] = []
+            return {"action": "state_update", "message": "Memory & chat history cleared"}
             
         # 2. Hybrid Commands
         elif cmd == "/architect":
@@ -198,8 +202,10 @@ class AIService(BaseService):
                 return {"action": "state_update", "message": "Usage: /mission <objective_description>"}
 
         elif cmd in ("/cancel", "/abort"):
-            if session_state.get('mission', {}).get('active'):
-                session_state['mission']['active'] = False
+            mission = session_state.get('mission', {})
+            if isinstance(mission, dict) and (mission.get('active') or mission.get('paused')):
+                mission['active'] = False
+                mission['paused'] = False
                 return {"action": "mission_cancel", "message": "Mission cancelled"}
             return {"action": "state_update", "message": "No active mission to cancel"}
 

@@ -2533,11 +2533,34 @@ class node:
             _LOGGER.debug("Failed checking active connpy process: %s", exc)
         return False
 
+    async def _emit_osc133_b_marker(self, pos: int) -> None:
+        """Emit OSC 133;B;{pos} boundary marker through hud_mux._lock when active."""
+        marker = f"\x1b]133;B;{pos}\x07".encode("ascii")
+        active_mux = getattr(self, "_active_hud_mux", None)
+        if active_mux is not None:
+            try:
+                active_mux.write_remote_output(marker)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Failed writing OSC 133 marker to HUD mux: %s", exc)
+            return
+        stream = getattr(self, "current_local_stream", None)
+        if stream is not None:
+            try:
+                await stream.write(marker)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Failed writing OSC 133 marker: %s", exc)
+
     async def _async_interact_loop(self, local_stream, resize_callback, copilot_handler=None, hud_mux=None):
+        import inspect
+
         use_hud = hud_mux is not None and isinstance(local_stream, LocalStream)
         local_stream.setup(resize_callback=resize_callback)
         self.current_local_stream = local_stream
+        self._active_hud_mux = hud_mux if use_hud else None
         hotkey_scanner = None
+        _non_hud_sanitizer = None
+        _non_hud_tracker = None
+        _non_hud_paste_scanner = None
         active_timer_cancels: list = []
         try:
             child_fd = self.child.child_fd
@@ -2546,7 +2569,7 @@ class node:
             if use_hud:
                 from .cli.hud_mux import HudHotkeyScanner
 
-                hotkey_scanner = HudHotkeyScanner(hud_mux.hotkeys)
+                hotkey_scanner = HudHotkeyScanner(hud_mux.hotkeys, include_copilot_hotkey=True)
                 hud_mux.tracker.child_fd = child_fd
 
                 def _loop_timer_scheduler(delay: float, cb):
@@ -2556,6 +2579,15 @@ class node:
 
                 hud_mux.set_timer_scheduler(_loop_timer_scheduler)
                 hud_mux.enter()
+            else:
+                from .cli.hud_mux import (
+                    BracketedPasteSpanScanner,
+                    HudStreamSanitizer,
+                    LiveShadowInputTracker,
+                )
+
+                _non_hud_sanitizer = HudStreamSanitizer(24, 80)
+                _non_hud_paste_scanner = BracketedPasteSpanScanner()
 
             # 1. Flush ghost buffer (Clean UX)
             ghost_buffer = b''
@@ -2617,6 +2649,12 @@ class node:
                 child_fd=child_fd,
             )
             self._completion_line_tracker = _line_tracker
+            if not use_hud:
+                _non_hud_tracker = LiveShadowInputTracker(
+                    protocol=_eff_proto,
+                    os_family=_os_hint,
+                    child_fd=child_fd,
+                )
             
             def _child_read_ready():
                 try:
@@ -2678,6 +2716,8 @@ class node:
                         hud_mux.resume_from_modal()
                         with suppress(Exception):
                             _tty.setraw(local_stream.stdin_fd)
+                        if hasattr(local_stream, "reinstall_sigwinch_and_catchup"):
+                            local_stream.reinstall_sigwinch_and_catchup()
                     if popup_res is not None and popup_res.action == "accept" and popup_res.command:
                         payload = hud_mux.tracker.build_accept_payload(popup_res.command)
                         if payload:
@@ -2688,73 +2728,127 @@ class node:
                 finally:
                     local_stream.start_reading()
 
+            def _write_pty_passthrough(raw: bytes) -> bool:
+                if not raw:
+                    return True
+                try:
+                    os.write(child_fd, raw)
+                except OSError:
+                    return False
+                if use_hud:
+                    if hud_mux.clear_transient_status():
+                        hud_mux.refresh_hud()
+                    hud_mux.tracker.on_input(raw)
+                self.lastinput = time()
+                return True
+
+            async def _invoke_copilot() -> None:
+                def to_str(val):
+                    if isinstance(val, bytes):
+                        return val.decode(errors="replace")
+                    return str(val) if val is not None else "unknown"
+
+                node_info = {
+                    "name": to_str(getattr(self, "unique", "unknown")),
+                    "host": to_str(getattr(self, "host", "unknown")),
+                    "protocol": _eff_proto,
+                }
+                if isinstance(getattr(self, "tags", None), dict):
+                    node_info["os"] = to_str(self.tags.get("os", "unknown"))
+                    node_info["prompt"] = to_str(self.tags.get("prompt", r'>$|#$|\$$|>.$|#.$|\$.$'))
+
+                accepts_hud_kw = False
+                if use_hud and hud_mux.active:
+                    try:
+                        params = inspect.signature(copilot_handler).parameters
+                        accepts_hud_kw = "hud_mux" in params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                        )
+                    except (TypeError, ValueError):
+                        accepts_hud_kw = False
+                if use_hud and hud_mux.active and accepts_hud_kw:
+                    await copilot_handler(
+                        self.mylog.getvalue(),
+                        node_info,
+                        local_stream,
+                        child_fd,
+                        self.cmd_byte_positions,
+                        hud_mux=hud_mux,
+                    )
+                elif use_hud:
+                    with hud_mux.modal_overlay_scope(reset_scroll_region=True):
+                        try:
+                            await copilot_handler(
+                                self.mylog.getvalue(),
+                                node_info,
+                                local_stream,
+                                child_fd,
+                                self.cmd_byte_positions,
+                            )
+                        finally:
+                            cstate = getattr(local_stream, "copilot_state", None)
+                            if isinstance(cstate, dict):
+                                hud_mux.update_copilot_state(
+                                    persona=str(cstate.get("persona") or "engineer"),
+                                    trust=bool(cstate.get("trust_mode", False)),
+                                )
+                else:
+                    await copilot_handler(
+                        self.mylog.getvalue(),
+                        node_info,
+                        local_stream,
+                        child_fd,
+                        self.cmd_byte_positions,
+                    )
+
             async def _forward_pty_bytes(raw_bytes: bytes) -> bool:
                 if not raw_bytes:
                     return True
-                # Copilot interception
-                if copilot_handler and b'\x00' in raw_bytes:
-                    if self._is_child_connpy_active(child_fd):
-                        try:
-                            os.write(child_fd, raw_bytes)
-                        except OSError:
-                            return False
-                        self.lastinput = time()
+                # In HUD mode, HudHotkeyScanner(..., include_copilot_hotkey=True) is the
+                # exclusive Ctrl+Space detector; any b'\x00' arriving here is pasted or nested.
+                if not use_hud and _non_hud_paste_scanner is not None:
+                    has_unpasted_nul = _non_hud_paste_scanner.contains_unpasted_nul(raw_bytes)
+                    if copilot_handler and has_unpasted_nul:
+                        if _non_hud_tracker is not None:
+                            _non_hud_tracker.refresh_echo_state()
+                        if (
+                            self._is_child_connpy_active(child_fd)
+                            or (_non_hud_sanitizer is not None and _non_hud_sanitizer.alt_screen_active)
+                            or (_non_hud_tracker is not None and _non_hud_tracker.is_sensitive_or_echo_off)
+                        ):
+                            return _write_pty_passthrough(raw_bytes)
+                        await _invoke_copilot()
                         return True
+                    if b"\x00" in raw_bytes:
+                        return _write_pty_passthrough(raw_bytes)
+                elif use_hud and b"\x00" in raw_bytes:
+                    return _write_pty_passthrough(raw_bytes)
 
-                    def to_str(val):
-                        if isinstance(val, bytes):
-                            return val.decode(errors='replace')
-                        return str(val) if val is not None else "unknown"
+                if use_hud and hud_mux.clear_transient_status():
+                    hud_mux.refresh_hud()
 
-                    node_info = {
-                        "name": to_str(getattr(self, 'unique', 'unknown')),
-                        "host": to_str(getattr(self, 'host', 'unknown')),
-                    }
-                    if isinstance(getattr(self, 'tags', None), dict):
-                        node_info["os"] = to_str(self.tags.get("os", "unknown"))
-                        node_info["prompt"] = to_str(self.tags.get("prompt", r'>$|#$|\$$|>.$|#.$|\$.$'))
+                if hasattr(self, "mylog") and (
+                    b"\r" in raw_bytes or b"\n" in raw_bytes or b"\x03" in raw_bytes
+                ):
+                    pos = self.mylog.tell()
+                    marker_cmd = "CANCELLED" if b"\x03" in raw_bytes else None
+                    self.cmd_byte_positions.append((pos, marker_cmd))
+                    if b"\r" in raw_bytes or b"\n" in raw_bytes:
+                        await self._emit_osc133_b_marker(pos)
 
-                    if use_hud:
-                        with hud_mux.modal_overlay_scope(reset_scroll_region=True):
-                            try:
-                                await copilot_handler(self.mylog.getvalue(), node_info, local_stream, child_fd, self.cmd_byte_positions)
-                            finally:
-                                cstate = getattr(local_stream, "copilot_state", None)
-                                if isinstance(cstate, dict):
-                                    hud_mux.update_copilot_state(
-                                        persona=str(cstate.get("persona") or "engineer"),
-                                        context_count=len(cstate.get("memories") or []),
-                                        trust=bool(cstate.get("trust_mode", False)),
-                                    )
-                    else:
-                        await copilot_handler(self.mylog.getvalue(), node_info, local_stream, child_fd, self.cmd_byte_positions)
-                    return True
-
-                clean_data = raw_bytes.replace(b'\x00', b'')
-                if clean_data:
-                    if hasattr(self, 'mylog') and (b'\r' in clean_data or b'\n' in clean_data or b'\x03' in clean_data):
-                        pos = self.mylog.tell()
-                        marker_cmd = "CANCELLED" if b'\x03' in clean_data else None
-                        self.cmd_byte_positions.append((pos, marker_cmd))
-                        if hasattr(self, 'current_local_stream') and self.current_local_stream is not None:
-                            try:
-                                await self.current_local_stream.write(f'\x1b]133;B;{pos}\x07'.encode())
-                            except Exception as exc:  # noqa: BLE001
-                                _LOGGER.debug("Failed writing OSC 133 marker: %s", exc)
-
-                    try:
-                        os.write(child_fd, clean_data)
-                    except OSError:
-                        return False
-                    _line_tracker.on_input(clean_data)
-                    if use_hud:
-                        observed_cmds = hud_mux.tracker.on_input(clean_data)
-                        for ocmd in observed_cmds:
-                            hud_mux.bootstrap_cache.observe_session_command(
-                                ocmd, cli_mode=hud_mux.tracker.cli_mode
-                            )
-                        hud_mux.refresh_hud()
-                    self.lastinput = time()
+                try:
+                    os.write(child_fd, raw_bytes)
+                except OSError:
+                    return False
+                _line_tracker.on_input(raw_bytes)
+                if use_hud:
+                    observed_cmds = hud_mux.tracker.on_input(raw_bytes)
+                    for ocmd in observed_cmds:
+                        hud_mux.bootstrap_cache.observe_session_command(
+                            ocmd, cli_mode=hud_mux.tracker.cli_mode
+                        )
+                    hud_mux.refresh_hud()
+                self.lastinput = time()
                 return True
 
             async def _dispatch_hud_events(events) -> bool:
@@ -2767,6 +2861,18 @@ class node:
                     nested_connpy = self._is_child_connpy_active(child_fd)
                     if use_hud:
                         hud_mux.tracker.refresh_echo_state()
+                    if action == "copilot":
+                        copilot_ineligible = (
+                            nested_connpy
+                            or hud_mux.alt_screen_active
+                            or hud_mux.tracker.is_sensitive_or_echo_off
+                        )
+                        if copilot_ineligible or not copilot_handler:
+                            if not _write_pty_passthrough(raw):
+                                return False
+                        else:
+                            await _invoke_copilot()
+                        continue
                     base_ineligible = (
                         nested_connpy
                         or hud_mux.alt_screen_active
@@ -2891,6 +2997,15 @@ class node:
                                 alt_screen_active=hud_mux.alt_screen_active,
                             ):
                                 hud_mux.refresh_hud()
+                        elif _non_hud_sanitizer is not None and _non_hud_tracker is not None:
+                            _nh_res = _non_hud_sanitizer.advance_state_only(
+                                combined_data, now=_time_mod.monotonic()
+                            )
+                            _non_hud_tracker.on_output(
+                                combined_data,
+                                saw_vertical_cursor_jump=_nh_res.saw_vertical_jump,
+                                alt_screen_active=_non_hud_sanitizer.alt_screen_active,
+                            )
                         if hasattr(self, 'mylog'):
                             self.mylog.write(combined_data)
                         captured_cmds = _line_tracker.on_output(combined_data)
@@ -3031,6 +3146,7 @@ class node:
                     hud_mux.set_timer_scheduler(None)
                 with suppress(Exception):
                     hud_mux.leave()
+            self._active_hud_mux = None
             self.current_local_stream = None
             local_stream.teardown()
 
@@ -3060,11 +3176,7 @@ class node:
             if cmd != slc and hasattr(self, 'cmd_byte_positions') and self.cmd_byte_positions is not None:
                 log_pos = self.mylog.tell() if hasattr(self, 'mylog') else 0
                 self.cmd_byte_positions.append((log_pos, cmd))
-                if hasattr(self, 'current_local_stream') and self.current_local_stream is not None:
-                    try:
-                        await self.current_local_stream.write(f'\x1b]133;B;{log_pos}\x07'.encode())
-                    except Exception as exc:  # noqa: BLE001
-                        _LOGGER.debug("Failed writing command boundary marker: %s", exc)
+                await self._emit_osc133_b_marker(log_pos)
             
             # Write physically to PTY
             os.write(child_fd, (cmd + "\n").encode())
@@ -3259,8 +3371,11 @@ class node:
         """Unified copilot handler for local session."""
         resolved_ai_service = ai_service
 
-        async def handler(buffer, node_info, stream, child_fd, cmd_byte_positions=None):
+        async def handler(buffer, node_info, stream, child_fd, cmd_byte_positions=None, *, hud_mux=None):
             nonlocal resolved_ai_service
+            import inspect
+
+            use_hud_micro = hud_mux is not None and bool(getattr(hud_mux, "active", False))
             try:
                 from .cli.terminal_ui import CopilotInterface
 
@@ -3335,57 +3450,227 @@ class node:
                     stream._loop.remove_reader(stream.stdin_fd)
                 
                 try:
-                    with copilot_terminal_mode():
-                        while True:
-                            action, commands, custom_cmd = await interface.run_session(
-                                raw_bytes=raw_bytes,
-                                cmd_byte_positions=self.cmd_byte_positions,
-                                node_info=node_info,
-                                on_ai_call=on_ai_call
+                    if use_hud_micro:
+                        supports_hud_kwargs = False
+                        try:
+                            run_session_params = inspect.signature(interface.run_session).parameters
+                            supports_hud_kwargs = "hud_mux" in run_session_params or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in run_session_params.values()
                             )
-                            if action in ("send_all", "custom"):
-                                cmds_to_send = commands if action == "send_all" else custom_cmd
-                                await self.inject_commands(cmds_to_send, child_fd)
-                                
-                                # Dynamic Wait for Device Prompt Settle
-                                prompt_pattern = node_info.get("prompt", r'>$|#$|\$$|>.$|#.$|\$.$')
-                                start_t = time()
-                                last_len = 0
-                                quiet_count = 0
-                                while time() - start_t < 60:
-                                    await asyncio.sleep(0.15)
-                                    cur_bytes = self.mylog.getvalue()
-                                    if len(cur_bytes) == last_len:
-                                        quiet_count += 1
-                                    else:
-                                        quiet_count = 0
-                                        last_len = len(cur_bytes)
-                                    
-                                    clean_txt = self._logclean(cur_bytes.decode(errors='replace'), True).strip()
-                                    lines = [line.strip() for line in clean_txt.split('\n') if line.strip()]
-                                    last_line = lines[-1] if lines else ""
-                                    if quiet_count >= 2 and re.search(prompt_pattern, last_line):
-                                        break
+                        except (TypeError, ValueError):
+                            supports_hud_kwargs = False
+                        import tty as _tty
 
-                                raw_bytes = self.mylog.getvalue()
-                                continue
-                            if action == "continue":
-                                continue
-                            break
+                        from .cli.hud_mux import display_width, truncate_to_width
+                        from .cli.terminal_ui import (
+                            count_captured_command_blocks,
+                            format_insert_without_enter,
+                        )
+
+                        hud_mux.suspend_for_modal(reset_scroll_region=False)
+                        try:
+                            init_raw = self.mylog.getvalue()
+                            eff_positions = (
+                                self.cmd_byte_positions
+                                if hasattr(self, "cmd_byte_positions")
+                                else cmd_byte_positions
+                            )
+                            init_blocks = interface.ai_service.build_context_blocks(
+                                init_raw, eff_positions, node_info
+                            )
+                            init_valid_cnt = count_captured_command_blocks(init_blocks, init_raw)
+                            hud_mux.update_copilot_state(
+                                persona=str(interface.session_state.get("persona") or "engineer"),
+                                context_count=init_valid_cnt,
+                                trust=bool(interface.session_state.get("trust_mode", False)),
+                                synced_log_len=len(init_raw),
+                            )
+
+                            raw_bytes = init_raw
+                            while True:
+                                if supports_hud_kwargs:
+                                    action, commands, custom_cmd = await interface.run_session(
+                                        raw_bytes=raw_bytes,
+                                        cmd_byte_positions=cmd_byte_positions,
+                                        node_info=node_info,
+                                        on_ai_call=on_ai_call,
+                                        hud_mux=hud_mux,
+                                        stdin_fd=getattr(stream, "stdin_fd", None),
+                                    )
+                                else:
+                                    action, commands, custom_cmd = await interface.run_session(
+                                        raw_bytes=raw_bytes,
+                                        cmd_byte_positions=cmd_byte_positions,
+                                        node_info=node_info,
+                                        on_ai_call=on_ai_call,
+                                    )
+
+                                if action == "silent_cancel":
+                                    break
+                                if action == "cancel":
+                                    os.write(child_fd, b"\x15\r")
+                                    break
+                                if action == "insert":
+                                    cmd_str, note = format_insert_without_enter(
+                                        commands or [], node_info
+                                    )
+                                    if note:
+                                        interface.session_state["last_hud_status_msg"] = note
+                                    if cmd_str:
+                                        os.write(child_fd, b"\x05\x15" + cmd_str.encode("utf-8"))
+                                        hud_mux.tracker.apply_accepted_command(cmd_str)
+                                    break
+                                if action in ("send_all", "custom"):
+                                    cmds_to_send = (
+                                        commands if action == "send_all" else custom_cmd
+                                    ) or []
+                                    exec_msg = f"⚙ Executing ({len(cmds_to_send)})..."
+
+                                    def _exec_overlay(cols: int, _m: str = exec_msg) -> bytes:
+                                        max_vis = max(1, cols - 1)
+                                        fit = truncate_to_width(_m, max_vis)
+                                        pad = max(0, max_vis - display_width(fit))
+                                        return (
+                                            f"\x1b[48;5;236m\x1b[1;33m{fit}\x1b[22;39m"
+                                            f"{' ' * pad}\x1b[48;5;236m\x1b[K\x1b[0m"
+                                        ).encode()
+
+                                    hud_mux.set_row_overlay(_exec_overlay)
+                                    hud_mux.resume_from_modal()
+                                    await self.inject_commands(cmds_to_send, child_fd)
+
+                                    prompt_pattern = node_info.get(
+                                        "prompt", r'>$|#$|\$$|>.$|#.$|\$.$'
+                                    )
+                                    start_t = time()
+                                    last_len = 0
+                                    quiet_count = 0
+                                    while time() - start_t < 60:
+                                        await asyncio.sleep(0.15)
+                                        cur_bytes = self.mylog.getvalue()
+                                        if len(cur_bytes) == last_len:
+                                            quiet_count += 1
+                                        else:
+                                            quiet_count = 0
+                                            last_len = len(cur_bytes)
+                                        clean_txt = self._logclean(
+                                            cur_bytes.decode(errors="replace"), True
+                                        ).strip()
+                                        lines = [
+                                            line.strip()
+                                            for line in clean_txt.split("\n")
+                                            if line.strip()
+                                        ]
+                                        last_line = lines[-1] if lines else ""
+                                        if quiet_count >= 2 and re.search(
+                                            prompt_pattern, last_line
+                                        ):
+                                            break
+
+                                    raw_bytes = self.mylog.getvalue()
+                                    mission = interface.session_state.get("mission", {})
+                                    if (
+                                        isinstance(mission, dict)
+                                        and mission.get("active", False)
+                                        and not mission.get("paused", False)
+                                    ):
+                                        hud_mux.suspend_for_modal(reset_scroll_region=False)
+                                        continue
+                                    break
+                                if action == "continue":
+                                    continue
+                                break
+                        finally:
+                            hud_mux.set_row_overlay(None)
+                            if interface.session_state.get("os"):
+                                os_val = str(interface.session_state["os"])
+                                hud_mux.set_session_meta(os_alias=os_val)
+                                hud_mux.tracker.os_family = os_val.lower()
+                            cur_raw = self.mylog.getvalue()
+                            eff_positions = (
+                                self.cmd_byte_positions
+                                if hasattr(self, "cmd_byte_positions")
+                                else cmd_byte_positions
+                            )
+                            cur_blocks = interface.ai_service.build_context_blocks(
+                                cur_raw, eff_positions, node_info
+                            )
+                            valid_cnt = count_captured_command_blocks(cur_blocks, cur_raw)
+                            hud_mux.update_copilot_state(
+                                persona=str(interface.session_state.get("persona") or "engineer"),
+                                context_count=valid_cnt,
+                                trust=bool(interface.session_state.get("trust_mode", False)),
+                                status_msg=str(
+                                    interface.session_state.pop("last_hud_status_msg", "") or ""
+                                ),
+                                synced_log_len=len(cur_raw),
+                            )
+                            hud_mux.resume_from_modal()
+                            hud_mux.refresh_hud(force=True)
+                            with suppress(Exception):
+                                _tty.setraw(stream.stdin_fd)
+                            if hasattr(stream, "reinstall_sigwinch_and_catchup"):
+                                stream.reinstall_sigwinch_and_catchup()
+                    else:
+                        with copilot_terminal_mode():
+                            while True:
+                                action, commands, custom_cmd = await interface.run_session(
+                                    raw_bytes=raw_bytes,
+                                    cmd_byte_positions=self.cmd_byte_positions,
+                                    node_info=node_info,
+                                    on_ai_call=on_ai_call
+                                )
+                                if action in ("send_all", "custom"):
+                                    cmds_to_send = commands if action == "send_all" else custom_cmd
+                                    await self.inject_commands(cmds_to_send, child_fd)
+
+                                    # Dynamic Wait for Device Prompt Settle
+                                    prompt_pattern = node_info.get("prompt", r'>$|#$|\$$|>.$|#.$|\$.$')
+                                    start_t = time()
+                                    last_len = 0
+                                    quiet_count = 0
+                                    while time() - start_t < 60:
+                                        await asyncio.sleep(0.15)
+                                        cur_bytes = self.mylog.getvalue()
+                                        if len(cur_bytes) == last_len:
+                                            quiet_count += 1
+                                        else:
+                                            quiet_count = 0
+                                            last_len = len(cur_bytes)
+
+                                        clean_txt = self._logclean(cur_bytes.decode(errors='replace'), True).strip()
+                                        lines = [line.strip() for line in clean_txt.split('\n') if line.strip()]
+                                        last_line = lines[-1] if lines else ""
+                                        if quiet_count >= 2 and re.search(prompt_pattern, last_line):
+                                            break
+
+                                    raw_bytes = self.mylog.getvalue()
+                                    continue
+                                if action == "continue":
+                                    continue
+                                break
+                        os.write(child_fd, b'\x15\r')
                 finally:
-                    print("\033[2m Returning to session...\033[0m", flush=True)
+                    if not use_hud_micro:
+                        print("\033[2m Returning to session...\033[0m", flush=True)
                     # Restart terminal reading to return to interactive SSH/Telnet mode
                     if hasattr(stream, 'start_reading'):
                         stream.start_reading()
                     elif hasattr(stream, '_loop') and hasattr(stream, 'stdin_fd'):
                         stream._loop.add_reader(stream.stdin_fd, stream._read_ready)
-                
-                os.write(child_fd, b'\x15\r')
             except Exception as e:  # noqa: BLE001
-                import traceback
-                print(f"\n[ERROR in Copilot Handler] {e}", flush=True)
-                traceback.print_exc()
-                os.write(child_fd, b'\x15\r')
+                if use_hud_micro:
+                    _LOGGER.debug("HUD Copilot handler error: %s", e)
+                    with suppress(Exception):
+                        hud_mux.write_scroll_region_output(
+                            f"\r\n\x1b[31m[ERROR in Copilot Handler] {e}\x1b[39m\r\n".encode()
+                        )
+                else:
+                    import traceback
+                    print(f"\n[ERROR in Copilot Handler] {e}", flush=True)
+                    traceback.print_exc()
+                    os.write(child_fd, b'\x15\r')
 
         return handler
 

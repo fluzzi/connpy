@@ -234,35 +234,90 @@ class NodeStub:
         reinstall_signals_cb=None,
         buffer_lock=None,
         copilot_streaming_direct=None,
+        pulse_wake_cb=None,
+        copilot_interface=None,
     ):
         import asyncio
+        import copy
+        import inspect
         import json
         import os
         import sys
         import termios
         import tty
 
-        from ..cli.terminal_ui import CopilotInterface
+        from ..cli.hud_mux import display_width, truncate_to_width
+        from ..cli.terminal_ui import (
+            CopilotInterface,
+            count_captured_command_blocks,
+            format_insert_without_enter,
+        )
         from ..core import copilot_terminal_mode
         from . import connpy_pb2
 
+        def _pulse() -> None:
+            if callable(pulse_wake_cb):
+                pulse_wake_cb()
+
+        def _hydrate_session_state_from_node_info(session_state: dict, info: dict) -> None:
+            if not isinstance(session_state, dict) or not isinstance(info, dict):
+                return
+            if isinstance(info.get("persona"), str) and info["persona"] in ("engineer", "architect"):
+                session_state["persona"] = info["persona"]
+            if "trust_mode" in info and type(info["trust_mode"]) is bool:
+                session_state["trust_mode"] = info["trust_mode"]
+            elif "trust" in info and type(info["trust"]) is bool:
+                session_state["trust_mode"] = info["trust"]
+            if "os" in info and (info["os"] is None or isinstance(info["os"], str)):
+                session_state["os"] = info["os"]
+            if "prompt" in info and (info["prompt"] is None or isinstance(info["prompt"], str)):
+                session_state["prompt"] = info["prompt"]
+            if "memories" in info and isinstance(info["memories"], list):
+                session_state["memories"] = [m for m in info["memories"] if isinstance(m, str)]
+            if "copilot_chat_history" in info and isinstance(info["copilot_chat_history"], list):
+                session_state["copilot_chat_history"] = [
+                    dict(item)
+                    for item in info["copilot_chat_history"]
+                    if isinstance(item, dict)
+                    and item.get("role") in ("user", "assistant")
+                    and isinstance(item.get("content"), str)
+                ]
+            if "context_mode" in info and type(info["context_mode"]) is int:
+                session_state["context_mode"] = info["context_mode"]
+            if "context_cmd" in info and type(info["context_cmd"]) is int:
+                session_state["context_cmd"] = info["context_cmd"]
+            if "context_lines" in info and type(info["context_lines"]) is int:
+                session_state["context_lines"] = info["context_lines"]
+            if "mission" in info and isinstance(info["mission"], dict):
+                session_state["mission"] = copy.deepcopy(info["mission"])
+
+        use_hud_micro = hud_mux is not None and bool(getattr(hud_mux, "active", False))
         pause_generator()
-        if hud_mux is not None:
-            hud_mux.suspend_for_modal(reset_scroll_region=True)
-        
-        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
-        
+        if use_hud_micro:
+            hud_mux.suspend_for_modal(reset_scroll_region=False)
+            with suppress(Exception):
+                tty.setraw(sys.stdin.fileno())
+        else:
+            if hud_mux is not None:
+                hud_mux.suspend_for_modal(reset_scroll_region=True)
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
+
         node_info = json.loads(res.copilot_node_info_json) if res.copilot_node_info_json else {}
         blocks = node_info.get("context_blocks", [])
+        server_has_hud_v1 = bool(node_info.get("hud_micro_v1", False))
 
-        interface = CopilotInterface(
-            self.config, 
-            history=getattr(self, 'copilot_history', None),
-            session_state=getattr(self, 'copilot_state', None)
-        )
+        if copilot_interface is not None:
+            interface = copilot_interface
+        else:
+            interface = CopilotInterface(
+                self.config,
+                history=getattr(self, "copilot_history", None),
+                session_state=getattr(self, "copilot_state", None),
+            )
         self.copilot_history = interface.history
         self.copilot_state = interface.session_state
-        interface.session_state['banner_shown'] = False
+        interface.session_state["banner_shown"] = False
+        _hydrate_session_state_from_node_info(interface.session_state, node_info)
 
         def _snapshot_buffer() -> bytes:
             if buffer_lock is not None:
@@ -270,59 +325,189 @@ class NodeStub:
                     return bytes(client_buffer_bytes)
             return bytes(client_buffer_bytes)
 
+        def _build_sync_json() -> str:
+            st = interface.session_state
+            trust_val = bool(st.get("trust_mode", False))
+            payload = {
+                "persona": str(st.get("persona") or "engineer"),
+                "trust": trust_val,
+                "trust_mode": trust_val,
+                "os": st.get("os"),
+                "prompt": st.get("prompt"),
+                "memories": list(st.get("memories") or []),
+                "copilot_chat_history": list(st.get("copilot_chat_history") or []),
+                "context_mode": st.get("context_mode", 0),
+                "context_cmd": st.get("context_cmd", 1),
+                "context_lines": st.get("context_lines", 50),
+            }
+            if isinstance(st.get("mission"), dict):
+                payload["mission"] = copy.deepcopy(st["mission"])
+            return json.dumps(payload)
+
+        if use_hud_micro:
+            entry_buf = _snapshot_buffer()
+            entry_cnt = (
+                int(node_info["valid_cmd_count"])
+                if type(node_info.get("valid_cmd_count")) is int
+                else count_captured_command_blocks(blocks, entry_buf)
+            )
+            hud_mux.update_copilot_state(
+                persona=str(interface.session_state.get("persona") or "engineer"),
+                context_count=entry_cnt,
+                trust=bool(interface.session_state.get("trust_mode", False)),
+                synced_log_len=len(entry_buf),
+            )
+
+        server_awaiting_msg = True
+        cancel_already_sent = False
+
         async def on_ai_call_remote(active_buffer, question, chunk_callback, merged_node_info):
-            # Send request to server
+            nonlocal server_awaiting_msg, cancel_already_sent
+            server_awaiting_msg = False
             request_queue.put(connpy_pb2.InteractRequest(
-                copilot_question=question, 
+                copilot_question=question,
                 copilot_context_buffer=active_buffer,
-                copilot_node_info_json=json.dumps(merged_node_info)
+                copilot_node_info_json=json.dumps(merged_node_info),
             ))
-            # Wait for chunks from server
-            while True:
-                try:
-                    chunk_res = response_queue.get(timeout=0.1)
-                    if chunk_res is None: return {"error": "Server disconnected"}
-                    if chunk_res.copilot_stream_chunk:
-                        chunk_callback(chunk_res.copilot_stream_chunk)
-                    elif chunk_res.copilot_response_json:
-                        return json.loads(chunk_res.copilot_response_json)
-                except queue.Empty:
-                    await asyncio.sleep(0.05)
+            _pulse()
+            try:
+                while True:
+                    try:
+                        chunk_res = response_queue.get(timeout=0.05)
+                        if chunk_res is None:
+                            return {"error": "Server disconnected"}
+                        if chunk_res.copilot_stream_chunk:
+                            chunk_callback(chunk_res.copilot_stream_chunk)
+                        elif chunk_res.copilot_response_json:
+                            server_awaiting_msg = True
+                            return json.loads(chunk_res.copilot_response_json)
+                    except queue.Empty:
+                        await asyncio.sleep(0.02)
+            except asyncio.CancelledError:
+                cancel_act = "silent_cancel" if (use_hud_micro and server_has_hud_v1) else "web_cancel"
+                request_queue.put(connpy_pb2.InteractRequest(
+                    copilot_action=cancel_act,
+                    copilot_node_info_json=_build_sync_json(),
+                ))
+                cancel_already_sent = True
+                _pulse()
+                raise
 
-        # Wrap in async loop
-        async def run_remote_copilot():
-            nonlocal blocks, node_info
-            while True:
-                action, commands, custom_cmd = await interface.run_session(
-                    raw_bytes=_snapshot_buffer(),
-                    node_info=node_info,
-                    on_ai_call=on_ai_call_remote,
-                    blocks=blocks
+        supports_hud_kwargs = False
+        if use_hud_micro:
+            try:
+                run_session_params = inspect.signature(interface.run_session).parameters
+                supports_hud_kwargs = "hud_mux" in run_session_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in run_session_params.values()
                 )
-                
-                if action == "continue":
-                    # Send continue signal to server to loop back for another question
-                    request_queue.put(connpy_pb2.InteractRequest(copilot_action="continue"))
-                    continue
-                
-                if action in ("send_all", "custom"):
-                    action_sent = "cancel"
-                    if action == "send_all" and commands:
-                        action_sent = f"custom:{chr(10).join(commands)}"
-                    elif action == "custom" and custom_cmd:
-                        action_sent = f"custom:{chr(10).join(custom_cmd)}"
-                    request_queue.put(connpy_pb2.InteractRequest(copilot_action=action_sent))
+            except (TypeError, ValueError):
+                supports_hud_kwargs = False
+        try:
+            cur_stdin_fd = sys.stdin.fileno()
+        except (OSError, ValueError, AttributeError):
+            cur_stdin_fd = 0
 
-                    print("\r\n\033[2m [Remote] Ejecutando comandos y esperando al prompt...\033[0m\r\n", flush=True)
-                    if copilot_streaming_direct is not None:
-                        copilot_streaming_direct[0] = True
+        async def run_remote_copilot():
+            nonlocal blocks, node_info, server_awaiting_msg, cancel_already_sent, server_has_hud_v1
+            while True:
+                if use_hud_micro and supports_hud_kwargs:
+                    action, commands, custom_cmd = await interface.run_session(
+                        raw_bytes=_snapshot_buffer(),
+                        node_info=node_info,
+                        on_ai_call=on_ai_call_remote,
+                        blocks=blocks,
+                        hud_mux=hud_mux,
+                        stdin_fd=cur_stdin_fd,
+                    )
+                else:
+                    action, commands, custom_cmd = await interface.run_session(
+                        raw_bytes=_snapshot_buffer(),
+                        node_info=node_info,
+                        on_ai_call=on_ai_call_remote,
+                        blocks=blocks,
+                    )
+
+                if action == "continue":
+                    request_queue.put(connpy_pb2.InteractRequest(
+                        copilot_action="continue",
+                        copilot_node_info_json=_build_sync_json(),
+                    ))
+                    _pulse()
+                    continue
+
+                if action == "silent_cancel":
+                    if not cancel_already_sent:
+                        cancel_act = "silent_cancel" if server_has_hud_v1 else "web_cancel"
+                        request_queue.put(connpy_pb2.InteractRequest(
+                            copilot_action=cancel_act,
+                            copilot_node_info_json=_build_sync_json(),
+                        ))
+                        server_awaiting_msg = False
+                        cancel_already_sent = True
+                        _pulse()
+                    return action, None, None
+
+                if action == "insert":
+                    cmd_str, note = format_insert_without_enter(commands or [], node_info)
+                    if note:
+                        interface.session_state["last_hud_status_msg"] = note
+                    if server_has_hud_v1:
+                        request_queue.put(connpy_pb2.InteractRequest(
+                            copilot_action=f"insert:{cmd_str}",
+                            copilot_node_info_json=_build_sync_json(),
+                        ))
+                    else:
+                        request_queue.put(connpy_pb2.InteractRequest(
+                            copilot_action="web_cancel",
+                            copilot_node_info_json=_build_sync_json(),
+                        ))
+                        if cmd_str:
+                            request_queue.put(connpy_pb2.InteractRequest(
+                                stdin_data=b"\x05\x15" + cmd_str.encode("utf-8"),
+                            ))
+                    if cmd_str and hud_mux is not None:
+                        hud_mux.tracker.apply_accepted_command(cmd_str)
+                    server_awaiting_msg = False
+                    cancel_already_sent = True
+                    _pulse()
+                    return action, commands, None
+
+                if action in ("send_all", "custom"):
+                    cmds = (commands if action == "send_all" else custom_cmd) or []
+                    action_sent = f"custom:{chr(10).join(cmds)}" if cmds else "cancel"
+                    server_awaiting_msg = False
+                    request_queue.put(connpy_pb2.InteractRequest(
+                        copilot_action=action_sent,
+                        copilot_node_info_json=_build_sync_json(),
+                    ))
+                    _pulse()
+
+                    if use_hud_micro:
+                        exec_msg = f"⚙ Executing ({len(cmds)})..."
+
+                        def _exec_overlay(cols: int, _m: str = exec_msg) -> bytes:
+                            max_vis = max(1, cols - 1)
+                            fit = truncate_to_width(_m, max_vis)
+                            pad = max(0, max_vis - display_width(fit))
+                            return (
+                                f"\x1b[48;5;236m\x1b[1;33m{fit}\x1b[22;39m"
+                                f"{' ' * pad}\x1b[48;5;236m\x1b[K\x1b[0m"
+                            ).encode()
+
+                        hud_mux.set_row_overlay(_exec_overlay)
+                        hud_mux.resume_from_modal()
+                    else:
+                        print("\r\n\033[2m [Remote] Ejecutando comandos y esperando al prompt...\033[0m\r\n", flush=True)
+                        if copilot_streaming_direct is not None:
+                            copilot_streaming_direct[0] = True
                     try:
                         while True:
                             try:
                                 prompt_res = response_queue.get(timeout=0.1)
                                 if prompt_res is None:
+                                    server_awaiting_msg = False
                                     return "cancel", None, None
-                                if prompt_res.stdout_data:
+                                if prompt_res.stdout_data and not use_hud_micro:
                                     os.write(sys.stdout.fileno(), prompt_res.stdout_data)
                                     if buffer_lock is not None:
                                         with buffer_lock:
@@ -330,36 +515,87 @@ class NodeStub:
                                     else:
                                         client_buffer_bytes.extend(prompt_res.stdout_data)
                                 if prompt_res.copilot_prompt:
+                                    server_awaiting_msg = True
                                     if prompt_res.copilot_node_info_json:
                                         node_info = json.loads(prompt_res.copilot_node_info_json)
                                         blocks = node_info.get("context_blocks", [])
+                                        server_has_hud_v1 = bool(
+                                            node_info.get("hud_micro_v1", server_has_hud_v1)
+                                        )
+                                        _hydrate_session_state_from_node_info(
+                                            interface.session_state, node_info
+                                        )
                                     break
                             except queue.Empty:
                                 await asyncio.sleep(0.05)
                     finally:
-                        if copilot_streaming_direct is not None:
+                        if copilot_streaming_direct is not None and not use_hud_micro:
                             copilot_streaming_direct[0] = False
+
+                    if use_hud_micro:
+                        mission = interface.session_state.get("mission", {})
+                        if (
+                            isinstance(mission, dict)
+                            and mission.get("active", False)
+                            and not mission.get("paused", False)
+                        ):
+                            hud_mux.suspend_for_modal(reset_scroll_region=False)
+                            continue
+                        return action, commands, custom_cmd
                     continue
 
                 return action, commands, custom_cmd
-        
+
         try:
-            with copilot_terminal_mode():
+            if use_hud_micro:
                 asyncio.run(run_remote_copilot())
+            else:
+                with copilot_terminal_mode():
+                    asyncio.run(run_remote_copilot())
         finally:
             if copilot_streaming_direct is not None:
                 copilot_streaming_direct[0] = False
-            if hud_mux is not None:
+            if use_hud_micro:
+                hud_mux.set_row_overlay(None)
+                if interface.session_state.get("os"):
+                    os_val = str(interface.session_state["os"])
+                    hud_mux.set_session_meta(os_alias=os_val)
+                    hud_mux.tracker.os_family = os_val.lower()
+                final_buf = _snapshot_buffer()
+                final_cnt = (
+                    int(node_info["valid_cmd_count"])
+                    if type(node_info.get("valid_cmd_count")) is int
+                    else count_captured_command_blocks(blocks, final_buf)
+                )
                 hud_mux.update_copilot_state(
                     persona=str(interface.session_state.get("persona") or "engineer"),
-                    context_count=len(interface.session_state.get("memories") or []),
+                    context_count=final_cnt,
                     trust=bool(interface.session_state.get("trust_mode", False)),
+                    status_msg=str(
+                        interface.session_state.pop("last_hud_status_msg", "") or ""
+                    ),
+                    synced_log_len=len(final_buf),
                 )
-            print("\033[2m Returning to session...\033[0m", flush=True)
-            # Prepare final action for server
-            request_queue.put(connpy_pb2.InteractRequest(copilot_action="cancel"))
-            if hud_mux is not None:
+                if server_awaiting_msg and not cancel_already_sent:
+                    cancel_act = "silent_cancel" if server_has_hud_v1 else "web_cancel"
+                    request_queue.put(connpy_pb2.InteractRequest(
+                        copilot_action=cancel_act,
+                        copilot_node_info_json=_build_sync_json(),
+                    ))
+                    cancel_already_sent = True
+                    _pulse()
                 hud_mux.resume_from_modal()
+                hud_mux.refresh_hud(force=True)
+            else:
+                if hud_mux is not None:
+                    hud_mux.update_copilot_state(
+                        persona=str(interface.session_state.get("persona") or "engineer"),
+                        trust=bool(interface.session_state.get("trust_mode", False)),
+                    )
+                print("\033[2m Returning to session...\033[0m", flush=True)
+                request_queue.put(connpy_pb2.InteractRequest(copilot_action="cancel"))
+                if hud_mux is not None:
+                    hud_mux.resume_from_modal()
             with suppress(Exception):
                 tty.setraw(sys.stdin.fileno())
             if callable(reinstall_signals_cb):
@@ -415,6 +651,7 @@ class NodeStub:
         req_gen_done = threading.Event()
         phase2_in_session = [False]
         copilot_streaming_direct = [False]
+        session_copilot_interface = [None]
         buffer_lock = threading.Lock()
         client_buffer_bytes = bytearray()
         pause_stdin = [False]
@@ -524,7 +761,7 @@ class NodeStub:
             if compiled_hk is not None:
                 bootstrap_cache = BootstrapCache()
                 live_tracker = LiveShadowInputTracker(protocol="ssh", os_family="unknown")
-                hotkey_scanner = HudHotkeyScanner(compiled_hk)
+                hotkey_scanner = HudHotkeyScanner(compiled_hk, include_copilot_hotkey=True)
                 display_name = (
                     str(connection_params.get("name") or unique_id)
                     if isinstance(connection_params, dict)
@@ -612,12 +849,28 @@ class NodeStub:
                         if hud_mux is not None:
                             hud_mux.refresh_hud()
                     if raw:
+                        if hud_mux is not None and hud_mux.clear_transient_status():
+                            hud_mux.refresh_hud()
                         to_yield.append(connpy_pb2.InteractRequest(stdin_data=raw))
                     continue
 
                 if hud_mux is None or live_tracker is None or not phase2_in_session[0]:
                     if raw:
                         to_yield.append(connpy_pb2.InteractRequest(stdin_data=raw))
+                    continue
+
+                if action == "copilot":
+                    with hud_mux._lock:
+                        live_tracker.refresh_echo_state()
+                    copilot_ineligible = (
+                        hud_mux.alt_screen_active
+                        or live_tracker.is_sensitive_or_echo_off
+                    )
+                    if copilot_ineligible:
+                        if raw:
+                            to_yield.append(connpy_pb2.InteractRequest(stdin_data=raw))
+                    else:
+                        to_yield.append(connpy_pb2.InteractRequest(stdin_data=b"\x00"))
                     continue
 
                 base_ineligible = (
@@ -1013,6 +1266,16 @@ class NodeStub:
                     continue
 
                 if res.copilot_prompt:
+                    if session_copilot_interface[0] is None:
+                        from ..cli.terminal_ui import CopilotInterface
+
+                        session_copilot_interface[0] = CopilotInterface(
+                            self.config,
+                            history=getattr(self, "copilot_history", None),
+                            session_state=getattr(self, "copilot_state", None),
+                        )
+                        self.copilot_history = session_copilot_interface[0].history
+                        self.copilot_state = session_copilot_interface[0].session_state
                     self._handle_remote_copilot(
                         res,
                         request_queue,
@@ -1025,6 +1288,8 @@ class NodeStub:
                         reinstall_signals_cb=_reinstall_signals_and_catchup_resize,
                         buffer_lock=buffer_lock,
                         copilot_streaming_direct=copilot_streaming_direct,
+                        pulse_wake_cb=_pulse_wake,
+                        copilot_interface=session_copilot_interface[0],
                     )
                     continue
         finally:
