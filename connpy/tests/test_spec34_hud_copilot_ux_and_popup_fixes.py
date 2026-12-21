@@ -53,6 +53,7 @@ from connpy.cli.hud_mux import (
     LiveShadowInputTracker,
     compile_hud_palette,
     display_width,
+    fold_suggestion_command,
 )
 from connpy.cli.terminal_ui import (
     CopilotInterface,
@@ -1207,3 +1208,548 @@ def test_c1_in_flight_os_refresh_aborts_on_leave_during_rpc():
     time.sleep(0.05)
     assert mux.bootstrap_cache.generation == gen_before
     assert mux.os_alias != "stale_os"
+
+
+# =========================================================================
+# 7. SPEC-36: Unconditional Zone 1 Takeover, Responsive Compaction & Folding
+# =========================================================================
+
+
+def _make_spec36_mux(
+    *,
+    rows: int = 24,
+    cols: int = 80,
+    node_id: str = "pe-router-01",
+    os_alias: str = "iosxe",
+    protocol: str = "ssh",
+    is_remote: bool = True,
+    fallback_used: bool = False,
+    logging_active: bool = False,
+    history_enabled: bool = True,
+    incognito: bool = False,
+    theme=None,
+):
+    frames: list[bytes] = []
+    tracker = LiveShadowInputTracker(protocol=protocol, os_family=os_alias)
+    mux = HudTerminalMux(
+        stdout_fd=1,
+        rows=rows,
+        cols=cols,
+        node_id=node_id,
+        os_alias=os_alias,
+        protocol=protocol,
+        is_remote=is_remote,
+        fallback_used=fallback_used,
+        logging_active=logging_active,
+        history_enabled=history_enabled,
+        incognito=incognito,
+        tracker=tracker,
+        theme=theme or compile_hud_palette("dark", truecolor=True),
+        write_fn=lambda _fd, mv: (frames.append(bytes(mv)), len(mv))[1],
+    )
+    return mux, frames
+
+
+def _seed_spec36_candidates(mux: HudTerminalMux, candidates: list[dict]) -> None:
+    mux.bootstrap_cache.replace_from_bootstrap(candidates)
+
+
+def test_spec36_unconditional_zone1_takeover_across_all_widths_and_micro_anchor():
+    pal = compile_hud_palette("dark", truecolor=True)
+    mux, _ = _make_spec36_mux(
+        cols=120,
+        node_id="pe-router-01",
+        os_alias="iosxe",
+        protocol="ssh",
+        is_remote=True,
+        fallback_used=False,
+        theme=pal,
+    )
+    _seed_spec36_candidates(
+        mux,
+        [
+            {
+                "command": "show ip bgp summary",
+                "cli_mode": "exec",
+                "risk_tier": "L0_READONLY",
+                "source": "catalog",
+                "score": 100.0,
+            },
+            {
+                "command": "interface GigabitEthernet0/1",
+                "cli_mode": "config",
+                "risk_tier": "L1_CONFIGURE",
+                "source": "catalog",
+                "score": 100.0,
+            },
+        ],
+    )
+    mux.enter()
+    mux.tracker.on_input(b"sho")
+
+    widths = (40, 47, 48, 54, 55, 59, 60, 79, 80, 119, 120, 180)
+    for cols in widths:
+        mux.on_terminal_resize(24, cols)
+        raw = mux._last_rendered_frame
+        plain = _strip_ansi(raw)
+        assert display_width(plain) <= cols - 1, f"overflow at cols={cols}: {plain!r}"
+        assert "pe-router-01" not in plain, f"node_id leaked at cols={cols}: {plain!r}"
+        assert " R" not in plain, f"remote badge leaked at cols={cols}: {plain!r}"
+        assert "iosxe:ssh" not in plain, f"proto leaked at cols={cols}: {plain!r}"
+        assert " CONF" not in plain, f"CONF leaked at cols={cols}: {plain!r}"
+        assert plain.startswith("● ⚡ "), f"expected exec left micro-anchor at cols={cols}: {plain!r}"
+        assert f"{pal.success_sgr}●{pal.reset_span_sgr} ".encode() in raw
+
+    # fallback_used=True swaps dot color to warning_sgr
+    mux.set_session_meta(fallback_used=True)
+    mux.refresh_hud(force=True)
+    assert f"{pal.warning_sgr}●{pal.reset_span_sgr} ".encode() in mux._last_rendered_frame
+
+    # config mode uses 3-cell micro-anchor "●⚙ " with bold_warning_sgr on ⚙
+    mux.set_session_meta(fallback_used=False)
+    mux.tracker.reset_line()
+    mux.tracker.on_output(b"pe-router-01(config)# ")
+    assert mux.tracker.cli_mode == "config"
+    mux.tracker.on_input(b"int")
+    for cols in widths:
+        mux.on_terminal_resize(24, cols)
+        raw = mux._last_rendered_frame
+        plain = _strip_ansi(raw)
+        assert display_width(plain) <= cols - 1
+        assert "pe-router-01" not in plain
+        assert " CONF" not in plain
+        assert plain.startswith("●⚙ "), f"expected config micro-anchor at cols={cols}: {plain!r}"
+        assert f"{pal.success_sgr}●{pal.reset_span_sgr}{pal.bold_warning_sgr}⚙{pal.reset_span_sgr} ".encode() in raw
+
+
+def test_spec36_no_takeover_in_non_suggestion_states_and_narrow_idle_zone2_visibility():
+    pal = compile_hud_palette("dark", truecolor=True)
+    mux, _ = _make_spec36_mux(
+        cols=80,
+        node_id="pe-router-01",
+        os_alias="iosxe",
+        protocol="ssh",
+        is_remote=True,
+        theme=pal,
+    )
+    _seed_spec36_candidates(
+        mux,
+        [
+            {"command": "show version", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 100.0},
+            {"command": "show running-config", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 90.0},
+        ],
+    )
+    mux.enter()
+
+    # 1. Idle (empty shadow_line) -> NO takeover
+    idle_plain = _strip_ansi(mux._last_rendered_frame)
+    assert "pe-router-01" in idle_plain
+    assert "^/ Completions · ^Space Copilot" in idle_plain
+
+    # Activate suggestion & cycle to index 1 for status_msg preservation proof
+    mux.tracker.on_input(b"sho")
+    mux.refresh_hud(force=True)
+    assert mux.cycle_match(1) is True
+    assert mux._selected_match_idx == 1
+    assert "pe-router-01" not in _strip_ansi(mux._last_rendered_frame)
+
+    # 2. Zero-match query -> NO takeover
+    mux.tracker.on_input(b"\x15zzzz_nomatch")
+    mux.refresh_hud(force=True)
+    assert "pe-router-01" in _strip_ansi(mux._last_rendered_frame)
+    assert "^/ Completions" in _strip_ansi(mux._last_rendered_frame)
+
+    # Restore matching query at index 1
+    mux.tracker.on_input(b"\x15sho")
+    mux.refresh_hud(force=True)
+    assert mux.cycle_match(1) is True
+    assert mux._selected_match_idx == 1
+
+    # 3. _copilot_status_msg blocks takeover WITHOUT resetting _selected_match_idx
+    mux.update_copilot_state(status_msg="✓ OS changed")
+    st_plain = _strip_ansi(mux._last_rendered_frame)
+    assert "pe-router-01" in st_plain
+    assert "✓ OS changed" in st_plain
+    assert mux._selected_match_idx == 1
+    # Wakeup: clearing transient status immediately restores takeover at preserved index 1
+    assert mux.clear_transient_status() is True
+    mux.refresh_hud(force=True)
+    resumed_plain = _strip_ansi(mux._last_rendered_frame)
+    assert "pe-router-01" not in resumed_plain
+    assert "show running-config" in resumed_plain
+
+    # 4. alt_screen_active blocks takeover; exit restores takeover
+    mux.write_remote_output(b"\x1b[?1049h")
+    alt_plain = _strip_ansi(mux._last_rendered_frame)
+    assert "pe-router-01" in alt_plain
+    assert "🖥 Alt-Screen" in alt_plain
+    mux.write_remote_output(b"\x1b[?1049l")
+    assert "pe-router-01" not in _strip_ansi(mux._last_rendered_frame)
+
+    # 5. is_sensitive_or_echo_off blocks takeover; prompt recovery restores it
+    assert mux.tracker.on_output(b"Password: ") is True
+    mux.refresh_hud(force=True)
+    sens_plain = _strip_ansi(mux._last_rendered_frame)
+    assert "pe-router-01" in sens_plain
+    assert "🔒 Entrada oculta" in sens_plain
+    assert mux.tracker.on_output(b"\r\npe-router-01# ") is True
+    mux.tracker.on_input(b"sho")
+    mux.refresh_hud(force=True)
+    assert "pe-router-01" not in _strip_ansi(mux._last_rendered_frame)
+
+    # 6. mosh_conservative_active blocks takeover; Enter clears it
+    mosh_mux, _ = _make_spec36_mux(cols=80, protocol="mosh")
+    _seed_spec36_candidates(
+        mosh_mux,
+        [{"command": "show version", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 100.0}],
+    )
+    mosh_mux.enter()
+    mosh_mux.tracker.on_input(b"sho")
+    mosh_mux.refresh_hud(force=True)
+    assert "pe-router-01" not in _strip_ansi(mosh_mux._last_rendered_frame)
+    assert mosh_mux.tracker.on_output(b"\x1b[2Aredraw") is True
+    mosh_mux.refresh_hud(force=True)
+    assert "pe-router-01" in _strip_ansi(mosh_mux._last_rendered_frame)
+    mosh_mux.tracker.on_input(b"\rsho")
+    mosh_mux.refresh_hud(force=True)
+    assert "pe-router-01" not in _strip_ansi(mosh_mux._last_rendered_frame)
+
+    # 7. Active Copilot Row-R overlay blocks _render_hud_line_locked takeover
+    mux.set_row_overlay(lambda c: b"COPILOT_OVERLAY\x1b[K\x1b[0m")
+    assert b"COPILOT_OVERLAY" in mux._last_rendered_frame
+    mux.set_row_overlay(None)
+    assert "pe-router-01" not in _strip_ansi(mux._last_rendered_frame)
+
+    # 8. Narrow idle/alt/sensitive Zone 2 visibility floor + preserved Zone 1 SGR colors
+    narrow_mux, _ = _make_spec36_mux(
+        cols=40,
+        node_id="very-long-edge-router-hostname-01",
+        os_alias="cisco_ios_xr",
+        protocol="telnet",
+        is_remote=True,
+        logging_active=True,
+        incognito=True,
+        theme=pal,
+    )
+    narrow_mux.update_copilot_state(persona="architect", context_count=5, trust=True)
+    narrow_mux.tracker.on_output(b"edge(config)# ")
+    narrow_mux.enter()
+    for cols in (40, 44, 48, 55):
+        narrow_mux.on_terminal_resize(24, cols)
+        raw_idle = narrow_mux._last_rendered_frame
+        plain_idle = _strip_ansi(raw_idle)
+        assert display_width(plain_idle) <= cols - 1
+        assert pal.success_sgr.encode() in raw_idle
+        assert "^/ Completio" in plain_idle
+        # Extract Zone 2 slice between Zone 1 and 🤖 marker and verify >= 12 cells visible
+        z2_token = plain_idle.split("🤖", 1)[0]
+        assert display_width(z2_token[z2_token.index("^/"):].strip()) >= 12
+
+        narrow_mux.write_remote_output(b"\x1b[?1049h")
+        raw_alt = narrow_mux._last_rendered_frame
+        plain_alt = _strip_ansi(raw_alt)
+        assert display_width(plain_alt) <= cols - 1
+        assert pal.success_sgr.encode() in raw_alt
+        assert "🖥 Alt-Screen" in plain_alt
+        narrow_mux.write_remote_output(b"\x1b[?1049l")
+
+        assert narrow_mux.tracker.on_output(b"Password: ") is True
+        narrow_mux.refresh_hud(force=True)
+        raw_sens = narrow_mux._last_rendered_frame
+        plain_sens = _strip_ansi(raw_sens)
+        assert display_width(plain_sens) <= cols - 1
+        assert pal.success_sgr.encode() in raw_sens
+        assert "🔒 Entrada o" in plain_sens
+        assert narrow_mux.tracker.on_output(b"\r\nedge(config)# ") is True
+        narrow_mux.refresh_hud(force=True)
+
+
+def test_spec36_responsive_zone3_and_risk_badges_and_suffix_degradation():
+    pal = compile_hud_palette("dark", truecolor=True)
+    long_cmd = "show interfaces gigabitethernet0/0/0 transceiver detail"
+    mux, _ = _make_spec36_mux(
+        cols=120,
+        logging_active=True,
+        incognito=True,
+        theme=pal,
+    )
+    mux.update_copilot_state(persona="architect", context_count=5, trust=True)
+    _seed_spec36_candidates(
+        mux,
+        [
+            {"command": long_cmd, "cli_mode": "exec", "risk_tier": "L2_DESTRUCTIVE", "score": 100.0},
+            {"command": "show interfaces status", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 90.0},
+            {"command": "show interfaces description", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 80.0},
+            {"command": "show interfaces counters", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 70.0},
+        ],
+    )
+    mux.enter()
+    mux.tracker.on_input(b"sho")
+    mux.refresh_hud(force=True)
+
+    # A. Zone 3 responsive tiers during active suggestion
+    for cols in (40, 54):
+        mux.on_terminal_resize(24, cols)
+        plain = _strip_ansi(mux._last_rendered_frame)
+        assert "🤖" not in plain, f"Zone 3 must be hidden at cols={cols}: {plain!r}"
+
+    for cols in (55, 79):
+        mux.on_terminal_resize(24, cols)
+        plain = _strip_ansi(mux._last_rendered_frame)
+        assert plain.endswith("⚡🤖5"), f"expected trust-prefixed compact Z3 at cols={cols}: {plain!r}"
+        assert "📝" not in plain and "🕶" not in plain
+
+    mux.update_copilot_state(trust=False)
+    for cols in (55, 79):
+        mux.on_terminal_resize(24, cols)
+        plain = _strip_ansi(mux._last_rendered_frame)
+        assert plain.endswith("🤖5") and "⚡🤖5" not in plain
+
+    mux.update_copilot_state(trust=True)
+    for cols in (80, 119):
+        mux.on_terminal_resize(24, cols)
+        plain = _strip_ansi(mux._last_rendered_frame)
+        assert plain.endswith("📝🕶⚡🤖5"), f"expected compact glyph Z3 at cols={cols}: {plain!r}"
+
+    mux.on_terminal_resize(24, 120)
+    assert _strip_ansi(mux._last_rendered_frame).endswith("📝LOG 🕶INC ⚡TRUST 🤖Arch(5)")
+
+    # B. Risk badges across all three width tiers + bold_error_sgr preserved on L2
+    for cols, expected_badge in ((80, "⚠ DESTRUCTIVE "), (79, "⚠ DESTR "), (60, "⚠ DESTR "), (59, "⚠ "), (40, "⚠ ")):
+        mux.on_terminal_resize(24, cols)
+        raw = mux._last_rendered_frame
+        plain = _strip_ansi(raw)
+        assert plain.startswith(f"● {expected_badge}"), f"cols={cols}: {plain!r}"
+        assert pal.bold_error_sgr.encode() in raw
+
+    # L1_CONFIGURE
+    _seed_spec36_candidates(
+        mux,
+        [{"command": "configure terminal", "cli_mode": "exec", "risk_tier": "L1_CONFIGURE", "score": 100.0}],
+    )
+    mux.tracker.on_input(b"\x15conf")
+    for cols, expected_badge in ((80, "⚙ CFG "), (60, "⚙ CFG "), (59, "⚙ "), (40, "⚙ ")):
+        mux.on_terminal_resize(24, cols)
+        raw = mux._last_rendered_frame
+        plain = _strip_ansi(raw)
+        assert plain.startswith(f"● {expected_badge}"), f"cols={cols}: {plain!r}"
+        assert pal.warning_sgr.encode() in raw
+
+    # L0_READONLY
+    _seed_spec36_candidates(
+        mux,
+        [{"command": "show ip route", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 100.0}],
+    )
+    mux.tracker.on_input(b"\x15sho")
+    mux.on_terminal_resize(24, 40)
+    assert _strip_ansi(mux._last_rendered_frame).startswith("● ⚡ ")
+    assert pal.success_sgr.encode() in mux._last_rendered_frame
+
+    # C. Ordered suffix degradation on overflowing commands
+    mux2, _ = _make_spec36_mux(cols=60, theme=pal)
+    mux2.update_copilot_state(persona="engineer", context_count=5, trust=False)
+    _seed_spec36_candidates(
+        mux2,
+        [
+            {"command": long_cmd, "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 100.0},
+            {"command": "show interfaces status", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 90.0},
+            {"command": "show interfaces description", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 80.0},
+            {"command": "show interfaces counters", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 70.0},
+        ],
+    )
+    mux2.enter()
+    mux2.tracker.on_input(b"sho")
+    mux2.on_terminal_resize(24, 56)
+    p56 = _strip_ansi(mux2._last_rendered_frame)
+    assert "(+3)" in p56 and "[^F]" in p56
+
+    mux2.on_terminal_resize(24, 55)
+    p55 = _strip_ansi(mux2._last_rendered_frame)
+    assert "(+3)" not in p55 and "[^F]" in p55
+
+    mux2.on_terminal_resize(24, 48)
+    p48 = _strip_ansi(mux2._last_rendered_frame)
+    assert "(+3)" not in p48 and "[^F]" in p48
+
+    # Cycled idx=1 preserves 2/4 [^F] at 48..55
+    _seed_spec36_candidates(
+        mux2,
+        [
+            {"command": "show interfaces status", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 100.0},
+            {"command": long_cmd, "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 90.0},
+            {"command": "show interfaces description", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 80.0},
+            {"command": "show interfaces counters", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 70.0},
+        ],
+    )
+    assert mux2.cycle_match(1) is True
+    mux2.on_terminal_resize(24, 52)
+    p52_cycled = _strip_ansi(mux2._last_rendered_frame)
+    assert "2/4 [^F]" in p52_cycled
+
+    # cols <= 47 drops both (+3) and [^F] when idx==0, preserves 2/4 when idx==1
+    mux2.on_terminal_resize(24, 47)
+    p47_cycled = _strip_ansi(mux2._last_rendered_frame)
+    assert "2/4" in p47_cycled and "[^F]" not in p47_cycled
+    assert mux2.cycle_match(-1) is True
+    _seed_spec36_candidates(
+        mux2,
+        [
+            {"command": long_cmd, "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 100.0},
+            {"command": "show interfaces status", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 90.0},
+            {"command": "show interfaces description", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 80.0},
+            {"command": "show interfaces counters", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 70.0},
+        ],
+    )
+    mux2.on_terminal_resize(24, 40)
+    p40_idx0 = _strip_ansi(mux2._last_rendered_frame)
+    assert "(+3)" not in p40_idx0 and "[^F]" not in p40_idx0
+
+    # Short fitting command ("reload") keeps full (+M) [^F] even at cols=40
+    _seed_spec36_candidates(
+        mux2,
+        [
+            {"command": "reload", "cli_mode": "exec", "risk_tier": "L2_DESTRUCTIVE", "score": 100.0},
+            {"command": "reload in 5", "cli_mode": "exec", "risk_tier": "L2_DESTRUCTIVE", "score": 90.0},
+        ],
+    )
+    mux2.tracker.on_input(b"\x15rel")
+    mux2.on_terminal_resize(24, 40)
+    p40_short = _strip_ansi(mux2._last_rendered_frame)
+    assert "reload (+1) [^F]" in p40_short
+
+
+def test_spec36_fold_suggestion_command_prefix_fuzzy_cjk_combining_and_casefold_counterexamples():
+    # 1. Long prefix (>9 cells) folds left and preserves ~9 tail cells + new suffix
+    long_cmd = "show interfaces gigabitethernet0/0/0 transceiver detail"
+    long_q = "show interfaces gigabitethernet0/0/0"
+    folded_full_suff = fold_suggestion_command(long_cmd, long_q, 30)
+    assert folded_full_suff == "…ernet0/0/0 transceiver detail"
+    assert display_width(folded_full_suff) <= 30
+
+    folded_clip_suff = fold_suggestion_command(long_cmd, long_q, 25)
+    assert folded_clip_suff.startswith("…rnet0/0/0 transceiver ")
+    assert folded_clip_suff.endswith("…")
+    assert display_width(folded_clip_suff) <= 25
+
+    # 2. Short prefix (<=9 cells) does NOT waste a cell on leading ellipsis
+    short_folded = fold_suggestion_command(long_cmd, "show in", 20)
+    assert not short_folded.startswith("…")
+    assert short_folded.endswith("…")
+    assert display_width(short_folded) <= 20
+
+    # 3. Substring / fuzzy centering: middle, near-start, near-end
+    mid = fold_suggestion_command(
+        "aaaa_bbbb_cccc_TARGET_dddd_eeee_ffff_gggg",
+        "TARGET",
+        20,
+    )
+    assert mid.startswith("…") and mid.endswith("…") and "TARGET" in mid
+    assert display_width(mid) <= 20
+
+    near_start = fold_suggestion_command(
+        "aa_TARGET_bbbb_cccc_dddd_eeee_ffff",
+        "TARGET",
+        20,
+    )
+    assert not near_start.startswith("…") and "TARGET" in near_start
+    assert display_width(near_start) <= 20
+
+    near_end = fold_suggestion_command(
+        "aaaa_bbbb_cccc_dddd_eeee_TARGET_ff",
+        "TARGET",
+        20,
+    )
+    assert near_end.startswith("…") and not near_end.endswith("…") and "TARGET" in near_end
+    assert display_width(near_end) <= 20
+
+    # 4. Counterexamples: CJK wide chars, emojis, NFD combining marks, Turkish İ casefold
+    cjk_cmd = "日本語テストコマンド名前空間確認実行結果"
+    cjk_q = "日本語テストコマンド"
+    for mw in range(65):
+        res_cjk = fold_suggestion_command(cjk_cmd, cjk_q, mw)
+        assert display_width(res_cjk) <= mw, f"CJK overflow at max_width={mw}: {res_cjk!r}"
+
+    emoji_cmd = "echo ⚠⚡🤖 status check complete output"
+    for mw in range(45):
+        res_em = fold_suggestion_command(emoji_cmd, "status", mw)
+        assert display_width(res_em) <= mw
+
+    # NFD combining mark "e\u0301" must NEVER be orphaned directly after "…"
+    nfd_cmd = "prefix_" + ("e\u0301" * 12) + "_suffix_tail"
+    for mw in range(50):
+        res_nfd = fold_suggestion_command(nfd_cmd, "suffix", mw)
+        assert display_width(res_nfd) <= mw
+        assert "…\u0301" not in res_nfd, f"orphan combining mark at mw={mw}: {res_nfd!r}"
+
+    # Unicode length-changing lowercase: 'İ' (len 1) -> 'i\u0307' (len 2)
+    turkish_cmd = "show İp interface İnterface gigabitethernet0/0/1 route"
+    for query in ("İp", "i\u0307p", "İP", "route", "interface"):
+        for mw in range(65):
+            res_tr = fold_suggestion_command(turkish_cmd, query, mw)
+            assert display_width(res_tr) <= mw
+
+    # Title-only match (query absent from cmd) falls back cleanly to head truncation
+    res_miss = fold_suggestion_command("show ip bgp summary neighbors advertised", "unrelated_title", 18)
+    assert not res_miss.startswith("…")
+    assert res_miss.endswith("…")
+    assert display_width(res_miss) <= 18
+
+    # ANSI / bidi control injection stripped before clustering/folding
+    dirty = "\x1b[31mshow\x1b[0m \u202eip\x07 route summary detail"
+    res_clean = fold_suggestion_command(dirty, "route", 20)
+    assert "\x1b" not in res_clean and "\u202e" not in res_clean and "\x07" not in res_clean
+    assert display_width(res_clean) <= 20
+
+    # Degenerate boundary inputs (empty command, max_width<=0, negative tail, query==command)
+    assert fold_suggestion_command("", "show", 20) == ""
+    assert fold_suggestion_command(long_cmd, long_q, 0) == ""
+    assert fold_suggestion_command(long_cmd, long_q, -5) == ""
+    exact_fold = fold_suggestion_command(long_cmd, long_cmd, 12, prefix_tail_cells=-3)
+    assert exact_fold.startswith("…") and display_width(exact_fold) <= 12
+
+
+def test_spec36_accept_injects_full_unfolded_command_and_resize_storm_anti_autowrap():
+    full_cmd = "show interfaces gigabitethernet0/0/0 transceiver detail"
+    mux, _ = _make_spec36_mux(cols=40)
+    _seed_spec36_candidates(
+        mux,
+        [{"command": full_cmd, "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 100.0}],
+    )
+    mux.enter()
+    mux.tracker.on_input(b"show interfaces gigabitethernet0/0/0")
+    mux.refresh_hud(force=True)
+    displayed = _strip_ansi(mux._last_rendered_frame)
+    assert "…" in displayed, f"expected folded display at cols=40: {displayed!r}"
+
+    # Accept payload MUST inject the exact full unfolded suffix (zero "…", zero CR/LF)
+    cand, idx, total = mux.get_active_match()
+    assert cand is not None and idx == 0 and total == 1
+    assert cand["command"] == full_cmd
+    payload = mux.tracker.build_accept_payload(cand["command"])
+    assert payload == b" transceiver detail"
+    assert "…".encode() not in payload
+    assert b"\r" not in payload and b"\n" not in payload
+
+    # Resize storm across active -> dormant -> active with adversarial context_count=10**30
+    mux.update_copilot_state(persona="architect", context_count=10**30, trust=True)
+    for cols in (120, 80, 65, 54, 42, 35, 45, 120):
+        mux.on_terminal_resize(24, cols)
+        if cols < 40:
+            assert mux.dormant_small_tty is True
+        else:
+            assert mux.dormant_small_tty is False
+            raw = mux._last_rendered_frame
+            assert display_width(_strip_ansi(raw)) <= cols - 1
+            assert raw.endswith(mux.palette.bce_tail)
+
+    # Direct synthetic _render_hud_line_locked() calls at extreme widths cols in (1, 2, 3, 40)
+    for cols in (1, 2, 3, 40):
+        with mux._lock:
+            mux.cols = cols
+            mux.tracker.cli_mode = "config"
+            raw_cfg = mux._render_hud_line_locked()
+            mux.tracker.cli_mode = "exec"
+            raw_exec = mux._render_hud_line_locked()
+        for raw in (raw_cfg, raw_exec):
+            assert display_width(_strip_ansi(raw)) <= max(1, cols - 1)
+            assert raw.endswith(mux.palette.bce_tail)

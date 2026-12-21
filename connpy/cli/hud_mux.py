@@ -1168,6 +1168,421 @@ display_width = _display_width
 truncate_to_width = _truncate_to_width
 
 
+def _split_display_clusters(text: str) -> list[tuple[str, int, int, int]]:
+    """Group text into grapheme-safe (cluster_text, width, cp_start, cp_end) tuples."""
+    clusters: list[tuple[str, int, int, int]] = []
+    for idx, ch in enumerate(text):
+        w = _char_cell_width(ch)
+        if w == 0 and clusters:
+            prev_txt, prev_w, prev_start, _prev_end = clusters[-1]
+            clusters[-1] = (prev_txt + ch, prev_w, prev_start, idx + 1)
+        else:
+            clusters.append((ch, w, idx, idx + 1))
+    return clusters
+
+
+def _truncate_clusters(
+    clusters: list[tuple[str, int, int, int]],
+    max_width: int,
+) -> str:
+    if max_width <= 0 or not clusters:
+        return ""
+    if sum(c[1] for c in clusters) <= max_width:
+        return "".join(c[0] for c in clusters)
+    if max_width == 1:
+        return "…"
+    cur = 0
+    parts: list[str] = []
+    for txt, w, _cs, _ce in clusters:
+        if cur + w > max_width - 1:
+            break
+        parts.append(txt)
+        cur += w
+    return "".join(parts) + "…"
+
+
+def _take_head_clusters(
+    clusters: list[tuple[str, int, int, int]],
+    max_width: int,
+) -> tuple[str, int]:
+    if max_width <= 0 or not clusters:
+        return "", 0
+    cur = 0
+    parts: list[str] = []
+    for txt, w, _cs, _ce in clusters:
+        if cur + w > max_width:
+            break
+        parts.append(txt)
+        cur += w
+    return "".join(parts), cur
+
+
+def _take_tail_clusters(
+    clusters: list[tuple[str, int, int, int]],
+    max_width: int,
+) -> tuple[str, int]:
+    if max_width <= 0 or not clusters:
+        return "", 0
+    cur = 0
+    parts: list[str] = []
+    for txt, w, _cs, _ce in reversed(clusters):
+        if cur + w > max_width:
+            break
+        parts.append(txt)
+        cur += w
+    parts.reverse()
+    return "".join(parts), cur
+
+
+def _find_ci_match_span(cmd: str, query: str) -> tuple[int, int] | None:
+    """Return Unicode-length-safe case-insensitive (start, end) codepoint span in cmd."""
+    if not query:
+        return None
+    if cmd.startswith(query):
+        return (0, len(query))
+    cmd_low = cmd.lower()
+    q_low = query.lower()
+    if not q_low:
+        return None
+    if len(cmd_low) == len(cmd) and len(q_low) == len(query):
+        pos = cmd_low.find(q_low)
+        return (pos, pos + len(query)) if pos != -1 else None
+    lowered_chars: list[str] = []
+    lower_to_orig: list[int] = []
+    for idx, ch in enumerate(cmd):
+        lc = ch.lower()
+        lowered_chars.append(lc)
+        lower_to_orig.extend([idx] * len(lc))
+    norm_cmd = "".join(lowered_chars)
+    pos = norm_cmd.find(q_low)
+    if pos == -1:
+        return None
+    end_pos = pos + len(q_low)
+    return (lower_to_orig[pos], lower_to_orig[end_pos - 1] + 1)
+
+
+def fold_suggestion_command(
+    command: str,
+    query: str,
+    max_width: int,
+    *,
+    prefix_tail_cells: int = 9,
+) -> str:
+    """Fold a suggestion command with prefix-tail preservation or substring centering."""
+    cmd = _sanitize_hud_text(command)
+    q = _sanitize_hud_text(query)
+    if max_width <= 0 or not cmd:
+        return ""
+    clusters = _split_display_clusters(cmd)
+    if sum(c[1] for c in clusters) <= max_width:
+        return cmd
+    if max_width == 1:
+        return "…"
+    if not q:
+        return _truncate_clusters(clusters, max_width)
+
+    span = _find_ci_match_span(cmd, q)
+    if span is None:
+        return _truncate_clusters(clusters, max_width)
+    orig_start, orig_end = span
+    c_start: int | None = None
+    c_end = 0
+    for ci, (_txt, _w, cs, ce) in enumerate(clusters):
+        if ce > orig_start and cs < orig_end:
+            if c_start is None:
+                c_start = ci
+            c_end = ci + 1
+    if c_start is None:
+        return _truncate_clusters(clusters, max_width)
+
+    if c_start == 0:
+        pref_c = clusters[:c_end]
+        suff_c = clusters[c_end:]
+        pref_w = sum(c[1] for c in pref_c)
+        suff_w = sum(c[1] for c in suff_c)
+        eff_tail = min(max(1, int(prefix_tail_cells)), max(1, (max_width - 1) // 2))
+        if pref_w <= eff_tail:
+            return _truncate_clusters(clusters, max_width)
+        if 1 + suff_w <= max_width and (max_width - 1 - suff_w) >= min(eff_tail, pref_w):
+            suff_s = "".join(c[0] for c in suff_c)
+            tail_s, _ = _take_tail_clusters(pref_c, max_width - 1 - suff_w)
+            return f"…{tail_s}{suff_s}"
+        tail_s, tail_w = _take_tail_clusters(pref_c, eff_tail)
+        rem_right = max(0, max_width - 1 - tail_w)
+        suff_fit = _truncate_clusters(suff_c, rem_right)
+        return f"…{tail_s}{suff_fit}"
+
+    before_c = clusters[:c_start]
+    match_c = clusters[c_start:c_end]
+    after_c = clusters[c_end:]
+    before_w = sum(c[1] for c in before_c)
+    match_w = sum(c[1] for c in match_c)
+    after_w = sum(c[1] for c in after_c)
+    match_s = "".join(c[0] for c in match_c)
+    after_s = "".join(c[0] for c in after_c)
+
+    if match_w >= max_width - 1:
+        return "…" + _truncate_clusters(match_c + after_c, max_width - 1)
+    if before_w <= (max_width - match_w) // 2 and before_w + match_w + 1 <= max_width:
+        return _truncate_clusters(clusters, max_width)
+    if 1 + match_w + after_w <= max_width:
+        left_s, _ = _take_tail_clusters(before_c, max_width - 1 - match_w - after_w)
+        return f"…{left_s}{match_s}{after_s}"
+    avail_ctx = max_width - 2 - match_w
+    left_s, left_used = _take_tail_clusters(before_c, avail_ctx // 2)
+    right_s, right_used = _take_head_clusters(after_c, avail_ctx - left_used)
+    if left_used + right_used < avail_ctx:
+        left_s, _ = _take_tail_clusters(before_c, avail_ctx - right_used)
+    return f"…{left_s}{match_s}{right_s}…"
+
+
+def _select_risk_badge(risk_tier: str, cols: int, pal: HudPalette) -> tuple[str, str]:
+    """Return responsive (badge_plain, badge_sgr) for a risk tier at terminal width cols."""
+    if risk_tier == "L2_DESTRUCTIVE":
+        if cols >= 80:
+            return "⚠ DESTRUCTIVE ", pal.bold_error_sgr
+        if cols >= 60:
+            return "⚠ DESTR ", pal.bold_error_sgr
+        return "⚠ ", pal.bold_error_sgr
+    if risk_tier == "L1_CONFIGURE":
+        if cols >= 60:
+            return "⚙ CFG ", pal.warning_sgr
+        return "⚙ ", pal.warning_sgr
+    if risk_tier == "L0_READONLY":
+        return "⚡ ", pal.success_sgr
+    return "", pal.fg_sgr
+
+
+def _format_suggestion_suffix(
+    *,
+    total: int,
+    idx: int,
+    accept_hint: str,
+    cols: int,
+    avail_after_badge: int,
+    cmd_w: int,
+) -> str:
+    """Apply ordered narrow-width suffix degradation for (+M)/k/N and [accept_hint]."""
+    count_full = (
+        f" {idx + 1}/{total}"
+        if (total > 1 and idx > 0)
+        else (f" (+{total - 1})" if total > 1 else "")
+    )
+    count_cycled = f" {idx + 1}/{total}" if (total > 1 and idx > 0) else ""
+    hint_full = f" [{accept_hint}]"
+    full_suffix = f"{count_full}{hint_full}"
+
+    if cmd_w + _display_width(full_suffix) <= avail_after_badge:
+        return full_suffix
+
+    if cols >= 56:
+        for cand in (full_suffix, f"{count_cycled}{hint_full}", hint_full, count_cycled, ""):
+            if avail_after_badge - _display_width(cand) >= 16:
+                return cand
+        return ""
+
+    if cols >= 48:
+        for cand in (f"{count_cycled}{hint_full}", hint_full, count_cycled, ""):
+            if avail_after_badge - _display_width(cand) >= 16:
+                return cand
+        return ""
+
+    if count_cycled and avail_after_badge - _display_width(count_cycled) >= 12:
+        return count_cycled
+    return ""
+
+
+def _render_takeover_zone3(
+    *,
+    cols: int,
+    max_vis: int,
+    anchor_w: int,
+    pal: HudPalette,
+    logging_active: bool,
+    incognito: bool,
+    history_enabled: bool,
+    copilot_trust: bool,
+    persona_short: str,
+    context_count: int,
+) -> tuple[str, str, int]:
+    """Render responsive Zone 3 right-hand block during active suggestion takeover."""
+    if cols < 55:
+        return "", "", 0
+    rst = pal.reset_span_sgr
+    persona_sgr = pal.architect_sgr if persona_short == "Arch" else pal.engineer_sgr
+    parts: list[tuple[str, str]] = []
+    if cols >= 120:
+        if logging_active:
+            parts.append(("📝LOG", pal.warning_sgr))
+        if incognito or not history_enabled:
+            parts.append(("🕶INC", pal.architect_sgr))
+        if copilot_trust:
+            parts.append(("⚡TRUST", pal.bold_warning_sgr))
+        parts.append((f"🤖{persona_short}({context_count})", persona_sgr))
+        z3_plain = " ".join(p[0] for p in parts)
+        z3_ansi = " ".join(f"{p[1]}{p[0]}{rst}" for p in parts)
+    elif cols >= 80:
+        if logging_active:
+            parts.append(("📝", pal.warning_sgr))
+        if incognito or not history_enabled:
+            parts.append(("🕶", pal.architect_sgr))
+        if copilot_trust:
+            parts.append(("⚡", pal.bold_warning_sgr))
+        parts.append((f"🤖{context_count}", persona_sgr))
+        z3_plain = "".join(p[0] for p in parts)
+        z3_ansi = "".join(f"{p[1]}{p[0]}{rst}" for p in parts)
+    else:
+        if copilot_trust:
+            parts.append(("⚡", pal.bold_warning_sgr))
+        parts.append((f"🤖{context_count}", persona_sgr))
+        z3_plain = "".join(p[0] for p in parts)
+        z3_ansi = "".join(f"{p[1]}{p[0]}{rst}" for p in parts)
+
+    z3_w = _display_width(z3_plain)
+    if z3_w > 0 and anchor_w + 1 + z3_w > max_vis:
+        return "", "", 0
+    return z3_plain, z3_ansi, z3_w
+
+
+def _render_non_takeover_zones(
+    *,
+    max_vis: int,
+    pal: HudPalette,
+    dot_color: str,
+    is_remote: bool,
+    node_label: str,
+    proto_label: str,
+    cli_mode: str,
+    logging_active: bool,
+    incognito: bool,
+    history_enabled: bool,
+    copilot_trust: bool,
+    persona_short: str,
+    context_count: int,
+) -> tuple[str, str, int, str, str, int]:
+    """Compute SGR-preserving Zone 1 & Zone 3 while protecting Zone 2 visibility floor."""
+    rst = pal.reset_span_sgr
+    persona_sgr = pal.architect_sgr if persona_short == "Arch" else pal.engineer_sgr
+
+    z1_parts: list[tuple[str, str, str]] = [("●", dot_color, rst)]
+    if is_remote:
+        z1_parts.append((" R", pal.bold_info_sgr, rst))
+    mode_badge = " CONF" if cli_mode == "config" else ""
+
+    z3_parts: list[tuple[str, str, str]] = []
+    if logging_active:
+        z3_parts.append(("📝LOG", pal.warning_sgr, rst))
+    if incognito or not history_enabled:
+        z3_parts.append(("🕶INC", pal.architect_sgr, rst))
+    if copilot_trust:
+        z3_parts.append(("⚡TRUST", pal.bold_warning_sgr, rst))
+    z3_parts.append((f"🤖{persona_short}({context_count})", persona_sgr, rst))
+
+    def _fmt_parts(parts: list[tuple[str, str, str]], sep: str = "") -> tuple[str, str]:
+        return sep.join(p[0] for p in parts), sep.join(f"{p[1]}{p[0]}{p[2]}" for p in parts)
+
+    def _build_z1_with_proto(head_p: str, head_a: str, node_s: str) -> tuple[str, str, int]:
+        if node_s:
+            p = f"{head_p} {node_s} {proto_label}{mode_badge}"
+            a = f"{head_a} \x1b[1m{node_s}\x1b[22m \x1b[2m{proto_label}\x1b[22m"
+        else:
+            p = f"{head_p} {proto_label}{mode_badge}"
+            a = f"{head_a} \x1b[2m{proto_label}\x1b[22m"
+        if mode_badge:
+            a += f"{pal.bold_warning_sgr}{mode_badge}{rst}"
+        return p, a, _display_width(p)
+
+    z1_head_plain, z1_head_ansi = _fmt_parts(z1_parts)
+    z1_plain, z1_ansi, z1_w = _build_z1_with_proto(z1_head_plain, z1_head_ansi, node_label)
+    z3_plain, z3_ansi = _fmt_parts(z3_parts, " ")
+    z3_w = _display_width(z3_plain)
+
+    min_z2 = min(16, max(12, max_vis // 3)) if max_vis >= 39 else max(0, max_vis // 3)
+
+    def _needed(w1: int, w3: int) -> int:
+        return w1 + (1 + min_z2 if min_z2 > 0 else 0) + (1 + w3 if w3 > 0 else 0)
+
+    # Step 1: Shorten node_label to >= 4 cells while keeping proto_label & full z3
+    if _needed(z1_w, z3_w) > max_vis:
+        fixed_z1 = _display_width(f"{z1_head_plain}  {proto_label}{mode_badge}")
+        avail_node = max_vis - (1 + min_z2 if min_z2 > 0 else 0) - (1 + z3_w if z3_w > 0 else 0) - fixed_z1
+        if avail_node >= 4:
+            short_node = _truncate_to_width(node_label, avail_node)
+            z1_plain, z1_ansi, z1_w = _build_z1_with_proto(z1_head_plain, z1_head_ansi, short_node)
+
+    # Step 2: Collapse secondary z3 badges to 🤖{persona_short}({N}) & re-fit node_label
+    if _needed(z1_w, z3_w) > max_vis:
+        z3_plain = f"🤖{persona_short}({context_count})"
+        z3_ansi = f"{persona_sgr}{z3_plain}{rst}"
+        z3_w = _display_width(z3_plain)
+        z1_plain, z1_ansi, z1_w = _build_z1_with_proto(z1_head_plain, z1_head_ansi, node_label)
+        if _needed(z1_w, z3_w) > max_vis:
+            fixed_z1 = _display_width(f"{z1_head_plain}  {proto_label}{mode_badge}")
+            avail_node = max_vis - (1 + min_z2 if min_z2 > 0 else 0) - (1 + z3_w if z3_w > 0 else 0) - fixed_z1
+            if avail_node >= 4:
+                short_node = _truncate_to_width(node_label, avail_node)
+                z1_plain, z1_ansi, z1_w = _build_z1_with_proto(z1_head_plain, z1_head_ansi, short_node)
+
+    # Step 3: Drop proto_label & compact CONF -> ⚙ before sacrificing node_label
+    if _needed(z1_w, z3_w) > max_vis:
+        is_cfg = cli_mode == "config"
+        head_variants: list[tuple[str, str]] = []
+        if is_cfg:
+            if is_remote:
+                head_variants.append((
+                    "●⚙ R",
+                    f"{dot_color}●{rst}{pal.bold_warning_sgr}⚙{rst}{pal.bold_info_sgr} R{rst}",
+                ))
+            head_variants.append(("●⚙", f"{dot_color}●{rst}{pal.bold_warning_sgr}⚙{rst}"))
+        else:
+            if is_remote:
+                head_variants.append(("● R", f"{dot_color}●{rst}{pal.bold_info_sgr} R{rst}"))
+            head_variants.append(("●", f"{dot_color}●{rst}"))
+
+        z1_budget = max_vis - (1 + min_z2 if min_z2 > 0 else 0) - (1 + z3_w if z3_w > 0 else 0)
+        chosen = False
+        for hp, ha in head_variants:
+            hw = _display_width(hp)
+            avail_node = z1_budget - hw - 1
+            if avail_node >= 3:
+                node_fit = _truncate_to_width(node_label, avail_node)
+                z1_plain = f"{hp} {node_fit}"
+                z1_ansi = f"{ha} \x1b[1m{node_fit}\x1b[22m"
+                z1_w = _display_width(z1_plain)
+                chosen = True
+                break
+        if not chosen:
+            hp, ha = head_variants[-1]
+            if _display_width(hp) <= max_vis:
+                z1_plain = hp
+                z1_ansi = ha
+                z1_w = _display_width(hp)
+            else:
+                z1_plain = "●"
+                z1_ansi = f"{dot_color}●{rst}"
+                z1_w = 1
+
+    # Step 4: Ultra-tight z3 fallback (e.g. huge context_count at cols=40)
+    if _needed(z1_w, z3_w) > max_vis:
+        z3_plain = f"🤖{context_count}"
+        z3_ansi = f"{persona_sgr}{z3_plain}{rst}"
+        z3_w = _display_width(z3_plain)
+    if _needed(z1_w, z3_w) > max_vis:
+        avail_z3 = max(0, max_vis - z1_w - (1 + min_z2 if min_z2 > 0 else 0) - 1)
+        z3_plain = _truncate_to_width(z3_plain, avail_z3)
+        z3_ansi = f"{persona_sgr}{z3_plain}{rst}" if z3_plain else ""
+        z3_w = _display_width(z3_plain)
+    if z1_w > max_vis:
+        z1_plain = _truncate_to_width(z1_plain, max_vis)
+        z1_ansi = f"{dot_color}{z1_plain}{rst}" if z1_plain else ""
+        z1_w = _display_width(z1_plain)
+        z3_plain = ""
+        z3_ansi = ""
+        z3_w = 0
+
+    return z1_plain, z1_ansi, z1_w, z3_plain, z3_ansi, z3_w
+
+
 def _trailing_marker_prefix_len(buf: bytes, start: int, markers: tuple[bytes, ...]) -> int:
     rem_len = len(buf) - start
     if rem_len <= 0:
@@ -2684,125 +3099,136 @@ class HudTerminalMux:
         pal = self.palette
         dot_color = pal.warning_sgr if self.fallback_used else pal.success_sgr
         rst = pal.reset_span_sgr
-
-        # Zone 1 segments: (plain_text, ansi_prefix, ansi_suffix)
-        z1_parts: list[tuple[str, str, str]] = [("●", dot_color, rst)]
-        if self.is_remote:
-            z1_parts.append((" R", pal.bold_info_sgr, rst))
-        node_label = _sanitize_hud_text(self.node_id) or "session"
-        proto_label = (
-            f"{self.os_alias}:{self.protocol}" if self.os_alias else self.protocol
-        )
-        mode_badge = " CONF" if self.tracker.cli_mode == "config" else ""
-
-        # Zone 3 segments (^Space lives exclusively in Zone 2 idle)
-        z3_parts: list[tuple[str, str, str]] = []
-        if self.logging_active:
-            z3_parts.append(("📝LOG", pal.warning_sgr, rst))
-        if self.incognito or not self.history_enabled:
-            z3_parts.append(("🕶INC", pal.architect_sgr, rst))
-        if self._copilot_trust:
-            z3_parts.append(("⚡TRUST", pal.bold_warning_sgr, rst))
         persona_short = "Arch" if self._copilot_persona.startswith("arch") else "Eng"
-        persona_sgr = pal.architect_sgr if persona_short == "Arch" else pal.engineer_sgr
-        z3_parts.append((f"🤖{persona_short}({self._copilot_context_count})", persona_sgr, rst))
 
-        def _fmt_parts(parts: list[tuple[str, str, str]], sep: str = "") -> tuple[str, str]:
-            plain_s = sep.join(p[0] for p in parts)
-            ansi_s = sep.join(f"{p[1]}{p[0]}{p[2]}" for p in parts)
-            return plain_s, ansi_s
+        # Classify active HUD mode upfront (strict precedence)
+        matches: list[dict[str, Any]] = []
+        idx = 0
+        if self.sanitizer.alt_screen_active:
+            mode = "alt_screen"
+        elif self.tracker.is_sensitive_or_echo_off:
+            mode = "sensitive"
+        elif self._copilot_status_msg:
+            mode = "copilot_status"
+        else:
+            matches, idx = self._current_matches_locked()
+            mode = "suggestion" if matches else "idle"
 
-        z1_head_plain, z1_head_ansi = _fmt_parts(z1_parts)
-        z1_plain = f"{z1_head_plain} {node_label} {proto_label}{mode_badge}"
-        z1_ansi = (
-            f"{z1_head_ansi} \x1b[1m{node_label}\x1b[22m \x1b[2m{proto_label}\x1b[22m"
-            + (f"{pal.bold_warning_sgr}{mode_badge}{rst}" if mode_badge else "")
+        # Unconditional left-anchored Zone 1 takeover whenever suggestions are active
+        if mode == "suggestion":
+            if self.tracker.cli_mode == "config":
+                if max_vis >= 3:
+                    anchor_plain = "●⚙ "
+                    anchor_ansi = f"{dot_color}●{rst}{pal.bold_warning_sgr}⚙{rst} "
+                elif max_vis == 2:
+                    anchor_plain = "●⚙"
+                    anchor_ansi = f"{dot_color}●{rst}{pal.bold_warning_sgr}⚙{rst}"
+                else:
+                    anchor_plain = "●"
+                    anchor_ansi = f"{dot_color}●{rst}"
+            else:
+                if max_vis >= 2:
+                    anchor_plain = "● "
+                    anchor_ansi = f"{dot_color}●{rst} "
+                else:
+                    anchor_plain = "●"
+                    anchor_ansi = f"{dot_color}●{rst}"
+            anchor_w = _display_width(anchor_plain)
+
+            _z3_plain, z3_ansi, z3_w = _render_takeover_zone3(
+                cols=self.cols,
+                max_vis=max_vis,
+                anchor_w=anchor_w,
+                pal=pal,
+                logging_active=self.logging_active,
+                incognito=self.incognito,
+                history_enabled=self.history_enabled,
+                copilot_trust=self._copilot_trust,
+                persona_short=persona_short,
+                context_count=self._copilot_context_count,
+            )
+            sug_budget = max(0, max_vis - anchor_w - (z3_w + 1 if z3_w > 0 else 0))
+
+            top = matches[idx]
+            tier = str(top.get("risk_tier") or "UNKNOWN_CMD")
+            cmd_clean = _sanitize_hud_text(top.get("command") or "")
+            badge, color = _select_risk_badge(tier, self.cols, pal)
+            badge_w = _display_width(badge)
+
+            if sug_budget <= 0:
+                sug_plain = ""
+                sug_ansi = ""
+            elif badge_w >= sug_budget:
+                sug_plain = _truncate_to_width(f"{badge}{cmd_clean}", sug_budget)
+                sug_ansi = f"{color}{sug_plain}{rst}"
+            else:
+                suffix = _format_suggestion_suffix(
+                    total=len(matches),
+                    idx=idx,
+                    accept_hint=self.hotkeys["accept"].display_hint,
+                    cols=self.cols,
+                    avail_after_badge=sug_budget - badge_w,
+                    cmd_w=_display_width(cmd_clean),
+                )
+                cmd_budget = max(0, sug_budget - badge_w - _display_width(suffix))
+                cmd_fit = fold_suggestion_command(cmd_clean, self.tracker.shadow_line, cmd_budget)
+                sug_plain = f"{badge}{cmd_fit}{suffix}"
+                sug_ansi = (
+                    f"{color}{badge}{cmd_fit}{rst}"
+                    + (f"{pal.dim_sgr}{suffix}{rst}" if suffix else "")
+                )
+
+            sug_w = _display_width(sug_plain)
+            pad_gap = max(0, max_vis - anchor_w - sug_w - z3_w)
+            assert anchor_w + sug_w + pad_gap + z3_w <= max_vis
+
+            line = f"{pal.bg_sgr}{pal.fg_sgr}{anchor_ansi}{sug_ansi}{' ' * pad_gap}{z3_ansi}"
+            return line.encode("utf-8") + pal.bce_tail
+
+        # Non-takeover 3-zone layout (alt_screen, sensitive, copilot_status, idle)
+        node_label = _sanitize_hud_text(self.node_id) or "session"
+        proto_label = f"{self.os_alias}:{self.protocol}" if self.os_alias else self.protocol
+        _z1_plain, z1_ansi, z1_w, _z3_plain, z3_ansi, z3_w = _render_non_takeover_zones(
+            max_vis=max_vis,
+            pal=pal,
+            dot_color=dot_color,
+            is_remote=self.is_remote,
+            node_label=node_label,
+            proto_label=proto_label,
+            cli_mode=self.tracker.cli_mode,
+            logging_active=self.logging_active,
+            incognito=self.incognito,
+            history_enabled=self.history_enabled,
+            copilot_trust=self._copilot_trust,
+            persona_short=persona_short,
+            context_count=self._copilot_context_count,
         )
-        z3_plain, z3_ansi = _fmt_parts(z3_parts, " ")
 
-        # Trim Zone 1 node_id then Zone 3 if viewport is very narrow
-        z1_w = _display_width(z1_plain)
-        z3_w = _display_width(z3_plain)
-        if z1_w + 1 + z3_w > max_vis:
-            avail_node = max(0, max_vis - z3_w - 1 - _display_width(f"{z1_head_plain}  {proto_label}{mode_badge}"))
-            short_node = _truncate_to_width(node_label, max(4, avail_node)) if avail_node >= 4 else ""
-            z1_plain = (
-                f"{z1_head_plain} {short_node} {proto_label}{mode_badge}"
-                if short_node
-                else f"{z1_head_plain} {proto_label}{mode_badge}"
-            )
-            z1_ansi = (
-                f"{z1_head_ansi} \x1b[1m{short_node}\x1b[22m \x1b[2m{proto_label}\x1b[22m"
-                if short_node
-                else f"{z1_head_ansi} \x1b[2m{proto_label}\x1b[22m"
-            )
-            if mode_badge:
-                z1_ansi += f"{pal.bold_warning_sgr}{mode_badge}{rst}"
-            z1_w = _display_width(z1_plain)
-
-        if z1_w + 1 + z3_w > max_vis:
-            z3_plain = f"🤖{persona_short}({self._copilot_context_count})"
-            z3_ansi = f"{persona_sgr}{z3_plain}{rst}"
-            z3_w = _display_width(z3_plain)
-        if z1_w + 1 + z3_w > max_vis:
-            z3_plain = _truncate_to_width(z3_plain, max(0, max_vis - z1_w - 1))
-            z3_ansi = f"{persona_sgr}{z3_plain}{rst}" if z3_plain else ""
-            z3_w = _display_width(z3_plain)
-        if z1_w > max_vis:
-            z1_plain = _truncate_to_width(z1_plain, max_vis)
-            z1_ansi = z1_plain
-            z1_w = _display_width(z1_plain)
-            z3_plain = ""
-            z3_ansi = ""
-            z3_w = 0
-
-        # Zone 2 elastic center budget
-        sep_left = 2 if max_vis - z1_w - z3_w >= 4 else 1 if max_vis - z1_w - z3_w >= 2 else 0
+        # Zone 2 elastic center budget (protect min_z2 visibility floor)
+        min_z2 = min(16, max(12, max_vis // 3)) if max_vis >= 39 else max(0, max_vis // 3)
+        rem_z2 = max_vis - z1_w - z3_w
+        sep_left = 2 if rem_z2 >= min_z2 + 4 else 1 if rem_z2 >= 2 else 0
         sep_right = sep_left if z3_w > 0 else 0
-        z2_budget = max(0, max_vis - z1_w - z3_w - sep_left - sep_right)
+        z2_budget = max(0, rem_z2 - sep_left - sep_right)
 
-        accept_hint = self.hotkeys["accept"].display_hint
         popup_hint = self.hotkeys["popup"].display_hint
         z2_plain = ""
         z2_ansi = ""
 
         if z2_budget > 0:
-            if self.sanitizer.alt_screen_active:
+            if mode == "alt_screen":
                 z2_plain = _truncate_to_width("🖥 Alt-Screen", z2_budget)
                 z2_ansi = f"{pal.info_sgr}{z2_plain}{rst}"
-            elif self.tracker.is_sensitive_or_echo_off:
+            elif mode == "sensitive":
                 z2_plain = _truncate_to_width("🔒 Entrada oculta", z2_budget)
                 z2_ansi = f"{pal.warning_sgr}{z2_plain}{rst}"
-            elif self._copilot_status_msg:
+            elif mode == "copilot_status":
                 z2_plain = _truncate_to_width(self._copilot_status_msg, z2_budget)
                 z2_ansi = f"{pal.warning_sgr}{z2_plain}{rst}"
             else:
-                matches, idx = self._current_matches_locked()
-                if matches:
-                    top = matches[idx]
-                    tier = str(top.get("risk_tier") or "UNKNOWN_CMD")
-                    cmd_clean = _sanitize_hud_text(top.get("command") or "")
-                    if tier == "L0_READONLY":
-                        badge, color = "⚡ ", pal.success_sgr
-                    elif tier == "L1_CONFIGURE":
-                        badge, color = "⚙ CFG ", pal.warning_sgr
-                    elif tier == "L2_DESTRUCTIVE":
-                        badge, color = "⚠ DESTRUCTIVE ", pal.bold_error_sgr
-                    else:
-                        badge, color = "", pal.fg_sgr
-                    count_txt = f" {idx + 1}/{len(matches)}" if len(matches) > 1 and idx > 0 else (f" (+{len(matches) - 1})" if len(matches) > 1 else "")
-                    suffix = f"{count_txt} [{accept_hint}]"
-                    fixed_w = _display_width(badge) + _display_width(suffix)
-                    if fixed_w < z2_budget:
-                        cmd_fit = _truncate_to_width(cmd_clean, z2_budget - fixed_w)
-                        z2_plain = f"{badge}{cmd_fit}{suffix}"
-                    else:
-                        z2_plain = _truncate_to_width(f"{badge}{cmd_clean}{suffix}", z2_budget)
-                    z2_ansi = f"{color}{z2_plain}{rst}"
-                else:
-                    idle = f"{popup_hint} Completions · ^Space Copilot"
-                    z2_plain = _truncate_to_width(idle, z2_budget)
-                    z2_ansi = f"{pal.dim_sgr}{z2_plain}{rst}"
+                idle = f"{popup_hint} Completions · ^Space Copilot"
+                z2_plain = _truncate_to_width(idle, z2_budget)
+                z2_ansi = f"{pal.dim_sgr}{z2_plain}{rst}"
 
         z2_w = _display_width(z2_plain)
         gap_total = max(0, max_vis - z1_w - z2_w - z3_w)
