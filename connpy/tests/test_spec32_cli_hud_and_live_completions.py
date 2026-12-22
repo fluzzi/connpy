@@ -1524,3 +1524,1076 @@ def test_spec40_cli_history_snippet_cisco_os_and_tab_choices(tmp_path: Path):
             assert expected_cisco_choices <= choices, (words, choices)
     finally:
         CompletionStoreHub.evict_all(drain=True)
+
+
+# =========================================================================
+# 10. SPEC-43: Multi-Buffer VT100 Emulator, Inline DECSTBM Pinning,
+#     Idempotent Row-R Clamp, Orphan DECSC/?2026h Liveness & HUD Trace
+# =========================================================================
+
+
+class _Spec43VT100Grid:
+    """Pure-Python multi-buffer VT100 emulator for deterministic SPEC-43 verification."""
+
+    def __init__(self, rows: int = 24, cols: int = 80, *, linux_unclamped_cud: bool = False) -> None:
+        self.rows = rows
+        self.cols = cols
+        self.linux_unclamped_cud = linux_unclamped_cud
+        self.normal_buf = [[" " for _ in range(cols)] for _ in range(rows)]
+        self.alt_buf = [[" " for _ in range(cols)] for _ in range(rows)]
+        self.in_alt = False
+        self.cur_row = 1  # 1-indexed
+        self.cur_col = 1  # 1-indexed
+        self.top_marg = 1
+        self.bot_marg = rows
+        self.decom = False
+        self.sync_active = False
+        # Per-screen independent DECSC slots matching xterm/VTE/Kitty
+        self.sc: list[tuple[int, int, bool]] = [(1, 1, False), (1, 1, False)]
+        self.scrollback: list[str] = []
+        self._buf = b""
+
+    @property
+    def buf(self) -> list[list[str]]:
+        return self.alt_buf if self.in_alt else self.normal_buf
+
+    def row_text(self, r_1idx: int) -> str:
+        return "".join(self.buf[r_1idx - 1])
+
+    def write_row(self, r_1idx: int, text: str) -> None:
+        row = self.buf[r_1idx - 1]
+        for idx, ch in enumerate(text[: self.cols]):
+            row[idx] = ch
+
+    def _scroll_up(self, top: int, bot: int, count: int = 1) -> None:
+        grid = self.buf
+        for _ in range(max(1, count)):
+            if not self.in_alt and top == 1:
+                self.scrollback.append("".join(grid[top - 1]))
+            for r in range(top - 1, bot - 1):
+                grid[r] = grid[r + 1]
+            grid[bot - 1] = [" " for _ in range(self.cols)]
+
+    def _scroll_down(self, top: int, bot: int, count: int = 1) -> None:
+        grid = self.buf
+        for _ in range(max(1, count)):
+            for r in range(bot - 1, top - 1, -1):
+                grid[r] = grid[r - 1]
+            grid[top - 1] = [" " for _ in range(self.cols)]
+
+    def _index(self) -> None:
+        if self.cur_row == self.bot_marg:
+            self._scroll_up(self.top_marg, self.bot_marg, 1)
+        elif self.cur_row < self.rows:
+            self.cur_row += 1
+
+    def _reverse_index(self) -> None:
+        if self.cur_row == self.top_marg:
+            self._scroll_down(self.top_marg, self.bot_marg, 1)
+        elif self.cur_row > 1:
+            self.cur_row -= 1
+
+    def _save_cursor(self) -> None:
+        slot = 1 if self.in_alt else 0
+        self.sc[slot] = (self.cur_row, self.cur_col, self.decom)
+
+    def _restore_cursor(self) -> None:
+        slot = 1 if self.in_alt else 0
+        sr, sc, sdecom = self.sc[slot]
+        self.cur_row = max(1, min(sr, self.rows))
+        self.cur_col = max(1, min(sc, self.cols))
+        self.decom = sdecom
+
+    def resize(self, new_rows: int, new_cols: int, *, reflow: bool = False) -> None:
+        old_rows = self.rows
+        self.rows = new_rows
+        self.cols = new_cols
+
+        def _resize_one(grid: list[list[str]], is_normal: bool) -> list[list[str]]:
+            if new_rows < old_rows:
+                drop = old_rows - new_rows
+                if reflow and is_normal:
+                    self.scrollback.extend("".join(r) for r in grid[:drop])
+                    return [list(r[:new_cols]) + [" "] * max(0, new_cols - len(r)) for r in grid[drop:]]
+                return [list(r[:new_cols]) + [" "] * max(0, new_cols - len(r)) for r in grid[:new_rows]]
+            out = [list(r[:new_cols]) + [" "] * max(0, new_cols - len(r)) for r in grid]
+            while len(out) < new_rows:
+                out.append([" " for _ in range(new_cols)])
+            return out
+
+        self.normal_buf = _resize_one(self.normal_buf, True)
+        self.alt_buf = _resize_one(self.alt_buf, False)
+        if new_rows < old_rows and reflow and not self.in_alt:
+            self.cur_row = max(1, self.cur_row - (old_rows - new_rows))
+        else:
+            self.cur_row = max(1, min(self.cur_row, new_rows))
+        self.cur_col = max(1, min(self.cur_col, new_cols))
+        self.bot_marg = new_rows if self.bot_marg >= old_rows else min(self.bot_marg, new_rows)
+        self.top_marg = min(self.top_marg, max(1, self.bot_marg - 1))
+        for idx in (0, 1):
+            sr, sc, sd = self.sc[idx]
+            self.sc[idx] = (max(1, min(sr, new_rows)), max(1, min(sc, new_cols)), sd)
+
+    def feed(self, data: bytes) -> None:
+        buf = self._buf + data
+        self._buf = b""
+        i = 0
+        n = len(buf)
+        while i < n:
+            b = buf[i]
+            if b == 0x1B:
+                if i + 1 >= n:
+                    self._buf = buf[i:]
+                    return
+                nxt = buf[i + 1]
+                if nxt == ord("7"):
+                    self._save_cursor()
+                    i += 2
+                    continue
+                if nxt == ord("8"):
+                    self._restore_cursor()
+                    i += 2
+                    continue
+                if nxt == ord("c"):
+                    self.in_alt = False
+                    self.normal_buf = [[" " for _ in range(self.cols)] for _ in range(self.rows)]
+                    self.alt_buf = [[" " for _ in range(self.cols)] for _ in range(self.rows)]
+                    self.cur_row, self.cur_col = 1, 1
+                    self.top_marg, self.bot_marg = 1, self.rows
+                    self.decom = False
+                    self.sync_active = False
+                    self.sc = [(1, 1, False), (1, 1, False)]
+                    i += 2
+                    continue
+                if nxt == ord("D"):
+                    self._index()
+                    i += 2
+                    continue
+                if nxt == ord("E"):
+                    self.cur_col = 1
+                    self._index()
+                    i += 2
+                    continue
+                if nxt == ord("M"):
+                    self._reverse_index()
+                    i += 2
+                    continue
+                if nxt == ord("]"):
+                    bel = buf.find(b"\x07", i + 2)
+                    st = buf.find(b"\x1b\\", i + 2)
+                    if bel != -1 and (st == -1 or bel < st):
+                        i = bel + 1
+                        continue
+                    if st != -1:
+                        i = st + 2
+                        continue
+                    self._buf = buf[i:]
+                    return
+                if nxt == ord("["):
+                    j = i + 2
+                    while j < n and 0x20 <= buf[j] <= 0x3F:
+                        j += 1
+                    if j >= n:
+                        self._buf = buf[i:]
+                        return
+                    params = buf[i + 2 : j]
+                    final = chr(buf[j])
+                    i = j + 1
+                    self._handle_csi(params, final)
+                    continue
+                i += 2
+                continue
+            if b == 0x0D:
+                self.cur_col = 1
+            elif b == 0x0A:
+                self._index()
+            elif b >= 0x20 and b != 0x7F:
+                ch = buf[i : i + 1].decode("latin1")
+                if b >= 0xC0:
+                    # Decode UTF-8 sequence if complete
+                    seq_len = 2 if (b & 0xE0) == 0xC0 else 3 if (b & 0xF0) == 0xE0 else 4
+                    if i + seq_len > n:
+                        self._buf = buf[i:]
+                        return
+                    ch = buf[i : i + seq_len].decode("utf-8", errors="replace")
+                    i += seq_len
+                    self.buf[self.cur_row - 1][self.cur_col - 1] = ch
+                    if self.cur_col < self.cols:
+                        self.cur_col += 1
+                    continue
+                self.buf[self.cur_row - 1][self.cur_col - 1] = ch
+                if self.cur_col < self.cols:
+                    self.cur_col += 1
+            i += 1
+
+    def _handle_csi(self, params: bytes, final: str) -> None:
+        if params == b"!" and final == "p":  # DECSTR
+            self.top_marg, self.bot_marg = 1, self.rows
+            self.decom = False
+            self.sync_active = False
+            self.sc[1 if self.in_alt else 0] = (1, 1, False)
+            return
+        if params.startswith(b"?") and final in ("h", "l"):
+            is_set = final == "h"
+            for part in params[1:].split(b";"):
+                if part == b"1049":
+                    if is_set:
+                        if not self.in_alt:
+                            self.sc[0] = (self.cur_row, self.cur_col, self.decom)
+                        self.in_alt = True
+                        self.alt_buf = [[" " for _ in range(self.cols)] for _ in range(self.rows)]
+                        self.top_marg, self.bot_marg = 1, self.rows
+                    else:
+                        self.in_alt = False
+                        sr, sc, sd = self.sc[0]
+                        self.cur_row = max(1, min(sr, self.rows))
+                        self.cur_col = max(1, min(sc, self.cols))
+                        self.decom = sd
+                        self.top_marg, self.bot_marg = 1, self.rows
+                elif part in (b"47", b"1047"):
+                    self.in_alt = is_set
+                    if is_set and part == b"1047":
+                        self.alt_buf = [[" " for _ in range(self.cols)] for _ in range(self.rows)]
+                    self.top_marg, self.bot_marg = 1, self.rows
+                elif part == b"2026":
+                    self.sync_active = is_set
+                elif part == b"6":
+                    self.decom = is_set
+            return
+        if final == "m" or final == "n":
+            return
+        if params == b"" and final == "s":
+            self._save_cursor()
+            return
+        if params == b"" and final == "u":
+            self._restore_cursor()
+            return
+        if final == "r" and all(c in b"0123456789;" for c in params):
+            parts = params.split(b";") if params else []
+            top = int(parts[0]) if parts and parts[0] else 1
+            bot = int(parts[1]) if len(parts) > 1 and parts[1] else self.rows
+            top = max(1, top)
+            bot = min(self.rows, bot) if bot > 0 else self.rows
+            if top < bot:
+                self.top_marg, self.bot_marg = top, bot
+                self.cur_row = self.top_marg if self.decom else 1
+                self.cur_col = 1
+            return
+        if final in ("H", "f") and all(c in b"0123456789;" for c in params):
+            parts = params.split(b";") if params else []
+            r = int(parts[0]) if parts and parts[0] else 1
+            c = int(parts[1]) if len(parts) > 1 and parts[1] else 1
+            if self.decom:
+                self.cur_row = max(self.top_marg, min(self.top_marg + max(1, r) - 1, self.bot_marg))
+            else:
+                self.cur_row = max(1, min(r, self.rows))
+            self.cur_col = max(1, min(c, self.cols))
+            return
+        if final == "d" and all(c in b"0123456789;" for c in params):
+            r = int(params.split(b";", 1)[0]) if params else 1
+            self.cur_row = max(1, min(max(1, r), self.rows))
+            return
+        if final == "A" and all(c in b"0123456789" for c in params):
+            amt = max(1, int(params)) if params else 1
+            self.cur_row = max(1, self.cur_row - amt)
+            return
+        if final == "B" and all(c in b"0123456789" for c in params):
+            amt = max(1, int(params)) if params else 1
+            limit = self.rows if (self.linux_unclamped_cud or self.cur_row > self.bot_marg) else self.bot_marg
+            self.cur_row = min(limit, self.cur_row + amt)
+            return
+        if final == "E" and all(c in b"0123456789" for c in params):
+            amt = max(1, int(params)) if params else 1
+            limit = self.rows if (self.linux_unclamped_cud or self.cur_row > self.bot_marg) else self.bot_marg
+            self.cur_row = min(limit, self.cur_row + amt)
+            self.cur_col = 1
+            return
+        if final == "e" and all(c in b"0123456789" for c in params):
+            amt = max(1, int(params)) if params else 1
+            limit = self.rows if (self.linux_unclamped_cud or self.cur_row > self.bot_marg) else self.bot_marg
+            self.cur_row = min(limit, self.cur_row + amt)
+            return
+        if final == "L" and all(c in b"0123456789" for c in params):
+            amt = max(1, int(params)) if params else 1
+            if self.top_marg <= self.cur_row <= self.bot_marg:
+                self._scroll_down(self.cur_row, self.bot_marg, amt)
+            return
+        if final == "M" and all(c in b"0123456789" for c in params):
+            amt = max(1, int(params)) if params else 1
+            if self.top_marg <= self.cur_row <= self.bot_marg:
+                self._scroll_up(self.cur_row, self.bot_marg, amt)
+            return
+        if final == "S" and all(c in b"0123456789" for c in params):
+            amt = max(1, int(params)) if params else 1
+            self._scroll_up(self.top_marg, self.bot_marg, amt)
+            return
+        if final == "T" and all(c in b"0123456789" for c in params):
+            amt = max(1, int(params)) if params else 1
+            self._scroll_down(self.top_marg, self.bot_marg, amt)
+            return
+        if final == "K":
+            mode = int(params) if params.isdigit() else 0
+            row = self.buf[self.cur_row - 1]
+            if mode == 2:
+                self.buf[self.cur_row - 1] = [" " for _ in range(self.cols)]
+            elif mode == 1:
+                for c in range(self.cur_col):
+                    row[c] = " "
+            else:
+                for c in range(self.cur_col - 1, self.cols):
+                    row[c] = " "
+            return
+        if final == "J":
+            body = params[1:] if params.startswith(b"?") else params
+            mode = int(body) if body.isdigit() else 0
+            if mode in (2, 3):
+                for r in range(self.rows):
+                    self.buf[r] = [" " for _ in range(self.cols)]
+            elif mode == 0:
+                for c in range(self.cur_col - 1, self.cols):
+                    self.buf[self.cur_row - 1][c] = " "
+                for r in range(self.cur_row, self.rows):
+                    self.buf[r] = [" " for _ in range(self.cols)]
+            elif mode == 1:
+                for r in range(self.cur_row - 1):
+                    self.buf[r] = [" " for _ in range(self.cols)]
+                for c in range(self.cur_col):
+                    self.buf[self.cur_row - 1][c] = " "
+
+
+@pytest.mark.parametrize("linux_unclamped", [False, True], ids=["vt510", "linux_vt"])
+@pytest.mark.parametrize("split_mode", ["whole", "byte"], ids=["whole", "1byte"])
+@pytest.mark.parametrize("start_row", [1, 10], ids=["row1", "row10"])
+def test_spec43_repro1_decstr_cud_pins_hud_and_preserves_col(
+    linux_unclamped: bool, split_mode: str, start_row: int
+) -> None:
+    frames: list[bytes] = []
+    mux = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="pe1",
+        protocol="ssh",
+        write_fn=lambda _f, mv: (frames.append(bytes(mv)), len(mv))[1],
+    )
+    emu = _Spec43VT100Grid(24, 80, linux_unclamped_cud=linux_unclamped)
+    mux.enter()
+    emu.feed(b"".join(frames))
+    frames.clear()
+
+    emu.feed(f"\x1b[{start_row};12H".encode("ascii"))
+    payload = b"\x1b[!p\x1b[999B=== PISO LA BARRA ===\r\n\r\n\r\nuser@host:~$ "
+    if split_mode == "whole":
+        mux.write_remote_output(payload)
+    else:
+        for ch in payload:
+            mux.write_remote_output(bytes([ch]))
+    out = b"".join(frames)
+    assert b"\x1b[23d" in out
+    emu.feed(out)
+    assert "pe1" in emu.row_text(24)
+    assert "PISO LA BARRA" not in emu.row_text(24)
+    assert "user@host:~$" in emu.row_text(23)
+    assert emu.cur_row <= 23
+    assert emu.bot_marg == 23
+
+
+@pytest.mark.parametrize("split_mode", ["whole", "byte"], ids=["whole", "1byte"])
+def test_spec43_repro2_ris_cud_inline_repin(split_mode: str) -> None:
+    frames: list[bytes] = []
+    mux = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="pe2",
+        protocol="ssh",
+        write_fn=lambda _f, mv: (frames.append(bytes(mv)), len(mv))[1],
+    )
+    emu = _Spec43VT100Grid(24, 80, linux_unclamped_cud=True)
+    mux.enter()
+    emu.feed(b"".join(frames))
+    frames.clear()
+
+    payload = b"\x1bc\x1b[999B=== TRAS RIS ===\r\n\r\n\r\nuser@host:~$ "
+    if split_mode == "whole":
+        mux.write_remote_output(payload)
+    else:
+        for ch in payload:
+            mux.write_remote_output(bytes([ch]))
+    out = b"".join(frames)
+    assert b"\x1bc\x1b[1;23r\x1b[?6l" in out
+    emu.feed(out)
+    assert "pe2" in emu.row_text(24)
+    assert "TRAS RIS" not in emu.row_text(24)
+    assert emu.cur_row <= 23
+    assert emu.bot_marg == 23
+
+
+@pytest.mark.parametrize("exit_mode", ["47", "1047"], ids=["rmcup_47", "rmcup_1047"])
+@pytest.mark.parametrize("split_mode", ["whole", "byte"], ids=["whole", "1byte"])
+@pytest.mark.parametrize("fire_stale_defer", [False, True], ids=["fresh_defer", "stale_defer"])
+def test_spec43_repro3_alt_screen_atomic_sync_and_post_ttl_rmcup_1byte(
+    exit_mode: str, split_mode: str, fire_stale_defer: bool
+) -> None:
+    now = [100.0]
+    timers: list = []
+    frames: list[bytes] = []
+    mux = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="pe3",
+        protocol="ssh",
+        clock=lambda: now[0],
+        timer_scheduler=lambda delay, cb: (timers.append((delay, cb)), lambda: None)[1],
+        write_fn=lambda _f, mv: (frames.append(bytes(mv)), len(mv))[1],
+    )
+    emu = _Spec43VT100Grid(24, 80, linux_unclamped_cud=True)
+    mux.enter()
+    emu.feed(b"".join(frames))
+    frames.clear()
+
+    # Part A: ?1049h + CUD + ?1049l + atomic ?2026h preservation across ?1049h
+    mux.write_remote_output(b"\x1b[?2026h\x1b[?1049h\x1b[999B=== ALT SCREEN ===\r\n\r\n\r\n")
+    assert mux.sanitizer.remote_sync_output_active is True
+    assert mux.alt_screen_active is True
+    mux.write_remote_output(b"\x1b[?2026l")
+    assert mux.sanitizer.remote_sync_output_active is False
+    emu.feed(b"".join(frames))
+    assert "Alt-Screen" in emu.row_text(24)
+    assert emu.cur_row <= 23
+    assert emu.bot_marg == 23
+    frames.clear()
+    mux.write_remote_output(b"\x1b[?1049l")
+    emu.feed(b"".join(frames))
+    assert mux.alt_screen_active is False
+    assert emu.bot_marg == 23
+    frames.clear()
+
+    # Part B: Post-TTL legacy ?47l\x1b8 / ?1047l\x1b8 (whole & 1-byte split!) preserves sc[0]=(14, 7)
+    emu.feed(b"\x1b[14;7H")
+    mux.write_remote_output(f"\x1b7\x1b[?{exit_mode}h".encode("ascii"))
+    emu.feed(b"".join(frames))
+    assert emu.sc[0][:2] == (14, 7)
+    frames.clear()
+
+    # Advance well past DECSC_ORPHAN_TTL_SECONDS (0.250s)
+    now[0] += 10.0
+    if fire_stale_defer:
+        # Simulate a stale _decsc_defer_since older than MAX_DECSC_DEFER_SECONDS (0.500s)
+        mux._decsc_defer_since = now[0] - 1.0
+        mux._hud_dirty = True
+
+    rmcup = f"\x1b[2J\x1b[?{exit_mode}l\x1b8".encode("ascii")
+    if split_mode == "whole":
+        mux.write_remote_output(rmcup)
+    else:
+        for ch in rmcup:
+            mux.write_remote_output(bytes([ch]))
+    out = b"".join(frames)
+    # Never emit DECSC (\x1b7) between ?47l/?1047l and \x1b8
+    exit_seq = f"\x1b[?{exit_mode}l".encode("ascii")
+    pos_exit = out.index(exit_seq)
+    pos_rc = out.index(b"\x1b8", pos_exit)
+    assert b"\x1b7" not in out[pos_exit:pos_rc]
+    emu.feed(out)
+    assert (emu.cur_row, emu.cur_col) == (14, 7)
+    assert mux.alt_screen_active is False
+    assert emu.bot_marg == 23
+
+
+def test_spec43_orphan_47l_without_decrc_recovers_after_ttl() -> None:
+    now = [200.0]
+    timers: list = []
+    frames: list[bytes] = []
+    mux = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="pe47",
+        protocol="ssh",
+        clock=lambda: now[0],
+        timer_scheduler=lambda delay, cb: (timers.append((delay, cb)), lambda: None)[1],
+        write_fn=lambda _f, mv: (frames.append(bytes(mv)), len(mv))[1],
+    )
+    mux.enter()
+    mux.write_remote_output(b"\x1b7\x1b[?47h")
+    now[0] += 5.0
+    frames.clear()
+    for ch in b"\x1b[2J\x1b[?47l":
+        mux.write_remote_output(bytes([ch]))
+    assert mux.alt_screen_active is False
+    assert mux.sanitizer.deferred_repaint_after_decrc is True
+    # No \x1b8 arrives; advance past 0.250s TTL and fire timer
+    now[0] += 0.260
+    frames.clear()
+    timers[-1][1]()
+    assert b"pe47" in b"".join(frames)
+    assert mux._hud_dirty is False
+
+
+def test_spec43_repro4_decsc_ed_orphan_and_antistarvation_and_ephemeral_dirty() -> None:
+    # (a) Orphan recovery via timer AND direct post-TTL write/refresh without timer
+    for via_timer in (True, False):
+        now = [50.0]
+        timers: list = []
+        frames: list[bytes] = []
+        mux = HudTerminalMux(
+            stdout_fd=1,
+            rows=24,
+            cols=80,
+            node_id="pe4",
+            protocol="ssh",
+            clock=lambda _n=now: _n[0],
+            timer_scheduler=lambda delay, cb, _t=timers: (_t.append((delay, cb)), lambda: None)[1],
+            write_fn=lambda _f, mv, _fr=frames: (_fr.append(bytes(mv)), len(mv))[1],
+        )
+        mux.enter()
+        frames.clear()
+        burst = b"\x1b7\x1b[2J\x1b[H" + "".join(f"{k}\r\n" for k in range(1, 61)).encode("ascii")
+        mux.write_remote_output(burst)
+        assert mux.sanitizer.deferred_repaint_after_decrc is True
+        assert mux._hud_dirty is True
+        now[0] += 0.260
+        frames.clear()
+        if via_timer:
+            timers[-1][1]()
+        else:
+            mux.refresh_hud(force=False)
+        assert b"pe4" in b"".join(frames)
+        assert mux._hud_dirty is False
+
+    # (b) Repeated orphan \x1b7 every 0.100s cannot starve past MAX_DECSC_DEFER_SECONDS (0.500s)
+    now2 = [10.0]
+    timers2: list = []
+    frames2: list[bytes] = []
+    mux2 = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="starve",
+        protocol="ssh",
+        clock=lambda: now2[0],
+        timer_scheduler=lambda delay, cb: (timers2.append((delay, cb)), lambda: None)[1],
+        write_fn=lambda _f, mv: (frames2.append(bytes(mv)), len(mv))[1],
+    )
+    mux2.enter()
+    frames2.clear()
+    for step in range(5):
+        mux2.write_remote_output(b"\x1b7\x1b[2J")
+        if step < 4:
+            now2[0] += 0.100
+    now2[0] += 0.110  # Total elapsed >= 0.500s from first defer
+    frames2.clear()
+    mux2.write_remote_output(b"x")
+    assert b"starve" in b"".join(frames2)
+    assert mux2.sanitizer.remote_cursor_saved is False
+
+    # (c) Ephemeral res.need_repaint under DECSC latches _hud_dirty
+    now3 = [10.0]
+    frames3: list[bytes] = []
+    mux3 = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="ephem",
+        protocol="ssh",
+        clock=lambda: now3[0],
+        write_fn=lambda _f, mv: (frames3.append(bytes(mv)), len(mv))[1],
+    )
+    mux3.enter()
+    mux3.write_remote_output(b"\x1b7")
+    mux3.write_remote_output(b"\x1b[1;24r")
+    assert mux3._hud_dirty is True
+    now3[0] += 0.260
+    frames3.clear()
+    mux3.refresh_hud(force=False)
+    assert b"ephem" in b"".join(frames3)
+
+
+def test_spec43_reflow_vs_nonreflow_vertical_shrink_and_alt_screen_shrink() -> None:
+    # (a) Modern reflow terminal: \x1bD\x1b[A is an exact identity on (19, 9)
+    frames_r: list[bytes] = []
+    mux_r = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="reflow",
+        write_fn=lambda _f, mv: (frames_r.append(bytes(mv)), len(mv))[1],
+    )
+    emu_r = _Spec43VT100Grid(24, 80)
+    mux_r.enter()
+    emu_r.feed(b"".join(frames_r))
+    emu_r.write_row(18, "L18")
+    emu_r.write_row(19, "L19")
+    emu_r.write_row(23, "PROMPT$ ")
+    emu_r.cur_row, emu_r.cur_col = 23, 9
+    frames_r.clear()
+    emu_r.resize(20, 80, reflow=True)
+    assert (emu_r.cur_row, emu_r.cur_col) == (19, 9)
+    assert emu_r.bot_marg == 20
+    assert mux_r.on_terminal_resize(20, 80) == (19, 80)
+    out_r = b"".join(frames_r)
+    assert b"\x1bD\x1b[A" in out_r
+    emu_r.feed(out_r)
+    assert (emu_r.cur_row, emu_r.cur_col) == (19, 9)
+    assert emu_r.row_text(14).startswith("L18")
+    assert "reflow" in emu_r.row_text(20)
+
+    # (b) Non-reflow clamping terminal: \x1bD\x1b[A lifts cursor + prompt from row 20 -> row 19
+    frames_n: list[bytes] = []
+    mux_n = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="nonref",
+        write_fn=lambda _f, mv: (frames_n.append(bytes(mv)), len(mv))[1],
+    )
+    emu_n = _Spec43VT100Grid(24, 80)
+    mux_n.enter()
+    emu_n.feed(b"".join(frames_n))
+    emu_n.write_row(20, "PROMPT$ ")
+    emu_n.cur_row, emu_n.cur_col = 20, 9
+    frames_n.clear()
+    emu_n.resize(20, 80, reflow=False)
+    assert (emu_n.cur_row, emu_n.cur_col) == (20, 9)
+    assert mux_n.on_terminal_resize(20, 80) == (19, 80)
+    out_n = b"".join(frames_n)
+    assert b"\x1bD\x1b[A" in out_n
+    emu_n.feed(out_n)
+    assert (emu_n.cur_row, emu_n.cur_col) == (19, 9)
+    assert emu_n.row_text(19).startswith("PROMPT$ ")
+    assert "nonref" in emu_n.row_text(20)
+    emu_n.feed(b"ls")
+    assert emu_n.row_text(19).startswith("PROMPT$ ls")
+    assert "nonref" in emu_n.row_text(20)
+
+    # (c) Shrink during Alt-Screen followed by ?1049l emits \x1bD\x1b[A
+    frames_a: list[bytes] = []
+    mux_a = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="altshr",
+        write_fn=lambda _f, mv: (frames_a.append(bytes(mv)), len(mv))[1],
+    )
+    mux_a.enter()
+    mux_a.write_remote_output(b"\x1b[?1049h")
+    mux_a.on_terminal_resize(20, 80)
+    assert mux_a.sanitizer.normal_screen_shrunk_in_alt is True
+    frames_a.clear()
+    mux_a.write_remote_output(b"\x1b[?1049l")
+    assert b"\x1b[?1049l\x1bD\x1b[A" in b"".join(frames_a)
+    assert mux_a.sanitizer.normal_screen_shrunk_in_alt is False
+
+
+def test_spec43_sync_2026h_orphan_liveness_decsc_dormant_and_modal() -> None:
+    # (a) Unclosed ?2026h expires & writes ?2026l even while decsc_blocking is True
+    now_a = [0.0]
+    sync_timers_a: list = []
+    frames_a: list[bytes] = []
+    mux_a = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="synca",
+        clock=lambda: now_a[0],
+        timer_scheduler=lambda delay, cb: (sync_timers_a.append((delay, cb)), lambda: None)[1],
+        write_fn=lambda _f, mv: (frames_a.append(bytes(mv)), len(mv))[1],
+    )
+    mux_a.enter()
+    mux_a.write_remote_output(b"\x1b[?2026h")
+    now_a[0] = 0.100
+    mux_a.write_remote_output(b"\x1b7partial")
+    now_a[0] = 0.250
+    frames_a.clear()
+    # First timer registered is sync timer (0.250s from t=0.0)
+    sync_timers_a[0][1]()
+    assert b"\x1b[?2026l" in b"".join(frames_a)
+    assert mux_a._pending_sync_close is False
+    assert mux_a.sanitizer.remote_cursor_saved is True
+
+    # (b) Unclosed ?2026h while in < 8x40 dormant mode + active -> dormant teardown
+    now_b = [0.0]
+    timers_b: list = []
+    frames_b: list[bytes] = []
+    mux_b = HudTerminalMux(
+        stdout_fd=1,
+        rows=6,
+        cols=80,
+        node_id="syncb",
+        clock=lambda: now_b[0],
+        timer_scheduler=lambda delay, cb: (timers_b.append((delay, cb)), lambda: None)[1],
+        write_fn=lambda _f, mv: (frames_b.append(bytes(mv)), len(mv))[1],
+    )
+    mux_b.enter()
+    mux_b.write_remote_output(b"\x1b[?2026h")
+    now_b[0] = 0.260
+    frames_b.clear()
+    timers_b[-1][1]()
+    assert b"\x1b[?2026l" in b"".join(frames_b)
+    assert mux_b._pending_sync_close is False
+
+    # (c) Unclosed ?2026h inside modal backlog arms sync timer on resume_from_modal
+    now_c = [0.0]
+    timers_c: list = []
+    frames_c: list[bytes] = []
+    mux_c = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="syncc",
+        clock=lambda: now_c[0],
+        timer_scheduler=lambda delay, cb: (timers_c.append((delay, cb)), lambda: None)[1],
+        write_fn=lambda _f, mv: (frames_c.append(bytes(mv)), len(mv))[1],
+    )
+    mux_c.enter()
+    mux_c.suspend_for_modal(reset_scroll_region=False)
+    mux_c.write_remote_output(b"\x1b[?2026hFRAME")
+    timers_c.clear()
+    mux_c.resume_from_modal()
+    assert mux_c.sanitizer.remote_sync_output_active is True
+    assert timers_c
+    now_c[0] = 0.260
+    frames_c.clear()
+    timers_c[-1][1]()
+    assert b"\x1b[?2026l" in b"".join(frames_c)
+
+
+def test_spec43_il_dl_su_sd_ed3_submargin_and_private_csi() -> None:
+    san = HudStreamSanitizer(24, 80)
+    # Single-integer IL/DL/SU/SD clamp to <= 23 and request repaint
+    for seq_ch in (b"L", b"M", b"S", b"T"):
+        res = san.sanitize(b"\x1b[999" + seq_ch)
+        assert res.data == b"\x1b[23" + seq_ch
+        assert res.need_repaint is True
+        assert res.saw_vertical_jump is True
+
+    # ED 3, ED 1, leading zeros, selective ?2J repaint
+    for ed in (b"\x1b[3J", b"\x1b[1J", b"\x1b[02J", b"\x1b[?2J"):
+        assert san.sanitize(ed).need_repaint is True
+
+    # Private/multi-param S/T pass through untouched
+    assert san.sanitize(b"\x1b[?1;1;0S").data == b"\x1b[?1;1;0S"
+    assert san.sanitize(b"\x1b[1;2;3;4;5T").data == b"\x1b[1;2;3;4;5T"
+
+    # Sub-margin \x1b[5;15r preserved across repaint and CUD clamps to \x1b[22B
+    frames: list[bytes] = []
+    mux = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="subm",
+        write_fn=lambda _f, mv: (frames.append(bytes(mv)), len(mv))[1],
+    )
+    emu = _Spec43VT100Grid(24, 80)
+    mux.enter()
+    emu.feed(b"".join(frames))
+    frames.clear()
+    mux.write_remote_output(b"\x1b[5;15r\x1b[999B")
+    out = b"".join(frames)
+    assert b"\x1b[22B" in out
+    assert b"\x1b[5;15r" in out
+    emu.feed(out)
+    assert (emu.top_marg, emu.bot_marg) == (5, 15)
+    assert emu.cur_row == 15
+
+
+def test_spec43_hud_trace_security_fifo_and_redaction(tmp_path: Path, monkeypatch) -> None:
+    import stat as _stat
+
+    # 1. Unset env var -> _trace_sink is None
+    monkeypatch.delenv("CONNPY_HUD_TRACE", raising=False)
+    mux_off = HudTerminalMux(stdout_fd=1, rows=24, cols=80, write_fn=lambda _f, mv: len(mv))
+    assert mux_off._trace_sink is None
+    mux_off.leave()
+
+    # 2. Valid file -> mode 0o600, JSONL, closed on leave() and __del__
+    trace_file = tmp_path / "hud.jsonl"
+    mux_on = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="tr",
+        trace_path=trace_file,
+        write_fn=lambda _f, mv: len(mv),
+    )
+    assert mux_on._trace_sink is not None
+    fd_num = mux_on._trace_sink._fd
+    assert _stat.S_IMODE(os.fstat(fd_num).st_mode) == 0o600
+    mux_on.enter()
+    mux_on.tracker.is_sensitive_or_echo_off = True
+    mux_on.write_remote_output(b"SUPER_SECRET_PW")
+    # Transition chunk: was_sensitive_before=True clears to False via prompt
+    mux_on.tracker.is_sensitive_or_echo_off = False
+    with patch.object(mux_on.tracker, "is_sensitive_or_echo_off", True):
+        mux_on.write_scroll_region_output(b"OVERLAY_SECRET")
+        mux_on.refresh_hud(force=True)
+    mux_on.leave()
+    with pytest.raises(OSError):
+        os.fstat(fd_num)
+    raw_log = trace_file.read_text(encoding="utf-8")
+    assert "SUPER_SECRET_PW" not in raw_log
+    assert "OVERLAY_SECRET" not in raw_log
+    assert "<redacted:sensitive>" in raw_log
+    records = [json.loads(ln) for ln in raw_log.splitlines() if ln.strip()]
+    assert {r["event"] for r in records} >= {"enter", "remote_out", "scroll_overlay", "refresh"}
+
+    # __del__ closes fd even without leave()
+    del_file = tmp_path / "hud_del.jsonl"
+    mux_del = HudTerminalMux(stdout_fd=1, rows=24, cols=80, trace_path=del_file, write_fn=lambda _f, mv: len(mv))
+    del_fd = mux_del._trace_sink._fd
+    del mux_del
+    with pytest.raises(OSError):
+        os.fstat(del_fd)
+
+    # 3. Readerless FIFO counterexample: completes immediately without blocking
+    fifo_path = tmp_path / "trace.fifo"
+    os.mkfifo(fifo_path)
+    t0 = time.monotonic()
+    mux_fifo = HudTerminalMux(stdout_fd=1, rows=24, cols=80, trace_path=fifo_path, write_fn=lambda _f, mv: len(mv))
+    assert (time.monotonic() - t0) < 0.2
+    assert mux_fifo._trace_sink is None
+    mux_fifo.leave()
+
+    # 4. Symlink (O_NOFOLLOW), directory, missing parent dir -> rejected non-fatally
+    sym_path = tmp_path / "trace.link"
+    sym_path.symlink_to(trace_file)
+    for bad in (sym_path, tmp_path, tmp_path / "no_such_dir" / "t.jsonl"):
+        m_bad = HudTerminalMux(stdout_fd=1, rows=24, cols=80, trace_path=bad, write_fn=lambda _f, mv: len(mv))
+        assert m_bad._trace_sink is None
+        m_bad.leave()
+
+    # 5. Mid-session ENOSPC closes sink non-fatally
+    err_file = tmp_path / "err.jsonl"
+    mux_err = HudTerminalMux(stdout_fd=1, rows=24, cols=80, trace_path=err_file, write_fn=lambda _f, mv: len(mv))
+    with patch("connpy.cli.hud_mux.os.write", side_effect=OSError(errno.ENOSPC, "No space")):
+        mux_err.write_remote_output(b"hello")
+    assert mux_err._trace_sink is None
+    mux_err.leave()
+
+
+def test_spec43_write_scroll_region_output_clamp_ordering() -> None:
+    """Clamp runs while bot_marg == R before fallback DECSTBM lowers bot_marg to R-1."""
+    # (a) Reflow case: cur_row = R - 1, hw_margin_bot = R -> NO extra scroll / NO shift to R - 2
+    frames_r: list[bytes] = []
+    mux_r = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="ovref",
+        write_fn=lambda _f, mv: (frames_r.append(bytes(mv)), len(mv))[1],
+    )
+    emu_r = _Spec43VT100Grid(24, 80)
+    mux_r.enter()
+    emu_r.feed(b"".join(frames_r))
+    emu_r.write_row(22, "KEEP22")
+    emu_r.write_row(23, "PROMPT$ ")
+    emu_r.cur_row, emu_r.cur_col = 23, 9
+    emu_r.top_marg, emu_r.bot_marg = 1, 24
+    mux_r._hw_margin_bot = 24
+    mux_r._normal_hw_margin_bot = 24
+    mux_r._clamp_cursor_off_hud_row = True
+    mux_r._stale_hud_rows.clear()
+    frames_r.clear()
+
+    mux_r.write_scroll_region_output(b"\x1b7\x1b[1;1HOV\x1b8")
+    out_r = b"".join(frames_r)
+    assert out_r.startswith(b"\x1b[?2026h\x1bD\x1b[A\x1b7\x1b[1;23r\x1b[?6l\x1b8")
+    assert out_r.count(b"\x1bD\x1b[A") == 1
+    emu_r.feed(out_r)
+    assert (emu_r.cur_row, emu_r.cur_col) == (23, 9)
+    assert emu_r.row_text(22).startswith("KEEP22")
+    assert emu_r.row_text(23).startswith("PROMPT$ ")
+    assert "ovref" in emu_r.row_text(24)
+    assert emu_r.bot_marg == 23
+    assert mux_r._clamp_cursor_off_hud_row is False
+
+    # (b) Non-reflow case: cur_row = R, hw_margin_bot = R -> lifts prompt from R to R - 1
+    frames_n: list[bytes] = []
+    mux_n = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="ovnon",
+        write_fn=lambda _f, mv: (frames_n.append(bytes(mv)), len(mv))[1],
+    )
+    emu_n = _Spec43VT100Grid(24, 80)
+    mux_n.enter()
+    emu_n.feed(b"".join(frames_n))
+    emu_n.write_row(24, "PROMPT$ ")
+    emu_n.cur_row, emu_n.cur_col = 24, 9
+    emu_n.top_marg, emu_n.bot_marg = 1, 24
+    mux_n._hw_margin_bot = 24
+    mux_n._normal_hw_margin_bot = 24
+    mux_n._clamp_cursor_off_hud_row = True
+    mux_n._stale_hud_rows.clear()
+    frames_n.clear()
+
+    mux_n.write_scroll_region_output(b"\x1b7\x1b[1;1HOV\x1b8")
+    out_n = b"".join(frames_n)
+    assert out_n.count(b"\x1bD\x1b[A") == 1
+    emu_n.feed(out_n)
+    assert (emu_n.cur_row, emu_n.cur_col) == (23, 9)
+    assert emu_n.row_text(23).startswith("PROMPT$ ")
+    assert "ovnon" in emu_n.row_text(24)
+    assert emu_n.bot_marg == 23
+    assert mux_n._clamp_cursor_off_hud_row is False
+
+
+def test_spec43_resume_from_modal_repin_and_trailing_orphan_decsc() -> None:
+    """Modal resume re-pins before replay and preserves trailing orphan DECSC without extra scroll."""
+    # Variant 1: Immediate repaint with multi-line + CUD backlog after reset_scroll_region=True
+    frames_1: list[bytes] = []
+    mux_1 = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="mod1",
+        write_fn=lambda _f, mv: (frames_1.append(bytes(mv)), len(mv))[1],
+    )
+    emu_1 = _Spec43VT100Grid(24, 80, linux_unclamped_cud=True)
+    mux_1.enter()
+    emu_1.feed(b"".join(frames_1))
+    frames_1.clear()
+
+    mux_1.suspend_for_modal(reset_scroll_region=True)
+    emu_1.feed(b"".join(frames_1))
+    assert emu_1.bot_marg == 24
+    assert mux_1._clamp_cursor_off_hud_row is True
+    frames_1.clear()
+
+    backlog_1 = "".join(f"L{k}\r\n" for k in range(1, 26)).encode("ascii") + b"\x1b[999BPROMPT1$ "
+    mux_1.write_remote_output(backlog_1)
+    mux_1.resume_from_modal()
+    out_1 = b"".join(frames_1)
+    assert b"\x1bD\x1b[A\x1b7\x1b[1;23r\x1b[?6l\x1b8" in out_1
+    assert out_1.index(b"\x1b[1;23r") < out_1.index(b"L1\r\n")
+    emu_1.feed(out_1)
+    assert emu_1.bot_marg == 23
+    assert emu_1.cur_row <= 23
+    assert "PROMPT1$" in emu_1.row_text(23)
+    assert "mod1" in emu_1.row_text(24)
+    assert mux_1._clamp_cursor_off_hud_row is False
+
+    # Variant 2: Trailing orphan DECSC across 20+ lines -> re-pins BEFORE replay, defers HUD repaint,
+    # clears _clamp_cursor_off_hud_row, arms timer, and repaints at +0.250s with zero extra scroll
+    now_2 = [10.0]
+    timers_2: list = []
+    frames_2: list[bytes] = []
+    mux_2 = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="mod2",
+        clock=lambda: now_2[0],
+        timer_scheduler=lambda delay, cb: (timers_2.append((delay, cb)), lambda: None)[1],
+        write_fn=lambda _f, mv: (frames_2.append(bytes(mv)), len(mv))[1],
+    )
+    emu_2 = _Spec43VT100Grid(24, 80, linux_unclamped_cud=True)
+    mux_2.enter()
+    emu_2.feed(b"".join(frames_2))
+    frames_2.clear()
+
+    mux_2.suspend_for_modal(reset_scroll_region=True)
+    emu_2.feed(b"".join(frames_2))
+    assert emu_2.bot_marg == 24
+    assert mux_2._clamp_cursor_off_hud_row is True
+    frames_2.clear()
+
+    backlog_2 = "".join(f"line{k}\r\n" for k in range(1, 25)).encode("ascii") + b"TAIL$ \x1b7"
+    mux_2.write_remote_output(backlog_2)
+    timers_2.clear()
+    mux_2.resume_from_modal()
+    out_2 = b"".join(frames_2)
+    # Re-pin occurred before replay, and trailing \x1b7 deferred HUD repaint
+    assert out_2.index(b"\x1b[1;23r") < out_2.index(b"line1\r\n")
+    assert b"mod2" not in out_2
+    assert mux_2._clamp_cursor_off_hud_row is False
+    assert mux_2._hw_margin_bot == 23
+    assert mux_2._hud_dirty is True
+    assert mux_2.sanitizer.remote_cursor_saved is True
+    assert mux_2._decsc_timer_cancel is not None
+    assert len(timers_2) == 1
+
+    emu_2.feed(out_2)
+    saved_row, saved_col = emu_2.cur_row, emu_2.cur_col
+    assert saved_row <= 23
+    assert emu_2.sc[0][:2] == (saved_row, saved_col)
+    row22_before = emu_2.row_text(22)
+    row23_before = emu_2.row_text(23)
+    assert emu_2.bot_marg == 23
+
+    # Fire DECSC timeout at +0.250s -> repaints row 24 with ZERO extra scroll or cursor shift to R-2
+    now_2[0] += 0.250
+    frames_2.clear()
+    timers_2[-1][1]()
+    timeout_out = b"".join(frames_2)
+    assert b"\x1bD\x1b[A" not in timeout_out
+    assert b"mod2" in timeout_out
+    emu_2.feed(timeout_out)
+    assert (emu_2.cur_row, emu_2.cur_col) == (saved_row, saved_col)
+    assert emu_2.row_text(22) == row22_before
+    assert emu_2.row_text(23) == row23_before
+    assert "mod2" in emu_2.row_text(24)
+    assert mux_2._hud_dirty is False
+
+    # Variant 3: Pre-modal DECSC active during suspend_for_modal(reset_scroll_region=True)
+    # -> resume does NOT clobber pre-modal DECSC before \x1b8, splices re-pin at \x1b8, and handles
+    #    trailing orphan \x1b7 after \x1b8 cleanly.
+    now_3 = [20.0]
+    timers_3: list = []
+    frames_3: list[bytes] = []
+    mux_3 = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="mod3",
+        clock=lambda: now_3[0],
+        timer_scheduler=lambda delay, cb: (timers_3.append((delay, cb)), lambda: None)[1],
+        write_fn=lambda _f, mv: (frames_3.append(bytes(mv)), len(mv))[1],
+    )
+    emu_3 = _Spec43VT100Grid(24, 80, linux_unclamped_cud=True)
+    mux_3.enter()
+    emu_3.feed(b"".join(frames_3))
+    emu_3.feed(b"\x1b[12;5H")
+    frames_3.clear()
+    mux_3.write_remote_output(b"\x1b7")
+    emu_3.feed(b"".join(frames_3))
+    assert emu_3.sc[0][:2] == (12, 5)
+    frames_3.clear()
+
+    mux_3.suspend_for_modal(reset_scroll_region=True)
+    emu_3.feed(b"".join(frames_3))
+    assert emu_3.bot_marg == 24
+    assert mux_3._clamp_cursor_off_hud_row is True
+    frames_3.clear()
+
+    mux_3.write_remote_output(b"\x1b[2;1HMODAL\x1b8after\x1b7")
+    timers_3.clear()
+    mux_3.resume_from_modal()
+    out_3 = b"".join(frames_3)
+    # Pre-modal \x1b8 must NOT be preceded by any \x1b7
+    pos_rc3 = out_3.index(b"\x1b8")
+    assert b"\x1b7" not in out_3[:pos_rc3]
+    # Re-pin spliced right after \x1b8 and before "after"
+    pos_repin3 = out_3.index(b"\x1bD\x1b[A\x1b7\x1b[1;23r\x1b[?6l\x1b8")
+    assert pos_rc3 < pos_repin3 < out_3.index(b"after")
+    assert b"mod3" not in out_3
+    assert mux_3._clamp_cursor_off_hud_row is False
+    assert mux_3._hw_margin_bot == 23
+    assert mux_3._hud_dirty is True
+    assert mux_3._decsc_timer_cancel is not None
+    emu_3.feed(out_3)
+    assert emu_3.cur_row == 12
+    assert emu_3.bot_marg == 23
+
+    now_3[0] += 0.250
+    frames_3.clear()
+    timers_3[-1][1]()
+    out_3_to = b"".join(frames_3)
+    assert b"\x1bD\x1b[A" not in out_3_to
+    assert b"mod3" in out_3_to
+    emu_3.feed(out_3_to)
+    assert emu_3.cur_row == 12
+    assert "mod3" in emu_3.row_text(24)

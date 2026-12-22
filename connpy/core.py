@@ -113,6 +113,9 @@ _MOSH_STRONG_TUI_MODE_RE = re.compile(
     rb"|\x1b="
 )
 _MOSH_CUP_ROW_RE = re.compile(rb"\x1b\[([0-9]{1,5});[0-9]{0,5}[Hf]")
+_MOSH_NO_INIT_FRAME_RE = re.compile(
+    rb"\x1b\[(?:[0-9]{0,4};?[0-9]{0,4}[Hf]|[02]?J|\?25[lh]|[0-9]{0,4};?[0-9]{0,4}r)"
+)
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SSM_TARGET_RE = re.compile(
@@ -2863,7 +2866,7 @@ class node:
         _non_hud_sanitizer = None
         _non_hud_tracker = None
         _non_hud_paste_scanner = None
-        active_timer_cancels: list = []
+        active_timer_cancels: set = set()
         try:
             child_fd = self.child.child_fd
             loop = asyncio.get_running_loop()
@@ -2876,9 +2879,22 @@ class node:
                     hud_mux.tracker.child_fd = child_fd
 
                 def _loop_timer_scheduler(delay: float, cb):
-                    handle = loop.call_later(max(0.0, float(delay)), cb)
-                    active_timer_cancels.append(handle.cancel)
-                    return handle.cancel
+                    cancel_ref: list = []
+
+                    def _cancel() -> None:
+                        handle.cancel()
+                        if cancel_ref:
+                            active_timer_cancels.discard(cancel_ref[0])
+
+                    def _fire() -> None:
+                        if cancel_ref:
+                            active_timer_cancels.discard(cancel_ref[0])
+                        cb()
+
+                    handle = loop.call_later(max(0.0, float(delay)), _fire)
+                    cancel_ref.append(_cancel)
+                    active_timer_cancels.add(_cancel)
+                    return _cancel
 
                 hud_mux.set_timer_scheduler(_loop_timer_scheduler)
                 hud_mux.enter()
@@ -3564,7 +3580,7 @@ class node:
                 except Exception as exc:  # noqa: BLE001
                     _LOGGER.debug("Failed restoring blocking mode on child_fd: %s", exc)
         finally:
-            for _cancel_fn in active_timer_cancels:
+            for _cancel_fn in list(active_timer_cancels):
                 with suppress(Exception):
                     _cancel_fn()
             if use_hud:
@@ -3756,12 +3772,16 @@ class node:
             except OSError:
                 init_dims = None
 
-        connect = self._connect(
-            debug=debug,
-            logger=logger,
-            interactive=True,
-            dimensions=init_dims,
-        )
+        hud_will_activate = bool(hud_ok and stdout_fd is not None and compiled_hk is not None)
+        connect_kwargs: dict[str, object] = {
+            "debug": debug,
+            "logger": logger,
+            "interactive": True,
+            "dimensions": init_dims,
+        }
+        if hud_will_activate:
+            connect_kwargs["hud_active"] = True
+        connect = self._connect(**connect_kwargs)
         if connect is True:
             owned_providers: list = []
             hud_mux = None
@@ -5086,7 +5106,13 @@ class node:
         return cmd
 
     @MethodHook
-    def _generate_mosh_cmd(self, *, connect_timeout=None, user_override=None):
+    def _generate_mosh_cmd(
+        self,
+        *,
+        connect_timeout=None,
+        user_override=None,
+        hud_active: bool = False,
+    ):
         eff_user = self.user if user_override is None else user_override
         if str(self.host).startswith("-"):
             raise ValueError("Host cannot start with '-'")
@@ -5096,8 +5122,13 @@ class node:
             raise ValueError(f"Invalid characters in host: '{self.host}'")
         if eff_user and re.search(r'[\s;|&$`><"\'\\]', str(eff_user)):
             raise ValueError(f"Invalid characters in user: '{eff_user}'")
+        if isinstance(self.tags, dict) and "mosh_no_init" in self.tags:
+            raw_no_init = self.tags["mosh_no_init"]
+            if raw_no_init is not None and type(raw_no_init) is not bool:
+                raise ValueError("Invalid tags.mosh_no_init: expected boolean")
 
         cmd_parts = ["mosh"]
+        explicit_init_flag = False
         if isinstance(self.tags, dict):
             if self.tags.get("mosh_server"):
                 server_bin = str(self.tags["mosh_server"]).strip()
@@ -5174,6 +5205,7 @@ class node:
                     "--no-ssh-pty",
                     "--init",
                     "--no-init",
+                    "--noinit",
                     "--predict-overwrite",
                     "--no-predict-overwrite",
                     "--local",
@@ -5263,7 +5295,19 @@ class node:
                         else:
                             raise ValueError(f"Unsupported mosh option in options: '{tok}'")
 
+                explicit_init_flag = any(
+                    tok in ("--init", "--no-init", "--noinit") for tok in opt_tokens
+                )
                 cmd_parts.append(opts)
+
+        if explicit_init_flag:
+            want_no_init = False
+        elif isinstance(self.tags, dict) and type(self.tags.get("mosh_no_init")) is bool:
+            want_no_init = self.tags["mosh_no_init"]
+        else:
+            want_no_init = bool(hud_active)
+        if want_no_init:
+            cmd_parts.insert(1, "--no-init")
 
         user_host = f"{eff_user}@{self.host}" if eff_user else self.host
         cmd_parts.extend(["--", user_host])
@@ -5346,6 +5390,7 @@ class node:
         *,
         connect_timeout=None,
         user_override=None,
+        hud_active: bool = False,
     ):
         if force_ssh or self.protocol in ["ssh", "sftp"]:
             return self._generate_ssh_sftp_cmd(
@@ -5355,10 +5400,13 @@ class node:
                 user_override=user_override,
             )
         elif self.protocol == "mosh":
-            return self._generate_mosh_cmd(
-                connect_timeout=connect_timeout,
-                user_override=user_override,
-            )
+            mosh_kwargs: dict[str, object] = {
+                "connect_timeout": connect_timeout,
+                "user_override": user_override,
+            }
+            if hud_active:
+                mosh_kwargs["hud_active"] = True
+            return self._generate_mosh_cmd(**mosh_kwargs)
         elif self.protocol == "telnet":
             return self._generate_telnet_cmd()
         elif self.protocol == "kubectl":
@@ -5382,6 +5430,7 @@ class node:
         _secrets=(),
         interactive: bool = False,
         dimensions: tuple[int, int] | None = None,
+        hud_active: bool = False,
     ):
         from .auth_token_store import scrub_child_environ
 
@@ -5681,6 +5730,7 @@ class node:
         attempt_tracker=None,
         interactive: bool = False,
         dimensions: tuple[int, int] | None = None,
+        hud_active: bool = False,
     ):
         self.__dict__.pop("missingtext", None)
         self.__dict__.pop("_handoff_initial_bytes", None)
@@ -6345,15 +6395,22 @@ class node:
                 else None
             )
 
-            cmd = self._get_cmd(
-                force_ssh=force_ssh,
-                allow_reverse_tunnel_port=allow_reverse_tunnel_port,
-                connect_timeout=eff_ct,
-                user_override=user_override,
-            )
+            get_cmd_kwargs: dict[str, object] = {
+                "force_ssh": force_ssh,
+                "allow_reverse_tunnel_port": allow_reverse_tunnel_port,
+                "connect_timeout": eff_ct,
+                "user_override": user_override,
+            }
+            if hud_active:
+                get_cmd_kwargs["hud_active"] = True
+            cmd = self._get_cmd(**get_cmd_kwargs)
 
             st["handshake_progressed"] = False
             args = shlex.split(cmd)
+            pre_dd = args[: args.index("--")] if "--" in args else args
+            mosh_no_init_active = effective_protocol == "mosh" and any(
+                tok in ("--no-init", "--noinit") for tok in pre_dd
+            )
             if effective_protocol in ("ssh", "sftp") and args:
                 has_fwd = any(a == "-A" or "forwardagent=" in a.lower() for a in args)
                 injected: list[str] = []
@@ -6395,6 +6452,7 @@ class node:
             transport_error_seen = False
             fast_handoff_triggered = False
             mosh_alt_seen = False
+            mosh_no_init_frame_seen = False
             mosh_remote_polls = 0
             mosh_post_alt_buf = bytearray()
             mock_timeout_acc = bytearray()
@@ -6436,7 +6494,16 @@ class node:
                     stage_timeout = eff_ct if st["stage"] == "connect" else eff_at
                     use_short_poll = bool(
                         eff_interactive
-                        and (skip_prompt_wait or (effective_protocol == "mosh" and mosh_alt_seen))
+                        and (
+                            skip_prompt_wait
+                            or (
+                                effective_protocol == "mosh"
+                                and (
+                                    mosh_alt_seen
+                                    or (mosh_no_init_active and mosh_no_init_frame_seen)
+                                )
+                            )
+                        )
                     )
                     if use_short_poll:
                         stage_rem = stage_timeout - (clock() - stage_started_at)
@@ -6595,15 +6662,27 @@ class node:
                             quiet_elapsed = max(0.0, now_poll - last_poll_growth_at)
 
                             if eff_interactive and effective_protocol == "mosh":
+                                cand_is_no_init = False
                                 if mosh_alt_seen:
                                     cand_mosh = bytes(mosh_post_alt_buf) + timeout_pending_bytes
                                 elif _ALT_SCREEN_ENTER_RE.search(timeout_pending_bytes) is not None:
                                     alt_ms = list(_ALT_SCREEN_ENTER_RE.finditer(timeout_pending_bytes))
                                     cand_mosh = timeout_pending_bytes[alt_ms[-1].start() :]
                                     st["handshake_progressed"] = True
+                                elif mosh_no_init_active:
+                                    m_ni = _MOSH_NO_INIT_FRAME_RE.search(timeout_pending_bytes)
+                                    if m_ni is not None:
+                                        mosh_no_init_frame_seen = True
+                                        st["handshake_progressed"] = True
+                                        cand_mosh = timeout_pending_bytes[m_ni.start() :]
+                                        cand_is_no_init = True
+                                    else:
+                                        cand_mosh = b""
                                 else:
                                     cand_mosh = b""
-                                if cand_mosh and _compute_alt_screen_active(cand_mosh):
+                                if cand_mosh and (
+                                    cand_is_no_init or _compute_alt_screen_active(cand_mosh)
+                                ):
                                     cand_mosh_norm = (
                                         cand_mosh.replace(b"\r\n", b"\n").replace(b"\r", b"\n") + b"\n"
                                     )
@@ -6639,7 +6718,7 @@ class node:
                                                 hop_pw_idx,
                                                 b"",
                                                 cand_mosh,
-                                                preserve_alt_screen=True,
+                                                preserve_alt_screen=not cand_is_no_init,
                                             )
                                             break
                                         if (
