@@ -397,7 +397,7 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
     run_analyze_after = {"__takes_value__": "optional", **_loop(_run_aliases), "*": run_after_node}
     for _d in (run_after_node, run_analyze_after):
         _vl(_d, "--test", "-t", "--confirm-over", target=run_after_node)
-        for _bf in ("--preflight-ai", "--json", "--no-redact", "--resolve", "--yes", "-y"):
+        for _bf in ("--preflight-ai", "--json", "--no-redact", "--resolve", "--yes", "-y", "--confirm"):
             _d[_bf] = run_after_node
     run_after_node["--analyze"] = run_analyze_after
     run_after_node["*"] = run_after_node  # Consume commands
@@ -406,7 +406,7 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
 
     run_dict = {**_loop(_run_aliases), "--analyze": run_analyze_after, "__extra__": lambda w: get_cwd(w, "run") + list(nodes), "*": run_after_node}
     _vl(run_dict, "--test", "-t", "--confirm-over")
-    _bl(run_dict, "--preflight-ai", "--json", "--no-redact", "--resolve", "--yes", "-y")
+    _bl(run_dict, "--preflight-ai", "--json", "--no-redact", "--resolve", "--yes", "-y", "--confirm")
     for _g in ("--generate", "-g", "--generate-ai"):
         run_dict[_g] = run_after_node[_g]
 

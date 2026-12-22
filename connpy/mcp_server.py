@@ -50,6 +50,7 @@ from .mcp_core.models import (
     SearchNodeItem,
     build_node_execution_result,
     is_sensitive_key,
+    normalize_command_specs,
     validate_safe_regex,
 )
 from .mcp_core.output_cache import OutputCache
@@ -1450,13 +1451,22 @@ class ConnpyMCPServer:
             commands: list[str] | str,
             parallel: bool = True,
             timeout: int = 30,
+            confirm: bool = False,
             ctx: Any = None,
         ) -> dict:
+            if type(confirm) is not bool:
+                return self._execution_envelope(
+                    status="error",
+                    results=[],
+                    snap=self._ensure_fresh_inventory(),
+                    extra={"error": "Parameter 'confirm' must be a strict bool"},
+                )
             raw_args = {
                 "nodes_filter": nodes_filter,
                 "commands": commands,
                 "parallel": parallel,
                 "timeout": timeout,
+                "confirm": confirm,
             }
             if (
                 not self.policy_engine.config.elicit_write_folders
@@ -1468,6 +1478,7 @@ class ConnpyMCPServer:
                     commands,
                     parallel=parallel,
                     timeout=timeout,
+                    confirm=confirm,
                 )
             return await self._authorize_and_elicit_device_execution(
                 ctx=ctx,
@@ -1476,6 +1487,7 @@ class ConnpyMCPServer:
                 commands=commands,
                 parallel=parallel,
                 timeout=timeout,
+                confirm=confirm,
                 raw_args=raw_args,
             )
 
@@ -1484,6 +1496,7 @@ class ConnpyMCPServer:
             commands: list[str] | str,
             parallel: bool = True,
             timeout: int = 30,
+            confirm: bool = False,
             ctx: Context | None = None,
         ) -> dict:
             """Execute commands on policy-authorized targets under per-host locking."""
@@ -1492,6 +1505,7 @@ class ConnpyMCPServer:
                 commands,
                 parallel=parallel,
                 timeout=timeout,
+                confirm=confirm,
                 ctx=ctx,
             )
 
@@ -1500,6 +1514,7 @@ class ConnpyMCPServer:
             commands: list[str] | str,
             parallel: bool = True,
             timeout: int = 30,
+            confirm: bool = False,
         ) -> dict:
             """Execute commands on policy-authorized targets under per-host locking."""
             return await _exec_run_commands(
@@ -1507,6 +1522,7 @@ class ConnpyMCPServer:
                 commands,
                 parallel=parallel,
                 timeout=timeout,
+                confirm=confirm,
                 ctx=None,
             )
 
@@ -1516,14 +1532,23 @@ class ConnpyMCPServer:
             expected: list[str] | str = "",
             parallel: bool = True,
             timeout: int = 30,
+            confirm: bool = False,
             ctx: Any = None,
         ) -> dict:
+            if type(confirm) is not bool:
+                return self._execution_envelope(
+                    status="error",
+                    results=[],
+                    snap=self._ensure_fresh_inventory(),
+                    extra={"error": "Parameter 'confirm' must be a strict bool"},
+                )
             raw_args = {
                 "nodes_filter": nodes_filter,
                 "commands": commands,
                 "expected": expected,
                 "parallel": parallel,
                 "timeout": timeout,
+                "confirm": confirm,
             }
             if (
                 not self.policy_engine.config.elicit_write_folders
@@ -1536,6 +1561,7 @@ class ConnpyMCPServer:
                     expected=expected,
                     parallel=parallel,
                     timeout=timeout,
+                    confirm=confirm,
                 )
             return await self._authorize_and_elicit_device_execution(
                 ctx=ctx,
@@ -1545,6 +1571,7 @@ class ConnpyMCPServer:
                 expected=expected,
                 parallel=parallel,
                 timeout=timeout,
+                confirm=confirm,
                 raw_args=raw_args,
             )
 
@@ -1554,6 +1581,7 @@ class ConnpyMCPServer:
             expected: list[str] | str = "",
             parallel: bool = True,
             timeout: int = 30,
+            confirm: bool = False,
             ctx: Context | None = None,
         ) -> dict:
             """Execute commands and assert expected patterns on policy-authorized targets."""
@@ -1563,6 +1591,7 @@ class ConnpyMCPServer:
                 expected=expected,
                 parallel=parallel,
                 timeout=timeout,
+                confirm=confirm,
                 ctx=ctx,
             )
 
@@ -1572,6 +1601,7 @@ class ConnpyMCPServer:
             expected: list[str] | str = "",
             parallel: bool = True,
             timeout: int = 30,
+            confirm: bool = False,
         ) -> dict:
             """Execute commands and assert expected patterns on policy-authorized targets."""
             return await _exec_test_commands(
@@ -1580,6 +1610,7 @@ class ConnpyMCPServer:
                 expected=expected,
                 parallel=parallel,
                 timeout=timeout,
+                confirm=confirm,
                 ctx=None,
             )
 
@@ -2316,6 +2347,8 @@ class ConnpyMCPServer:
         proposal_id: str | None = None,
         decided_by: str | None = None,
         known_secrets: Iterable[str] = (),
+        confirm_authorized: bool | None = None,
+        confirmations_sent: int | None = None,
     ) -> None:
         if getattr(self, "_dry_run", False):
             return
@@ -2342,6 +2375,22 @@ class ConnpyMCPServer:
         }
         if decided_by is not None:
             log_kwargs["decided_by"] = decided_by
+        if confirm_authorized or (confirmations_sent is not None and confirmations_sent > 0):
+            try:
+                log_params = inspect.signature(self.audit_logger.log).parameters
+                has_var_kw = any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in log_params.values()
+                )
+                if confirm_authorized and (has_var_kw or "confirm_authorized" in log_params):
+                    log_kwargs["confirm_authorized"] = True
+                if (
+                    confirmations_sent is not None
+                    and confirmations_sent > 0
+                    and (has_var_kw or "confirmations_sent" in log_params)
+                ):
+                    log_kwargs["confirmations_sent"] = int(confirmations_sent)
+            except (TypeError, ValueError):
+                pass
         self.audit_logger.log(**log_kwargs)
 
     def _safe_audit_nonfatal(self, **kwargs: Any) -> None:
@@ -2798,6 +2847,7 @@ class ConnpyMCPServer:
         commands: list[str],
         action: str = "run",
         allow_sftp_protocol: bool = False,
+        command_confirms: Sequence[bool] | None = None,
     ) -> tuple[str, list[str], str, dict[str, dict[str, Any]], str | None]:
         """Resolve targets from snap, validate Axis B guards, and return pinned filter.
 
@@ -2813,6 +2863,7 @@ class ConnpyMCPServer:
                 commands,
                 action=action,
                 allow_sftp_protocol=allow_sftp_protocol,
+                command_confirms=command_confirms,
             )
         )
         if decision_status == "elicit_required":
@@ -2826,6 +2877,7 @@ class ConnpyMCPServer:
         commands: list[str],
         action: str = "run",
         allow_sftp_protocol: bool = False,
+        command_confirms: Sequence[bool] | None = None,
     ) -> tuple[str, list[str], str, dict[str, dict[str, Any]], str | None, frozenset[str]]:
         """Resolve targets from snap, validate Axis B guards, and surface per-target elicit status.
 
@@ -3020,16 +3072,30 @@ class ConnpyMCPServer:
                     frozenset(),
                 )
 
-        # Step 4: Per-target command classification & write-folder enforcement
+        # Step 4: Per-target command classification, 0 ms always_prompts gate & write-folder enforcement
         secrets_cache: dict[str, set[str]] = {}
         elicit_targets: set[str] = set()
         elicit_reasons: list[str] = []
+        first_confirm_err: str | None = None
         cmds_seq = commands if isinstance(commands, (list, tuple)) else [commands]
+        if command_confirms is not None and (
+            not isinstance(command_confirms, (list, tuple))
+            or len(command_confirms) != len(cmds_seq)
+            or not all(type(x) is bool for x in command_confirms)
+        ):
+            return (
+                "error",
+                resolved,
+                "",
+                node_meta_map,
+                "Internal error: invalid command_confirms vector",
+                frozenset(),
+            )
         for nid in resolved:
             meta = node_meta_map[nid]
             os_name = self._resolve_meta_os_name(meta, snap)
             decisions = self.policy_engine.evaluate_commands(commands, os_name=os_name)
-            for cmd, decision in zip(cmds_seq, decisions, strict=True):
+            for idx, (cmd, decision) in enumerate(zip(cmds_seq, decisions, strict=True)):
                 eff_allowed = decision.allowed
                 eff_reason = decision.reason
                 if (
@@ -3078,6 +3144,36 @@ class ConnpyMCPServer:
                         elicit_targets.add(nid)
                         if len(elicit_reasons) < 5:
                             elicit_reasons.append(wf_err)
+
+                cmd_confirm = (
+                    bool(command_confirms[idx]) if command_confirms is not None else False
+                )
+                always_rule = self.policy_engine.find_command_interactive_rule(
+                    str(cmd),
+                    os_family=decision.os_family,
+                    tier=decision.tier,
+                    only_always_prompts=True,
+                )
+                if always_rule is not None and not cmd_confirm and first_confirm_err is None:
+                    sec_map = self._collect_node_secrets_map(snap, [nid], secrets_cache)
+                    nsec = sec_map.get(nid, set())
+                    redact_on = bool(self.output_config.redact_secrets)
+                    red_cmd, _ = redact_output(str(cmd), known_secrets=nsec, enabled=redact_on)
+                    first_confirm_err = (
+                        f"[CONFIRMATION_REQUIRED] Command {red_cmd!r} on target '{nid}' "
+                        f"({decision.os_family}) always prompts for confirmation "
+                        f"(rule '{always_rule.rule.id}'); pass confirm=True to authorize confirmation"
+                    )
+
+        if first_confirm_err is not None:
+            return (
+                "error",
+                resolved,
+                "",
+                node_meta_map,
+                first_confirm_err,
+                frozenset(),
+            )
 
         # Step 5: Anti-TOCTOU String Pinning
         if len(resolved) == 1:
@@ -3161,6 +3257,7 @@ class ConnpyMCPServer:
         target_decision_status: str = "allowed",
         target_err_msg: str | None = None,
         action: str = "run",
+        command_confirms: Sequence[bool] | None = None,
     ) -> list[dict[str, Any]]:
         """Evaluate a sequence of commands on a resolved node and return redacted structured metadata."""
         pol = self.policy_engine.config
@@ -3172,7 +3269,19 @@ class ConnpyMCPServer:
         redact_on = bool(self.output_config.redact_secrets)
         out: list[dict[str, Any]] = []
 
-        for cmd, dec in zip(cmds_seq, decisions, strict=True):
+        for idx, (cmd, dec) in enumerate(zip(cmds_seq, decisions, strict=True)):
+            cmd_confirm = (
+                bool(command_confirms[idx]) if command_confirms is not None else False
+            )
+            matched_rule = self.policy_engine.find_command_interactive_rule(
+                str(cmd),
+                os_family=dec.os_family,
+                tier=dec.tier,
+                only_always_prompts=False,
+            )
+            requires_confirm = bool(
+                matched_rule is not None and matched_rule.rule.always_prompts
+            )
             cmd_allowed = dec.allowed
             reason = dec.reason
             write_folder_ok = True
@@ -3213,7 +3322,23 @@ class ConnpyMCPServer:
                     requires_elicitation = True
                     decision_str = "elicit_required"
                     reason = wf_err
-            if target_decision_status != "allowed" and (cmd_allowed or requires_elicitation):
+            if (
+                decision_str in ("allowed", "elicit_required")
+                and requires_confirm
+                and not cmd_confirm
+            ):
+                cmd_allowed = False
+                requires_elicitation = False
+                decision_str = "error"
+                reason = (
+                    f"[CONFIRMATION_REQUIRED] Command {str(cmd)!r} always prompts for "
+                    f"confirmation (rule '{matched_rule.rule.id}'); pass confirm=True to authorize confirmation"
+                )
+            if target_decision_status != "allowed" and decision_str in (
+                "allowed",
+                "elicit_required",
+                "error",
+            ):
                 cmd_allowed = False
                 requires_elicitation = False
                 decision_str = "denied"
@@ -3232,6 +3357,9 @@ class ConnpyMCPServer:
                 "allowed": cmd_allowed,
                 "decision": decision_str,
                 "requires_elicitation": requires_elicitation,
+                "confirm": cmd_confirm,
+                "interactive_rule": matched_rule.rule.id if matched_rule is not None else None,
+                "requires_confirm": requires_confirm,
                 "reason": red_reason,
                 "warnings": list(dec.warnings) if cmd_allowed else [],
                 "write_folder_ok": write_folder_ok,
@@ -3435,6 +3563,16 @@ class ConnpyMCPServer:
                 max_file_bytes=self.output_config.max_file_bytes,
                 context_name=context_name,
                 assertions=assertions,
+                interactive_error=(
+                    str(val.get("interactive_error") or "")
+                    if isinstance(val, dict)
+                    else ""
+                ),
+                confirmations_sent=(
+                    int(val.get("confirmations_sent") or 0)
+                    if isinstance(val, dict)
+                    else 0
+                ),
             )
             items.append(res_obj.to_dict())
         return items, all_secrets
@@ -3461,6 +3599,7 @@ class ConnpyMCPServer:
         commands: list[str],
         parallel: int | bool | None = None,
         timeout: int | None = None,
+        command_confirms: Sequence[bool] | None = None,
     ) -> tuple[str, list[dict[str, Any]], bool, set[str]]:
         exec_kwargs: dict[str, Any] = {
             "nodes_filter": pinned_filter,
@@ -3476,12 +3615,33 @@ class ConnpyMCPServer:
             exec_kwargs["timeout"] = timeout
 
         exec_fn = snap.services.execution.run_commands
+        eff_confirms = (
+            tuple(bool(x) for x in command_confirms)
+            if command_confirms is not None
+            else (False,) * len(commands)
+        )
         try:
             exec_params = inspect.signature(exec_fn).parameters
-            if "capture_history" in exec_params or any(
+            has_var_kw = any(
                 p.kind is inspect.Parameter.VAR_KEYWORD for p in exec_params.values()
-            ):
+            )
+            if has_var_kw or "capture_history" in exec_params:
                 exec_kwargs["capture_history"] = False
+            if any(eff_confirms):
+                confirm_target = (
+                    exec_fn.side_effect
+                    if _is_mock_obj(exec_fn) and callable(getattr(exec_fn, "side_effect", None))
+                    else exec_fn
+                )
+                confirm_params = inspect.signature(confirm_target).parameters
+                confirm_has_var_kw = any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in confirm_params.values()
+                )
+                if confirm_has_var_kw or (
+                    "confirm" in confirm_params and "command_confirms" in confirm_params
+                ):
+                    exec_kwargs["confirm"] = True
+                    exec_kwargs["command_confirms"] = eff_confirms
         except (TypeError, ValueError):
             pass
         raw_results = exec_fn(**exec_kwargs)
@@ -3509,6 +3669,7 @@ class ConnpyMCPServer:
         expected: list[str],
         parallel: int | bool | None = None,
         timeout: int | None = None,
+        command_confirms: Sequence[bool] | None = None,
     ) -> tuple[str, list[dict[str, Any]], bool, set[str]]:
         test_kwargs: dict[str, Any] = {
             "nodes_filter": pinned_filter,
@@ -3523,6 +3684,31 @@ class ConnpyMCPServer:
             )
         if timeout is not None:
             test_kwargs["timeout"] = timeout
+
+        eff_confirms = (
+            tuple(bool(x) for x in command_confirms)
+            if command_confirms is not None
+            else (False,) * len(commands)
+        )
+        if any(eff_confirms):
+            try:
+                test_fn = snap.services.execution.test_commands
+                test_target = (
+                    test_fn.side_effect
+                    if _is_mock_obj(test_fn) and callable(getattr(test_fn, "side_effect", None))
+                    else test_fn
+                )
+                test_params = inspect.signature(test_target).parameters
+                has_var_kw = any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in test_params.values()
+                )
+                if has_var_kw or (
+                    "confirm" in test_params and "command_confirms" in test_params
+                ):
+                    test_kwargs["confirm"] = True
+                    test_kwargs["command_confirms"] = eff_confirms
+            except (TypeError, ValueError):
+                pass
 
         raw_results = self._call_test_commands_detailed(snap=snap, **test_kwargs)
         results_list, known_secrets = self._build_mcp_results_list(
@@ -3829,12 +4015,30 @@ class ConnpyMCPServer:
         nodes_filter: str,
         commands: list[str] | str,
         os_name: str = "",
+        confirm: bool = False,
     ) -> dict[str, Any]:
         """Dry-run Axis B policy evaluation against resolved inventory without SSH connections."""
         snap = self._ensure_fresh_inventory()
+        if type(confirm) is not bool:
+            return self._execution_envelope(
+                status="error",
+                snap=snap,
+                extra={
+                    "allowed": False,
+                    "decision": "error",
+                    "requires_elicitation": False,
+                    "evaluations": [],
+                    "error": "Parameter 'confirm' must be a strict bool",
+                },
+            )
         try:
-            parsed_commands = self._parse_json_list_or_lines(commands, allow_empty_str=False)
-        except ValueError as exc:
+            raw_commands = self._parse_json_list_or_lines(commands, allow_empty_str=False)
+            parsed_commands, cmd_confirms = normalize_command_specs(
+                raw_commands,
+                default_confirm=confirm,
+                allow_dict_items=False,
+            )
+        except (ValueError, TypeError) as exc:
             return self._execution_envelope(
                 status="error",
                 snap=snap,
@@ -3890,6 +4094,7 @@ class ConnpyMCPServer:
                 case_sensitive=case_sens,
                 target_decision_status=decision_status,
                 target_err_msg=err_msg,
+                command_confirms=cmd_confirms,
             )
             for ev in evs:
                 evaluations.append(
@@ -3905,6 +4110,9 @@ class ConnpyMCPServer:
                         "allowed": ev["allowed"],
                         "decision": ev["decision"],
                         "requires_elicitation": ev["requires_elicitation"],
+                        "confirm": ev.get("confirm", False),
+                        "interactive_rule": ev.get("interactive_rule"),
+                        "requires_confirm": ev.get("requires_confirm", False),
                         "reason": ev["reason"],
                         "warnings": ev["warnings"],
                     }
@@ -3918,6 +4126,7 @@ class ConnpyMCPServer:
         any_denied = (decision_status == "denied") or any(
             e["decision"] == "denied" for e in evaluations
         )
+        any_cmd_err = any(e["decision"] == "error" for e in evaluations)
         any_elicit = bool(evaluations) and any(
             e["requires_elicitation"] for e in evaluations
         )
@@ -3925,10 +4134,14 @@ class ConnpyMCPServer:
             overall_allowed = False
             overall_decision = "denied"
             overall_requires_elicit = False
-        elif decision_status == "error" or not evaluations:
+        elif decision_status == "error" or any_cmd_err or not evaluations:
             overall_allowed = False
             overall_decision = "error"
             overall_requires_elicit = False
+            if red_err_msg is None and any_cmd_err:
+                red_err_msg = next(
+                    e["reason"] for e in evaluations if e["decision"] == "error"
+                )
         elif any_elicit:
             overall_allowed = False
             overall_decision = "elicit_required"
@@ -4022,10 +4235,17 @@ class ConnpyMCPServer:
         decided_by: str | None = None,
         extra_envelope: dict[str, Any] | None = None,
         extra_known_secrets: Iterable[str] = (),
+        command_confirms: Sequence[bool] | None = None,
     ) -> dict[str, Any]:
         """Run or test commands under already-held host locks, handling sanitization and audit."""
         redact_on = bool(self.output_config.redact_secrets)
         extra_secs = {s for s in extra_known_secrets if isinstance(s, str) and len(s) >= 4}
+        eff_confirms = (
+            tuple(bool(x) for x in command_confirms)
+            if command_confirms is not None
+            else (False,) * len(parsed_commands)
+        )
+        confirm_auth = bool(any(eff_confirms))
         with ScopedSessionRedactor(
             config_obj=snap.config,
             targets=resolved,
@@ -4041,6 +4261,7 @@ class ConnpyMCPServer:
                         expected=expected,
                         parallel=parallel,
                         timeout=timeout,
+                        command_confirms=eff_confirms,
                     )
                 else:
                     overall_status, results_list, fb_used, known_secrets = self._execute_run_locked(
@@ -4049,6 +4270,7 @@ class ConnpyMCPServer:
                         commands=parsed_commands,
                         parallel=parallel,
                         timeout=timeout,
+                        command_confirms=eff_confirms,
                     )
             except Exception as e:  # noqa: BLE001
                 ctx_label = "test execution failed" if expected is not None else "command execution failed"
@@ -4116,6 +4338,9 @@ class ConnpyMCPServer:
 
         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
         output_ids = [str(r["output_id"]) for r in results_list if r.get("output_id")]
+        total_confirmations = sum(
+            int(r.get("confirmations_sent", 0) or 0) for r in results_list
+        )
         audit_reason = (
             "Test execution completed" if expected is not None else "Command execution completed"
         )
@@ -4133,6 +4358,8 @@ class ConnpyMCPServer:
                 output_ids=output_ids,
                 decided_by=decided_by,
                 known_secrets=set(known_secrets) | extra_secs,
+                confirm_authorized=confirm_auth,
+                confirmations_sent=total_confirmations,
             )
         except OSError as exc:
             if self.policy_engine.config.audit_fail_closed:
@@ -4174,6 +4401,7 @@ class ConnpyMCPServer:
         parallel: int | bool | None,
         timeout: int,
         t0: float,
+        command_confirms: Sequence[bool] | None = None,
     ) -> dict[str, Any]:
         """Verify fail-closed audit, acquire per-host lock, and execute commands/tests."""
         if self.policy_engine.config.audit_fail_closed:
@@ -4204,6 +4432,7 @@ class ConnpyMCPServer:
                     parallel=parallel,
                     timeout=timeout,
                     t0=t0,
+                    command_confirms=command_confirms,
                 )
         except HostBusyError as exc:
             self._safe_audit_nonfatal(
@@ -4231,6 +4460,7 @@ class ConnpyMCPServer:
         commands: list[str] | str,
         parallel: bool = True,
         timeout: int = 30,
+        confirm: bool = False,
     ) -> dict:
         """Execute commands on policy-authorized targets under per-host locking."""
         t0 = time.monotonic()
@@ -4242,10 +4472,22 @@ class ConnpyMCPServer:
                 snap=snap,
                 extra={"error": "Execution service unavailable."},
             )
+        if type(confirm) is not bool:
+            return self._execution_envelope(
+                status="error",
+                results=[],
+                snap=snap,
+                extra={"error": "Parameter 'confirm' must be a strict bool"},
+            )
 
         try:
-            parsed_commands = self._parse_json_list_or_lines(commands, allow_empty_str=False)
-        except ValueError as exc:
+            raw_commands = self._parse_json_list_or_lines(commands, allow_empty_str=False)
+            parsed_commands, cmd_confirms = normalize_command_specs(
+                raw_commands,
+                default_confirm=confirm,
+                allow_dict_items=False,
+            )
+        except (ValueError, TypeError) as exc:
             return self._execution_envelope(
                 status="error",
                 results=[],
@@ -4261,7 +4503,12 @@ class ConnpyMCPServer:
             )
 
         decision_status, resolved, pinned_filter, node_meta_map, err_msg = (
-            self._resolve_and_authorize_targets(snap, nodes_filter, parsed_commands)
+            self._resolve_and_authorize_targets(
+                snap,
+                nodes_filter,
+                parsed_commands,
+                command_confirms=cmd_confirms,
+            )
         )
         if decision_status != "allowed":
             self._safe_audit_nonfatal(
@@ -4294,6 +4541,7 @@ class ConnpyMCPServer:
             parallel=parallel,
             timeout=timeout,
             t0=t0,
+            command_confirms=cmd_confirms,
         )
 
     def test_commands(
@@ -4303,6 +4551,7 @@ class ConnpyMCPServer:
         expected: list[str] | str = "",
         parallel: bool = True,
         timeout: int = 30,
+        confirm: bool = False,
     ) -> dict:
         """Execute commands and assert expected patterns on policy-authorized targets."""
         t0 = time.monotonic()
@@ -4314,11 +4563,23 @@ class ConnpyMCPServer:
                 snap=snap,
                 extra={"error": "Execution service unavailable."},
             )
+        if type(confirm) is not bool:
+            return self._execution_envelope(
+                status="error",
+                results=[],
+                snap=snap,
+                extra={"error": "Parameter 'confirm' must be a strict bool"},
+            )
 
         try:
-            parsed_commands = self._parse_json_list_or_lines(commands, allow_empty_str=False)
+            raw_commands = self._parse_json_list_or_lines(commands, allow_empty_str=False)
+            parsed_commands, cmd_confirms = normalize_command_specs(
+                raw_commands,
+                default_confirm=confirm,
+                allow_dict_items=False,
+            )
             parsed_expected = self._parse_json_list_or_lines(expected, allow_empty_str=True)
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             return self._execution_envelope(
                 status="error",
                 results=[],
@@ -4346,7 +4607,12 @@ class ConnpyMCPServer:
                 )
 
         decision_status, resolved, pinned_filter, node_meta_map, err_msg = (
-            self._resolve_and_authorize_targets(snap, nodes_filter, parsed_commands)
+            self._resolve_and_authorize_targets(
+                snap,
+                nodes_filter,
+                parsed_commands,
+                command_confirms=cmd_confirms,
+            )
         )
         if decision_status != "allowed":
             self._safe_audit_nonfatal(
@@ -4379,6 +4645,7 @@ class ConnpyMCPServer:
             parallel=parallel,
             timeout=timeout,
             t0=t0,
+            command_confirms=cmd_confirms,
         )
 
     @staticmethod
@@ -4476,11 +4743,44 @@ class ConnpyMCPServer:
                     f"Task '{name}' (index {idx}) output '{output}' must be 'stdout', 'null' or an absolute path.",
                 )
 
+            raw_options = task.get("options")
+            if raw_options is None:
+                task_options: dict[str, Any] = {}
+            elif isinstance(raw_options, dict):
+                bad_opt_keys = sorted(
+                    str(k) for k in raw_options if k not in {"confirm", "parallel", "timeout"}
+                )
+                if bad_opt_keys:
+                    return (
+                        False,
+                        [],
+                        f"Task '{name}' contains unsupported option(s): {bad_opt_keys}",
+                    )
+                task_options = raw_options
+            else:
+                return (
+                    False,
+                    [],
+                    f"Task '{name}' 'options' must be a dictionary.",
+                )
+            task_confirm = task_options.get("confirm", False)
+            if type(task_confirm) is not bool:
+                return (
+                    False,
+                    [],
+                    f"Task '{name}' 'options.confirm' must be a strict bool.",
+                )
+
             try:
-                commands = self._parse_json_list_or_lines(
+                raw_cmds = self._parse_json_list_or_lines(
                     task.get("commands", []), allow_empty_str=False
                 )
-            except ValueError as exc:
+                commands, cmd_confirms = normalize_command_specs(
+                    raw_cmds,
+                    default_confirm=task_confirm,
+                    allow_dict_items=True,
+                )
+            except (ValueError, TypeError) as exc:
                 return (
                     False,
                     [],
@@ -4524,6 +4824,7 @@ class ConnpyMCPServer:
                     "action": str(action),
                     "nodes": norm_nodes,
                     "commands": commands,
+                    "command_confirms": list(cmd_confirms),
                     "expected": expected_list,
                     "output": output,
                 }
@@ -4744,6 +5045,7 @@ class ConnpyMCPServer:
                 evals_shown: list[dict[str, Any]] = []
                 total_cmd_evals = 0
                 task_denied_reason: str | None = None
+                task_error_reason: str | None = None
                 task_elicit_reason: str | None = None
 
                 for nid in resolved:
@@ -4760,6 +5062,7 @@ class ConnpyMCPServer:
                         target_decision_status="allowed",
                         target_err_msg=None,
                         action=t_action,
+                        command_confirms=task.get("command_confirms"),
                     )
                     for ev in evs:
                         total_cmd_evals += 1
@@ -4774,6 +5077,8 @@ class ConnpyMCPServer:
                                     f"command {ev['command']!r} blocked ({ev['reason']})"
                                 )
                             task_denied_reason = f"Task '{t_name}': {cmd_err}"
+                        elif ev["decision"] == "error" and task_error_reason is None:
+                            task_error_reason = f"Task '{t_name}': {ev['reason']}"
                         elif ev["requires_elicitation"] and task_elicit_reason is None:
                             task_elicit_reason = f"Task '{t_name}': {ev['reason']}"
 
@@ -4785,6 +5090,14 @@ class ConnpyMCPServer:
                     any_denied = True
                     if first_denied_reason is None:
                         first_denied_reason = task_denied_reason
+                elif task_error_reason is not None:
+                    task_decision = "error"
+                    task_allowed = False
+                    task_requires_elicit = False
+                    task_err_out = task_error_reason
+                    any_error = True
+                    if first_error_reason is None:
+                        first_error_reason = task_error_reason
                 elif task_elicit_reason is not None:
                     task_decision = "elicit_required"
                     task_allowed = False
@@ -4896,7 +5209,7 @@ class ConnpyMCPServer:
         self,
         *,
         snap: InventorySnapshot,
-        prepared_tasks: list[tuple[str, str, str, list[str], list[str]]],
+        prepared_tasks: list[tuple[str, str, str, list[str], list[str], tuple[bool, ...]]],
         all_resolved: list[str],
         all_commands: list[str],
         timeout: int,
@@ -4914,8 +5227,11 @@ class ConnpyMCPServer:
             s for s in extra_known_secrets if isinstance(s, str) and len(s) >= 4
         }
         output_ids: list[str] = []
+        total_confirmations = 0
+        any_confirm_auth = False
 
-        for name, action, pinned_filter, commands, expected_list in prepared_tasks:
+        for name, action, pinned_filter, commands, expected_list, cmd_confirms in prepared_tasks:
+            any_confirm_auth = any_confirm_auth or bool(any(cmd_confirms))
             remaining = playbook_deadline - time.monotonic()
             if remaining <= 0:
                 deadline_extra: dict[str, Any] = {
@@ -4938,6 +5254,7 @@ class ConnpyMCPServer:
                             snap=snap,
                             pinned_filter=pinned_filter,
                             commands=commands,
+                            command_confirms=cmd_confirms,
                         )
                     )
                 elif action == "test":
@@ -4947,6 +5264,7 @@ class ConnpyMCPServer:
                             pinned_filter=pinned_filter,
                             commands=commands,
                             expected=expected_list,
+                            command_confirms=cmd_confirms,
                         )
                     )
                 else:
@@ -5001,12 +5319,70 @@ class ConnpyMCPServer:
                 output_ids.extend(
                     str(r["output_id"]) for r in task_node_results if r.get("output_id")
                 )
+                total_confirmations += sum(
+                    int(r.get("confirmations_sent", 0) or 0) for r in task_node_results
+                )
                 results[name] = {
                     "action": action,
                     "status": task_status,
                     "fallback_used": task_fb_used,
                     "results": task_node_results,
                 }
+                if any(r.get("returncode") == 125 for r in task_node_results):
+                    halted_status = (
+                        "partial_error"
+                        if any(t["status"] == "success" for t in results.values())
+                        else "error"
+                    )
+                    halted_fb = any(bool(t.get("fallback_used", False)) for t in results.values())
+                    halted_err = (
+                        f"Playbook halted at task '{name}': interactive confirmation aborted"
+                    )
+                    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+                    try:
+                        self._emit_audit(
+                            event_type="playbook",
+                            tool="run_playbook",
+                            decision="allowed",
+                            reason=halted_err,
+                            snap=snap,
+                            targets=all_resolved,
+                            commands=all_commands,
+                            status=halted_status,
+                            duration_ms=dur_ms,
+                            output_ids=output_ids,
+                            decided_by=decided_by,
+                            known_secrets=all_secrets,
+                            confirm_authorized=any_confirm_auth,
+                            confirmations_sent=total_confirmations,
+                        )
+                    except OSError as exc:
+                        if self.policy_engine.config.audit_fail_closed:
+                            fail_extra: dict[str, Any] = {
+                                "fallback_used": halted_fb,
+                                "audit_error": sanitize_log_message(str(exc)),
+                                "error": f"Audit logging failed (fail-closed): {sanitize_log_message(str(exc))}",
+                            }
+                            if extra_envelope:
+                                fail_extra.update(extra_envelope)
+                            return self._execution_envelope(
+                                status="error",
+                                results=results,
+                                snap=snap,
+                                extra=fail_extra,
+                            )
+                    halt_extra: dict[str, Any] = {
+                        "fallback_used": halted_fb,
+                        "error": halted_err,
+                    }
+                    if extra_envelope:
+                        halt_extra.update(extra_envelope)
+                    return self._execution_envelope(
+                        status=halted_status,
+                        results=results,
+                        snap=snap,
+                        extra=halt_extra,
+                    )
             except Exception as e:  # noqa: BLE001
                 if isinstance(e, KeybagLockedError):
                     pb_code = "VAULT_LOCKED"
@@ -5071,6 +5447,8 @@ class ConnpyMCPServer:
                 output_ids=output_ids,
                 decided_by=decided_by,
                 known_secrets=all_secrets,
+                confirm_authorized=any_confirm_auth,
+                confirmations_sent=total_confirmations,
             )
         except OSError as exc:
             if self.policy_engine.config.audit_fail_closed:
@@ -5102,7 +5480,7 @@ class ConnpyMCPServer:
         self,
         *,
         snap: InventorySnapshot,
-        prepared_tasks: list[tuple[str, str, str, list[str], list[str]]],
+        prepared_tasks: list[tuple[str, str, str, list[str], list[str], tuple[bool, ...]]],
         all_resolved: list[str],
         all_commands: list[str],
         all_host_keys: set[tuple[str, str]],
@@ -5176,7 +5554,7 @@ class ConnpyMCPServer:
             )
 
         # Atomic pre-flight across ALL tasks before locking or running task 0
-        prepared_tasks: list[tuple[str, str, str, list[str], list[str]]] = []
+        prepared_tasks: list[tuple[str, str, str, list[str], list[str], tuple[bool, ...]]] = []
         all_resolved: list[str] = []
         all_commands: list[str] = []
         all_host_keys: set[tuple[str, str]] = set()
@@ -5186,11 +5564,18 @@ class ConnpyMCPServer:
             action = task["action"]
             nodes = task["nodes"]
             commands = task["commands"]
+            cmd_confirms = tuple(bool(x) for x in task.get("command_confirms", ()))
+            if len(cmd_confirms) != len(commands):
+                cmd_confirms = (False,) * len(commands)
             expected_list = task["expected"]
 
             decision_status, resolved, pinned_filter, node_meta_map, err_msg = (
                 self._resolve_and_authorize_targets(
-                    snap, nodes, commands, action=action
+                    snap,
+                    nodes,
+                    commands,
+                    action=action,
+                    command_confirms=cmd_confirms,
                 )
             )
             if decision_status != "allowed":
@@ -5215,7 +5600,9 @@ class ConnpyMCPServer:
             all_resolved.extend(n for n in resolved if n not in all_resolved)
             all_commands.extend(commands)
             all_host_keys.update(self._host_lock_keys_for_targets(resolved, node_meta_map))
-            prepared_tasks.append((name, action, pinned_filter, commands, expected_list))
+            prepared_tasks.append(
+                (name, action, pinned_filter, commands, expected_list, cmd_confirms)
+            )
 
         return self._run_playbook_with_resolved(
             snap=snap,
@@ -5246,6 +5633,7 @@ class ConnpyMCPServer:
         "resolved",
         "scope_tags",
         "commands",
+        "command_confirms",
         "expected",
         "tiers",
         "fingerprints",
@@ -5613,6 +6001,7 @@ class ConnpyMCPServer:
             check_values.append(entry.get("action"))
             check_values.extend(entry.get("commands") or ())
             check_values.extend(entry.get("expected") or ())
+            check_values.extend(entry.get("confirm_rules") or ())
             for td in entry.get("target_details") or ():
                 for fk in (
                     "node",
@@ -5679,6 +6068,22 @@ class ConnpyMCPServer:
                 lines.extend(self._md_code_fence(s_cmds, info=""))
             else:
                 lines.append("*(vacío)*")
+            entry_confirms = list(entry.get("command_confirms") or ())
+            entry_rules = list(entry.get("confirm_rules") or ())
+            confirmed_indices = [
+                i for i, flag in enumerate(entry_confirms) if flag and i < len(s_cmds)
+            ]
+            if confirmed_indices:
+                lines.append(f"**Auto-confirm habilitado ({len(confirmed_indices)}):**")
+                for ci in confirmed_indices:
+                    rule_label = (
+                        _scrub(entry_rules[ci])
+                        if ci < len(entry_rules) and entry_rules[ci]
+                        else "generic_nos_confirm"
+                    )
+                    lines.append(
+                        f"- {ic(f'#{ci + 1}')}: {ic(s_cmds[ci])} ({ic('[AUTO-CONFIRM]')} -> {ic(rule_label)})"
+                    )
             if s_exps:
                 lines.append(f"**Expected patterns ({len(s_exps)}):**")
                 lines.extend(self._md_code_fence(s_exps, info=""))
@@ -5784,6 +6189,7 @@ class ConnpyMCPServer:
         playbook_yaml: str,
         parallel: int | bool | None,
         timeout: int,
+        confirm: bool = False,
     ) -> dict[str, Any]:
         """Build canonical raw_args dict matching registered Axis B tool wrappers."""
         if tool_name == "run_playbook":
@@ -5795,12 +6201,14 @@ class ConnpyMCPServer:
                 "expected": expected,
                 "parallel": parallel,
                 "timeout": timeout,
+                "confirm": confirm,
             }
         return {
             "nodes_filter": nodes_filter,
             "commands": commands,
             "parallel": parallel,
             "timeout": timeout,
+            "confirm": confirm,
         }
 
     def _parse_device_tool_tasks(
@@ -5811,6 +6219,7 @@ class ConnpyMCPServer:
         commands: list[str] | str | tuple[str, ...],
         expected: list[str] | str,
         playbook_yaml: str,
+        confirm: bool = False,
     ) -> tuple[list[dict[str, Any]], str | None]:
         """Validate and normalize Axis B device tool inputs into task dictionaries."""
         is_playbook = tool_name == "run_playbook"
@@ -5823,17 +6232,25 @@ class ConnpyMCPServer:
                 return [], f"Invalid playbook: {schema_err}"
             return normalized_tasks, None
 
+        if type(confirm) is not bool:
+            return [], "Parameter 'confirm' must be a strict bool"
+
         try:
-            parsed_commands = self._parse_json_list_or_lines(
+            raw_commands = self._parse_json_list_or_lines(
                 list(commands) if isinstance(commands, tuple) else commands,
                 allow_empty_str=False,
+            )
+            parsed_commands, cmd_confirms = normalize_command_specs(
+                raw_commands,
+                default_confirm=confirm,
+                allow_dict_items=False,
             )
             parsed_expected = (
                 self._parse_json_list_or_lines(expected, allow_empty_str=True)
                 if is_test
                 else []
             )
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             return [], str(exc)
 
         if not parsed_commands:
@@ -5858,6 +6275,7 @@ class ConnpyMCPServer:
                 "action": "test" if is_test else "run",
                 "nodes": nodes_filter,
                 "commands": parsed_commands,
+                "command_confirms": list(cmd_confirms),
                 "expected": non_empty_expected,
             }
         ], None
@@ -6017,7 +6435,9 @@ class ConnpyMCPServer:
                     )
 
                 # Strict anti-TOCTOU verification on verified_snap against pre-elicit bindings
-                prepared_playbook_tasks: list[tuple[str, str, str, list[str], list[str]]] = []
+                prepared_playbook_tasks: list[
+                    tuple[str, str, str, list[str], list[str], tuple[bool, ...]]
+                ] = []
                 single_pinned = ""
                 round2_all_resolved: list[str] = []
                 toctou_err: str | None = None
@@ -6050,12 +6470,25 @@ class ConnpyMCPServer:
                         break
                     cmds_list = list(raw_cmds)
                     exp_list = list(raw_exp)
+                    if "command_confirms" in binding:
+                        raw_confirms = binding.get("command_confirms")
+                        if (
+                            not isinstance(raw_confirms, (list, tuple))
+                            or len(raw_confirms) != len(cmds_list)
+                            or not all(type(x) is bool for x in raw_confirms)
+                        ):
+                            toctou_err = "Anti-TOCTOU check failed: malformed command_confirms binding"
+                            break
+                        confirms_tuple = tuple(bool(x) for x in raw_confirms)
+                    else:
+                        confirms_tuple = (False,) * len(cmds_list)
                     dec2, res2, pinned2, meta2, err2, elicit2 = (
                         self._resolve_and_authorize_targets_detailed(
                             verified_snap,
                             binding["raw_nodes"],
                             cmds_list,
                             action=str(binding["action"]),
+                            command_confirms=confirms_tuple,
                         )
                     )
                     if dec2 != binding["task_decision_status"]:
@@ -6116,7 +6549,14 @@ class ConnpyMCPServer:
                     )
                     single_pinned = pinned_to_use
                     prepared_playbook_tasks.append(
-                        (binding["task_name"], binding["action"], pinned_to_use, cmds_list, exp_list)
+                        (
+                            binding["task_name"],
+                            binding["action"],
+                            pinned_to_use,
+                            cmds_list,
+                            exp_list,
+                            confirms_tuple,
+                        )
                     )
 
                 if toctou_err is None:
@@ -6198,13 +6638,20 @@ class ConnpyMCPServer:
                     )
 
                 first_task = snap1_bindings[0]
+                first_cmds = list(first_task["commands"])
+                first_confirms = (
+                    tuple(bool(x) for x in first_task["command_confirms"])
+                    if "command_confirms" in first_task
+                    and isinstance(first_task["command_confirms"], (list, tuple))
+                    else (False,) * len(first_cmds)
+                )
                 return self._execute_commands_inner_locked(
                     snap=verified_snap,
                     tool_name=tool_name,
                     event_type=audit_event_type,
                     pinned_filter=single_pinned,
                     resolved=list(first_task["resolved"]),
-                    parsed_commands=list(first_task["commands"]),
+                    parsed_commands=first_cmds,
                     expected=list(first_task["expected"]) if tool_name == "test_commands" else None,
                     parallel=parallel,
                     timeout=timeout,
@@ -6212,6 +6659,7 @@ class ConnpyMCPServer:
                     decided_by="mcp-elicitation",
                     extra_envelope=approval_extra,
                     extra_known_secrets=all_known_secrets,
+                    command_confirms=first_confirms,
                 )
         except HostBusyError as exc:
             err_msg = self._format_crud_error(exc, known_secrets=all_known_secrets)
@@ -6246,6 +6694,7 @@ class ConnpyMCPServer:
         playbook_yaml: str = "",
         parallel: int | bool | None = True,
         timeout: int = 30,
+        confirm: bool = False,
         raw_args: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Authorize Axis B execution, enforcing interactive Form Mode elicitation when required."""
@@ -6265,6 +6714,7 @@ class ConnpyMCPServer:
                 playbook_yaml=playbook_yaml,
                 parallel=parallel,
                 timeout=timeout,
+                confirm=confirm,
             )
         )
 
@@ -6363,6 +6813,7 @@ class ConnpyMCPServer:
                     commands=commands,
                     expected=expected,
                     playbook_yaml=playbook_yaml,
+                    confirm=confirm,
                 )
                 if rt_err is not None or len(rt_tasks) != len(entry.snap1_bindings):
                     tamper_msg = self._format_crud_error(
@@ -6408,10 +6859,33 @@ class ConnpyMCPServer:
                             extra={"elicitation_approved": False, "error": tamper_msg},
                         )
                     rebuilt = dict(stored_b)
-                    rt_cmds = tuple(rt_task["commands"])
+                    rt_cmds = list(rt_task["commands"])
+                    rt_confirms = [bool(x) for x in rt_task.get("command_confirms", ())]
+                    if len(rt_confirms) != len(rt_cmds):
+                        tamper_msg = "Round 2 command_confirms length mismatch"
+                        self._safe_audit_nonfatal(
+                            event_type="elicitation_tamper",
+                            tool=tool_name,
+                            decision="denied",
+                            reason=tamper_msg,
+                            snap=cur_snap,
+                            targets=list(entry.all_resolved),
+                            commands=list(entry.all_commands),
+                            status="denied",
+                            known_secrets=round2_known_secrets,
+                        )
+                        return self._execution_envelope(
+                            status="denied",
+                            results=empty_results,
+                            snap=cur_snap,
+                            extra={"elicitation_approved": False, "error": tamper_msg},
+                        )
                     rebuilt["task_name"] = rt_task["name"]
+                    if isinstance(stored_b.get("resolved"), (list, tuple)):
+                        rebuilt["resolved"] = list(stored_b["resolved"])
                     rebuilt["commands"] = rt_cmds
-                    rebuilt["expected"] = tuple(rt_task["expected"])
+                    rebuilt["command_confirms"] = rt_confirms
+                    rebuilt["expected"] = list(rt_task["expected"])
                     stored_tiers = stored_b.get("tiers")
                     if isinstance(stored_tiers, Mapping):
                         rebuilt_tiers: dict[str, list[list[str]]] = {}
@@ -6451,6 +6925,30 @@ class ConnpyMCPServer:
                                 extra={"elicitation_approved": False, "error": tamper_msg},
                             )
                         rebuilt["tiers"] = rebuilt_tiers
+                    if not hmac.compare_digest(
+                        self._compute_snap1_binding_hmac(rebuilt),
+                        str(stored_b.get("binding_hmac") or ""),
+                    ):
+                        tamper_msg = (
+                            "Round 2 anti-TOCTOU binding mismatch (command or confirm changed)"
+                        )
+                        self._safe_audit_nonfatal(
+                            event_type="elicitation_tamper",
+                            tool=tool_name,
+                            decision="denied",
+                            reason=tamper_msg,
+                            snap=cur_snap,
+                            targets=list(entry.all_resolved),
+                            commands=list(entry.all_commands),
+                            status="denied",
+                            known_secrets=round2_known_secrets,
+                        )
+                        return self._execution_envelope(
+                            status="denied",
+                            results=empty_results,
+                            snap=cur_snap,
+                            extra={"elicitation_approved": False, "error": tamper_msg},
+                        )
                     runtime_bindings.append(rebuilt)
 
                 clean_reason = self._sanitize_operator_reason(
@@ -6571,6 +7069,7 @@ class ConnpyMCPServer:
             commands=commands,
             expected=expected,
             playbook_yaml=playbook_yaml,
+            confirm=confirm,
         )
         if parse_err is not None:
             return self._execution_envelope(
@@ -6604,6 +7103,7 @@ class ConnpyMCPServer:
                         task["nodes"],
                         task["commands"],
                         action=task["action"],
+                        command_confirms=task.get("command_confirms"),
                     )
                 )
                 evaluated.append((task, dec_st, res, pinned, meta_map, err_msg, elicit_targets))
@@ -6652,7 +7152,9 @@ class ConnpyMCPServer:
         needs_elicitation = any(dec_st == "elicit_required" for _, dec_st, *_ in evaluated_tasks)
         if not needs_elicitation:
             if is_playbook:
-                prepared_direct: list[tuple[str, str, str, list[str], list[str]]] = []
+                prepared_direct: list[
+                    tuple[str, str, str, list[str], list[str], tuple[bool, ...]]
+                ] = []
                 all_res_d: list[str] = []
                 all_cmds_d: list[str] = []
                 all_hkeys_d: set[tuple[str, str]] = set()
@@ -6660,8 +7162,18 @@ class ConnpyMCPServer:
                     all_res_d.extend(n for n in res if n not in all_res_d)
                     all_cmds_d.extend(task["commands"])
                     all_hkeys_d.update(self._host_lock_keys_for_targets(res, meta_map))
+                    t_conf_d = tuple(bool(x) for x in task.get("command_confirms", ()))
+                    if len(t_conf_d) != len(task["commands"]):
+                        t_conf_d = (False,) * len(task["commands"])
                     prepared_direct.append(
-                        (task["name"], task["action"], pinned, task["commands"], task["expected"])
+                        (
+                            task["name"],
+                            task["action"],
+                            pinned,
+                            task["commands"],
+                            task["expected"],
+                            t_conf_d,
+                        )
                     )
                 return await asyncio.to_thread(
                     self._run_playbook_with_resolved,
@@ -6687,6 +7199,7 @@ class ConnpyMCPServer:
                 parallel=parallel,
                 timeout=timeout,
                 t0=t0,
+                command_confirms=t0_task.get("command_confirms"),
             )
 
         all_resolved: list[str] = []
@@ -6771,6 +7284,13 @@ class ConnpyMCPServer:
             known_secs: set[str] = set()
             for task, dec_st, res, _, meta_map, _, elicit_targets in evaluated_tasks:
                 cmds_list = list(task["commands"])
+                raw_t_conf = task.get("command_confirms")
+                task_confirms = (
+                    [bool(x) for x in raw_t_conf]
+                    if isinstance(raw_t_conf, (list, tuple))
+                    and len(raw_t_conf) == len(cmds_list)
+                    else [False] * len(cmds_list)
+                )
                 exp_list = list(task["expected"])
                 host_keys.update(self._host_lock_keys_for_targets(res, meta_map))
                 scope_tags = {
@@ -6780,14 +7300,26 @@ class ConnpyMCPServer:
                 tiers: dict[str, list[list[str]]] = {}
                 fps: dict[str, str] = {}
                 target_details: list[dict[str, Any]] = []
+                confirm_rules: list[str] = ["generic_nos_confirm"] * len(cmds_list)
                 for nid in res:
                     meta = meta_map[nid]
                     eff_os = self._resolve_meta_os_name(meta, snap1)
+                    eff_fam = resolve_os_family(eff_os)
                     decs = self.policy_engine.evaluate_commands(cmds_list, os_name=eff_os)
                     tiers[nid] = [
                         [c, d.tier.value if d.tier else CommandTier.UNKNOWN_CMD.value]
                         for c, d in zip(cmds_list, decs, strict=True)
                     ]
+                    for ci, (cmd_txt, dec) in enumerate(zip(cmds_list, decs, strict=True)):
+                        if task_confirms[ci] and confirm_rules[ci] == "generic_nos_confirm":
+                            matched_r = self.policy_engine.find_command_interactive_rule(
+                                cmd_txt,
+                                os_family=eff_fam,
+                                tier=dec.tier,
+                                only_always_prompts=False,
+                            )
+                            if matched_r is not None:
+                                confirm_rules[ci] = matched_r.rule.id
                     fps[nid] = self._compute_target_exec_fingerprint(snap1, nid, meta)
                     td, node_secs = self._extract_device_prompt_details(
                         snap1, nid, meta, cmds_list, scope_tag=scope_tags[nid]
@@ -6799,10 +7331,11 @@ class ConnpyMCPServer:
                     "action": task["action"],
                     "raw_nodes": task["nodes"],
                     "task_decision_status": dec_st,
-                    "resolved": tuple(res),
+                    "resolved": list(res),
                     "scope_tags": scope_tags,
-                    "commands": tuple(cmds_list),
-                    "expected": tuple(exp_list),
+                    "commands": list(cmds_list),
+                    "command_confirms": list(task_confirms),
+                    "expected": list(exp_list),
                     "tiers": tiers,
                     "fingerprints": fps,
                 }
@@ -6813,6 +7346,8 @@ class ConnpyMCPServer:
                     "task_name": task["name"],
                     "action": task["action"],
                     "commands": cmds_list,
+                    "command_confirms": task_confirms,
+                    "confirm_rules": confirm_rules,
                     "expected": exp_list,
                     "target_details": target_details,
                 })
@@ -6871,11 +7406,15 @@ class ConnpyMCPServer:
                     b_copy["task_name"] = self._redact_secret_seq(
                         (binding["task_name"],), all_known_secrets
                     )[0]
-                b_copy["commands"] = self._redact_secret_seq(
-                    binding["commands"], all_known_secrets
+                b_copy["resolved"] = list(binding["resolved"])
+                b_copy["commands"] = list(
+                    self._redact_secret_seq(binding["commands"], all_known_secrets)
                 )
-                b_copy["expected"] = self._redact_secret_seq(
-                    binding["expected"], all_known_secrets
+                b_copy["command_confirms"] = [
+                    bool(x) for x in binding.get("command_confirms", ())
+                ]
+                b_copy["expected"] = list(
+                    self._redact_secret_seq(binding["expected"], all_known_secrets)
                 )
                 if isinstance(binding.get("tiers"), Mapping):
                     b_copy["tiers"] = {
@@ -7249,6 +7788,7 @@ class ConnpyMCPServer:
         target_decision_status: str,
         target_err_msg: str | None,
         proto: str | None = None,
+        command_confirms: Sequence[bool] | None = None,
     ) -> list[dict[str, Any]]:
         redact_on = bool(self.output_config.redact_secrets)
         actual_normalized_os = normalize_os_alias(actual_os)
@@ -7263,6 +7803,7 @@ class ConnpyMCPServer:
         )
         results: list[dict[str, Any]] = []
         pending_shell_cmds: list[str] = []
+        pending_shell_confirms: list[bool] = []
 
         def _flush_shell_batch() -> None:
             if not pending_shell_cmds:
@@ -7277,6 +7818,7 @@ class ConnpyMCPServer:
                 target_decision_status=target_decision_status,
                 target_err_msg=target_err_msg,
                 action="run",
+                command_confirms=list(pending_shell_confirms),
             )
             if eff_proto == "sftp":
                 sftp_shell_deny_reason = (
@@ -7294,11 +7836,15 @@ class ConnpyMCPServer:
                     ev["warnings"] = []
             results.extend(batch_evs)
             pending_shell_cmds.clear()
+            pending_shell_confirms.clear()
 
-        for cmd in commands:
+        for idx, cmd in enumerate(commands):
             sftp_tool = self._parse_sftp_explain_tool(cmd)
             if sftp_tool is None:
                 pending_shell_cmds.append(cmd)
+                pending_shell_confirms.append(
+                    bool(command_confirms[idx]) if command_confirms is not None else False
+                )
                 continue
             _flush_shell_batch()
 
@@ -7347,6 +7893,9 @@ class ConnpyMCPServer:
                     "allowed": allowed,
                     "decision": decision_str,
                     "requires_elicitation": requires_elicit,
+                    "confirm": False,
+                    "interactive_rule": None,
+                    "requires_confirm": False,
                     "reason": red_reason,
                     "warnings": [],
                 }

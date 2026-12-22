@@ -49,6 +49,7 @@ class RunHandler:
         resolve_only = getattr(args, "resolve_only", False) is True
         confirm_over = getattr(args, "confirm_over", None)
         yes = getattr(args, "yes", False) is True
+        cli_confirm = getattr(args, "confirm", False) is True
         json_output = getattr(args, "json_output", False) is True
         preflight_ai = getattr(args, "preflight_ai", False) is True
         analyze = getattr(args, "analyze", None)
@@ -84,9 +85,9 @@ class RunHandler:
             )
             sys.exit(2)
 
-        if (confirm_over is not None or yes) and orig_action in ("generate", "generate_ai"):
+        if (confirm_over is not None or yes or cli_confirm) and orig_action in ("generate", "generate_ai"):
             printer.error(
-                "--confirm-over and -y/--yes cannot be combined with --generate or --generate-ai."
+                "--confirm-over, -y/--yes, and --confirm cannot be combined with --generate or --generate-ai."
             )
             sys.exit(2)
 
@@ -375,10 +376,235 @@ class RunHandler:
             if ctx_mgr is not None:
                 ctx_mgr.__exit__(None, None, None)
 
+    def _normalize_playbook_task_commands(
+        self,
+        task: dict[str, Any],
+        *,
+        cli_confirm: bool,
+        task_name: str,
+    ) -> tuple[list[str], tuple[bool, ...]]:
+        """Normalize playbook task commands with precedence: item.confirm > options.confirm > cli_confirm > False."""
+        from ..mcp_core.models import normalize_command_specs
+
+        raw_options = task.get("options")
+        if raw_options is None:
+            options: dict[str, Any] = {}
+        elif isinstance(raw_options, dict):
+            options = raw_options
+        else:
+            raise ValueError(f"[{task_name}] 'options' must be a mapping")
+
+        if "confirm" in options:
+            if type(options["confirm"]) is not bool:
+                raise ValueError(f"[{task_name}] 'options.confirm' must be a strict bool")
+            task_default_confirm = options["confirm"]
+        else:
+            task_default_confirm = bool(cli_confirm)
+
+        try:
+            return normalize_command_specs(
+                task["commands"],
+                default_confirm=task_default_confirm,
+                allow_dict_items=True,
+            )
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"[{task_name}] {exc}") from None
+
+    def _resolve_node_os_family_for_preflight(self, node_id: str) -> str:
+        from .. import utils as _utils
+
+        nodes_info = self._resolve_public_nodes_info([node_id])
+        os_val = nodes_info[0].get("os", "unknown") if nodes_info else "unknown"
+        return _utils.resolve_os_family(os_val)
+
+    def _check_preflight_always_prompts(
+        self,
+        target_nodes: list[str],
+        cmd_strings: list[str],
+        cmd_confirms: tuple[bool, ...],
+        *,
+        variables: dict[str, Any] | None = None,
+        task_name: str | None = None,
+    ) -> str | None:
+        """0 ms Pre-Flight gate rejecting always_prompts=True commands when effective confirm is False."""
+        from ..mcp_core.policy import (
+            CommandTier,
+            classify_command_sequence,
+            normalize_command_for_interactive_match,
+            resolve_interactive_rules_from_config,
+        )
+
+        rules = resolve_interactive_rules_from_config(getattr(self.app, "config", None))
+        always_rules = [
+            r for r in rules if r.rule.always_prompts and r.command_re is not None
+        ]
+        if not always_rules:
+            return None
+
+        prefix = f"[{task_name}] " if task_name else ""
+        for nid in target_nodes:
+            os_fam = self._resolve_node_os_family_for_preflight(nid)
+            if os_fam == "linux":
+                continue
+            node_vars: dict[str, Any] = {}
+            if isinstance(variables, dict):
+                if isinstance(variables.get("__global__"), dict):
+                    node_vars.update(variables["__global__"])
+                for var_key, var_val in variables.items():
+                    if (
+                        var_key == "__global__"
+                        or not isinstance(var_key, str)
+                        or not isinstance(var_val, dict)
+                    ):
+                        continue
+                    try:
+                        matched = re.search(var_key, nid, re.IGNORECASE) is not None
+                    except re.error:
+                        matched = var_key == nid
+                    if matched:
+                        node_vars.update(var_val)
+            eff_cmds: list[str] = []
+            for raw_c in cmd_strings:
+                if node_vars:
+                    try:
+                        eff_cmds.append(raw_c.format(**node_vars))
+                    except (KeyError, ValueError):
+                        eff_cmds.append(raw_c)
+                else:
+                    eff_cmds.append(raw_c)
+
+            seq_tiers = [
+                t for t, _ in classify_command_sequence(eff_cmds, os_family=os_fam)
+            ]
+            for idx, (cmd_str, tier) in enumerate(zip(eff_cmds, seq_tiers, strict=True)):
+                if cmd_confirms[idx]:
+                    continue
+                if tier in (CommandTier.L0_READONLY, CommandTier.BLOCKED_INJECTION):
+                    continue
+                norm_cmd = normalize_command_for_interactive_match(
+                    cmd_str, os_family=os_fam
+                )
+                for compiled_rule in always_rules:
+                    if os_fam not in compiled_rule.rule.os_families:
+                        continue
+                    if compiled_rule.command_re.search(norm_cmd) is not None:
+                        return (
+                            f"{prefix}[CONFIRMATION_REQUIRED] Command {cmd_str!r} on target "
+                            f"'{nid}' ({os_fam}) always prompts for confirmation "
+                            f"(rule '{compiled_rule.rule.id}'); pass --confirm or set confirm: true"
+                        )
+        return None
+
+    @staticmethod
+    def _attach_confirm_kwargs(
+        exec_fn: Any,
+        kwargs: dict[str, Any],
+        cmd_confirms: tuple[bool, ...],
+    ) -> None:
+        if not any(cmd_confirms):
+            return
+        try:
+            target_fn = (
+                exec_fn.side_effect
+                if _is_mock_obj(exec_fn) and callable(getattr(exec_fn, "side_effect", None))
+                else exec_fn
+            )
+            params = inspect.signature(target_fn).parameters
+            has_var_kw = any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if has_var_kw or ("confirm" in params and "command_confirms" in params):
+                kwargs["confirm"] = True
+                kwargs["command_confirms"] = cmd_confirms
+        except (TypeError, ValueError):
+            pass
+
+    def _detect_interactive_abort_in_raw(
+        self,
+        raw_results: Any,
+    ) -> tuple[bool, list[str]]:
+        aborted = False
+        messages: list[str] = []
+        if (
+            isinstance(raw_results, dict)
+            and raw_results
+            and all(
+                isinstance(val, dict)
+                and "status" in val
+                and type(val.get("status")) is int
+                for val in raw_results.values()
+            )
+        ):
+            for nid, val in raw_results.items():
+                if val["status"] == 3:
+                    aborted = True
+                    err_txt = str(
+                        val.get("interactive_error")
+                        or "[CONFIRMATION_REQUIRED] Interactive confirmation prompt aborted"
+                    )
+                    messages.append(f"{nid}: {err_txt}")
+            return aborted, messages
+
+        if not isinstance(raw_results, dict) or not raw_results:
+            return False, []
+
+        exec_svc = getattr(getattr(self.app, "services", None), "execution", None)
+        if exec_svc is None:
+            return False, []
+
+        svc_det = getattr(exec_svc, "last_test_details", None)
+        if isinstance(svc_det, dict):
+            for nid, det in svc_det.items():
+                if isinstance(det, dict) and det.get("status") == 3:
+                    aborted = True
+                    err_txt = str(
+                        det.get("interactive_error")
+                        or "[CONFIRMATION_REQUIRED] Interactive confirmation prompt aborted"
+                    )
+                    messages.append(f"{nid}: {err_txt}")
+
+        if not aborted:
+            rem_stub = getattr(exec_svc, "remote_stub", None)
+            rem_det = (
+                getattr(rem_stub, "last_test_details", None)
+                if rem_stub is not None
+                else None
+            )
+            if isinstance(rem_det, dict):
+                for nid, det in rem_det.items():
+                    if isinstance(det, dict) and det.get("status") == 3:
+                        aborted = True
+                        err_txt = str(
+                            det.get("interactive_error")
+                            or "[CONFIRMATION_REQUIRED] Interactive confirmation prompt aborted"
+                        )
+                        messages.append(f"{nid}: {err_txt}")
+
+        if not aborted:
+            last_exec = getattr(exec_svc, "last_executor", None)
+            st_map = getattr(last_exec, "status", None) if last_exec is not None else None
+            ie_map = (
+                getattr(last_exec, "interactive_errors", None)
+                if last_exec is not None
+                else None
+            )
+            if isinstance(st_map, dict):
+                for nid, st in st_map.items():
+                    if st == 3:
+                        aborted = True
+                        err_txt = str(
+                            (ie_map or {}).get(nid)
+                            if isinstance(ie_map, dict)
+                            else ""
+                        ) or "[CONFIRMATION_REQUIRED] Interactive confirmation prompt aborted"
+                        messages.append(f"{nid}: {err_txt}")
+        return aborted, messages
+
     def _handle_resolve_playbook(self, args) -> None:
         json_output = getattr(args, "json_output", False) is True
         path = str(args.data[0])
         confirm_over = getattr(args, "confirm_over", None)
+        cli_confirm = getattr(args, "confirm", False) is True
         active_context, context_patterns = self._get_active_context_info()
 
         def _fail(msg: str) -> None:
@@ -431,12 +657,15 @@ class RunHandler:
                         return
                 action = str(task["action"])
                 nodelist = task["nodes"]
-                raw_commands = task["commands"]
-                commands = (
-                    [raw_commands]
-                    if isinstance(raw_commands, str)
-                    else list(raw_commands)
-                )
+                try:
+                    commands, _ = self._normalize_playbook_task_commands(
+                        task,
+                        cli_confirm=cli_confirm,
+                        task_name=task_name,
+                    )
+                except ValueError as exc:
+                    _fail(str(exc))
+                    return
                 if not isinstance(nodelist, (str, list)):
                     _fail(f"[{task_name}] 'nodes' must be a string or list of strings")
                     return
@@ -749,6 +978,16 @@ class RunHandler:
                 redact_enabled=redact_enabled,
                 output_cache=None,
                 assertions=assertions,
+                interactive_error=(
+                    str(val.get("interactive_error") or "")
+                    if isinstance(val, dict)
+                    else ""
+                ),
+                confirmations_sent=(
+                    int(val.get("confirmations_sent") or 0)
+                    if isinstance(val, dict)
+                    else 0
+                ),
             )
             items.append(res_obj.to_dict())
         return items
@@ -774,6 +1013,7 @@ class RunHandler:
         redact_enabled = getattr(args, "no_redact", False) is not True
         confirm_over = getattr(args, "confirm_over", None)
         yes = getattr(args, "yes", False) is True
+        cli_confirm = getattr(args, "confirm", False) is True
 
         with printer.redirect_stdout_to_stderr():
             try:
@@ -800,6 +1040,29 @@ class RunHandler:
                 })
                 sys.exit(2)
 
+            from ..mcp_core.models import normalize_command_specs
+
+            commands, cmd_confirms = normalize_command_specs(
+                [" ".join(args.data[1:])],
+                default_confirm=cli_confirm,
+                allow_dict_items=False,
+            )
+            try:
+                preflight_err = self._check_preflight_always_prompts(
+                    list(matched_nodes), commands, cmd_confirms
+                )
+            except InvalidConfigurationError as exc:
+                preflight_err = str(exc)
+            if preflight_err is not None:
+                printer.write_json_stdout({
+                    "status": "error",
+                    "success": False,
+                    "returncode_semantics": "transport",
+                    "error": sanitize_log_message(preflight_err),
+                    "results": [],
+                })
+                sys.exit(2)
+
             confirmed_snapshot = list(matched_nodes)
             self._enforce_confirm_over(
                 confirmed_snapshot,
@@ -815,22 +1078,33 @@ class RunHandler:
                 json_output=True,
             )
 
-            commands = [" ".join(args.data[1:])]
             is_test = bool(getattr(args, "test_expected", None))
             try:
                 if is_test:
-                    raw_results = self._call_test_commands_detailed(
-                        nodes_filter=exec_nodes,
-                        commands=commands,
-                        expected=args.test_expected,
-                        on_node_complete=None,
+                    test_kwargs: dict[str, Any] = {
+                        "nodes_filter": exec_nodes,
+                        "commands": commands,
+                        "expected": args.test_expected,
+                        "on_node_complete": None,
+                    }
+                    self._attach_confirm_kwargs(
+                        self.app.services.execution.test_commands,
+                        test_kwargs,
+                        cmd_confirms,
                     )
+                    raw_results = self._call_test_commands_detailed(**test_kwargs)
                 else:
-                    raw_results = self.app.services.execution.run_commands(
-                        nodes_filter=exec_nodes,
-                        commands=commands,
-                        on_node_complete=None,
+                    run_kwargs: dict[str, Any] = {
+                        "nodes_filter": exec_nodes,
+                        "commands": commands,
+                        "on_node_complete": None,
+                    }
+                    self._attach_confirm_kwargs(
+                        self.app.services.execution.run_commands,
+                        run_kwargs,
+                        cmd_confirms,
                     )
+                    raw_results = self.app.services.execution.run_commands(**run_kwargs)
                 results_list = self._build_cli_results_list(
                     raw_results,
                     commands=commands,
@@ -863,6 +1137,7 @@ class RunHandler:
         nodes_filter = args.data[0]
         confirm_over = getattr(args, "confirm_over", None)
         yes = getattr(args, "yes", False) is True
+        cli_confirm = getattr(args, "confirm", False) is True
         
         # Resolve and filter nodes through context-aware list_nodes
         try:
@@ -877,7 +1152,23 @@ class RunHandler:
             printer.error(f"No nodes found matching filter: {nodes_filter}")
             sys.exit(2)
             
-        commands = [" ".join(args.data[1:])]
+        from ..mcp_core.models import normalize_command_specs
+
+        commands, cmd_confirms = normalize_command_specs(
+            [" ".join(args.data[1:])],
+            default_confirm=cli_confirm,
+            allow_dict_items=False,
+        )
+        if not getattr(args, "preflight_ai", False):
+            try:
+                preflight_err = self._check_preflight_always_prompts(
+                    list(matched_nodes), commands, cmd_confirms
+                )
+            except InvalidConfigurationError as exc:
+                preflight_err = str(exc)
+            if preflight_err is not None:
+                printer.error(_sanitize_cli_display(sanitize_log_message(preflight_err), single_line=True))
+                sys.exit(2)
 
         # Check for Preflight AI simulation
         if getattr(args, "preflight_ai", False):
@@ -942,12 +1233,18 @@ class RunHandler:
                             header_printed = True
                     printer.test_panel(unique, node_output, node_status, node_result)
 
-                results = self.app.services.execution.test_commands(
-                    nodes_filter=exec_nodes,
-                    commands=commands,
-                    expected=args.test_expected,
-                    on_node_complete=_on_node_complete
+                test_kwargs: dict[str, Any] = {
+                    "nodes_filter": exec_nodes,
+                    "commands": commands,
+                    "expected": args.test_expected,
+                    "on_node_complete": _on_node_complete,
+                }
+                self._attach_confirm_kwargs(
+                    self.app.services.execution.test_commands,
+                    test_kwargs,
+                    cmd_confirms,
                 )
+                results = self.app.services.execution.test_commands(**test_kwargs)
                 printer.test_summary(results)
             else:
                 # Mode: Normal Run
@@ -959,12 +1256,24 @@ class RunHandler:
                             header_printed = True
                     printer.node_panel(unique, node_output, node_status)
 
-                results = self.app.services.execution.run_commands(
-                    nodes_filter=exec_nodes,
-                    commands=commands,
-                    on_node_complete=_on_node_complete
+                run_kwargs: dict[str, Any] = {
+                    "nodes_filter": exec_nodes,
+                    "commands": commands,
+                    "on_node_complete": _on_node_complete,
+                }
+                self._attach_confirm_kwargs(
+                    self.app.services.execution.run_commands,
+                    run_kwargs,
+                    cmd_confirms,
                 )
+                results = self.app.services.execution.run_commands(**run_kwargs)
                 printer.run_summary(results)
+
+            aborted_confirm, abort_msgs = self._detect_interactive_abort_in_raw(results)
+            if aborted_confirm:
+                for amsg in abort_msgs:
+                    printer.error(_sanitize_cli_display(sanitize_log_message(amsg), single_line=True))
+                sys.exit(1)
 
             # Analyze execution results if requested
             if getattr(args, "analyze", None) is not None:
@@ -1021,6 +1330,7 @@ class RunHandler:
         redact_enabled = getattr(args, "no_redact", False) is not True
         confirm_over = getattr(args, "confirm_over", None)
         yes = getattr(args, "yes", False) is True
+        cli_confirm = getattr(args, "confirm", False) is True
         with printer.redirect_stdout_to_stderr():
             try:
                 with open(path, "r") as f:
@@ -1042,46 +1352,85 @@ class RunHandler:
             confirmed_task_snapshots: list[list[str]] = []
             confirmed_union: list[str] = []
             confirmed_set: frozenset[str] = frozenset()
+            prepared_cmd_specs: list[tuple[list[str], tuple[bool, ...]]] = []
 
-            if confirm_over is not None:
-                seen_union: set[str] = set()
-                for task in raw_tasks:
-                    if not isinstance(task, dict):
+            # Atomic schema + 0 ms Pre-Flight gate across ALL tasks before task 0 runs
+            for task in raw_tasks:
+                if not isinstance(task, dict):
+                    printer.write_json_stdout({
+                        "status": "error",
+                        "success": False,
+                        "returncode_semantics": "transport",
+                        "error": "Playbook task must be a dictionary",
+                        "tasks": [],
+                    })
+                    sys.exit(2)
+                t_name = str(task.get("name", "Task"))
+                for req_key in ("action", "nodes", "commands", "output"):
+                    if req_key not in task:
                         printer.write_json_stdout({
                             "status": "error",
                             "success": False,
                             "returncode_semantics": "transport",
-                            "error": "Playbook task must be a dictionary",
+                            "error": sanitize_log_message(
+                                f"[{t_name}] '{req_key}' is mandatory in script"
+                            ),
                             "tasks": [],
                         })
                         sys.exit(2)
-                    t_name = str(task.get("name", "Task"))
-                    for req_key in ("action", "nodes", "commands", "output"):
-                        if req_key not in task:
-                            printer.write_json_stdout({
-                                "status": "error",
-                                "success": False,
-                                "returncode_semantics": "transport",
-                                "error": sanitize_log_message(
-                                    f"[{t_name}] '{req_key}' is mandatory in script"
-                                ),
-                                "tasks": [],
-                            })
-                            sys.exit(2)
-                    nodelist = task["nodes"]
+                try:
+                    t_cmds, t_confirms = self._normalize_playbook_task_commands(
+                        task,
+                        cli_confirm=cli_confirm,
+                        task_name=t_name,
+                    )
+                except ValueError as exc:
+                    printer.write_json_stdout({
+                        "status": "error",
+                        "success": False,
+                        "returncode_semantics": "transport",
+                        "error": sanitize_log_message(str(exc)),
+                        "tasks": [],
+                    })
+                    sys.exit(2)
+                prepared_cmd_specs.append((t_cmds, t_confirms))
+
+                nodelist = task["nodes"]
+                try:
+                    snap_nodes = self._resolve_nodelist_raw(nodelist)
+                except InvalidConfigurationError as exc:
+                    printer.write_json_stdout({
+                        "status": "error",
+                        "success": False,
+                        "returncode_semantics": "transport",
+                        "error": sanitize_log_message(f"[{t_name}] {exc}"),
+                        "tasks": [],
+                    })
+                    sys.exit(2)
+                except Exception:  # noqa: BLE001
+                    snap_nodes = []
+                if snap_nodes:
                     try:
-                        snap_nodes = self._resolve_nodelist_raw(nodelist)
+                        pf_err = self._check_preflight_always_prompts(
+                            snap_nodes,
+                            t_cmds,
+                            t_confirms,
+                            variables=task.get("variables"),
+                            task_name=t_name,
+                        )
                     except InvalidConfigurationError as exc:
+                        pf_err = str(exc)
+                    if pf_err is not None:
                         printer.write_json_stdout({
                             "status": "error",
                             "success": False,
                             "returncode_semantics": "transport",
-                            "error": sanitize_log_message(f"[{t_name}] {exc}"),
+                            "error": sanitize_log_message(pf_err),
                             "tasks": [],
                         })
                         sys.exit(2)
-                    except Exception:  # noqa: BLE001
-                        snap_nodes = []
+
+                if confirm_over is not None:
                     if not snap_nodes:
                         printer.write_json_stdout({
                             "status": "error",
@@ -1094,6 +1443,10 @@ class RunHandler:
                         })
                         sys.exit(2)
                     confirmed_task_snapshots.append(snap_nodes)
+
+            if confirm_over is not None:
+                seen_union: set[str] = set()
+                for snap_nodes in confirmed_task_snapshots:
                     for n_id in snap_nodes:
                         if n_id not in seen_union:
                             seen_union.add(n_id)
@@ -1116,7 +1469,7 @@ class RunHandler:
                     try:
                         action = task["action"]
                         nodelist = task["nodes"]
-                        raw_commands = task["commands"]
+                        _ = task["commands"]
                         variables = task.get("variables")
                         output_cfg = task["output"]
                         options = task.get("options", {}) or {}
@@ -1132,11 +1485,7 @@ class RunHandler:
                         })
                         sys.exit(2)
 
-                    commands = (
-                        [raw_commands]
-                        if isinstance(raw_commands, str)
-                        else list(raw_commands)
-                    )
+                    commands, cmd_confirms = prepared_cmd_specs[task_idx]
                     folder = output_cfg if output_cfg not in [None, "stdout", "null"] else None
                     prompt = options.get("prompt")
 
@@ -1203,6 +1552,7 @@ class RunHandler:
                                 run_kwargs["capture_history"] = False
                         except (TypeError, ValueError):
                             pass
+                        self._attach_confirm_kwargs(exec_fn, run_kwargs, cmd_confirms)
                         raw_results = exec_fn(**run_kwargs)
                         task_results = self._build_cli_results_list(
                             raw_results,
@@ -1218,17 +1568,23 @@ class RunHandler:
                             if isinstance(raw_expected, str)
                             else list(raw_expected)
                         )
-                        raw_results = self._call_test_commands_detailed(
-                            nodes_filter=exec_nodes,
-                            commands=commands,
-                            expected=expected,
-                            variables=variables,
-                            parallel=options.get("parallel", 10),
-                            timeout=options.get("timeout", 20),
-                            folder=folder,
-                            prompt=prompt,
-                            on_node_complete=None,
+                        test_kwargs: dict[str, Any] = {
+                            "nodes_filter": exec_nodes,
+                            "commands": commands,
+                            "expected": expected,
+                            "variables": variables,
+                            "parallel": options.get("parallel", 10),
+                            "timeout": options.get("timeout", 20),
+                            "folder": folder,
+                            "prompt": prompt,
+                            "on_node_complete": None,
+                        }
+                        self._attach_confirm_kwargs(
+                            self.app.services.execution.test_commands,
+                            test_kwargs,
+                            cmd_confirms,
                         )
+                        raw_results = self._call_test_commands_detailed(**test_kwargs)
                         task_results = self._build_cli_results_list(
                             raw_results,
                             commands=commands,
@@ -1245,6 +1601,8 @@ class RunHandler:
                         "status": task_status,
                         "results": task_results,
                     })
+                    if any(r.get("returncode") == 125 for r in task_results):
+                        break
 
                 if not tasks_out or all(t["status"] == "error" for t in tasks_out):
                     overall_status = "error"
@@ -1278,6 +1636,7 @@ class RunHandler:
         path = args.data[0]
         confirm_over = getattr(args, "confirm_over", None)
         yes = getattr(args, "yes", False) is True
+        cli_confirm = getattr(args, "confirm", False) is True
         try:
             with open(path, "r") as f:
                 playbook = yaml.safe_load(f)
@@ -1337,32 +1696,64 @@ class RunHandler:
             raw_tasks = playbook.get("tasks", [])
             confirmed_task_snapshots: list[list[str]] = []
             confirmed_set: frozenset[str] = frozenset()
-            if confirm_over is not None:
-                confirmed_union: list[str] = []
-                seen_union: set[str] = set()
-                for task in raw_tasks:
-                    if not isinstance(task, dict):
-                        raise TypeError("Playbook task must be a dictionary")
-                    t_name = task.get("name", "Task")
+            prepared_cmd_specs: list[tuple[list[str], tuple[bool, ...]]] = []
+
+            # Atomic schema + 0 ms Pre-Flight gate across ALL tasks before task 0 runs
+            for task in raw_tasks:
+                if not isinstance(task, dict):
+                    raise TypeError("Playbook task must be a dictionary")
+                t_name = str(task.get("name", "Task"))
+                try:
+                    _ = task["action"]
+                    nodelist = task["nodes"]
+                    _ = task["commands"]
+                    _ = task["output"]
+                except KeyError as e:
+                    printer.error(f"[{t_name}] '{e.args[0]}' is mandatory in script")
+                    sys.exit(11)
+                try:
+                    t_cmds, t_confirms = self._normalize_playbook_task_commands(
+                        task,
+                        cli_confirm=cli_confirm,
+                        task_name=t_name,
+                    )
+                except ValueError as exc:
+                    printer.error(_sanitize_cli_display(sanitize_log_message(str(exc)), single_line=True))
+                    sys.exit(2)
+                prepared_cmd_specs.append((t_cmds, t_confirms))
+
+                try:
+                    snap_nodes = self._resolve_nodelist_raw(nodelist)
+                except InvalidConfigurationError as exc:
+                    printer.error(sanitize_log_message(f"[{t_name}] {exc}"))
+                    sys.exit(2)
+                except Exception:  # noqa: BLE001
+                    snap_nodes = []
+                if snap_nodes:
                     try:
-                        _ = task["action"]
-                        nodelist = task["nodes"]
-                        _ = task["commands"]
-                        _ = task["output"]
-                    except KeyError as e:
-                        printer.error(f"[{t_name}] '{e.args[0]}' is mandatory in script")
-                        sys.exit(11)
-                    try:
-                        snap_nodes = self._resolve_nodelist_raw(nodelist)
+                        pf_err = self._check_preflight_always_prompts(
+                            snap_nodes,
+                            t_cmds,
+                            t_confirms,
+                            variables=task.get("variables"),
+                            task_name=t_name,
+                        )
                     except InvalidConfigurationError as exc:
-                        printer.error(sanitize_log_message(f"[{t_name}] {exc}"))
+                        pf_err = str(exc)
+                    if pf_err is not None:
+                        printer.error(_sanitize_cli_display(sanitize_log_message(pf_err), single_line=True))
                         sys.exit(2)
-                    except Exception:  # noqa: BLE001
-                        snap_nodes = []
+
+                if confirm_over is not None:
                     if not snap_nodes:
                         printer.error(f"[{t_name}] No nodes found matching filter: {nodelist}")
                         sys.exit(11)
                     confirmed_task_snapshots.append(snap_nodes)
+
+            if confirm_over is not None:
+                confirmed_union: list[str] = []
+                seen_union: set[str] = set()
+                for snap_nodes in confirmed_task_snapshots:
                     for n_id in snap_nodes:
                         if n_id not in seen_union:
                             seen_union.add(n_id)
@@ -1377,6 +1768,8 @@ class RunHandler:
 
             # Standard run
             results_all = {}
+            halted_confirm = False
+            halt_msgs: list[str] = []
             for task_idx, task in enumerate(raw_tasks):
                 pre_resolved = None
                 if confirm_over is not None:
@@ -1388,9 +1781,26 @@ class RunHandler:
                         json_output=False,
                         task_name=str(task.get("name", "Task")),
                     )
-                task_res = self.cli_run(task, pre_resolved_nodes=pre_resolved)
+                t_cmds, t_confirms = prepared_cmd_specs[task_idx]
+                task_res = self.cli_run(
+                    task,
+                    pre_resolved_nodes=pre_resolved,
+                    cli_confirm=cli_confirm,
+                    normalized_cmds=t_cmds,
+                    normalized_confirms=t_confirms,
+                )
                 if task_res:
                     results_all.update(task_res)
+                aborted, abort_msgs = self._detect_interactive_abort_in_raw(task_res)
+                if aborted:
+                    halted_confirm = True
+                    halt_msgs = abort_msgs
+                    break
+
+            if halted_confirm:
+                for amsg in halt_msgs:
+                    printer.error(_sanitize_cli_display(sanitize_log_message(amsg), single_line=True))
+                sys.exit(1)
 
             # If analyze is enabled, run analysis on accumulated results
             if getattr(args, "analyze", None) is not None:
@@ -1430,18 +1840,40 @@ class RunHandler:
             printer.error(f"Failed to run playbook {path}: {e}")
             sys.exit(10)
 
-    def cli_run(self, script, *, pre_resolved_nodes: list[str] | None = None):
+    def cli_run(
+        self,
+        script,
+        *,
+        pre_resolved_nodes: list[str] | None = None,
+        cli_confirm: bool = False,
+        normalized_cmds: list[str] | None = None,
+        normalized_confirms: tuple[bool, ...] | None = None,
+    ):
         name = script.get("name", "Task")
         try:
             action = script["action"]
             nodelist = script["nodes"]
-            commands = script["commands"]
+            _ = script["commands"]
             variables = script.get("variables")
             output_cfg = script["output"]
-            options = script.get("options", {})
+            options = script.get("options", {}) or {}
         except KeyError as e:
             printer.error(f"[{name}] '{e.args[0]}' is mandatory in script")
             sys.exit(11)
+
+        if normalized_cmds is not None and normalized_confirms is not None:
+            commands = list(normalized_cmds)
+            cmd_confirms = normalized_confirms
+        else:
+            try:
+                commands, cmd_confirms = self._normalize_playbook_task_commands(
+                    script,
+                    cli_confirm=cli_confirm,
+                    task_name=str(name),
+                )
+            except ValueError as exc:
+                printer.error(_sanitize_cli_display(sanitize_log_message(str(exc)), single_line=True))
+                sys.exit(2)
 
         stdout = (output_cfg == "stdout")
         folder = output_cfg if output_cfg not in [None, "stdout"] else None
@@ -1501,6 +1933,7 @@ class RunHandler:
                         run_kwargs["capture_history"] = False
                 except (TypeError, ValueError):
                     pass
+                self._attach_confirm_kwargs(exec_fn, run_kwargs, cmd_confirms)
                 results = exec_fn(**run_kwargs)
                 # Final Summary
                 if not stdout and not folder:
@@ -1508,7 +1941,15 @@ class RunHandler:
                         printer.console.print(Rule(name.upper(), style="header"))
                     for unique, data in results.items():
                         output = data["output"] if isinstance(data, dict) else data
-                        printer.node_panel(unique, output, 0)
+                        actual_status = data.get("status", 0) if isinstance(data, dict) else 0
+                        printer.node_panel(unique, output, actual_status)
+                        if actual_status == 3 and isinstance(data, dict) and data.get("interactive_error"):
+                            printer.error(
+                                _sanitize_cli_display(
+                                    sanitize_log_message(str(data["interactive_error"])),
+                                    single_line=True,
+                                )
+                            )
                 
                 # ALWAYS show the aggregate execution summary at the end
                 printer.run_summary(results)
@@ -1525,17 +1966,23 @@ class RunHandler:
                                 header_printed = True
                         printer.test_panel(unique, node_output, node_status, node_result)
 
-                results = self.app.services.execution.test_commands(
-                    nodes_filter=nodelist,
-                    commands=commands,
-                    expected=expected,
-                    variables=variables,
-                    parallel=options.get("parallel", 10),
-                    timeout=options.get("timeout", 20),
-                    folder=folder,
-                    prompt=prompt,
-                    on_node_complete=_on_test_complete
+                test_kwargs: dict[str, Any] = {
+                    "nodes_filter": nodelist,
+                    "commands": commands,
+                    "expected": expected,
+                    "variables": variables,
+                    "parallel": options.get("parallel", 10),
+                    "timeout": options.get("timeout", 20),
+                    "folder": folder,
+                    "prompt": prompt,
+                    "on_node_complete": _on_test_complete,
+                }
+                self._attach_confirm_kwargs(
+                    self.app.services.execution.test_commands,
+                    test_kwargs,
+                    cmd_confirms,
                 )
+                results = self.app.services.execution.test_commands(**test_kwargs)
                 # ALWAYS show the aggregate summary at the end
                 printer.test_summary(results)
                 

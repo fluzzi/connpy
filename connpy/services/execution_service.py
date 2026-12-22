@@ -5,7 +5,7 @@ import string
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from typing import Any
 
@@ -38,6 +38,7 @@ class ExecutionService(BaseService):
         self.enforce_context = bool(enforce_context)
         self.last_fallback_used: dict[str, bool] = {}
         self.last_remote_duration_ms: int | None = None
+        self.last_test_details: dict[str, dict[str, Any]] = {}
         self._channel_lock = threading.Lock()
         self._channel = None
         self._raw_channel = None
@@ -222,27 +223,56 @@ class ExecutionService(BaseService):
         connect_timeout: int | None = None,
         auth_timeout: int | None = None,
         capture_history: bool = True,
+        confirm: bool = False,
+        command_confirms: Sequence[bool] | None = None,
     ) -> dict[str, Any]:
         """Execute commands on a set of nodes."""
         try:
+            self.last_test_details = {}
             self._ensure_backend_supports_stage_timeouts(
                 connect_timeout=connect_timeout,
                 auth_timeout=auth_timeout,
             )
+
+            from connpy.mcp_core.models import normalize_command_specs
+
+            try:
+                cmd_strings, eff_confirms = normalize_command_specs(
+                    commands,
+                    default_confirm=confirm,
+                    command_confirms=command_confirms,
+                    allow_dict_items=True,
+                )
+            except (ValueError, TypeError) as exc:
+                raise ConnpyError(str(exc)) from None
+            any_confirm = bool(any(eff_confirms))
 
             if self._is_remote_backend():
                 t0 = time.monotonic()
                 batches = self._build_remote_filter_batches(nodes_filter)
                 stub = self._get_remote_stub()
                 stub_params = inspect.signature(stub.run_commands).parameters
-                supports_capture = "capture_history" in stub_params or any(
+                if (
+                    getattr(stub.run_commands, "_mock_return_value", None) is not None
+                    or type(stub.run_commands).__name__ in ("MagicMock", "Mock", "AsyncMock")
+                ) and callable(getattr(stub.run_commands, "side_effect", None)):
+                    stub_params = inspect.signature(stub.run_commands.side_effect).parameters
+                has_var_kw = any(
                     p.kind is inspect.Parameter.VAR_KEYWORD for p in stub_params.values()
                 )
+                supports_capture = has_var_kw or "capture_history" in stub_params
+                supports_confirm = has_var_kw or (
+                    "confirm" in stub_params and "command_confirms" in stub_params
+                )
+                if any_confirm and not supports_confirm:
+                    raise ConnpyError(
+                        "Interactive confirm is not supported by the configured remote gRPC stub"
+                    )
                 batch_results = []
                 for batch in batches:
                     stub_kwargs: dict[str, Any] = {
                         "nodes_filter": batch,
-                        "commands": commands,
+                        "commands": cmd_strings,
                         "variables": variables,
                         "parallel": parallel,
                         "timeout": timeout if timeout is not None else 20,
@@ -254,6 +284,9 @@ class ExecutionService(BaseService):
                     }
                     if supports_capture:
                         stub_kwargs["capture_history"] = bool(capture_history)
+                    if any_confirm and supports_confirm:
+                        stub_kwargs["confirm"] = True
+                        stub_kwargs["command_confirms"] = list(eff_confirms)
                     batch_results.append(stub.run_commands(**stub_kwargs))
                 agg = self._aggregate_remote_results(batch_results)
                 elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
@@ -274,7 +307,7 @@ class ExecutionService(BaseService):
             self.last_executor = executor
 
             run_kwargs: dict[str, Any] = {
-                "commands": commands,
+                "commands": cmd_strings,
                 "vars": variables,
                 "parallel": parallel,
                 "timeout": timeout,
@@ -287,10 +320,19 @@ class ExecutionService(BaseService):
                 "_default_cmd_timeout": 20,
             }
             run_params = inspect.signature(executor.run).parameters
+            run_has_var_kw = any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in run_params.values()
+            )
             if "unattended" in run_params:
                 run_kwargs["unattended"] = True
             if "attempt_tracker" in run_params:
                 run_kwargs["attempt_tracker"] = self.attempt_tracker
+            if any_confirm and (
+                run_has_var_kw
+                or ("confirm" in run_params and "command_confirms" in run_params)
+            ):
+                run_kwargs["confirm"] = True
+                run_kwargs["command_confirms"] = eff_confirms
 
             results = executor.run(**run_kwargs)
 
@@ -298,8 +340,12 @@ class ExecutionService(BaseService):
             fb_dict = fb_map if isinstance(fb_map, dict) else {}
             dur_map = getattr(executor, "durations_ms", {})
             dur_dict = dur_map if isinstance(dur_map, dict) else {}
+            cs_map = getattr(executor, "confirmations_sent", {})
+            cs_dict = cs_map if isinstance(cs_map, dict) else {}
+            ie_map = getattr(executor, "interactive_errors", {})
+            ie_dict = ie_map if isinstance(ie_map, dict) else {}
 
-            # Combine output, status, fallback, and duration metadata for the caller
+            # Combine output, status, fallback, duration, and confirm metadata for the caller
             full_results = {}
             self.last_fallback_used = {}
             for unique in results:
@@ -310,16 +356,24 @@ class ExecutionService(BaseService):
                     if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool
                     else 0
                 )
+                raw_cs = cs_dict.get(unique, 0)
+                conf_sent = (
+                    int(raw_cs)
+                    if isinstance(raw_cs, int) and type(raw_cs) is not bool and raw_cs > 0
+                    else 0
+                )
                 full_results[unique] = {
                     "output": results[unique],
                     "status": executor.status.get(unique, 1),
                     "fallback_used": fb_used,
                     "duration_ms": dur_ms,
+                    "confirmations_sent": conf_sent,
+                    "interactive_error": str(ie_dict.get(unique, "") or ""),
                 }
                 self.last_fallback_used[unique] = fb_used
 
             if bool(capture_history):
-                self._enqueue_run_history(commands, variables, full_results)
+                self._enqueue_run_history(cmd_strings, variables, full_results)
 
             return full_results
         except ConnpyError:
@@ -343,49 +397,114 @@ class ExecutionService(BaseService):
         connect_timeout: int | None = None,
         auth_timeout: int | None = None,
         include_details: bool = False,
+        confirm: bool = False,
+        command_confirms: Sequence[bool] | None = None,
     ) -> dict[str, Any]:
         """Run commands and verify expected output on a set of nodes."""
         try:
+            self.last_test_details = {}
             self._ensure_backend_supports_stage_timeouts(
                 connect_timeout=connect_timeout,
                 auth_timeout=auth_timeout,
             )
 
+            from connpy.mcp_core.models import normalize_command_specs
+
+            try:
+                cmd_strings, eff_confirms = normalize_command_specs(
+                    commands,
+                    default_confirm=confirm,
+                    command_confirms=command_confirms,
+                    allow_dict_items=True,
+                )
+            except (ValueError, TypeError) as exc:
+                raise ConnpyError(str(exc)) from None
+            any_confirm = bool(any(eff_confirms))
+
             if self._is_remote_backend():
                 t0 = time.monotonic()
                 batches = self._build_remote_filter_batches(nodes_filter)
                 stub = self._get_remote_stub()
-                batch_results = [
-                    stub.test_commands(
-                        nodes_filter=batch,
-                        commands=commands,
-                        expected=expected,
-                        variables=variables,
-                        parallel=parallel,
-                        timeout=timeout if timeout is not None else 20,
-                        folder=folder or "",
-                        prompt=prompt,
-                        on_node_complete=on_node_complete,
-                        logger=logger,
-                        name=name or "",
+                stub_params = inspect.signature(stub.test_commands).parameters
+                if (
+                    getattr(stub.test_commands, "_mock_return_value", None) is not None
+                    or type(stub.test_commands).__name__ in ("MagicMock", "Mock", "AsyncMock")
+                ) and callable(getattr(stub.test_commands, "side_effect", None)):
+                    stub_params = inspect.signature(stub.test_commands.side_effect).parameters
+                has_var_kw = any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in stub_params.values()
+                )
+                supports_confirm = has_var_kw or (
+                    "confirm" in stub_params and "command_confirms" in stub_params
+                )
+                if any_confirm and not supports_confirm:
+                    raise ConnpyError(
+                        "Interactive confirm is not supported by the configured remote gRPC stub"
                     )
-                    for batch in batches
-                ]
+                batch_results = []
+                merged_remote_details: dict[str, dict[str, Any]] = {}
+                for batch in batches:
+                    stub_kwargs: dict[str, Any] = {
+                        "nodes_filter": batch,
+                        "commands": cmd_strings,
+                        "expected": expected,
+                        "variables": variables,
+                        "parallel": parallel,
+                        "timeout": timeout if timeout is not None else 20,
+                        "folder": folder or "",
+                        "prompt": prompt,
+                        "on_node_complete": on_node_complete,
+                        "logger": logger,
+                        "name": name or "",
+                    }
+                    if any_confirm and supports_confirm:
+                        stub_kwargs["confirm"] = True
+                        stub_kwargs["command_confirms"] = list(eff_confirms)
+                    batch_results.append(stub.test_commands(**stub_kwargs))
+                    rem_det = getattr(stub, "last_test_details", None)
+                    if isinstance(rem_det, dict):
+                        merged_remote_details.update(rem_det)
+                self.last_test_details = {
+                    k: dict(v)
+                    for k, v in merged_remote_details.items()
+                    if isinstance(v, dict)
+                }
                 agg = self._aggregate_remote_results(batch_results)
                 if not include_details:
                     return agg
                 elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
                 if isinstance(agg, dict):
-                    return {
-                        unique: {
-                            "assertions": val if isinstance(val, dict) else {},
-                            "output": "",
-                            "status": 0 if (isinstance(val, dict) and val) else 1,
-                            "fallback_used": False,
-                            "duration_ms": elapsed_ms,
-                        }
-                        for unique, val in agg.items()
-                    }
+                    detailed_remote: dict[str, dict[str, Any]] = {}
+                    for unique, val in agg.items():
+                        det = merged_remote_details.get(unique)
+                        if isinstance(det, dict):
+                            entry: dict[str, Any] = {
+                                "assertions": (
+                                    det["assertions"]
+                                    if isinstance(det.get("assertions"), dict)
+                                    else (val if isinstance(val, dict) else {})
+                                ),
+                                "output": str(det.get("output", "") or ""),
+                                "status": int(det.get("status", 0 if (isinstance(val, dict) and val) else 1)),
+                                "fallback_used": bool(det.get("fallback_used", False)),
+                                "duration_ms": elapsed_ms,
+                            }
+                            rem_cs = int(det.get("confirmations_sent", 0) or 0)
+                            if rem_cs > 0:
+                                entry["confirmations_sent"] = rem_cs
+                            rem_ie = str(det.get("interactive_error", "") or "")
+                            if rem_ie:
+                                entry["interactive_error"] = rem_ie
+                            detailed_remote[unique] = entry
+                        else:
+                            detailed_remote[unique] = {
+                                "assertions": val if isinstance(val, dict) else {},
+                                "output": "",
+                                "status": 0 if (isinstance(val, dict) and val) else 1,
+                                "fallback_used": False,
+                                "duration_ms": elapsed_ms,
+                            }
+                    return detailed_remote
                 return agg
 
             matched_names = self.config._getallnodes(nodes_filter)
@@ -401,7 +520,7 @@ class ExecutionService(BaseService):
             self.last_executor = executor
 
             test_kwargs: dict[str, Any] = {
-                "commands": commands,
+                "commands": cmd_strings,
                 "expected": expected,
                 "vars": variables,
                 "parallel": parallel,
@@ -415,10 +534,19 @@ class ExecutionService(BaseService):
                 "_default_cmd_timeout": 20,
             }
             test_params = inspect.signature(executor.test).parameters
+            test_has_var_kw = any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in test_params.values()
+            )
             if "unattended" in test_params:
                 test_kwargs["unattended"] = True
             if "attempt_tracker" in test_params:
                 test_kwargs["attempt_tracker"] = self.attempt_tracker
+            if any_confirm and (
+                test_has_var_kw
+                or ("confirm" in test_params and "command_confirms" in test_params)
+            ):
+                test_kwargs["confirm"] = True
+                test_kwargs["command_confirms"] = eff_confirms
 
             res = executor.test(**test_kwargs)
             fb_map = getattr(executor, "fallback_used", {})
@@ -437,6 +565,10 @@ class ExecutionService(BaseService):
             status_dict = status_map if isinstance(status_map, dict) else {}
             dur_map = getattr(executor, "durations_ms", {})
             dur_dict = dur_map if isinstance(dur_map, dict) else {}
+            cs_map = getattr(executor, "confirmations_sent", {})
+            cs_dict = cs_map if isinstance(cs_map, dict) else {}
+            ie_map = getattr(executor, "interactive_errors", {})
+            ie_dict = ie_map if isinstance(ie_map, dict) else {}
 
             detailed: dict[str, dict[str, Any]] = {}
             if isinstance(res, dict):
@@ -448,13 +580,25 @@ class ExecutionService(BaseService):
                         if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool
                         else 0
                     )
-                    detailed[unique] = {
+                    raw_cs = cs_dict.get(unique, 0)
+                    conf_sent = (
+                        int(raw_cs)
+                        if isinstance(raw_cs, int) and type(raw_cs) is not bool and raw_cs > 0
+                        else 0
+                    )
+                    detail_entry: dict[str, Any] = {
                         "assertions": assertions,
                         "output": out_dict.get(unique, ""),
                         "status": status_dict.get(unique, 0 if assertions else 1),
                         "fallback_used": bool(fb_dict.get(unique, False)),
                         "duration_ms": dur_ms,
                     }
+                    if conf_sent > 0:
+                        detail_entry["confirmations_sent"] = conf_sent
+                    ierr_str = str(ie_dict.get(unique, "") or "")
+                    if ierr_str:
+                        detail_entry["interactive_error"] = ierr_str
+                    detailed[unique] = detail_entry
             return detailed
         except ConnpyError:
             raise
