@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import datetime
 import hashlib
@@ -16,8 +17,10 @@ import sys
 import threading
 import time
 import weakref
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
@@ -147,12 +150,20 @@ from .services.sftp_service import (
 )
 
 try:
-    from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
+    from pydantic import (
+        BaseModel,
+        ConfigDict,
+        Field,
+        StrictInt,
+        StrictStr,
+        ValidationError,
+    )
 except ImportError:  # pragma: no cover
     BaseModel = object  # type: ignore[misc, assignment]
     ConfigDict = dict  # type: ignore[misc, assignment]
     StrictInt = int  # type: ignore[misc, assignment]
     StrictStr = str  # type: ignore[misc, assignment]
+    ValidationError = ValueError  # type: ignore[misc, assignment]
 
     def Field(default: Any = None, **_kwargs: Any) -> Any:  # type: ignore[no-redef]
         return default
@@ -161,6 +172,33 @@ try:
     from mcp.shared.message import ServerMessageMetadata
 except ImportError:  # pragma: no cover
     ServerMessageMetadata = None  # type: ignore[assignment]
+
+try:
+    from mcp.shared.exceptions import MCPError
+except ImportError:  # pragma: no cover
+    MCPError = None  # type: ignore[assignment]
+
+try:
+    from mcp.types import InputRequiredResult
+except ImportError:  # pragma: no cover
+    InputRequiredResult = None  # type: ignore[assignment]
+
+MODERN_PROTOCOL_VERSIONS: tuple[str, ...]
+try:
+    from mcp_types.version import MODERN_PROTOCOL_VERSIONS, is_version_at_least
+except ImportError:  # pragma: no cover
+    MODERN_PROTOCOL_VERSIONS = ("2026-07-28",)
+    is_version_at_least = None  # type: ignore[assignment]
+
+try:
+    from mcp.server.request_state import RequestStateSecurity
+except ImportError:  # pragma: no cover
+    RequestStateSecurity = None  # type: ignore[assignment]
+
+try:
+    from mcp.server.auth.middleware.auth_context import get_access_token
+except ImportError:  # pragma: no cover
+    get_access_token = None  # type: ignore[assignment]
 
 try:
     from mcp.server.elicitation import (
@@ -404,6 +442,45 @@ class _ProposalElicitationForm(BaseModel):
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingElicitationState:
+    """Bounded, secret-free server-side state for SEP-2322 multi-round elicitation."""
+
+    nonce_id: str
+    request_key: str
+    flow_kind: str
+    tool_name: str
+    args_hmac: str
+    caller_binding_hmac: str
+    active_context_name: str
+    policy_hash: str
+    created_mono: float
+    expires_mono: float
+    token_hmac: str
+    # axis_b_device fields
+    audit_event_type: str = ""
+    snap1_inventory_hash: str = ""
+    snap1_revision: int = 0
+    snap1_stale: bool = False
+    snap1_bindings: tuple[dict[str, Any], ...] = ()
+    task_pinned_filters: tuple[str, ...] = ()
+    task_resolved_targets: tuple[tuple[str, ...], ...] = ()
+    snap1_host_keys: frozenset[tuple[str, str]] = frozenset()
+    all_resolved: tuple[str, ...] = ()
+    all_commands: tuple[str, ...] = ()
+    # axis_b_sftp fields
+    resolved_nid: str = ""
+    summary_cmds: tuple[str, ...] = ()
+    binding1_hmac: str = ""
+    trusted_user: str = ""
+    # axis_a_hybrid fields
+    proposal_id: str = ""
+    proposal_digest: str = ""
+    before_inventory_hash: str = ""
+    target: str = ""
+    staged_response: dict[str, Any] | None = None
+
+
 class _NoAliasSafeLoader(yaml.SafeLoader):
     """Safe YAML loader that rejects anchors and aliases in playbooks."""
 
@@ -501,6 +578,9 @@ class ConnpyMCPServer:
 
     MAX_CONCURRENT_ELICITATIONS: ClassVar[int] = 1
     MAX_GLOBAL_CONCURRENT_ELICITATIONS: ClassVar[int] = 8
+    MAX_PENDING_INPUT_REQUIRED_STATES: ClassVar[int] = 64
+    MAX_CONSUMED_INPUT_REQUIRED_NONCES: ClassVar[int] = 256
+    MODERN_ZERO_TIMEOUT_MAX_TTL_SECONDS: ClassVar[float] = 86400.0
 
     SAFE_COMMANDS: ClassVar[list[str]] = [
         r"^show\s+",
@@ -555,6 +635,10 @@ class ConnpyMCPServer:
         self._background_tasks_lock = threading.Lock()
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._fallback_proposal_hmac_key = os.urandom(32)
+        self._input_required_hmac_key: bytes = os.urandom(32)
+        self._pending_input_required_lock = threading.Lock()
+        self._pending_input_required: OrderedDict[str, _PendingElicitationState] = OrderedDict()
+        self._consumed_input_required_nonces: OrderedDict[str, float] = OrderedDict()
         self.proposal_store: ProposalStore | None = None
         self.host_locker = HostExecutionLocker()
         self.output_config = OutputConfig.from_config(self.config)
@@ -726,7 +810,27 @@ class ConnpyMCPServer:
 
         # Initialize MCP Server
         if MCPServer is not None:
-            self.server = MCPServer("connpy")
+            rs_security: Any = None
+            if RequestStateSecurity is not None:
+                try:
+                    sig = inspect.signature(MCPServer)
+                except (TypeError, ValueError):
+                    sig = None
+                if sig is not None and "request_state_security" in sig.parameters:
+                    outer_rs_ttl = float(
+                        max(
+                            86400,
+                            pol_cfg.elicit_timeout_seconds,
+                            pol_cfg.proposal_ttl_seconds,
+                        )
+                    )
+                    rs_security = RequestStateSecurity.ephemeral(ttl=outer_rs_ttl)
+            if rs_security is not None:
+                self.server = MCPServer("connpy", request_state_security=rs_security)
+            else:
+                self.server = MCPServer("connpy")
+            if isinstance(getattr(self.server, "middleware", None), list):
+                self.server.middleware.insert(0, self._request_state_audit_middleware)
             self._register_tools_with_template_cache()
         else:
             self.server = None
@@ -813,6 +917,49 @@ class ConnpyMCPServer:
             fallback: Any = None,
             ctx: Any = None,
         ) -> dict[str, Any]:
+            raw_args = {
+                "unique_id": unique_id,
+                "data": data,
+                "is_folder": is_folder,
+                "host": host,
+                "port": port,
+                "protocol": protocol,
+                "user": user,
+                "password": password,
+                "jumphost": jumphost,
+                "options": options,
+                "logs": logs,
+                "tags": tags,
+                "fallback": fallback,
+            }
+            if self._has_inbound_input_required_round2(ctx):
+                merged_payload_r2: dict[str, Any] = {}
+                with contextlib.suppress(Exception):
+                    merged_payload_r2 = self._merge_mcp_node_fields(
+                        data,
+                        payload_label="data",
+                        host=host,
+                        port=port,
+                        protocol=protocol,
+                        user=user,
+                        password=password,
+                        jumphost=jumphost,
+                        options=options,
+                        logs=logs,
+                        tags=tags,
+                        fallback=fallback,
+                    )
+                    merged_payload_r2 = self._validate_and_normalize_node_payload(
+                        merged_payload_r2
+                    )
+                return await self._resume_hybrid_elicitation_round2(
+                    ctx=ctx,
+                    tool_name="add_node",
+                    target=unique_id,
+                    payload=merged_payload_r2,
+                    is_folder=is_folder,
+                    raw_args=raw_args,
+                )
             staged = await asyncio.to_thread(
                 self.add_node,
                 unique_id,
@@ -836,21 +983,6 @@ class ConnpyMCPServer:
                 and self.policy_engine.config.approval_mode == "hybrid"
             ):
                 return staged
-            raw_args = {
-                "unique_id": unique_id,
-                "data": data,
-                "is_folder": is_folder,
-                "host": host,
-                "port": port,
-                "protocol": protocol,
-                "user": user,
-                "password": password,
-                "jumphost": jumphost,
-                "options": options,
-                "logs": logs,
-                "tags": tags,
-                "fallback": fallback,
-            }
             merged_payload: dict[str, Any] = {}
             with contextlib.suppress(Exception):
                 merged_payload = self._merge_mcp_node_fields(
@@ -960,6 +1092,47 @@ class ConnpyMCPServer:
             fallback: Any = None,
             ctx: Any = None,
         ) -> dict[str, Any]:
+            raw_args = {
+                "unique_id": unique_id,
+                "updates": updates,
+                "host": host,
+                "port": port,
+                "protocol": protocol,
+                "user": user,
+                "password": password,
+                "jumphost": jumphost,
+                "options": options,
+                "logs": logs,
+                "tags": tags,
+                "fallback": fallback,
+            }
+            if self._has_inbound_input_required_round2(ctx):
+                merged_updates_r2: dict[str, Any] = {}
+                with contextlib.suppress(Exception):
+                    merged_updates_r2 = self._merge_mcp_node_fields(
+                        updates,
+                        payload_label="updates",
+                        host=host,
+                        port=port,
+                        protocol=protocol,
+                        user=user,
+                        password=password,
+                        jumphost=jumphost,
+                        options=options,
+                        logs=logs,
+                        tags=tags,
+                        fallback=fallback,
+                    )
+                    merged_updates_r2 = self._validate_and_normalize_node_payload(
+                        merged_updates_r2
+                    )
+                return await self._resume_hybrid_elicitation_round2(
+                    ctx=ctx,
+                    tool_name="update_node",
+                    target=unique_id,
+                    payload=merged_updates_r2,
+                    raw_args=raw_args,
+                )
             staged = await asyncio.to_thread(
                 self.update_node,
                 unique_id,
@@ -982,20 +1155,6 @@ class ConnpyMCPServer:
                 and self.policy_engine.config.approval_mode == "hybrid"
             ):
                 return staged
-            raw_args = {
-                "unique_id": unique_id,
-                "updates": updates,
-                "host": host,
-                "port": port,
-                "protocol": protocol,
-                "user": user,
-                "password": password,
-                "jumphost": jumphost,
-                "options": options,
-                "logs": logs,
-                "tags": tags,
-                "fallback": fallback,
-            }
             merged_updates: dict[str, Any] = {}
             with contextlib.suppress(Exception):
                 merged_updates = self._merge_mcp_node_fields(
@@ -1098,6 +1257,44 @@ class ConnpyMCPServer:
             copy_secrets: bool = True,
             ctx: Any = None,
         ) -> dict[str, Any]:
+            raw_args = {
+                "source_node": source_node,
+                "new_unique_id": new_unique_id,
+                "host": host,
+                "port": port,
+                "protocol": protocol,
+                "jumphost": jumphost,
+                "options": options,
+                "logs": logs,
+                "tags": tags,
+                "copy_secrets": copy_secrets,
+            }
+            if self._has_inbound_input_required_round2(ctx):
+                raw_overrides_r2: dict[str, Any] = {}
+                for k, v in (
+                    ("host", host),
+                    ("port", port),
+                    ("protocol", protocol),
+                    ("jumphost", jumphost),
+                    ("options", options),
+                    ("logs", logs),
+                ):
+                    if v not in ("", None):
+                        raw_overrides_r2[k] = v
+                if tags not in ("", None):
+                    raw_overrides_r2["tags"] = tags
+                with contextlib.suppress(Exception):
+                    raw_overrides_r2 = self._validate_and_normalize_node_payload(
+                        raw_overrides_r2
+                    )
+                return await self._resume_hybrid_elicitation_round2(
+                    ctx=ctx,
+                    tool_name="clone_node",
+                    target=new_unique_id,
+                    payload=raw_overrides_r2,
+                    source_node=source_node,
+                    raw_args=raw_args,
+                )
             staged = await asyncio.to_thread(
                 self.clone_node,
                 source_node,
@@ -1140,18 +1337,7 @@ class ConnpyMCPServer:
                 target=new_unique_id,
                 payload=raw_overrides,
                 source_node=source_node,
-                raw_args={
-                    "source_node": source_node,
-                    "new_unique_id": new_unique_id,
-                    "host": host,
-                    "port": port,
-                    "protocol": protocol,
-                    "jumphost": jumphost,
-                    "options": options,
-                    "logs": logs,
-                    "tags": tags,
-                    "copy_secrets": copy_secrets,
-                },
+                raw_args=raw_args,
             )
 
         async def _ctx_clone_node(
@@ -1214,6 +1400,15 @@ class ConnpyMCPServer:
             is_folder: bool = False,
             ctx: Any = None,
         ) -> dict:
+            raw_args = {"unique_id": unique_id, "is_folder": is_folder}
+            if self._has_inbound_input_required_round2(ctx):
+                return await self._resume_hybrid_elicitation_round2(
+                    ctx=ctx,
+                    tool_name="delete_node",
+                    target=unique_id,
+                    is_folder=is_folder,
+                    raw_args=raw_args,
+                )
             staged = await asyncio.to_thread(
                 self.delete_node,
                 unique_id,
@@ -1232,7 +1427,7 @@ class ConnpyMCPServer:
                 staged_response=staged,
                 target=unique_id,
                 is_folder=is_folder,
-                raw_args={"unique_id": unique_id, "is_folder": is_folder},
+                raw_args=raw_args,
             )
 
         async def _ctx_delete_node(
@@ -1257,7 +1452,16 @@ class ConnpyMCPServer:
             timeout: int = 30,
             ctx: Any = None,
         ) -> dict:
-            if not self.policy_engine.config.elicit_write_folders:
+            raw_args = {
+                "nodes_filter": nodes_filter,
+                "commands": commands,
+                "parallel": parallel,
+                "timeout": timeout,
+            }
+            if (
+                not self.policy_engine.config.elicit_write_folders
+                and not self._has_inbound_input_required_round2(ctx)
+            ):
                 return await asyncio.to_thread(
                     self.run_commands,
                     nodes_filter,
@@ -1272,6 +1476,7 @@ class ConnpyMCPServer:
                 commands=commands,
                 parallel=parallel,
                 timeout=timeout,
+                raw_args=raw_args,
             )
 
         async def _ctx_run_commands(
@@ -1313,7 +1518,17 @@ class ConnpyMCPServer:
             timeout: int = 30,
             ctx: Any = None,
         ) -> dict:
-            if not self.policy_engine.config.elicit_write_folders:
+            raw_args = {
+                "nodes_filter": nodes_filter,
+                "commands": commands,
+                "expected": expected,
+                "parallel": parallel,
+                "timeout": timeout,
+            }
+            if (
+                not self.policy_engine.config.elicit_write_folders
+                and not self._has_inbound_input_required_round2(ctx)
+            ):
                 return await asyncio.to_thread(
                     self.test_commands,
                     nodes_filter,
@@ -1330,6 +1545,7 @@ class ConnpyMCPServer:
                 expected=expected,
                 parallel=parallel,
                 timeout=timeout,
+                raw_args=raw_args,
             )
 
         async def _ctx_test_commands(
@@ -1373,7 +1589,11 @@ class ConnpyMCPServer:
             timeout: int = 30,
             ctx: Any = None,
         ) -> dict:
-            if not self.policy_engine.config.elicit_write_folders:
+            raw_args = {"playbook_yaml": playbook_yaml, "timeout": timeout}
+            if (
+                not self.policy_engine.config.elicit_write_folders
+                and not self._has_inbound_input_required_round2(ctx)
+            ):
                 return await asyncio.to_thread(
                     self.run_playbook,
                     playbook_yaml,
@@ -1384,6 +1604,7 @@ class ConnpyMCPServer:
                 tool_name="run_playbook",
                 playbook_yaml=playbook_yaml,
                 timeout=timeout,
+                raw_args=raw_args,
             )
 
         async def _ctx_run_playbook(
@@ -1770,7 +1991,16 @@ class ConnpyMCPServer:
     # -------------------------------------------------------------------------
 
     def close(self) -> None:
-        """Close pooled SFTP sessions, background reaper, and output cache cleanly."""
+        """Close pooled SFTP sessions, background reaper, pending states, and output cache cleanly."""
+        pending_lock = getattr(self, "_pending_input_required_lock", None)
+        if pending_lock is not None:
+            with pending_lock:
+                pending_map = getattr(self, "_pending_input_required", None)
+                if pending_map is not None:
+                    pending_map.clear()
+                consumed_map = getattr(self, "_consumed_input_required_nonces", None)
+                if consumed_map is not None:
+                    consumed_map.clear()
         finalizer = getattr(self, "_sftp_pool_finalizer", None)
         if finalizer is not None and getattr(finalizer, "alive", False):
             with contextlib.suppress(Exception):
@@ -1855,10 +2085,12 @@ class ConnpyMCPServer:
         *,
         force: bool = False,
         allow_busy_fallback: bool = True,
+        bypass_throttle: bool = False,
     ) -> InventorySnapshot:
         return self.reloader.ensure_fresh(
             force=force,
             allow_busy_fallback=allow_busy_fallback,
+            bypass_throttle=bypass_throttle,
         )
 
     def _compute_memory_inventory_hash(self, cfg: Any = None) -> tuple[str, str]:
@@ -3789,9 +4021,11 @@ class ConnpyMCPServer:
         t0: float,
         decided_by: str | None = None,
         extra_envelope: dict[str, Any] | None = None,
+        extra_known_secrets: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Run or test commands under already-held host locks, handling sanitization and audit."""
         redact_on = bool(self.output_config.redact_secrets)
+        extra_secs = {s for s in extra_known_secrets if isinstance(s, str) and len(s) >= 4}
         with ScopedSessionRedactor(
             config_obj=snap.config,
             targets=resolved,
@@ -3829,8 +4063,10 @@ class ConnpyMCPServer:
                 else:
                     err_code = "AUTH_FAILED"
                 san = sanitize_exception(e, code=err_code, context_label=ctx_label)
-                err_known = set(jit_redactor.known_secrets) | self._collect_targets_known_secrets(
-                    snap, resolved
+                err_known = (
+                    set(jit_redactor.known_secrets)
+                    | self._collect_targets_known_secrets(snap, resolved)
+                    | extra_secs
                 )
                 self._safe_audit_nonfatal(
                     event_type=event_type,
@@ -3857,6 +4093,27 @@ class ConnpyMCPServer:
                     extra=err_extra,
                 )
 
+        if extra_secs:
+            for item in results_list:
+                if isinstance(item, dict):
+                    if isinstance(item.get("command"), str):
+                        item["command"], _ = redact_output(
+                            item["command"], known_secrets=extra_secs, enabled=True
+                        )
+                    if isinstance(item.get("commands"), list):
+                        item["commands"] = [
+                            redact_output(str(c), known_secrets=extra_secs, enabled=True)[0]
+                            for c in item["commands"]
+                        ]
+                    if isinstance(item.get("stdout"), str):
+                        item["stdout"], _ = redact_output(
+                            item["stdout"], known_secrets=extra_secs, enabled=True
+                        )
+                    if isinstance(item.get("stderr"), str):
+                        item["stderr"], _ = redact_output(
+                            item["stderr"], known_secrets=extra_secs, enabled=True
+                        )
+
         dur_ms = max(0, int((time.monotonic() - t0) * 1000))
         output_ids = [str(r["output_id"]) for r in results_list if r.get("output_id")]
         audit_reason = (
@@ -3875,7 +4132,7 @@ class ConnpyMCPServer:
                 duration_ms=dur_ms,
                 output_ids=output_ids,
                 decided_by=decided_by,
-                known_secrets=known_secrets,
+                known_secrets=set(known_secrets) | extra_secs,
             )
         except OSError as exc:
             if self.policy_engine.config.audit_fail_closed:
@@ -4646,13 +4903,16 @@ class ConnpyMCPServer:
         t0: float,
         decided_by: str | None = None,
         extra_envelope: dict[str, Any] | None = None,
+        extra_known_secrets: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Execute prepared playbook tasks under already-held host locks, with audit & error bounds."""
         playbook_cap = min(300.0, max(30.0, float(timeout)))
         playbook_deadline = time.monotonic() + playbook_cap
 
         results: dict[str, dict[str, Any]] = {}
-        all_secrets: set[str] = set()
+        all_secrets: set[str] = {
+            s for s in extra_known_secrets if isinstance(s, str) and len(s) >= 4
+        }
         output_ids: list[str] = []
 
         for name, action, pinned_filter, commands, expected_list in prepared_tasks:
@@ -4703,6 +4963,40 @@ class ConnpyMCPServer:
                         snap=snap,
                         extra=unsup_extra,
                     )
+                if extra_known_secrets:
+                    pb_extra_secs = {
+                        s for s in extra_known_secrets if isinstance(s, str) and len(s) >= 4
+                    }
+                    if pb_extra_secs:
+                        for item in task_node_results:
+                            if isinstance(item, dict):
+                                if isinstance(item.get("command"), str):
+                                    item["command"], _ = redact_output(
+                                        item["command"],
+                                        known_secrets=pb_extra_secs,
+                                        enabled=True,
+                                    )
+                                if isinstance(item.get("commands"), list):
+                                    item["commands"] = [
+                                        redact_output(
+                                            str(c),
+                                            known_secrets=pb_extra_secs,
+                                            enabled=True,
+                                        )[0]
+                                        for c in item["commands"]
+                                    ]
+                                if isinstance(item.get("stdout"), str):
+                                    item["stdout"], _ = redact_output(
+                                        item["stdout"],
+                                        known_secrets=pb_extra_secs,
+                                        enabled=True,
+                                    )
+                                if isinstance(item.get("stderr"), str):
+                                    item["stderr"], _ = redact_output(
+                                        item["stderr"],
+                                        known_secrets=pb_extra_secs,
+                                        enabled=True,
+                                    )
                 all_secrets.update(task_secs)
                 output_ids.extend(
                     str(r["output_id"]) for r in task_node_results if r.get("output_id")
@@ -5480,6 +5774,109 @@ class ConnpyMCPServer:
             "Verified execution snapshot requires real local configfile and pristine ServiceProvider/ExecutionService"
         )
 
+    @staticmethod
+    def _synthesize_device_raw_args(
+        *,
+        tool_name: str,
+        nodes_filter: str,
+        commands: list[str] | str | tuple[str, ...],
+        expected: list[str] | str,
+        playbook_yaml: str,
+        parallel: int | bool | None,
+        timeout: int,
+    ) -> dict[str, Any]:
+        """Build canonical raw_args dict matching registered Axis B tool wrappers."""
+        if tool_name == "run_playbook":
+            return {"playbook_yaml": playbook_yaml, "timeout": timeout}
+        if tool_name == "test_commands":
+            return {
+                "nodes_filter": nodes_filter,
+                "commands": commands,
+                "expected": expected,
+                "parallel": parallel,
+                "timeout": timeout,
+            }
+        return {
+            "nodes_filter": nodes_filter,
+            "commands": commands,
+            "parallel": parallel,
+            "timeout": timeout,
+        }
+
+    def _parse_device_tool_tasks(
+        self,
+        *,
+        tool_name: str,
+        nodes_filter: str,
+        commands: list[str] | str | tuple[str, ...],
+        expected: list[str] | str,
+        playbook_yaml: str,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Validate and normalize Axis B device tool inputs into task dictionaries."""
+        is_playbook = tool_name == "run_playbook"
+        is_test = tool_name == "test_commands"
+        if is_playbook:
+            ok_schema, normalized_tasks, schema_err = self._validate_playbook_schema(
+                playbook_yaml
+            )
+            if not ok_schema:
+                return [], f"Invalid playbook: {schema_err}"
+            return normalized_tasks, None
+
+        try:
+            parsed_commands = self._parse_json_list_or_lines(
+                list(commands) if isinstance(commands, tuple) else commands,
+                allow_empty_str=False,
+            )
+            parsed_expected = (
+                self._parse_json_list_or_lines(expected, allow_empty_str=True)
+                if is_test
+                else []
+            )
+        except ValueError as exc:
+            return [], str(exc)
+
+        if not parsed_commands:
+            return [], "Parameter 'commands' must contain at least one command"
+
+        non_empty_expected: list[str] = []
+        if is_test:
+            non_empty_expected = [
+                e for e in parsed_expected if isinstance(e, str) and e != ""
+            ]
+            if not non_empty_expected:
+                return [], "Parameter 'expected' must contain at least one non-empty pattern"
+            for pat in non_empty_expected:
+                try:
+                    validate_safe_regex(pat)
+                except ValueError as exc:
+                    return [], str(exc)
+
+        return [
+            {
+                "name": tool_name,
+                "action": "test" if is_test else "run",
+                "nodes": nodes_filter,
+                "commands": parsed_commands,
+                "expected": non_empty_expected,
+            }
+        ], None
+
+    @staticmethod
+    def _redact_secret_seq(
+        values: Iterable[str],
+        known_secrets: Iterable[str],
+    ) -> tuple[str, ...]:
+        """Redact known secret values from a sequence before storing pending state metadata."""
+        secs = [s for s in known_secrets if isinstance(s, str) and len(s) >= 4]
+        out: list[str] = []
+        for item in values:
+            txt = str(item)
+            if secs:
+                txt, _ = redact_output(txt, known_secrets=secs, enabled=True)
+            out.append(txt)
+        return tuple(out)
+
     def _verify_and_execute_locked(
         self,
         *,
@@ -5496,6 +5893,10 @@ class ConnpyMCPServer:
         parallel: int | bool | None,
         timeout: int,
         t0: float,
+        snap1_was_stale: bool | None = None,
+        expected_task_pinned_filters: tuple[str, ...] | None = None,
+        expected_task_resolved_targets: tuple[tuple[str, ...], ...] | None = None,
+        expected_all_resolved: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Atomically consume single-use approval, verify anti-TOCTOU state under host lock, and execute."""
         empty_results: Any = {} if tool_name == "run_playbook" else []
@@ -5512,15 +5913,19 @@ class ConnpyMCPServer:
                 )
             approval_state["consumed"] = True
 
+        eff_snap1_stale = snap1.stale if snap1_was_stale is None else bool(snap1_was_stale)
         wait_budget = HostExecutionLocker.compute_wait_budget(timeout)
         try:
             with self.host_locker.acquire(snap1_host_keys, timeout=wait_budget):
                 try:
-                    snap2 = self._ensure_fresh_inventory(allow_busy_fallback=False)
+                    snap2 = self._ensure_fresh_inventory(
+                        allow_busy_fallback=False,
+                        bypass_throttle=True,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     err_msg = (
                         "Fresh inventory verification failed before execution: "
-                        + sanitize_log_message(str(exc))
+                        + sanitize_log_message(str(exc), secrets=all_known_secrets)
                     )
                     self._safe_audit_nonfatal(
                         event_type=audit_event_type,
@@ -5541,10 +5946,13 @@ class ConnpyMCPServer:
                         extra={"elicitation_approved": True, "error": err_msg},
                     )
 
-                if snap2.stale and not snap1.stale:
+                if snap2.stale and not eff_snap1_stale:
                     err_msg = (
                         "Inventory became stale before verified execution: "
-                        + sanitize_log_message(str(snap2.last_reload_error or "reload error"))
+                        + sanitize_log_message(
+                            str(snap2.last_reload_error or "reload error"),
+                            secrets=all_known_secrets,
+                        )
                     )
                     self._safe_audit_nonfatal(
                         event_type=audit_event_type,
@@ -5568,7 +5976,7 @@ class ConnpyMCPServer:
                 try:
                     verified_snap = self._materialize_verified_execution_snap(snap2)
                 except PermissionError as exc:
-                    err_msg = sanitize_log_message(str(exc))
+                    err_msg = sanitize_log_message(str(exc), secrets=all_known_secrets)
                     self._safe_audit_nonfatal(
                         event_type=audit_event_type,
                         tool=tool_name,
@@ -5588,7 +5996,7 @@ class ConnpyMCPServer:
                         extra={"elicitation_approved": True, "error": err_msg},
                     )
                 except Exception as exc:  # noqa: BLE001
-                    err_msg = sanitize_log_message(str(exc))
+                    err_msg = sanitize_log_message(str(exc), secrets=all_known_secrets)
                     self._safe_audit_nonfatal(
                         event_type=audit_event_type,
                         tool=tool_name,
@@ -5611,10 +6019,11 @@ class ConnpyMCPServer:
                 # Strict anti-TOCTOU verification on verified_snap against pre-elicit bindings
                 prepared_playbook_tasks: list[tuple[str, str, str, list[str], list[str]]] = []
                 single_pinned = ""
+                round2_all_resolved: list[str] = []
                 toctou_err: str | None = None
                 if not snap1_bindings:
                     toctou_err = "Anti-TOCTOU check failed: missing snap1 bindings"
-                for binding in snap1_bindings:
+                for idx, binding in enumerate(snap1_bindings):
                     if not isinstance(binding, dict):
                         toctou_err = "Anti-TOCTOU check failed: malformed snap1 binding"
                         break
@@ -5659,6 +6068,22 @@ class ConnpyMCPServer:
                     if tuple(res2) != tuple(raw_res_bound):
                         toctou_err = "Anti-TOCTOU check failed: resolved target set changed after approval"
                         break
+                    if expected_task_resolved_targets is not None and (
+                        idx >= len(expected_task_resolved_targets)
+                        or tuple(res2) != expected_task_resolved_targets[idx]
+                    ):
+                        toctou_err = "Anti-TOCTOU check failed: resolved target set changed after approval"
+                        break
+                    if expected_task_pinned_filters is not None:
+                        if (
+                            idx >= len(expected_task_pinned_filters)
+                            or pinned2 != expected_task_pinned_filters[idx]
+                        ):
+                            toctou_err = "Anti-TOCTOU check failed: pinned target filter changed after approval"
+                            break
+                        pinned_to_use = expected_task_pinned_filters[idx]
+                    else:
+                        pinned_to_use = pinned2
                     scope2 = {
                         nid: ("[REQUIRES ELICITATION]" if nid in elicit2 else "[DIRECT ALLOW]")
                         for nid in res2
@@ -5686,12 +6111,29 @@ class ConnpyMCPServer:
                         toctou_err = "Anti-TOCTOU check failed: command classification tier changed after approval"
                         break
 
-                    single_pinned = pinned2
+                    round2_all_resolved.extend(
+                        n for n in res2 if n not in round2_all_resolved
+                    )
+                    single_pinned = pinned_to_use
                     prepared_playbook_tasks.append(
-                        (binding["task_name"], binding["action"], pinned2, cmds_list, exp_list)
+                        (binding["task_name"], binding["action"], pinned_to_use, cmds_list, exp_list)
                     )
 
+                if toctou_err is None:
+                    expected_agg = tuple(
+                        expected_all_resolved
+                        if expected_all_resolved is not None
+                        else all_resolved
+                    )
+                    if tuple(round2_all_resolved) != expected_agg:
+                        toctou_err = (
+                            "Anti-TOCTOU check failed: aggregate resolved target set changed after approval"
+                        )
+
                 if toctou_err is not None:
+                    toctou_err = self._format_crud_error(
+                        toctou_err, known_secrets=all_known_secrets
+                    )
                     self._safe_audit_nonfatal(
                         event_type=audit_event_type,
                         tool=tool_name,
@@ -5733,7 +6175,7 @@ class ConnpyMCPServer:
                             snap=verified_snap,
                             extra={
                                 "elicitation_approved": True,
-                                "error": f"Audit log unavailable before execution (fail-closed): {sanitize_log_message(str(exc))}",
+                                "error": f"Audit log unavailable before execution (fail-closed): {sanitize_log_message(str(exc), secrets=all_known_secrets)}",
                             },
                         )
 
@@ -5752,6 +6194,7 @@ class ConnpyMCPServer:
                         t0=t0,
                         decided_by="mcp-elicitation",
                         extra_envelope=approval_extra,
+                        extra_known_secrets=all_known_secrets,
                     )
 
                 first_task = snap1_bindings[0]
@@ -5768,13 +6211,15 @@ class ConnpyMCPServer:
                     t0=t0,
                     decided_by="mcp-elicitation",
                     extra_envelope=approval_extra,
+                    extra_known_secrets=all_known_secrets,
                 )
         except HostBusyError as exc:
+            err_msg = self._format_crud_error(exc, known_secrets=all_known_secrets)
             self._safe_audit_nonfatal(
                 event_type=audit_event_type,
                 tool=tool_name,
                 decision="error",
-                reason=str(exc),
+                reason=err_msg,
                 snap=snap1,
                 targets=all_resolved,
                 commands=all_commands,
@@ -5787,7 +6232,7 @@ class ConnpyMCPServer:
                 status="error",
                 results=empty_results,
                 snap=snap1,
-                extra={"elicitation_approved": True, "error": str(exc)},
+                extra={"elicitation_approved": True, "error": err_msg},
             )
 
     async def _authorize_and_elicit_device_execution(
@@ -5801,6 +6246,7 @@ class ConnpyMCPServer:
         playbook_yaml: str = "",
         parallel: int | bool | None = True,
         timeout: int = 30,
+        raw_args: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Authorize Axis B execution, enforcing interactive Form Mode elicitation when required."""
         t0 = time.monotonic()
@@ -5808,6 +6254,307 @@ class ConnpyMCPServer:
         is_test = tool_name == "test_commands"
         audit_event_type = "playbook" if is_playbook else ("test" if is_test else "exec")
         empty_results: Any = {} if is_playbook else []
+        eff_raw_args: Mapping[str, Any] = (
+            raw_args
+            if raw_args is not None
+            else self._synthesize_device_raw_args(
+                tool_name=tool_name,
+                nodes_filter=nodes_filter,
+                commands=commands,
+                expected=expected,
+                playbook_yaml=playbook_yaml,
+                parallel=parallel,
+                timeout=timeout,
+            )
+        )
+
+        # SEP-2322 (2026-07-28) Round 2 interception
+        if self._has_inbound_input_required_round2(ctx):
+            cur_snap = await asyncio.to_thread(
+                self._ensure_fresh_inventory, bypass_throttle=True
+            )
+            entry, popped_entry, status_code, err_reason = (
+                self._consume_pending_input_required_state(
+                    ctx=ctx,
+                    expected_flow_kind="axis_b_device",
+                    tool_name=tool_name,
+                    raw_args=eff_raw_args,
+                    snap=cur_snap,
+                )
+            )
+            secret_targets = (
+                popped_entry.all_resolved if popped_entry is not None else ()
+            )
+            round2_known_secrets = await asyncio.to_thread(
+                self._collect_round2_audit_secrets,
+                cur_snap,
+                secret_targets,
+                eff_raw_args,
+            )
+            if entry is None:
+                audit_ev = {
+                    "tamper": "elicitation_tamper",
+                    "replay": "elicitation_replay",
+                    "expired": "elicitation_expired",
+                }[status_code]
+                clean_err = self._format_crud_error(
+                    err_reason or "Invalid elicitation request_state",
+                    known_secrets=round2_known_secrets,
+                )
+                self._safe_audit_nonfatal(
+                    event_type=audit_ev,
+                    tool=tool_name,
+                    decision="denied",
+                    reason=clean_err,
+                    snap=cur_snap,
+                    targets=list(secret_targets),
+                    commands=(
+                        list(popped_entry.all_commands)
+                        if popped_entry is not None
+                        else ()
+                    ),
+                    status="denied",
+                    known_secrets=round2_known_secrets,
+                )
+                return self._execution_envelope(
+                    status="denied",
+                    results=empty_results,
+                    snap=cur_snap,
+                    extra={"elicitation_approved": False, "error": clean_err},
+                )
+
+            elicit_res, resp_status, resp_err = self._extract_round2_elicit_result(
+                ctx, entry.request_key
+            )
+            if resp_status == "malformed":
+                clean_resp_err = self._format_crud_error(
+                    resp_err or "Malformed Round 2 input_responses",
+                    known_secrets=round2_known_secrets,
+                )
+                self._safe_audit_nonfatal(
+                    event_type=entry.audit_event_type,
+                    tool=tool_name,
+                    decision="denied",
+                    reason=clean_resp_err,
+                    snap=cur_snap,
+                    targets=list(entry.all_resolved),
+                    commands=list(entry.all_commands),
+                    status="denied",
+                    known_secrets=round2_known_secrets,
+                )
+                return self._execution_envelope(
+                    status="denied",
+                    results=empty_results,
+                    snap=cur_snap,
+                    extra={"elicitation_approved": False, "error": clean_resp_err},
+                )
+
+            elicit_action = getattr(elicit_res, "action", None)
+            elicit_data = getattr(elicit_res, "data", None)
+            validated_form = (
+                self._validate_accepted_elicitation_data(elicit_data)
+                if elicit_action == "accept" and resp_status == "ok"
+                else None
+            )
+            if elicit_action == "accept" and validated_form is not None:
+                rt_tasks, rt_err = self._parse_device_tool_tasks(
+                    tool_name=tool_name,
+                    nodes_filter=nodes_filter,
+                    commands=commands,
+                    expected=expected,
+                    playbook_yaml=playbook_yaml,
+                )
+                if rt_err is not None or len(rt_tasks) != len(entry.snap1_bindings):
+                    tamper_msg = self._format_crud_error(
+                        rt_err or "Round 2 task binding count mismatch",
+                        known_secrets=round2_known_secrets,
+                    )
+                    self._safe_audit_nonfatal(
+                        event_type="elicitation_tamper",
+                        tool=tool_name,
+                        decision="denied",
+                        reason=tamper_msg,
+                        snap=cur_snap,
+                        targets=list(entry.all_resolved),
+                        commands=list(entry.all_commands),
+                        status="denied",
+                        known_secrets=round2_known_secrets,
+                    )
+                    return self._execution_envelope(
+                        status="denied",
+                        results=empty_results,
+                        snap=cur_snap,
+                        extra={"elicitation_approved": False, "error": tamper_msg},
+                    )
+                runtime_bindings: list[dict[str, Any]] = []
+                for stored_b, rt_task in zip(entry.snap1_bindings, rt_tasks, strict=True):
+                    if stored_b.get("raw_nodes") != rt_task["nodes"]:
+                        tamper_msg = "Round 2 target selector mismatch"
+                        self._safe_audit_nonfatal(
+                            event_type="elicitation_tamper",
+                            tool=tool_name,
+                            decision="denied",
+                            reason=tamper_msg,
+                            snap=cur_snap,
+                            targets=list(entry.all_resolved),
+                            commands=list(entry.all_commands),
+                            status="denied",
+                            known_secrets=round2_known_secrets,
+                        )
+                        return self._execution_envelope(
+                            status="denied",
+                            results=empty_results,
+                            snap=cur_snap,
+                            extra={"elicitation_approved": False, "error": tamper_msg},
+                        )
+                    rebuilt = dict(stored_b)
+                    rt_cmds = tuple(rt_task["commands"])
+                    rebuilt["task_name"] = rt_task["name"]
+                    rebuilt["commands"] = rt_cmds
+                    rebuilt["expected"] = tuple(rt_task["expected"])
+                    stored_tiers = stored_b.get("tiers")
+                    if isinstance(stored_tiers, Mapping):
+                        rebuilt_tiers: dict[str, list[list[str]]] = {}
+                        tier_mismatch = False
+                        for nid, pairs in stored_tiers.items():
+                            if (
+                                not isinstance(pairs, (list, tuple))
+                                or len(pairs) != len(rt_cmds)
+                                or not all(
+                                    isinstance(p, (list, tuple)) and len(p) == 2
+                                    for p in pairs
+                                )
+                            ):
+                                tier_mismatch = True
+                                break
+                            rebuilt_tiers[str(nid)] = [
+                                [rt_cmds[i], str(pairs[i][1])]
+                                for i in range(len(rt_cmds))
+                            ]
+                        if tier_mismatch:
+                            tamper_msg = "Round 2 command tier binding mismatch"
+                            self._safe_audit_nonfatal(
+                                event_type="elicitation_tamper",
+                                tool=tool_name,
+                                decision="denied",
+                                reason=tamper_msg,
+                                snap=cur_snap,
+                                targets=list(entry.all_resolved),
+                                commands=list(entry.all_commands),
+                                status="denied",
+                                known_secrets=round2_known_secrets,
+                            )
+                            return self._execution_envelope(
+                                status="denied",
+                                results=empty_results,
+                                snap=cur_snap,
+                                extra={"elicitation_approved": False, "error": tamper_msg},
+                            )
+                        rebuilt["tiers"] = rebuilt_tiers
+                    runtime_bindings.append(rebuilt)
+
+                clean_reason = self._sanitize_operator_reason(
+                    validated_form.reason,
+                    default="Approved via MCP elicitation",
+                    known_secrets=round2_known_secrets,
+                )
+                approval_state: dict[str, Any] = {
+                    "consumed": False,
+                    "lock": threading.Lock(),
+                }
+                return await self._spawn_shielded_task(
+                    asyncio.to_thread(
+                        self._verify_and_execute_locked,
+                        tool_name=tool_name,
+                        audit_event_type=entry.audit_event_type,
+                        snap1=cur_snap,
+                        snap1_bindings=runtime_bindings,
+                        snap1_host_keys=set(entry.snap1_host_keys),
+                        all_resolved=list(entry.all_resolved),
+                        all_commands=list(entry.all_commands),
+                        all_known_secrets=round2_known_secrets,
+                        clean_reason=clean_reason,
+                        approval_state=approval_state,
+                        parallel=parallel,
+                        timeout=timeout,
+                        t0=t0,
+                        snap1_was_stale=entry.snap1_stale,
+                        expected_task_pinned_filters=entry.task_pinned_filters,
+                        expected_task_resolved_targets=entry.task_resolved_targets,
+                        expected_all_resolved=entry.all_resolved,
+                    ),
+                    tool=tool_name,
+                    target=", ".join(entry.all_resolved[:10]),
+                    proposal_id=None,
+                    event_type=entry.audit_event_type,
+                    known_secrets=round2_known_secrets,
+                )
+
+            if elicit_action == "decline":
+                raw_decline_reason: Any = None
+                if isinstance(elicit_data, dict):
+                    cand_reason = elicit_data.get("reason")
+                    if type(cand_reason) is str:
+                        raw_decline_reason = cand_reason[:500]
+                elif elicit_data is not None:
+                    cand_reason = getattr(elicit_data, "reason", None)
+                    if type(cand_reason) is str:
+                        raw_decline_reason = cand_reason[:500]
+                clean_reason = self._sanitize_operator_reason(
+                    raw_decline_reason,
+                    default="Rejected via MCP elicitation",
+                    known_secrets=round2_known_secrets,
+                )
+                self._safe_audit_nonfatal(
+                    event_type=entry.audit_event_type,
+                    tool=tool_name,
+                    decision="denied",
+                    reason=clean_reason,
+                    snap=cur_snap,
+                    targets=list(entry.all_resolved),
+                    commands=list(entry.all_commands),
+                    status="denied",
+                    decided_by="mcp-elicitation",
+                    known_secrets=round2_known_secrets,
+                )
+                return self._execution_envelope(
+                    status="denied",
+                    results=empty_results,
+                    snap=cur_snap,
+                    extra={
+                        "elicitation_approved": False,
+                        "decided_by": "mcp-elicitation",
+                        "decision_reason": clean_reason,
+                        "error": f"Execution declined by operator via MCP elicitation: {clean_reason}",
+                    },
+                )
+
+            action_repr = (
+                repr(elicit_action[:64])
+                if isinstance(elicit_action, str)
+                else repr(type(elicit_action).__name__ if elicit_action is not None else None)
+            )
+            fail_reason = (
+                f"Device elicitation unresolved (action={action_repr}, "
+                f"data_valid={validated_form is not None}); execution denied"
+            )
+            self._safe_audit_nonfatal(
+                event_type=entry.audit_event_type,
+                tool=tool_name,
+                decision="denied",
+                reason=fail_reason,
+                snap=cur_snap,
+                targets=list(entry.all_resolved),
+                commands=list(entry.all_commands),
+                status="denied",
+                known_secrets=round2_known_secrets,
+            )
+            return self._execution_envelope(
+                status="denied",
+                results=empty_results,
+                snap=cur_snap,
+                extra={"elicitation_approved": False, "error": fail_reason},
+            )
 
         snap1 = await asyncio.to_thread(self._ensure_fresh_inventory)
         if not snap1.services or not hasattr(snap1.services, "execution"):
@@ -5818,73 +6565,20 @@ class ConnpyMCPServer:
                 extra={"error": "Execution service unavailable."},
             )
 
-        raw_tasks: list[dict[str, Any]] = []
-        if is_playbook:
-            ok_schema, normalized_tasks, schema_err = self._validate_playbook_schema(playbook_yaml)
-            if not ok_schema:
-                return self._execution_envelope(
-                    status="error",
-                    results={},
-                    snap=snap1,
-                    extra={"error": f"Invalid playbook: {schema_err}"},
-                )
-            raw_tasks = normalized_tasks
-        else:
-            try:
-                parsed_commands = self._parse_json_list_or_lines(
-                    list(commands) if isinstance(commands, tuple) else commands,
-                    allow_empty_str=False,
-                )
-                parsed_expected = (
-                    self._parse_json_list_or_lines(expected, allow_empty_str=True)
-                    if is_test
-                    else []
-                )
-            except ValueError as exc:
-                return self._execution_envelope(
-                    status="error",
-                    results=[],
-                    snap=snap1,
-                    extra={"error": str(exc)},
-                )
-            if not parsed_commands:
-                return self._execution_envelope(
-                    status="error",
-                    results=[],
-                    snap=snap1,
-                    extra={"error": "Parameter 'commands' must contain at least one command"},
-                )
-            non_empty_expected: list[str] = []
-            if is_test:
-                non_empty_expected = [e for e in parsed_expected if isinstance(e, str) and e != ""]
-                if not non_empty_expected:
-                    return self._execution_envelope(
-                        status="error",
-                        results=[],
-                        snap=snap1,
-                        extra={
-                            "error": "Parameter 'expected' must contain at least one non-empty pattern"
-                        },
-                    )
-                for pat in non_empty_expected:
-                    try:
-                        validate_safe_regex(pat)
-                    except ValueError as exc:
-                        return self._execution_envelope(
-                            status="error",
-                            results=[],
-                            snap=snap1,
-                            extra={"error": str(exc)},
-                        )
-            raw_tasks = [
-                {
-                    "name": tool_name,
-                    "action": "test" if is_test else "run",
-                    "nodes": nodes_filter,
-                    "commands": parsed_commands,
-                    "expected": non_empty_expected,
-                }
-            ]
+        raw_tasks, parse_err = self._parse_device_tool_tasks(
+            tool_name=tool_name,
+            nodes_filter=nodes_filter,
+            commands=commands,
+            expected=expected,
+            playbook_yaml=playbook_yaml,
+        )
+        if parse_err is not None:
+            return self._execution_envelope(
+                status="error",
+                results=empty_results,
+                snap=snap1,
+                extra={"error": parse_err},
+            )
 
         def _pre_authorize_all() -> tuple[
             list[tuple[dict[str, Any], str, list[str], str, dict[str, dict[str, Any]], str | None, frozenset[str]]],
@@ -6127,6 +6821,8 @@ class ConnpyMCPServer:
         snap1_bindings, prompt_entries, snap1_host_keys, all_known_secrets = await asyncio.to_thread(
             _prepare_snap1_state
         )
+        task_pinned_filters = tuple(str(pinned) for _, _, _, pinned, *_ in evaluated_tasks)
+        task_resolved_targets = tuple(tuple(res) for _, _, res, *_ in evaluated_tasks)
 
         message = self._build_device_elicitation_message(
             tool_name=tool_name,
@@ -6155,6 +6851,129 @@ class ConnpyMCPServer:
                 results=empty_results,
                 snap=snap1,
                 extra={"error": wys_err},
+            )
+
+        # SEP-2322 (2026-07-28) Round 1: return InputRequiredResult without holding semaphores/locks
+        if self._is_modern_input_required_era(ctx):
+            eff_timeout = self.policy_engine.config.elicit_timeout_seconds
+            eff_ttl = (
+                float(eff_timeout)
+                if eff_timeout > 0
+                else self.MODERN_ZERO_TIMEOUT_MAX_TTL_SECONDS
+            )
+            sanitized_all_commands = self._redact_secret_seq(
+                all_commands, all_known_secrets
+            )
+            sanitized_bindings: list[dict[str, Any]] = []
+            for binding in snap1_bindings:
+                b_copy = dict(binding)
+                if all_known_secrets:
+                    b_copy["task_name"] = self._redact_secret_seq(
+                        (binding["task_name"],), all_known_secrets
+                    )[0]
+                b_copy["commands"] = self._redact_secret_seq(
+                    binding["commands"], all_known_secrets
+                )
+                b_copy["expected"] = self._redact_secret_seq(
+                    binding["expected"], all_known_secrets
+                )
+                if isinstance(binding.get("tiers"), Mapping):
+                    b_copy["tiers"] = {
+                        str(nid): [
+                            [
+                                self._redact_secret_seq((c,), all_known_secrets)[0],
+                                str(t_val),
+                            ]
+                            for c, t_val in pairs
+                        ]
+                        for nid, pairs in binding["tiers"].items()
+                    }
+                sanitized_bindings.append(b_copy)
+            payload_digest = self._input_required_hmac_digest(
+                {
+                    "snap1_inventory_hash": snap1.inventory_hash,
+                    "snap1_revision": snap1.revision,
+                    "snap1_stale": snap1.stale,
+                    "binding_hmacs": [b["binding_hmac"] for b in sanitized_bindings],
+                    "task_pinned_filters": list(task_pinned_filters),
+                    "task_resolved_targets": [list(t) for t in task_resolved_targets],
+                    "all_resolved": list(all_resolved),
+                    "all_commands": list(sanitized_all_commands),
+                }
+            )
+            minted = self._mint_pending_input_required_state(
+                ctx=ctx,
+                flow_kind="axis_b_device",
+                tool_name=tool_name,
+                raw_args=eff_raw_args,
+                snap=snap1,
+                ttl_seconds=eff_ttl,
+                payload_binding_digest=payload_digest,
+                audit_event_type=audit_event_type,
+                snap1_inventory_hash=snap1.inventory_hash,
+                snap1_revision=snap1.revision,
+                snap1_stale=snap1.stale,
+                snap1_bindings=tuple(sanitized_bindings),
+                task_pinned_filters=task_pinned_filters,
+                task_resolved_targets=task_resolved_targets,
+                snap1_host_keys=frozenset(snap1_host_keys),
+                all_resolved=tuple(all_resolved),
+                all_commands=sanitized_all_commands,
+            )
+            if minted is None:
+                busy_err = (
+                    "Elicitation busy: pending multi-round elicitation limit reached; "
+                    "retry after active approvals complete or expire"
+                )
+                self._safe_audit_nonfatal(
+                    event_type=audit_event_type,
+                    tool=tool_name,
+                    decision="denied",
+                    reason=busy_err,
+                    snap=snap1,
+                    targets=all_resolved,
+                    commands=list(sanitized_all_commands),
+                    status="denied",
+                    known_secrets=all_known_secrets,
+                )
+                return self._execution_envelope(
+                    status="denied",
+                    results=empty_results,
+                    snap=snap1,
+                    extra={"elicitation_busy": True, "error": busy_err},
+                )
+            entry, token_str = minted
+            try:
+                self._emit_audit(
+                    event_type="elicitation_input_required",
+                    tool=tool_name,
+                    decision="elicit_required",
+                    reason="Multi-round SEP-2322 elicitation requested (InputRequiredResult)",
+                    snap=snap1,
+                    targets=all_resolved,
+                    commands=list(sanitized_all_commands),
+                    status="input_required",
+                    known_secrets=all_known_secrets,
+                )
+            except OSError as exc:
+                if self.policy_engine.config.audit_fail_closed:
+                    self._discard_pending_input_required_state(entry.nonce_id)
+                    return self._execution_envelope(
+                        status="error",
+                        results=empty_results,
+                        snap=snap1,
+                        extra={
+                            "error": (
+                                "Audit log unavailable before InputRequiredResult (fail-closed): "
+                                + sanitize_log_message(str(exc), secrets=all_known_secrets)
+                            )
+                        },
+                    )
+            return self._build_input_required_result(
+                request_key=entry.request_key,
+                message=message,
+                schema=_ProposalElicitationForm,
+                request_state=token_str,
             )
 
         # Elicit Phase: Non-blocking per-session + global slot acquisition
@@ -6946,10 +7765,16 @@ class ConnpyMCPServer:
         elicit_details: Mapping[str, Any],
         timeout_seconds: int = DEFAULT_MCP_SFTP_TIMEOUT_SECONDS,
         prepare_staging: Any = None,
+        raw_args: Mapping[str, Any] | None = None,
         execute_fn: Any,
     ) -> dict[str, Any]:
         """Authorize, optionally elicit & verify anti-TOCTOU, acquire host lock, and execute."""
         t0 = time.monotonic()
+        eff_raw_args: Mapping[str, Any] = (
+            raw_args
+            if raw_args is not None
+            else {"node": node, "timeout_seconds": timeout_seconds, **dict(elicit_details)}
+        )
 
         def _pre_authorize() -> tuple[
             str,
@@ -7007,6 +7832,463 @@ class ConnpyMCPServer:
         staged_ctx: Any = None
         close_staged_in_outer = True
         try:
+            # SEP-2322 (2026-07-28) Round 2 interception
+            if self._has_inbound_input_required_round2(ctx):
+                cur_snap = await asyncio.to_thread(
+                    self._ensure_fresh_inventory, bypass_throttle=True
+                )
+                entry, popped_entry, status_code, err_reason = (
+                    self._consume_pending_input_required_state(
+                        ctx=ctx,
+                        expected_flow_kind="axis_b_sftp",
+                        tool_name=tool_name,
+                        raw_args=eff_raw_args,
+                        snap=cur_snap,
+                    )
+                )
+                secret_targets = (
+                    (popped_entry.resolved_nid,)
+                    if popped_entry is not None
+                    else ((node,) if isinstance(node, str) and node else ())
+                )
+                round2_known_secrets = await asyncio.to_thread(
+                    self._collect_round2_audit_secrets,
+                    cur_snap,
+                    secret_targets,
+                    eff_raw_args,
+                )
+                if entry is None:
+                    audit_ev = {
+                        "tamper": "elicitation_tamper",
+                        "replay": "elicitation_replay",
+                        "expired": "elicitation_expired",
+                    }[status_code]
+                    clean_err = self._format_crud_error(
+                        err_reason or "Invalid elicitation request_state",
+                        known_secrets=round2_known_secrets,
+                    )
+                    self._safe_audit_nonfatal(
+                        event_type=audit_ev,
+                        tool=tool_name,
+                        decision="denied",
+                        reason=clean_err,
+                        snap=cur_snap,
+                        targets=list(secret_targets),
+                        commands=(
+                            list(popped_entry.summary_cmds)
+                            if popped_entry is not None
+                            else list(
+                                self._redact_secret_seq(summary_cmds, round2_known_secrets)
+                            )
+                        ),
+                        status="denied",
+                        known_secrets=round2_known_secrets,
+                    )
+                    return self._execution_envelope(
+                        status="denied",
+                        snap=cur_snap,
+                        extra={"elicitation_approved": False, "error": clean_err},
+                    )
+
+                elicit_res, resp_status, resp_err = self._extract_round2_elicit_result(
+                    ctx, entry.request_key
+                )
+                if resp_status == "malformed":
+                    clean_resp_err = self._format_crud_error(
+                        resp_err or "Malformed Round 2 input_responses",
+                        known_secrets=round2_known_secrets,
+                    )
+                    audit_err = await asyncio.to_thread(
+                        self._emit_sftp_audit_checked,
+                        tool_name=tool_name,
+                        decision="denied",
+                        reason=clean_resp_err,
+                        snap=cur_snap,
+                        targets=[entry.resolved_nid],
+                        commands=list(entry.summary_cmds),
+                        status="denied",
+                        known_secrets=round2_known_secrets,
+                    )
+                    if audit_err:
+                        return self._execution_envelope(
+                            status="error", snap=cur_snap, extra={"error": audit_err}
+                        )
+                    return self._execution_envelope(
+                        status="denied",
+                        snap=cur_snap,
+                        extra={"elicitation_approved": False, "error": clean_resp_err},
+                    )
+
+                elicit_action = getattr(elicit_res, "action", None)
+                elicit_data = getattr(elicit_res, "data", None)
+                validated_form = (
+                    self._validate_accepted_elicitation_data(elicit_data)
+                    if elicit_action == "accept" and resp_status == "ok"
+                    else None
+                )
+                if elicit_action == "decline":
+                    raw_decline = (
+                        elicit_data.get("reason")
+                        if isinstance(elicit_data, dict)
+                        else getattr(elicit_data, "reason", None)
+                    )
+                    clean_reason = self._sanitize_operator_reason(
+                        raw_decline[:500] if isinstance(raw_decline, str) else None,
+                        default="Rejected via MCP elicitation",
+                        known_secrets=round2_known_secrets,
+                    )
+                    audit_err = await asyncio.to_thread(
+                        self._emit_sftp_audit_checked,
+                        tool_name=tool_name,
+                        decision="denied",
+                        reason=clean_reason,
+                        snap=cur_snap,
+                        targets=[entry.resolved_nid],
+                        commands=list(entry.summary_cmds),
+                        status="denied",
+                        decided_by="mcp-elicitation",
+                        known_secrets=round2_known_secrets,
+                    )
+                    if audit_err:
+                        return self._execution_envelope(
+                            status="error", snap=cur_snap, extra={"error": audit_err}
+                        )
+                    return self._execution_envelope(
+                        status="denied",
+                        snap=cur_snap,
+                        extra={
+                            "elicitation_approved": False,
+                            "decided_by": "mcp-elicitation",
+                            "decision_reason": clean_reason,
+                            "error": f"SFTP operation declined via MCP elicitation: {clean_reason}",
+                        },
+                    )
+
+                if elicit_action != "accept" or validated_form is None:
+                    cancel_err = "SFTP elicitation cancelled or invalid; execution denied"
+                    audit_err = await asyncio.to_thread(
+                        self._emit_sftp_audit_checked,
+                        tool_name=tool_name,
+                        decision="denied",
+                        reason=cancel_err,
+                        snap=cur_snap,
+                        targets=[entry.resolved_nid],
+                        commands=list(entry.summary_cmds),
+                        status="denied",
+                        known_secrets=round2_known_secrets,
+                    )
+                    if audit_err:
+                        return self._execution_envelope(
+                            status="error", snap=cur_snap, extra={"error": audit_err}
+                        )
+                    return self._execution_envelope(
+                        status="denied",
+                        snap=cur_snap,
+                        extra={"elicitation_approved": False, "error": cancel_err},
+                    )
+
+                # Round 2 accept: re-run _pre_authorize() (re-opens PinnedUploadSource safely)
+                try:
+                    (
+                        status1,
+                        snap1,
+                        resolved_nid,
+                        meta1,
+                        err1,
+                        sftp_dec,
+                        known_secrets,
+                        host_keys,
+                        fp1,
+                        trusted_user,
+                        staged_ctx,
+                    ) = await asyncio.to_thread(_pre_authorize)
+                except (
+                    StagingSandboxError,
+                    SftpError,
+                    ValueError,
+                    InvalidConfigurationError,
+                ) as exc:
+                    snap_err = await asyncio.to_thread(
+                        self._ensure_fresh_inventory, bypass_throttle=True
+                    )
+                    err_msg = self._format_crud_error(
+                        exc, known_secrets=round2_known_secrets
+                    )
+                    audit_err = await asyncio.to_thread(
+                        self._emit_sftp_audit_checked,
+                        tool_name=tool_name,
+                        decision="error",
+                        reason=err_msg,
+                        snap=snap_err,
+                        targets=[entry.resolved_nid],
+                        commands=list(entry.summary_cmds),
+                        status="error",
+                        decided_by="mcp-elicitation",
+                        known_secrets=round2_known_secrets,
+                    )
+                    return self._execution_envelope(
+                        status="error",
+                        snap=snap_err,
+                        extra={"elicitation_approved": False, "error": audit_err or err_msg},
+                    )
+
+                known_secrets.update(round2_known_secrets)
+                if (
+                    status1 not in ("allowed", "elicit_required")
+                    or resolved_nid != entry.resolved_nid
+                    or trusted_user != entry.trusted_user
+                ):
+                    mismatch_err = self._format_crud_error(
+                        err1 or "Anti-TOCTOU check failed: SFTP target or caller changed after approval",
+                        known_secrets=known_secrets,
+                    )
+                    audit_err = await asyncio.to_thread(
+                        self._emit_sftp_audit_checked,
+                        tool_name=tool_name,
+                        decision="denied",
+                        reason=mismatch_err,
+                        snap=snap1,
+                        targets=[entry.resolved_nid],
+                        commands=list(entry.summary_cmds),
+                        status="denied",
+                        decided_by="mcp-elicitation",
+                        known_secrets=known_secrets,
+                    )
+                    if audit_err:
+                        return self._execution_envelope(
+                            status="error", snap=snap1, extra={"error": audit_err}
+                        )
+                    return self._execution_envelope(
+                        status="denied",
+                        snap=snap1,
+                        extra={"elicitation_approved": False, "error": mismatch_err},
+                    )
+
+                merged_details = dict(elicit_details)
+                if isinstance(staged_ctx, PinnedUploadSource):
+                    merged_details["size_bytes"] = staged_ctx.size_bytes
+                    merged_details["sha256"] = staged_ctx.sha256
+                    merged_details["staging_relative_path"] = staged_ctx.rel_path
+
+                r2_expected_hmac = entry.binding1_hmac
+                r2_snap1_stale = entry.snap1_stale
+
+                def _execute_r2_locked_sync() -> dict[str, Any]:
+                    try:
+                        if self.policy_engine.config.audit_fail_closed:
+                            try:
+                                self.audit_logger.verify_writable()
+                            except OSError as exc:
+                                return self._execution_envelope(
+                                    status="error",
+                                    snap=snap1,
+                                    extra={
+                                        "error": f"Audit log unavailable (fail-closed): {sanitize_log_message(str(exc), secrets=known_secrets)}"
+                                    },
+                                )
+                        wait_budget = HostExecutionLocker.compute_wait_budget(timeout_seconds)
+                        try:
+                            with self.host_locker.acquire(host_keys, timeout=wait_budget):
+                                try:
+                                    snap2 = self._ensure_fresh_inventory(
+                                        allow_busy_fallback=False,
+                                        bypass_throttle=True,
+                                    )
+                                except Exception as exc:  # noqa: BLE001
+                                    err_msg = (
+                                        "Fresh inventory verification failed before SFTP execution: "
+                                        + sanitize_log_message(str(exc), secrets=known_secrets)
+                                    )
+                                    self._emit_sftp_audit_checked(
+                                        tool_name=tool_name,
+                                        decision="error",
+                                        reason=err_msg,
+                                        snap=snap1,
+                                        targets=[resolved_nid],
+                                        commands=list(entry.summary_cmds),
+                                        status="error",
+                                        decided_by="mcp-elicitation",
+                                        known_secrets=known_secrets,
+                                    )
+                                    return self._execution_envelope(
+                                        status="error",
+                                        snap=snap1,
+                                        extra={"elicitation_approved": True, "error": err_msg},
+                                    )
+                                if snap2.stale and not r2_snap1_stale:
+                                    err_msg = "Inventory became stale before verified SFTP execution"
+                                    self._emit_sftp_audit_checked(
+                                        tool_name=tool_name,
+                                        decision="error",
+                                        reason=err_msg,
+                                        snap=snap2,
+                                        targets=[resolved_nid],
+                                        commands=list(entry.summary_cmds),
+                                        status="error",
+                                        decided_by="mcp-elicitation",
+                                        known_secrets=known_secrets,
+                                    )
+                                    return self._execution_envelope(
+                                        status="error",
+                                        snap=snap2,
+                                        extra={"elicitation_approved": True, "error": err_msg},
+                                    )
+                                st2, nid2, meta2, err2, dec2 = self._resolve_and_authorize_sftp_node(
+                                    snap2, resolved_nid, tool_name
+                                )
+                                toctou_err: str | None = None
+                                if st2 not in ("allowed", "elicit_required") or nid2 != resolved_nid or dec2 is None:
+                                    toctou_err = err2 or "Target authorization changed after approval"
+                                else:
+                                    fp2 = self._compute_target_exec_fingerprint(snap2, nid2, meta2)
+                                    try:
+                                        if isinstance(staged_ctx, PinnedUploadSource):
+                                            self._sftp_staging.verify_pinned_unchanged(staged_ctx)
+                                    except StagingSandboxError as stg_exc:
+                                        toctou_err = self._format_crud_error(
+                                            stg_exc, known_secrets=known_secrets
+                                        )
+                                    if toctou_err is None:
+                                        bind2 = self._compute_sftp_binding_hmac(
+                                            {
+                                                "tool_name": tool_name,
+                                                "node": nid2,
+                                                "policy_hash": self.policy_engine.policy_hash,
+                                                "target_fingerprint": fp2,
+                                                "tier": dec2.tier.value if dec2.tier else "",
+                                                **merged_details,
+                                                "trusted_user": trusted_user,
+                                            }
+                                        )
+                                        if not hmac.compare_digest(r2_expected_hmac, bind2):
+                                            toctou_err = (
+                                                "Anti-TOCTOU verification failed: target inventory, policy, or staged file changed after approval"
+                                            )
+                                if toctou_err is not None:
+                                    self._emit_sftp_audit_checked(
+                                        tool_name=tool_name,
+                                        decision="denied",
+                                        reason=toctou_err,
+                                        snap=snap2,
+                                        targets=[resolved_nid],
+                                        commands=list(entry.summary_cmds),
+                                        status="denied",
+                                        decided_by="mcp-elicitation",
+                                        known_secrets=known_secrets,
+                                    )
+                                    return self._execution_envelope(
+                                        status="denied",
+                                        snap=snap2,
+                                        extra={"elicitation_approved": False, "error": toctou_err},
+                                    )
+                                backend = self._get_sftp_backend(
+                                    snap2,
+                                    auth_scope=("mcp", trusted_user) if trusted_user else ("local", ""),
+                                )
+                                try:
+                                    out_data, out_ids, extra_cmds = execute_fn(
+                                        snap2,
+                                        resolved_nid,
+                                        meta2,
+                                        backend,
+                                        trusted_user,
+                                        staged_ctx,
+                                    )
+                                except (
+                                    SftpError,
+                                    StagingSandboxError,
+                                    ConnpyError,
+                                    OSError,
+                                    ValueError,
+                                ) as exc:
+                                    err_msg = self._format_crud_error(
+                                        exc, known_secrets=known_secrets
+                                    )
+                                    dur = int((time.monotonic() - t0) * 1000)
+                                    audit_err = self._emit_sftp_audit_checked(
+                                        tool_name=tool_name,
+                                        decision="allowed",
+                                        reason=err_msg,
+                                        snap=snap2,
+                                        targets=[resolved_nid],
+                                        commands=list(entry.summary_cmds),
+                                        status="error",
+                                        duration_ms=dur,
+                                        decided_by="mcp-elicitation",
+                                        known_secrets=known_secrets,
+                                    )
+                                    return self._execution_envelope(
+                                        status="error",
+                                        snap=snap2,
+                                        extra={"error": audit_err or err_msg},
+                                    )
+                                dur = int((time.monotonic() - t0) * 1000)
+                                scrubbed_extra_cmds = (
+                                    list(self._redact_secret_seq(extra_cmds, known_secrets))
+                                    if extra_cmds
+                                    else list(entry.summary_cmds)
+                                )
+                                audit_err = self._emit_sftp_audit_checked(
+                                    tool_name=tool_name,
+                                    decision="allowed",
+                                    reason=f"{tool_name} executed successfully",
+                                    snap=snap2,
+                                    targets=[resolved_nid],
+                                    commands=scrubbed_extra_cmds,
+                                    status="success",
+                                    duration_ms=dur,
+                                    output_ids=out_ids,
+                                    decided_by="mcp-elicitation",
+                                    known_secrets=known_secrets,
+                                )
+                                if audit_err:
+                                    return self._execution_envelope(
+                                        status="error",
+                                        snap=snap2,
+                                        extra={"error": audit_err},
+                                    )
+                                extra_payload = dict(out_data)
+                                extra_payload["elicitation_approved"] = True
+                                extra_payload["decided_by"] = "mcp-elicitation"
+                                return self._execution_envelope(
+                                    status="success",
+                                    snap=snap2,
+                                    extra=extra_payload,
+                                )
+                        except HostBusyError as exc:
+                            err_msg = self._format_crud_error(
+                                exc, known_secrets=known_secrets
+                            )
+                            self._emit_sftp_audit_checked(
+                                tool_name=tool_name,
+                                decision="error",
+                                reason=err_msg,
+                                snap=snap1,
+                                targets=[resolved_nid],
+                                commands=list(entry.summary_cmds),
+                                status="error",
+                                decided_by="mcp-elicitation",
+                                known_secrets=known_secrets,
+                            )
+                            return self._execution_envelope(
+                                status="error",
+                                snap=snap1,
+                                extra={"error": err_msg},
+                            )
+                    finally:
+                        if isinstance(staged_ctx, PinnedUploadSource):
+                            staged_ctx.close()
+
+                close_staged_in_outer = False
+                return await self._spawn_shielded_task(
+                    asyncio.to_thread(_execute_r2_locked_sync),
+                    tool=tool_name,
+                    target=resolved_nid,
+                    proposal_id=None,
+                    event_type=self._SFTP_AUDIT_EVENT_MAP.get(tool_name, "sftp_write"),
+                    known_secrets=known_secrets,
+                )
+
             try:
                 (
                     status1,
@@ -7344,6 +8626,78 @@ class ConnpyMCPServer:
                     "trusted_user": trusted_user,
                 }
             )
+
+            # SEP-2322 (2026-07-28) Round 1: return InputRequiredResult; outer finally closes PinnedUploadSource
+            if self._is_modern_input_required_era(ctx):
+                elicit_timeout = self.policy_engine.config.elicit_timeout_seconds
+                eff_ttl = (
+                    float(elicit_timeout)
+                    if elicit_timeout > 0
+                    else self.MODERN_ZERO_TIMEOUT_MAX_TTL_SECONDS
+                )
+                sanitized_summary_cmds = self._redact_secret_seq(
+                    summary_cmds, known_secrets
+                )
+                payload_digest = self._input_required_hmac_digest(
+                    {
+                        "resolved_nid": resolved_nid,
+                        "summary_cmds": list(sanitized_summary_cmds),
+                        "binding1_hmac": binding1_hmac,
+                        "snap1_stale": snap1.stale,
+                        "trusted_user": trusted_user,
+                    }
+                )
+                minted = self._mint_pending_input_required_state(
+                    ctx=ctx,
+                    flow_kind="axis_b_sftp",
+                    tool_name=tool_name,
+                    raw_args=eff_raw_args,
+                    snap=snap1,
+                    ttl_seconds=eff_ttl,
+                    payload_binding_digest=payload_digest,
+                    resolved_nid=resolved_nid,
+                    summary_cmds=sanitized_summary_cmds,
+                    binding1_hmac=binding1_hmac,
+                    snap1_stale=snap1.stale,
+                    trusted_user=trusted_user,
+                )
+                if minted is None:
+                    return await _deny_elicit(
+                        "Elicitation busy: pending multi-round elicitation limit reached",
+                        extra_fields={"elicitation_busy": True},
+                    )
+                entry, token_str = minted
+                try:
+                    self._emit_audit(
+                        event_type="elicitation_input_required",
+                        tool=tool_name,
+                        decision="elicit_required",
+                        reason="Multi-round SEP-2322 SFTP elicitation requested (InputRequiredResult)",
+                        snap=snap1,
+                        targets=[resolved_nid],
+                        commands=list(sanitized_summary_cmds),
+                        status="input_required",
+                        known_secrets=known_secrets,
+                    )
+                except OSError as exc:
+                    if self.policy_engine.config.audit_fail_closed:
+                        self._discard_pending_input_required_state(entry.nonce_id)
+                        return self._execution_envelope(
+                            status="error",
+                            snap=snap1,
+                            extra={
+                                "error": (
+                                    "Audit log unavailable before InputRequiredResult (fail-closed): "
+                                    + sanitize_log_message(str(exc), secrets=known_secrets)
+                                )
+                            },
+                        )
+                return self._build_input_required_result(
+                    request_key=entry.request_key,
+                    message=message,
+                    schema=_ProposalElicitationForm,
+                    request_state=token_str,
+                )
 
             slots = await self._acquire_elicit_slots(ctx)
             if slots is None:
@@ -7859,6 +9213,13 @@ class ConnpyMCPServer:
             summary_cmds=[f"sftp_download {remote_path}"],
             ctx=ctx,
             elicit_details={},
+            raw_args={
+                "node": node,
+                "remote_path": remote_path,
+                "staging_relative_path": staging_relative_path,
+                "overwrite": bool(overwrite),
+                "timeout_seconds": DEFAULT_MCP_SFTP_TIMEOUT_SECONDS,
+            },
             execute_fn=_exec,
         )
 
@@ -7972,6 +9333,16 @@ class ConnpyMCPServer:
                 "mode": mode,
                 "size_bytes": size_bytes,
                 "sha256": sha_hex,
+            },
+            raw_args={
+                "node": node,
+                "path": path,
+                "content_size_bytes": size_bytes,
+                "content_sha256": sha_hex,
+                "collision_mode": collision_mode,
+                "mode": mode,
+                "allow_redacted_placeholders": bool(allow_redacted_placeholders),
+                "timeout_seconds": DEFAULT_MCP_SFTP_TIMEOUT_SECONDS,
             },
             execute_fn=_exec,
         )
@@ -8098,6 +9469,14 @@ class ConnpyMCPServer:
                 "collision_mode": collision_mode,
                 "mode": mode,
             },
+            raw_args={
+                "node": node,
+                "staging_relative_path": staging_relative_path,
+                "remote_path": remote_path,
+                "collision_mode": collision_mode,
+                "mode": mode,
+                "timeout_seconds": DEFAULT_MCP_SFTP_TIMEOUT_SECONDS,
+            },
             prepare_staging=_prepare_upload_pin,
             execute_fn=_exec,
         )
@@ -8153,6 +9532,13 @@ class ConnpyMCPServer:
                 "remote_path": path,
                 "parents": bool(parents),
                 "mode": mode,
+            },
+            raw_args={
+                "node": node,
+                "path": path,
+                "parents": bool(parents),
+                "mode": mode,
+                "timeout_seconds": DEFAULT_MCP_SFTP_TIMEOUT_SECONDS,
             },
             execute_fn=_exec,
         )
@@ -8215,6 +9601,13 @@ class ConnpyMCPServer:
                 "new_path": new_path,
                 "overwrite": bool(overwrite),
             },
+            raw_args={
+                "node": node,
+                "old_path": old_path,
+                "new_path": new_path,
+                "overwrite": bool(overwrite),
+                "timeout_seconds": DEFAULT_MCP_SFTP_TIMEOUT_SECONDS,
+            },
             execute_fn=_exec,
         )
 
@@ -8271,6 +9664,12 @@ class ConnpyMCPServer:
             elicit_details={
                 "remote_path": path,
                 "recursive": bool(recursive),
+            },
+            raw_args={
+                "node": node,
+                "path": path,
+                "recursive": bool(recursive),
+                "timeout_seconds": DEFAULT_MCP_SFTP_TIMEOUT_SECONDS,
             },
             execute_fn=_exec,
         )
@@ -8868,42 +10267,162 @@ class ConnpyMCPServer:
 
         return {s for s in secrets_out if isinstance(s, str) and len(s) >= 4}
 
-    def _client_supports_elicitation(self, ctx: Any) -> bool:
-        """Fail-closed detection of active MCP client Form Mode elicitation support."""
-        if ctx is None:
+    async def _request_state_audit_middleware(
+        self, req_ctx: Any, call_next: Any
+    ) -> Any:
+        """Outer middleware auditing RequestStateBoundary rejections on tools/call."""
+        if getattr(req_ctx, "method", None) != "tools/call":
+            return await call_next(req_ctx)
+        params = getattr(req_ctx, "params", None)
+        if params is None or _is_mock_obj(params):
+            return await call_next(req_ctx)
+        if isinstance(params, Mapping):
+            req_state_val = params.get("requestState")
+            if req_state_val is None:
+                req_state_val = params.get("request_state")
+            raw_tool_val = params.get("name")
+            raw_args_val = params.get("arguments")
+        else:
+            req_state_val = getattr(params, "request_state", None)
+            if req_state_val is None:
+                req_state_val = getattr(params, "requestState", None)
+            raw_tool_val = getattr(params, "name", None)
+            raw_args_val = getattr(params, "arguments", None)
+        if req_state_val is None:
+            return await call_next(req_ctx)
+        try:
+            return await call_next(req_ctx)
+        except Exception as exc:
+            err_obj = getattr(exc, "error", exc)
+            err_code = getattr(err_obj, "code", None)
+            err_data = getattr(err_obj, "data", None)
+            is_rs_reject = (
+                (MCPError is not None and isinstance(exc, MCPError))
+                or hasattr(exc, "error")
+            ) and (
+                err_code == -32602
+                or (
+                    isinstance(err_data, Mapping)
+                    and err_data.get("reason") == "invalid_request_state"
+                )
+            )
+            if is_rs_reject:
+                raw_tool = str(raw_tool_val or "unknown")[:128]
+                args_map = (
+                    dict(raw_args_val) if isinstance(raw_args_val, Mapping) else None
+                )
+                arg_secrets = self._collect_arg_secret_strings(args_map)
+                self._safe_audit_nonfatal(
+                    event_type="elicitation_tamper",
+                    tool=sanitize_log_message(raw_tool, secrets=arg_secrets),
+                    decision="denied",
+                    reason=(
+                        "MCP requestState rejected at boundary "
+                        "(tampered arguments, tool mismatch, or invalid state)"
+                    ),
+                    snap=self.reloader.current_snapshot,
+                    status="denied",
+                    known_secrets=arg_secrets,
+                )
+            raise
+
+    @classmethod
+    def _extract_protocol_version(cls, ctx: Any) -> str | None:
+        """Safely extract negotiated MCP protocol_version from ctx/request_context/session."""
+        if ctx is None or _is_mock_obj(ctx):
+            return None
+        req_ctx: Any = None
+        with contextlib.suppress(AttributeError, ValueError, LookupError, TypeError):
+            req_ctx = getattr(ctx, "request_context", None)
+        session = cls._extract_session_from_ctx(ctx)
+        for src in (ctx, req_ctx, session):
+            if src is None or _is_mock_obj(src):
+                continue
+            try:
+                ver = getattr(src, "protocol_version", None)
+            except (AttributeError, ValueError, LookupError, TypeError):
+                continue
+            if isinstance(ver, str) and ver.strip():
+                return ver.strip()
+        return None
+
+    def _is_modern_input_required_era(self, ctx: Any) -> bool:
+        """Return True iff SDK and negotiated protocol support SEP-2322 InputRequiredResult."""
+        if InputRequiredResult is None:
             return False
         try:
-            session = getattr(ctx, "session", None)
-        except (AttributeError, ValueError, LookupError, TypeError):
+            import mcp.types as _mcp_types
+        except ImportError:
             return False
+        if (
+            getattr(_mcp_types, "ElicitRequest", None) is None
+            or getattr(_mcp_types, "ElicitRequestFormParams", None) is None
+        ):
+            return False
+        ver = self._extract_protocol_version(ctx)
+        if ver is None:
+            return False
+        if ver in MODERN_PROTOCOL_VERSIONS:
+            return True
+        if callable(is_version_at_least):
+            try:
+                return bool(is_version_at_least(ver, "2026-07-28"))
+            except ValueError:
+                return False
+        return False
+
+    @staticmethod
+    def _capabilities_support_form_elicitation(caps: Any) -> bool:
+        """Evaluate Form Mode elicitation support strictly, rejecting URL-only clients."""
+        if caps is None or _is_mock_obj(caps):
+            return False
+        elicit_cap = (
+            caps.get("elicitation")
+            if isinstance(caps, Mapping)
+            else getattr(caps, "elicitation", None)
+        )
+        if elicit_cap is None or elicit_cap is False or _is_mock_obj(elicit_cap):
+            return False
+        if elicit_cap is True:
+            return True
+        if isinstance(elicit_cap, Mapping):
+            form_cap = elicit_cap.get("form")
+            url_cap = elicit_cap.get("url")
+        else:
+            form_cap = getattr(elicit_cap, "form", None)
+            url_cap = getattr(elicit_cap, "url", None)
+        if form_cap is not None and form_cap is not False:
+            return True
+        return url_cap is None or url_cap is False
+
+    def _client_supports_elicitation(self, ctx: Any) -> bool:
+        """Fail-closed dual-era detection of active MCP client Form Mode elicitation support."""
+        if ctx is None:
+            return False
+        session = self._extract_session_from_ctx(ctx)
         if session is None:
             return False
 
         try:
-            if getattr(session, "can_send_request", True) is False:
+            is_modern = self._is_modern_input_required_era(ctx)
+            # Legacy back-channel guard (server-initiated requests prohibited on 2026-07-28)
+            if not is_modern and getattr(session, "can_send_request", True) is False:
                 return False
 
+            # Direct capability inspection avoids Connection.check_capability's URL-only blind spot
+            sess_caps = getattr(session, "client_capabilities", None)
+            if sess_caps is not None and not _is_mock_obj(sess_caps):
+                return self._capabilities_support_form_elicitation(sess_caps)
+
+            ctx_caps = getattr(ctx, "client_capabilities", None)
+            if ctx_caps is not None and not _is_mock_obj(ctx_caps):
+                return self._capabilities_support_form_elicitation(ctx_caps)
+
             client_params = getattr(session, "client_params", None)
-            if client_params is not None:
-                caps = getattr(client_params, "capabilities", None)
-                if caps is None:
-                    return False
-                elicit_cap = (
-                    caps.get("elicitation")
-                    if isinstance(caps, dict)
-                    else getattr(caps, "elicitation", None)
+            if client_params is not None and not _is_mock_obj(client_params):
+                return self._capabilities_support_form_elicitation(
+                    getattr(client_params, "capabilities", None)
                 )
-                if elicit_cap is None or elicit_cap is False:
-                    return False
-                if isinstance(elicit_cap, dict):
-                    form_cap = elicit_cap.get("form")
-                    url_cap = elicit_cap.get("url")
-                else:
-                    form_cap = getattr(elicit_cap, "form", None)
-                    url_cap = getattr(elicit_cap, "url", None)
-                if form_cap is not None and form_cap is not False:
-                    return True
-                return url_cap is None or url_cap is False
 
             checker = getattr(session, "check_client_capability", None)
             if callable(checker):
@@ -8920,6 +10439,389 @@ class ConnpyMCPServer:
         except Exception:  # noqa: BLE001
             return False
         return False
+
+    def _input_required_hmac_digest(self, val: Any) -> str:
+        """Compute per-server keyed HMAC-SHA256 hex digest for SEP-2322 state binding."""
+        encoded = json.dumps(
+            val,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8", errors="replace")
+        return hmac.new(
+            self._input_required_hmac_key, encoded, hashlib.sha256
+        ).hexdigest()
+
+    def _compute_input_required_args_hmac(
+        self, tool_name: str, raw_args: Mapping[str, Any]
+    ) -> str:
+        """Compute canonical HMAC-SHA256 over tool_name and raw_args."""
+        return self._input_required_hmac_digest(
+            {"tool_name": tool_name, "args": dict(raw_args)}
+        )
+
+    def _extract_active_context_name(
+        self, snap: InventorySnapshot | None = None
+    ) -> str:
+        """Safely read active inventory context name under snapshot config lock."""
+        eff_snap = snap if snap is not None else self.reloader.current_snapshot
+        svcs = getattr(eff_snap, "services", None)
+        ctx_svc = getattr(svcs, "context", None) if svcs is not None else None
+        if ctx_svc is not None and not _is_mock_obj(ctx_svc):
+            with _mutation_lock_for(eff_snap.config), contextlib.suppress(Exception):
+                cur = getattr(ctx_svc, "current_context", None)
+                if isinstance(cur, str) and cur:
+                    return cur
+        return "all"
+
+    def _compute_caller_binding_hmac(
+        self, ctx: Any, snap: InventorySnapshot | None = None
+    ) -> str:
+        """Bind pending SEP-2322 state to OAuth principal, stateful session_id, user, and context."""
+        eff_snap = snap if snap is not None else self.reloader.current_snapshot
+        oauth_tuple: tuple[str, str, tuple[str, ...]] = ("", "", ())
+        if callable(get_access_token):
+            with contextlib.suppress(Exception):
+                tok = get_access_token()
+                if tok is not None and not _is_mock_obj(tok):
+                    cid = getattr(tok, "client_id", None)
+                    sub = getattr(tok, "subject", None)
+                    res = getattr(tok, "resource", None)
+                    scopes_raw = getattr(tok, "scopes", None)
+                    scopes = (
+                        tuple(sorted(str(s) for s in scopes_raw))
+                        if isinstance(scopes_raw, Iterable)
+                        and not isinstance(scopes_raw, (str, bytes))
+                        else ()
+                    )
+                    oauth_tuple = (
+                        cid if isinstance(cid, str) else "",
+                        sub
+                        if isinstance(sub, str) and sub
+                        else (res if isinstance(res, str) else ""),
+                        scopes,
+                    )
+
+        session_id = ""
+        session = self._extract_session_from_ctx(ctx)
+        if session is not None and not _is_mock_obj(session):
+            conn = getattr(session, "_connection", None)
+            if conn is not None and not _is_mock_obj(conn):
+                sid = getattr(conn, "session_id", None)
+                if isinstance(sid, str) and sid:
+                    session_id = sid
+
+        trusted_user = ""
+        try:
+            tu = resolve_trusted_staging_user(ctx, eff_snap.config, eff_snap.services)
+            if isinstance(tu, str):
+                trusted_user = tu
+        except Exception:  # noqa: BLE001
+            trusted_user = ""
+
+        active_ctx = self._extract_active_context_name(eff_snap)
+        return self._input_required_hmac_digest(
+            {
+                "oauth": list(oauth_tuple),
+                "session_id": session_id,
+                "trusted_user": trusted_user,
+                "active_context_name": active_ctx,
+            }
+        )
+
+    def _collect_round2_audit_secrets(
+        self,
+        snap: InventorySnapshot,
+        targets: Iterable[str],
+        raw_args: Mapping[str, Any] | None = None,
+    ) -> set[str]:
+        """Unconditionally collect argument and node secrets for Round 2 redaction."""
+        out: set[str] = set(
+            self._collect_arg_secret_strings(
+                dict(raw_args) if isinstance(raw_args, Mapping) else None
+            )
+        )
+        if snap.config is not None and not (
+            snap.services is not None
+            and getattr(snap.services, "mode", "local") == "remote"
+        ):
+            with _mutation_lock_for(snap.config):
+                for nid in targets:
+                    if isinstance(nid, str) and nid:
+                        with contextlib.suppress(Exception):
+                            out.update(
+                                s
+                                for s in collect_node_known_secrets(
+                                    nid, snap.config, decrypt_secrets=True
+                                )
+                                if isinstance(s, str) and len(s) >= 4
+                            )
+        return out
+
+    @classmethod
+    def _has_inbound_input_required_round2(cls, ctx: Any) -> bool:
+        """Detect an inbound SEP-2322 Round 2 continuation without false positives on default {}."""
+        if ctx is None or _is_mock_obj(ctx):
+            return False
+        try:
+            req_state = getattr(ctx, "request_state", None)
+        except Exception:  # noqa: BLE001
+            req_state = None
+        if req_state is not None and not _is_mock_obj(req_state):
+            return True
+        try:
+            in_resp = getattr(ctx, "input_responses", None)
+        except Exception:  # noqa: BLE001
+            in_resp = None
+        if in_resp is None or _is_mock_obj(in_resp):
+            return False
+        if isinstance(in_resp, Mapping) and len(in_resp) == 0:
+            try:
+                req_ctx = getattr(ctx, "request_context", None)
+                raw_params = (
+                    getattr(req_ctx, "params", None)
+                    if req_ctx is not None and not _is_mock_obj(req_ctx)
+                    else None
+                )
+            except Exception:  # noqa: BLE001
+                raw_params = None
+            if raw_params is None or _is_mock_obj(raw_params):
+                return False
+            return isinstance(raw_params, Mapping) and (
+                "inputResponses" in raw_params or "input_responses" in raw_params
+            )
+        return True
+
+    def _purge_expired_pending_states_unlocked(self, now_mono: float) -> None:
+        """Evict expired pending states and consumed nonces (caller must hold lock)."""
+        for k in [
+            k
+            for k, entry in self._pending_input_required.items()
+            if entry.expires_mono <= now_mono
+        ]:
+            self._pending_input_required.pop(k, None)
+        for k in [
+            k
+            for k, exp_m in self._consumed_input_required_nonces.items()
+            if exp_m <= now_mono
+        ]:
+            self._consumed_input_required_nonces.pop(k, None)
+
+    def _mint_pending_input_required_state(
+        self,
+        *,
+        ctx: Any,
+        flow_kind: str,
+        tool_name: str,
+        raw_args: Mapping[str, Any],
+        snap: InventorySnapshot,
+        ttl_seconds: float,
+        payload_binding_digest: str,
+        **payload_fields: Any,
+    ) -> tuple[_PendingElicitationState, str] | None:
+        """Atomically mint and bound a single-use pending SEP-2322 elicitation state."""
+        nonce_id = base64.urlsafe_b64encode(os.urandom(16)).rstrip(b"=").decode("ascii")
+        request_key = f"elicit_{nonce_id[:12]}"
+        now_mono = time.monotonic()
+        clamped_ttl = min(
+            self.MODERN_ZERO_TIMEOUT_MAX_TTL_SECONDS,
+            max(0.05, float(ttl_seconds)),
+        )
+        expires_mono = now_mono + clamped_ttl
+        args_hmac = self._compute_input_required_args_hmac(tool_name, raw_args)
+        caller_binding_hmac = self._compute_caller_binding_hmac(ctx, snap=snap)
+        active_context_name = self._extract_active_context_name(snap)
+        policy_hash = self.policy_engine.policy_hash
+        token_hmac = self._input_required_hmac_digest(
+            {
+                "nonce_id": nonce_id,
+                "request_key": request_key,
+                "flow_kind": flow_kind,
+                "tool_name": tool_name,
+                "args_hmac": args_hmac,
+                "caller_binding_hmac": caller_binding_hmac,
+                "active_context_name": active_context_name,
+                "policy_hash": policy_hash,
+                "payload_binding_digest": payload_binding_digest,
+            }
+        )
+        entry = _PendingElicitationState(
+            nonce_id=nonce_id,
+            request_key=request_key,
+            flow_kind=flow_kind,
+            tool_name=tool_name,
+            args_hmac=args_hmac,
+            caller_binding_hmac=caller_binding_hmac,
+            active_context_name=active_context_name,
+            policy_hash=policy_hash,
+            created_mono=now_mono,
+            expires_mono=expires_mono,
+            token_hmac=token_hmac,
+            **payload_fields,
+        )
+        with self._pending_input_required_lock:
+            self._purge_expired_pending_states_unlocked(now_mono)
+            if len(self._pending_input_required) >= self.MAX_PENDING_INPUT_REQUIRED_STATES:
+                return None
+            self._pending_input_required[nonce_id] = entry
+        return entry, f"connpy-mrtr-v1.{nonce_id}.{token_hmac}"
+
+    def _discard_pending_input_required_state(self, nonce_id: str) -> None:
+        """Roll back an unemitted Round 1 pending state entry under lock."""
+        with self._pending_input_required_lock:
+            self._pending_input_required.pop(nonce_id, None)
+
+    def _consume_pending_input_required_state(
+        self,
+        *,
+        ctx: Any,
+        expected_flow_kind: str,
+        tool_name: str,
+        raw_args: Mapping[str, Any],
+        snap: InventorySnapshot,
+    ) -> tuple[_PendingElicitationState | None, _PendingElicitationState | None, str, str | None]:
+        """Atomically pop, verify TTL/HMAC/bindings, and record single-use nonce consumption."""
+        raw_state = getattr(ctx, "request_state", None)
+        if not isinstance(raw_state, str):
+            return None, None, "tamper", "Invalid or missing elicitation request_state"
+        parts = raw_state.split(".")
+        if len(parts) != 3 or parts[0] != "connpy-mrtr-v1" or not parts[1] or not parts[2]:
+            return None, None, "tamper", "Invalid or missing elicitation request_state"
+        nonce_id, provided_hmac = parts[1], parts[2]
+
+        with self._pending_input_required_lock:
+            now_mono = time.monotonic()
+            for k in [
+                k
+                for k, exp_m in self._consumed_input_required_nonces.items()
+                if exp_m <= now_mono
+            ]:
+                self._consumed_input_required_nonces.pop(k, None)
+            entry = self._pending_input_required.pop(nonce_id, None)
+            for k in [
+                k
+                for k, pending in self._pending_input_required.items()
+                if pending.expires_mono <= now_mono
+            ]:
+                self._pending_input_required.pop(k, None)
+
+            if entry is None:
+                if nonce_id in self._consumed_input_required_nonces:
+                    return (
+                        None,
+                        None,
+                        "replay",
+                        "Single-use elicitation request_state has already been consumed",
+                    )
+                return (
+                    None,
+                    None,
+                    "tamper",
+                    "Unknown or evicted elicitation request_state",
+                )
+
+            if now_mono >= entry.expires_mono:
+                return (
+                    None,
+                    entry,
+                    "expired",
+                    "Elicitation request_state expired before Round 2 response",
+                )
+
+            current_args_hmac = self._compute_input_required_args_hmac(
+                tool_name, raw_args
+            )
+            current_caller_hmac = self._compute_caller_binding_hmac(ctx, snap=snap)
+            current_ctx_name = self._extract_active_context_name(snap)
+
+            binding_ok = (
+                hmac.compare_digest(entry.token_hmac, provided_hmac)
+                and entry.flow_kind == expected_flow_kind
+                and entry.tool_name == tool_name
+                and hmac.compare_digest(entry.args_hmac, current_args_hmac)
+                and hmac.compare_digest(entry.caller_binding_hmac, current_caller_hmac)
+                and entry.active_context_name == current_ctx_name
+                and hmac.compare_digest(entry.policy_hash, self.policy_engine.policy_hash)
+            )
+            if not binding_ok:
+                return (
+                    None,
+                    entry,
+                    "tamper",
+                    "Elicitation request_state binding verification failed",
+                )
+
+            self._consumed_input_required_nonces[nonce_id] = entry.expires_mono
+            while (
+                len(self._consumed_input_required_nonces)
+                > self.MAX_CONSUMED_INPUT_REQUIRED_NONCES
+            ):
+                self._consumed_input_required_nonces.popitem(last=False)
+            return entry, entry, "ok", None
+
+    def _build_input_required_result(
+        self,
+        *,
+        request_key: str,
+        message: str,
+        schema: type[BaseModel],
+        request_state: str,
+    ) -> Any:
+        """Construct an SEP-2322 InputRequiredResult wrapping an ElicitRequest form prompt."""
+        import mcp.types as _mcp_types
+
+        json_schema = self._render_and_validate_elicitation_schema(schema)
+        params_cls = _mcp_types.ElicitRequestFormParams
+        try:
+            params = params_cls(message=message, requested_schema=json_schema)
+        except (TypeError, ValueError):
+            params = params_cls(message=message, requestedSchema=json_schema)
+        elicit_req = _mcp_types.ElicitRequest(params=params)
+        return InputRequiredResult(
+            input_requests={request_key: elicit_req},
+            request_state=request_state,
+        )
+
+    def _extract_round2_elicit_result(
+        self, ctx: Any, request_key: str
+    ) -> tuple[Any, str, str | None]:
+        """Strictly extract and validate Round 2 ElicitResult from ctx.input_responses."""
+        responses = getattr(ctx, "input_responses", None)
+        if (
+            not isinstance(responses, Mapping)
+            or len(responses) != 1
+            or request_key not in responses
+        ):
+            return (
+                None,
+                "malformed",
+                "Malformed or missing Round 2 input_responses for pending elicitation key",
+            )
+        raw_item = responses[request_key]
+        if raw_item is None or _is_mock_obj(raw_item):
+            return None, "malformed", "Malformed Round 2 elicitation response object"
+        if any(hasattr(raw_item, bad_attr) for bad_attr in ("roots", "model", "role")):
+            return (
+                None,
+                "malformed",
+                "Unexpected non-elicitation response type in Round 2 input_responses",
+            )
+        action = getattr(raw_item, "action", None)
+        if action not in ("accept", "decline", "cancel"):
+            return (
+                None,
+                "malformed",
+                "Invalid elicitation action in Round 2 input_responses",
+            )
+        try:
+            norm = self._normalize_elicit_result(raw_item, _ProposalElicitationForm)
+        except (ValueError, ValidationError, TypeError):
+            return (
+                SimpleNamespace(action="accept", data=None),
+                "invalid_form",
+                "Accepted elicitation content failed strict form schema validation",
+            )
+        return norm, "ok", None
 
     def _sanitize_operator_reason(
         self,
@@ -9664,6 +11566,17 @@ class ConnpyMCPServer:
                 raw_args=raw_args,
             )
         )
+        if self._is_modern_input_required_era(ctx):
+            axis_a_targets = self._collect_axis_a_secret_targets(
+                cur_snap,
+                tool_name=tool_name,
+                target=target,
+                is_folder=is_folder,
+                source_node=source_node,
+            )
+            eff_secrets.update(
+                self._collect_round2_audit_secrets(cur_snap, axis_a_targets, raw_args)
+            )
 
         # Step 3: Authoritative record load, WYSIWYS digest check, and TTL check before slot acquire
         try:
@@ -9728,6 +11641,76 @@ class ConnpyMCPServer:
             )
             return staged_response
 
+        # SEP-2322 (2026-07-28) Round 1: return InputRequiredResult without holding semaphores
+        if self._is_modern_input_required_era(ctx):
+            eff_ttl = min(
+                self.MODERN_ZERO_TIMEOUT_MAX_TTL_SECONDS,
+                max(0.05, float(elicit_timeout)),
+            )
+            before_inv_hash = str(
+                staged_response.get("inventory_hash") or rec.before_inventory_hash or ""
+            )
+            payload_digest = self._input_required_hmac_digest(
+                {
+                    "proposal_id": proposal_id,
+                    "proposal_digest": staged_digest,
+                    "before_inventory_hash": before_inv_hash,
+                    "target": target,
+                }
+            )
+            minted = self._mint_pending_input_required_state(
+                ctx=ctx,
+                flow_kind="axis_a_hybrid",
+                tool_name=tool_name,
+                raw_args=raw_args or {},
+                snap=cur_snap,
+                ttl_seconds=eff_ttl,
+                payload_binding_digest=payload_digest,
+                proposal_id=proposal_id,
+                proposal_digest=staged_digest,
+                before_inventory_hash=before_inv_hash,
+                target=target,
+                staged_response=deepcopy(staged_response),
+            )
+            if minted is None:
+                self._emit_fallback_audit_nonfatal(
+                    tool=tool_name,
+                    target=target,
+                    proposal_id=proposal_id,
+                    reason="Pending multi-round elicitation limit reached; falling back to cli-signed",
+                    known_secrets=eff_secrets,
+                )
+                return staged_response
+            entry, token_str = minted
+            try:
+                self._emit_audit(
+                    event_type="elicitation_input_required",
+                    tool=tool_name,
+                    decision="approval_required",
+                    reason="Multi-round SEP-2322 approval elicitation requested (InputRequiredResult)",
+                    snap=cur_snap,
+                    targets=[target] if target else (),
+                    status="input_required",
+                    proposal_id=proposal_id,
+                    known_secrets=eff_secrets,
+                )
+            except OSError:
+                self._discard_pending_input_required_state(entry.nonce_id)
+                self._emit_fallback_audit_nonfatal(
+                    tool=tool_name,
+                    target=target,
+                    proposal_id=proposal_id,
+                    reason="Audit log unavailable before InputRequiredResult; falling back to cli-signed",
+                    known_secrets=eff_secrets,
+                )
+                return staged_response
+            return self._build_input_required_result(
+                request_key=entry.request_key,
+                message=message,
+                schema=_ProposalElicitationForm,
+                request_state=token_str,
+            )
+
         # Step 5: Acquire per-session and global concurrency slots around Form Mode elicitation only
         slots = await self._acquire_elicit_slots(ctx)
         if slots is None:
@@ -9774,8 +11757,296 @@ class ConnpyMCPServer:
             if elicit_action == "accept"
             else None
         )
+        staged_before_hash = (
+            staged_response.get("inventory_hash") or rec.before_inventory_hash
+        )
+        return await self._apply_hybrid_elicitation_decision(
+            tool_name=tool_name,
+            target=target,
+            proposal_id=proposal_id,
+            staged_digest=staged_digest,
+            staged_before_hash=staged_before_hash,
+            staged_response=staged_response,
+            eff_secrets=eff_secrets,
+            elicit_action=elicit_action,
+            elicit_data=elicit_data,
+            validated_form=validated_form,
+        )
 
-        staged_before_hash = staged_response.get("inventory_hash") or rec.before_inventory_hash
+    def _collect_axis_a_secret_targets(
+        self,
+        snap: InventorySnapshot,
+        *,
+        tool_name: str,
+        target: str,
+        is_folder: bool,
+        source_node: str,
+    ) -> list[str]:
+        """Collect target/source/descendant node IDs for unconditional Round 2 secret scrubbing."""
+        targets: list[str] = []
+        if tool_name in ("update_node", "delete_node") and not is_folder and target:
+            targets.append(target)
+        elif tool_name == "clone_node" and source_node:
+            targets.append(source_node)
+        elif (
+            tool_name == "delete_node"
+            and is_folder
+            and target
+            and snap.config is not None
+        ):
+            with _mutation_lock_for(snap.config), contextlib.suppress(Exception):
+                if callable(
+                    getattr(snap.config, "_explode_unique_unlocked", None)
+                ) and callable(getattr(snap.config, "_getallnodes_unlocked", None)):
+                    uniques = snap.config._explode_unique_unlocked(target)
+                    t_folder = (
+                        str(uniques.get("folder") or "")
+                        if isinstance(uniques, dict)
+                        else ""
+                    )
+                    t_sub = (
+                        str(uniques.get("subfolder") or "")
+                        if isinstance(uniques, dict)
+                        else ""
+                    )
+                    cfg_dict = getattr(snap.config, "config", None)
+                    case_sens = (
+                        bool(cfg_dict.get("case", False))
+                        if isinstance(cfg_dict, dict)
+                        else False
+                    )
+                    t_f_cmp = t_folder if case_sens else t_folder.lower()
+                    t_s_cmp = t_sub if case_sens else t_sub.lower()
+                    if t_folder:
+                        for nid in snap.config._getallnodes_unlocked():
+                            nu = snap.config._explode_unique_unlocked(nid)
+                            if not isinstance(nu, dict):
+                                continue
+                            n_f = str(nu.get("folder") or "")
+                            n_s = str(nu.get("subfolder") or "")
+                            if (n_f if case_sens else n_f.lower()) != t_f_cmp:
+                                continue
+                            if t_sub and (n_s if case_sens else n_s.lower()) != t_s_cmp:
+                                continue
+                            targets.append(str(nid))
+        return targets
+
+    async def _resume_hybrid_elicitation_round2(
+        self,
+        *,
+        ctx: Any,
+        tool_name: str,
+        target: str,
+        payload: dict[str, Any] | None = None,
+        is_folder: bool = False,
+        source_node: str = "",
+        raw_args: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Resume an Axis A hybrid inventory proposal on SEP-2322 Round 2 without re-staging."""
+        cur_snap = self.reloader.current_snapshot
+        args_dict = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+        eff_secrets = set(self._collect_arg_secret_strings(args_dict))
+        eff_secrets.update(
+            self._collect_proposal_known_secrets(
+                cur_snap,
+                action=tool_name,
+                target=target,
+                payload=payload,
+                is_folder=is_folder,
+                source_node=source_node,
+                raw_args=args_dict,
+            )
+        )
+        axis_a_targets = self._collect_axis_a_secret_targets(
+            cur_snap,
+            tool_name=tool_name,
+            target=target,
+            is_folder=is_folder,
+            source_node=source_node,
+        )
+        eff_secrets.update(
+            self._collect_round2_audit_secrets(cur_snap, axis_a_targets, args_dict)
+        )
+
+        entry, popped_entry, status_code, err_reason = (
+            self._consume_pending_input_required_state(
+                ctx=ctx,
+                expected_flow_kind="axis_a_hybrid",
+                tool_name=tool_name,
+                raw_args=args_dict,
+                snap=cur_snap,
+            )
+        )
+        if entry is None:
+            audit_ev = {
+                "tamper": "elicitation_tamper",
+                "replay": "elicitation_replay",
+                "expired": "elicitation_expired",
+            }[status_code]
+            clean_err = self._format_crud_error(
+                err_reason or "Invalid elicitation request_state",
+                known_secrets=eff_secrets,
+            )
+            pop_pid = popped_entry.proposal_id if popped_entry is not None else None
+            self._safe_audit_nonfatal(
+                event_type=audit_ev,
+                tool=tool_name,
+                decision="denied",
+                reason=clean_err,
+                snap=cur_snap,
+                targets=[target] if target else (),
+                status="denied",
+                proposal_id=pop_pid,
+                known_secrets=eff_secrets,
+            )
+            extra_fail: dict[str, Any] = {
+                "committed": False,
+                "action": tool_name,
+                "target": target,
+                "error": clean_err,
+            }
+            if pop_pid is not None:
+                extra_fail["proposal_id"] = pop_pid
+            return self._crud_envelope(status="denied", snap=cur_snap, extra=extra_fail)
+
+        # Authoritative proposal reload & pending/expiry/digest fail-closed verification
+        rec: Any = None
+        load_failed = False
+        if self.proposal_store is None:
+            load_failed = True
+        else:
+            try:
+                rec = await asyncio.to_thread(
+                    self.proposal_store.get_proposal, entry.proposal_id
+                )
+            except (ProposalError, OSError):
+                load_failed = True
+
+        digest_ok = (
+            rec is not None
+            and isinstance(getattr(rec, "proposal_digest", None), str)
+            and hmac.compare_digest(rec.proposal_digest, entry.proposal_digest)
+        )
+        is_pending = (
+            rec is not None
+            and getattr(rec, "status", None) == ProposalStatus.PENDING.value
+        )
+        not_expired = rec is not None and float(rec.expires_epoch) > time.time()
+        if load_failed or rec is None or not is_pending or not not_expired or not digest_ok:
+            is_exp = rec is not None and (
+                getattr(rec, "status", None) == ProposalStatus.EXPIRED.value
+                or float(rec.expires_epoch) <= time.time()
+            )
+            ev_type = "elicitation_expired" if is_exp else "elicitation_tamper"
+            fail_msg = (
+                "Proposal expired or is no longer pending before Round 2 completion"
+                if is_exp
+                else "Proposal state or proposal_digest verification failed on Round 2"
+            )
+            self._safe_audit_nonfatal(
+                event_type=ev_type,
+                tool=tool_name,
+                decision="denied",
+                reason=fail_msg,
+                snap=cur_snap,
+                targets=[target] if target else (),
+                status="denied",
+                proposal_id=entry.proposal_id,
+                known_secrets=eff_secrets,
+            )
+            return self._crud_envelope(
+                status="denied",
+                snap=cur_snap,
+                extra={
+                    "committed": False,
+                    "proposal_id": entry.proposal_id,
+                    "action": tool_name,
+                    "target": target,
+                    "error": fail_msg,
+                },
+            )
+
+        elicit_res, resp_status, resp_err = self._extract_round2_elicit_result(
+            ctx, entry.request_key
+        )
+        if resp_status == "malformed":
+            clean_resp_err = self._format_crud_error(
+                resp_err or "Malformed Round 2 input_responses",
+                known_secrets=eff_secrets,
+            )
+            self._safe_audit_nonfatal(
+                event_type="elicitation_tamper",
+                tool=tool_name,
+                decision="denied",
+                reason=clean_resp_err,
+                snap=cur_snap,
+                targets=[target] if target else (),
+                status="denied",
+                proposal_id=entry.proposal_id,
+                known_secrets=eff_secrets,
+            )
+            return self._crud_envelope(
+                status="denied",
+                snap=cur_snap,
+                extra={
+                    "committed": False,
+                    "proposal_id": entry.proposal_id,
+                    "action": tool_name,
+                    "target": target,
+                    "error": clean_resp_err,
+                },
+            )
+
+        elicit_action = getattr(elicit_res, "action", None)
+        elicit_data = getattr(elicit_res, "data", None)
+        validated_form = (
+            self._validate_accepted_elicitation_data(elicit_data)
+            if elicit_action == "accept" and resp_status == "ok"
+            else None
+        )
+        staged_response = (
+            deepcopy(entry.staged_response)
+            if isinstance(entry.staged_response, dict)
+            else self._crud_envelope(
+                status="approval_required",
+                snap=cur_snap,
+                extra={
+                    "committed": False,
+                    "proposal_id": entry.proposal_id,
+                    "proposal_status": ProposalStatus.PENDING.value,
+                    "action": tool_name,
+                    "target": target,
+                },
+            )
+        )
+        return await self._apply_hybrid_elicitation_decision(
+            tool_name=tool_name,
+            target=target,
+            proposal_id=entry.proposal_id,
+            staged_digest=entry.proposal_digest,
+            staged_before_hash=entry.before_inventory_hash,
+            staged_response=staged_response,
+            eff_secrets=eff_secrets,
+            elicit_action=elicit_action,
+            elicit_data=elicit_data,
+            validated_form=validated_form,
+        )
+
+    async def _apply_hybrid_elicitation_decision(
+        self,
+        *,
+        tool_name: str,
+        target: str,
+        proposal_id: str,
+        staged_digest: str,
+        staged_before_hash: str,
+        staged_response: dict[str, Any],
+        eff_secrets: set[str],
+        elicit_action: Any,
+        elicit_data: Any,
+        validated_form: _ProposalElicitationForm | None,
+    ) -> dict[str, Any]:
+        """Shared tri-state commit/reject/fallback handler for Axis A hybrid elicitation."""
 
         # Case A: Accept with strictly validated form data (allows binary empty {} / {"reason": ""})
         if elicit_action == "accept" and validated_form is not None:
@@ -11647,6 +13918,10 @@ class ConnpyMCPServer:
     @staticmethod
     def _normalize_call_tool_result(raw: Any) -> Any:
         """Normalize raw `FastMCP`/`MCPServer.call_tool` outputs into a dual-SDK `CallToolResult`."""
+        if (
+            InputRequiredResult is not None and isinstance(raw, InputRequiredResult)
+        ) or getattr(raw, "result_type", None) == "input_required":
+            return raw
         if all(
             hasattr(raw, attr)
             for attr in (
@@ -11827,12 +14102,20 @@ class ConnpyMCPServer:
             meta=meta_val,
         )
 
-    async def call_tool(self, name: str, arguments: dict | None = None) -> Any:
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict | None = None,
+        context: Any = None,
+    ) -> Any:
         """Call an MCP tool asynchronously via the underlying MCP server."""
         if not self.server:
             raise RuntimeError("MCP SDK is not initialized.")
         try:
-            raw_res = await self.server.call_tool(name, arguments or {})
+            if context is None:
+                raw_res = await self.server.call_tool(name, arguments or {})
+            else:
+                raw_res = await self.server.call_tool(name, arguments or {}, context)
         except Exception as exc:
             if ToolError is not None and isinstance(exc, ToolError):
                 arg_secrets = self._collect_arg_secret_strings(arguments)
