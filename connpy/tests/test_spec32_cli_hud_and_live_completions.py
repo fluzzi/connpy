@@ -2371,3 +2371,229 @@ def test_spec43_hud_trace_security_fifo_and_redaction(tmp_path: Path, monkeypatc
         mux_err.write_remote_output(b"hello")
     assert mux_err._trace_sink is None
     mux_err.leave()
+
+
+def test_spec43_write_scroll_region_output_clamp_ordering() -> None:
+    """Clamp runs while bot_marg == R before fallback DECSTBM lowers bot_marg to R-1."""
+    # (a) Reflow case: cur_row = R - 1, hw_margin_bot = R -> NO extra scroll / NO shift to R - 2
+    frames_r: list[bytes] = []
+    mux_r = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="ovref",
+        write_fn=lambda _f, mv: (frames_r.append(bytes(mv)), len(mv))[1],
+    )
+    emu_r = _Spec43VT100Grid(24, 80)
+    mux_r.enter()
+    emu_r.feed(b"".join(frames_r))
+    emu_r.write_row(22, "KEEP22")
+    emu_r.write_row(23, "PROMPT$ ")
+    emu_r.cur_row, emu_r.cur_col = 23, 9
+    emu_r.top_marg, emu_r.bot_marg = 1, 24
+    mux_r._hw_margin_bot = 24
+    mux_r._normal_hw_margin_bot = 24
+    mux_r._clamp_cursor_off_hud_row = True
+    mux_r._stale_hud_rows.clear()
+    frames_r.clear()
+
+    mux_r.write_scroll_region_output(b"\x1b7\x1b[1;1HOV\x1b8")
+    out_r = b"".join(frames_r)
+    assert out_r.startswith(b"\x1b[?2026h\x1bD\x1b[A\x1b7\x1b[1;23r\x1b[?6l\x1b8")
+    assert out_r.count(b"\x1bD\x1b[A") == 1
+    emu_r.feed(out_r)
+    assert (emu_r.cur_row, emu_r.cur_col) == (23, 9)
+    assert emu_r.row_text(22).startswith("KEEP22")
+    assert emu_r.row_text(23).startswith("PROMPT$ ")
+    assert "ovref" in emu_r.row_text(24)
+    assert emu_r.bot_marg == 23
+    assert mux_r._clamp_cursor_off_hud_row is False
+
+    # (b) Non-reflow case: cur_row = R, hw_margin_bot = R -> lifts prompt from R to R - 1
+    frames_n: list[bytes] = []
+    mux_n = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="ovnon",
+        write_fn=lambda _f, mv: (frames_n.append(bytes(mv)), len(mv))[1],
+    )
+    emu_n = _Spec43VT100Grid(24, 80)
+    mux_n.enter()
+    emu_n.feed(b"".join(frames_n))
+    emu_n.write_row(24, "PROMPT$ ")
+    emu_n.cur_row, emu_n.cur_col = 24, 9
+    emu_n.top_marg, emu_n.bot_marg = 1, 24
+    mux_n._hw_margin_bot = 24
+    mux_n._normal_hw_margin_bot = 24
+    mux_n._clamp_cursor_off_hud_row = True
+    mux_n._stale_hud_rows.clear()
+    frames_n.clear()
+
+    mux_n.write_scroll_region_output(b"\x1b7\x1b[1;1HOV\x1b8")
+    out_n = b"".join(frames_n)
+    assert out_n.count(b"\x1bD\x1b[A") == 1
+    emu_n.feed(out_n)
+    assert (emu_n.cur_row, emu_n.cur_col) == (23, 9)
+    assert emu_n.row_text(23).startswith("PROMPT$ ")
+    assert "ovnon" in emu_n.row_text(24)
+    assert emu_n.bot_marg == 23
+    assert mux_n._clamp_cursor_off_hud_row is False
+
+
+def test_spec43_resume_from_modal_repin_and_trailing_orphan_decsc() -> None:
+    """Modal resume re-pins before replay and preserves trailing orphan DECSC without extra scroll."""
+    # Variant 1: Immediate repaint with multi-line + CUD backlog after reset_scroll_region=True
+    frames_1: list[bytes] = []
+    mux_1 = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="mod1",
+        write_fn=lambda _f, mv: (frames_1.append(bytes(mv)), len(mv))[1],
+    )
+    emu_1 = _Spec43VT100Grid(24, 80, linux_unclamped_cud=True)
+    mux_1.enter()
+    emu_1.feed(b"".join(frames_1))
+    frames_1.clear()
+
+    mux_1.suspend_for_modal(reset_scroll_region=True)
+    emu_1.feed(b"".join(frames_1))
+    assert emu_1.bot_marg == 24
+    assert mux_1._clamp_cursor_off_hud_row is True
+    frames_1.clear()
+
+    backlog_1 = "".join(f"L{k}\r\n" for k in range(1, 26)).encode("ascii") + b"\x1b[999BPROMPT1$ "
+    mux_1.write_remote_output(backlog_1)
+    mux_1.resume_from_modal()
+    out_1 = b"".join(frames_1)
+    assert b"\x1bD\x1b[A\x1b7\x1b[1;23r\x1b[?6l\x1b8" in out_1
+    assert out_1.index(b"\x1b[1;23r") < out_1.index(b"L1\r\n")
+    emu_1.feed(out_1)
+    assert emu_1.bot_marg == 23
+    assert emu_1.cur_row <= 23
+    assert "PROMPT1$" in emu_1.row_text(23)
+    assert "mod1" in emu_1.row_text(24)
+    assert mux_1._clamp_cursor_off_hud_row is False
+
+    # Variant 2: Trailing orphan DECSC across 20+ lines -> re-pins BEFORE replay, defers HUD repaint,
+    # clears _clamp_cursor_off_hud_row, arms timer, and repaints at +0.250s with zero extra scroll
+    now_2 = [10.0]
+    timers_2: list = []
+    frames_2: list[bytes] = []
+    mux_2 = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="mod2",
+        clock=lambda: now_2[0],
+        timer_scheduler=lambda delay, cb: (timers_2.append((delay, cb)), lambda: None)[1],
+        write_fn=lambda _f, mv: (frames_2.append(bytes(mv)), len(mv))[1],
+    )
+    emu_2 = _Spec43VT100Grid(24, 80, linux_unclamped_cud=True)
+    mux_2.enter()
+    emu_2.feed(b"".join(frames_2))
+    frames_2.clear()
+
+    mux_2.suspend_for_modal(reset_scroll_region=True)
+    emu_2.feed(b"".join(frames_2))
+    assert emu_2.bot_marg == 24
+    assert mux_2._clamp_cursor_off_hud_row is True
+    frames_2.clear()
+
+    backlog_2 = "".join(f"line{k}\r\n" for k in range(1, 25)).encode("ascii") + b"TAIL$ \x1b7"
+    mux_2.write_remote_output(backlog_2)
+    timers_2.clear()
+    mux_2.resume_from_modal()
+    out_2 = b"".join(frames_2)
+    # Re-pin occurred before replay, and trailing \x1b7 deferred HUD repaint
+    assert out_2.index(b"\x1b[1;23r") < out_2.index(b"line1\r\n")
+    assert b"mod2" not in out_2
+    assert mux_2._clamp_cursor_off_hud_row is False
+    assert mux_2._hw_margin_bot == 23
+    assert mux_2._hud_dirty is True
+    assert mux_2.sanitizer.remote_cursor_saved is True
+    assert mux_2._decsc_timer_cancel is not None
+    assert len(timers_2) == 1
+
+    emu_2.feed(out_2)
+    saved_row, saved_col = emu_2.cur_row, emu_2.cur_col
+    assert saved_row <= 23
+    assert emu_2.sc[0][:2] == (saved_row, saved_col)
+    row22_before = emu_2.row_text(22)
+    row23_before = emu_2.row_text(23)
+    assert emu_2.bot_marg == 23
+
+    # Fire DECSC timeout at +0.250s -> repaints row 24 with ZERO extra scroll or cursor shift to R-2
+    now_2[0] += 0.250
+    frames_2.clear()
+    timers_2[-1][1]()
+    timeout_out = b"".join(frames_2)
+    assert b"\x1bD\x1b[A" not in timeout_out
+    assert b"mod2" in timeout_out
+    emu_2.feed(timeout_out)
+    assert (emu_2.cur_row, emu_2.cur_col) == (saved_row, saved_col)
+    assert emu_2.row_text(22) == row22_before
+    assert emu_2.row_text(23) == row23_before
+    assert "mod2" in emu_2.row_text(24)
+    assert mux_2._hud_dirty is False
+
+    # Variant 3: Pre-modal DECSC active during suspend_for_modal(reset_scroll_region=True)
+    # -> resume does NOT clobber pre-modal DECSC before \x1b8, splices re-pin at \x1b8, and handles
+    #    trailing orphan \x1b7 after \x1b8 cleanly.
+    now_3 = [20.0]
+    timers_3: list = []
+    frames_3: list[bytes] = []
+    mux_3 = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="mod3",
+        clock=lambda: now_3[0],
+        timer_scheduler=lambda delay, cb: (timers_3.append((delay, cb)), lambda: None)[1],
+        write_fn=lambda _f, mv: (frames_3.append(bytes(mv)), len(mv))[1],
+    )
+    emu_3 = _Spec43VT100Grid(24, 80, linux_unclamped_cud=True)
+    mux_3.enter()
+    emu_3.feed(b"".join(frames_3))
+    emu_3.feed(b"\x1b[12;5H")
+    frames_3.clear()
+    mux_3.write_remote_output(b"\x1b7")
+    emu_3.feed(b"".join(frames_3))
+    assert emu_3.sc[0][:2] == (12, 5)
+    frames_3.clear()
+
+    mux_3.suspend_for_modal(reset_scroll_region=True)
+    emu_3.feed(b"".join(frames_3))
+    assert emu_3.bot_marg == 24
+    assert mux_3._clamp_cursor_off_hud_row is True
+    frames_3.clear()
+
+    mux_3.write_remote_output(b"\x1b[2;1HMODAL\x1b8after\x1b7")
+    timers_3.clear()
+    mux_3.resume_from_modal()
+    out_3 = b"".join(frames_3)
+    # Pre-modal \x1b8 must NOT be preceded by any \x1b7
+    pos_rc3 = out_3.index(b"\x1b8")
+    assert b"\x1b7" not in out_3[:pos_rc3]
+    # Re-pin spliced right after \x1b8 and before "after"
+    pos_repin3 = out_3.index(b"\x1bD\x1b[A\x1b7\x1b[1;23r\x1b[?6l\x1b8")
+    assert pos_rc3 < pos_repin3 < out_3.index(b"after")
+    assert b"mod3" not in out_3
+    assert mux_3._clamp_cursor_off_hud_row is False
+    assert mux_3._hw_margin_bot == 23
+    assert mux_3._hud_dirty is True
+    assert mux_3._decsc_timer_cancel is not None
+    emu_3.feed(out_3)
+    assert emu_3.cur_row == 12
+    assert emu_3.bot_marg == 23
+
+    now_3[0] += 0.250
+    frames_3.clear()
+    timers_3[-1][1]()
+    out_3_to = b"".join(frames_3)
+    assert b"\x1bD\x1b[A" not in out_3_to
+    assert b"mod3" in out_3_to
+    emu_3.feed(out_3_to)
+    assert emu_3.cur_row == 12
+    assert "mod3" in emu_3.row_text(24)

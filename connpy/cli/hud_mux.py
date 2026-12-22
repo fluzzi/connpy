@@ -5385,6 +5385,8 @@ class HudTerminalMux:
                     self._hw_margin_bot = self.rows
                     if not self.sanitizer.alt_screen_active:
                         self._normal_hw_margin_bot = self.rows
+                        if self.rows >= 2:
+                            self._clamp_cursor_off_hud_row = True
             finally:
                 if sink is not None:
                     sink.close()
@@ -5427,14 +5429,23 @@ class HudTerminalMux:
             eff_top, eff_bot = self._effective_margins_locked()
             stale_prefix = self._build_stale_clear_prefix_locked(apply_cursor_clamp=True)
             clamp_in_prefix = bool(stale_prefix)
+            fallback_clamp = (
+                b"\x1bD\x1b[A"
+                if (not stale_prefix and self._clamp_cursor_off_hud_row and self.rows >= 2)
+                else b""
+            )
             self._hud_dirty = True
             repaint_block, hud_bytes = self._prepare_repaint_block_locked(
                 include_stale_clears=not clamp_in_prefix,
-                apply_cursor_clamp=not (clamp_in_prefix or res.margins_repinned),
+                apply_cursor_clamp=False,
             )
             frame = (
                 b"\x1b[?2026h"
-                + (stale_prefix or f"\x1b7\x1b[{eff_top};{eff_bot}r\x1b[?6l\x1b8".encode("ascii"))
+                + (
+                    stale_prefix
+                    or fallback_clamp
+                    + f"\x1b7\x1b[{eff_top};{eff_bot}r\x1b[?6l\x1b8".encode("ascii")
+                )
                 + res.data
                 + repaint_block
                 + b"\x1b[?2026l"
@@ -5938,6 +5949,8 @@ class HudTerminalMux:
                     self._hw_margin_bot = self.rows
                     if not self.sanitizer.alt_screen_active:
                         self._normal_hw_margin_bot = self.rows
+                        if self.rows >= 2:
+                            self._clamp_cursor_off_hud_row = True
 
     def resume_from_modal(self) -> None:
         """Reconcile dropped-prefix state, flush <= 256 KiB backlog, restore margins, and repaint."""
@@ -6019,6 +6032,17 @@ class HudTerminalMux:
                         )
                 return
 
+            # Reconcile dropped-prefix baseline before capturing pre-sanitize DECSC/margins
+            if truncated:
+                self.sanitizer.alt_screen_active = post_drop_alt
+                self.sanitizer.active_margin_top = 1
+                self.sanitizer.active_margin_bot = max(1, self.rows - 1)
+                self.sanitizer.reset_tail()
+            now = self._clock()
+            pre_decsc_blocking = self._is_decsc_blocking(now)
+            pre_eff_top, pre_eff_bot = self._effective_margins_locked()
+            cur_alt_before = self.sanitizer.alt_screen_active
+
             frame = bytearray()
             if not pre_sync:
                 frame.extend(b"\x1b[?2026h")
@@ -6026,30 +6050,11 @@ class HudTerminalMux:
             if truncated and post_drop_alt != pre_alt:
                 frame.extend(b"\x1b[?1049h" if post_drop_alt else b"\x1b[?1049l")
 
-            stale_prefix = self._build_stale_clear_prefix_locked(apply_cursor_clamp=True)
-            clamp_in_prefix = bool(stale_prefix)
-            if stale_prefix:
-                frame.extend(stale_prefix)
-
-            if truncated:
-                margin_end = max(1, self.rows - 1)
-                if self._clamp_cursor_off_hud_row and not clamp_in_prefix and self.rows >= 2:
-                    frame.extend(b"\x1bD\x1b[A")
-                    clamp_in_prefix = True
-                frame.extend(b"\x1b[0m" + f"\x1b[1;{margin_end}r".encode("ascii"))
-                frame.extend(_TRUNCATION_MARKER)
-
-            backlog_margins_repinned = False
-            if backlog:
-                # Reconcile sanitizer alt_screen baseline with the post-drop boundary before tail
-                if truncated:
-                    self.sanitizer.alt_screen_active = post_drop_alt
-                    self.sanitizer.active_margin_top = 1
-                    self.sanitizer.active_margin_bot = max(1, self.rows - 1)
-                    self.sanitizer.reset_tail()
-                cur_alt_before = self.sanitizer.alt_screen_active
-                res = self.sanitizer.sanitize(backlog, now=self._clock())
-                backlog_margins_repinned = res.margins_repinned
+            res = self.sanitizer.sanitize(backlog, now=now) if backlog else None
+            backlog_margins_repinned = res.margins_repinned if res is not None else False
+            if res is not None:
+                if res.alt_screen_changed:
+                    self._decsc_defer_since = None
                 if cur_alt_before != self.sanitizer.alt_screen_active:
                     if self.sanitizer.alt_screen_active:
                         self._normal_hw_margin_bot = self._hw_margin_bot
@@ -6057,22 +6062,107 @@ class HudTerminalMux:
                         self._hw_margin_bot = self._normal_hw_margin_bot
                 if self._ingest_osc133_positions_locked(res.osc133_b_positions):
                     self._hud_dirty = True
-                frame.extend(res.data)
-                if self.sanitizer.remote_cursor_saved:
-                    self._arm_decsc_timer_locked()
 
-            self._expire_stale_sync_locked(self._clock())
+            stale_prefix = b""
+            clamp_in_prefix = False
+            normal_repin_in_prefix = False
+
+            if truncated:
+                margin_end = max(1, self.rows - 1)
+                if not pre_decsc_blocking and self._stale_hud_rows:
+                    stale_prefix = self._build_stale_clear_prefix_locked(apply_cursor_clamp=True)
+                    if stale_prefix:
+                        frame.extend(stale_prefix)
+                if (
+                    not stale_prefix
+                    and self.rows >= 2
+                    and (
+                        self._clamp_cursor_off_hud_row
+                        or self._hw_margin_bot >= self.rows
+                        or post_drop_alt != pre_alt
+                    )
+                ):
+                    frame.extend(b"\x1bD\x1b[A")
+                frame.extend(b"\x1b[0m" + f"\x1b[1;{margin_end}r".encode("ascii"))
+                frame.extend(_TRUNCATION_MARKER)
+                clamp_in_prefix = True
+                normal_repin_in_prefix = not cur_alt_before
+                if res is not None:
+                    frame.extend(res.data)
+            elif not pre_decsc_blocking:
+                if self._stale_hud_rows:
+                    stale_prefix = self._build_stale_clear_prefix_locked(apply_cursor_clamp=True)
+                    if stale_prefix:
+                        frame.extend(stale_prefix)
+                        clamp_in_prefix = True
+                if (
+                    not stale_prefix
+                    and self.rows >= 2
+                    and (self._hw_margin_bot >= self.rows or self._clamp_cursor_off_hud_row)
+                ):
+                    clamp_b = (
+                        b"\x1bD\x1b[A"
+                        if (self._clamp_cursor_off_hud_row or self._hw_margin_bot >= self.rows)
+                        else b""
+                    )
+                    frame.extend(
+                        clamp_b
+                        + f"\x1b7\x1b[{pre_eff_top};{pre_eff_bot}r\x1b[?6l\x1b8".encode("ascii")
+                    )
+                    clamp_in_prefix = True
+                if clamp_in_prefix and not cur_alt_before:
+                    normal_repin_in_prefix = True
+                if res is not None:
+                    frame.extend(res.data)
+            elif res is not None:
+                if res.decsc_released and res.decsc_release_pos is not None:
+                    pos = res.decsc_release_pos
+                    if self._stale_hud_rows:
+                        apply_c = not res.margins_repinned_before_decsc_release
+                        stale_prefix = self._build_stale_clear_prefix_locked(
+                            apply_cursor_clamp=apply_c
+                        )
+                        frame.extend(res.data[:pos])
+                        if stale_prefix:
+                            frame.extend(stale_prefix)
+                        frame.extend(res.data[pos:])
+                        clamp_in_prefix = bool(stale_prefix) and apply_c
+                    elif (
+                        not res.margins_repinned_before_decsc_release
+                        and self.rows >= 2
+                        and (self._hw_margin_bot >= self.rows or self._clamp_cursor_off_hud_row)
+                    ):
+                        repin_splice = (
+                            b"\x1bD\x1b[A"
+                            + f"\x1b7\x1b[{pre_eff_top};{pre_eff_bot}r\x1b[?6l\x1b8".encode("ascii")
+                        )
+                        frame.extend(res.data[:pos])
+                        frame.extend(repin_splice)
+                        frame.extend(res.data[pos:])
+                        clamp_in_prefix = True
+                    else:
+                        frame.extend(res.data)
+                    if clamp_in_prefix and not cur_alt_before:
+                        normal_repin_in_prefix = True
+                else:
+                    frame.extend(res.data)
+
+            decsc_blocking = self._is_decsc_blocking(now)
+            self._expire_stale_sync_locked(now)
             if self.sanitizer.remote_sync_output_active:
                 self._arm_sync_timer_locked()
             else:
                 self._cancel_sync_timer_locked()
 
-            self._hud_dirty = True
-            repaint_block, hud_bytes = self._prepare_repaint_block_locked(
-                include_stale_clears=not clamp_in_prefix,
-                apply_cursor_clamp=not (clamp_in_prefix or backlog_margins_repinned),
-            )
-            frame.extend(repaint_block)
+            committed_hud_bytes: bytes | None = None
+            if not decsc_blocking:
+                self._cancel_decsc_timer_locked()
+                self._hud_dirty = True
+                repaint_block, committed_hud_bytes = self._prepare_repaint_block_locked(
+                    include_stale_clears=not bool(stale_prefix),
+                    apply_cursor_clamp=not (clamp_in_prefix or backlog_margins_repinned),
+                )
+                frame.extend(repaint_block)
             closing_sync = not self.sanitizer.remote_sync_output_active
             if closing_sync:
                 frame.extend(b"\x1b[?2026l")
@@ -6081,9 +6171,30 @@ class HudTerminalMux:
             try:
                 self._write_all_locked(frame_bytes)
             except HudWriteStalledError:
-                pass
+                if decsc_blocking:
+                    self._hud_dirty = True
+                    if self._decsc_defer_since is None:
+                        self._decsc_defer_since = now
+                    self._arm_decsc_timer_locked(self._decsc_remaining_delay_locked(now))
             else:
-                self._commit_repaint_locked(hud_bytes)
+                if committed_hud_bytes is not None:
+                    self._commit_repaint_locked(committed_hud_bytes)
+                    if normal_repin_in_prefix and self.sanitizer.alt_screen_active:
+                        self._normal_hw_margin_bot = pre_eff_bot
+                else:
+                    if clamp_in_prefix or backlog_margins_repinned:
+                        self._hw_margin_bot = self._effective_margins_locked()[1]
+                        if not self.sanitizer.alt_screen_active:
+                            self._normal_hw_margin_bot = self._hw_margin_bot
+                        elif normal_repin_in_prefix:
+                            self._normal_hw_margin_bot = pre_eff_bot
+                        self._clamp_cursor_off_hud_row = False
+                        if stale_prefix:
+                            self._stale_hud_rows.clear()
+                    self._hud_dirty = True
+                    if self._decsc_defer_since is None:
+                        self._decsc_defer_since = now
+                    self._arm_decsc_timer_locked(self._decsc_remaining_delay_locked(now))
                 if closing_sync:
                     self._pending_sync_close = False
             if self._trace_sink is not None:
