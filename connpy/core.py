@@ -4532,11 +4532,16 @@ class node:
             outer_break = False
 
             while True:
-                wait_timeout = (
-                    eff_cmd
-                    if loop_step == 0
-                    else max(0.05, cmd_deadline - _time_mod.monotonic())
-                )
+                if loop_step == 0:
+                    wait_timeout = eff_cmd
+                else:
+                    rem = cmd_deadline - _time_mod.monotonic()
+                    if rem <= 0:
+                        self._send_ctrl_c_safe()
+                        exec_status = 2
+                        outer_break = True
+                        break
+                    wait_timeout = rem
                 loop_step += 1
                 result = self.child.expect(cmd_expects, timeout=wait_timeout)
 

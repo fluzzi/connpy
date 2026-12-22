@@ -38,6 +38,7 @@ class ExecutionService(BaseService):
         self.enforce_context = bool(enforce_context)
         self.last_fallback_used: dict[str, bool] = {}
         self.last_remote_duration_ms: int | None = None
+        self.last_test_details: dict[str, dict[str, Any]] = {}
         self._channel_lock = threading.Lock()
         self._channel = None
         self._raw_channel = None
@@ -227,6 +228,7 @@ class ExecutionService(BaseService):
     ) -> dict[str, Any]:
         """Execute commands on a set of nodes."""
         try:
+            self.last_test_details = {}
             self._ensure_backend_supports_stage_timeouts(
                 connect_timeout=connect_timeout,
                 auth_timeout=auth_timeout,
@@ -400,6 +402,7 @@ class ExecutionService(BaseService):
     ) -> dict[str, Any]:
         """Run commands and verify expected output on a set of nodes."""
         try:
+            self.last_test_details = {}
             self._ensure_backend_supports_stage_timeouts(
                 connect_timeout=connect_timeout,
                 auth_timeout=auth_timeout,
@@ -461,6 +464,11 @@ class ExecutionService(BaseService):
                     rem_det = getattr(stub, "last_test_details", None)
                     if isinstance(rem_det, dict):
                         merged_remote_details.update(rem_det)
+                self.last_test_details = {
+                    k: dict(v)
+                    for k, v in merged_remote_details.items()
+                    if isinstance(v, dict)
+                }
                 agg = self._aggregate_remote_results(batch_results)
                 if not include_details:
                     return agg

@@ -450,8 +450,19 @@ class RunHandler:
             if isinstance(variables, dict):
                 if isinstance(variables.get("__global__"), dict):
                     node_vars.update(variables["__global__"])
-                if isinstance(variables.get(nid), dict):
-                    node_vars.update(variables[nid])
+                for var_key, var_val in variables.items():
+                    if (
+                        var_key == "__global__"
+                        or not isinstance(var_key, str)
+                        or not isinstance(var_val, dict)
+                    ):
+                        continue
+                    try:
+                        matched = re.search(var_key, nid, re.IGNORECASE) is not None
+                    except re.error:
+                        matched = var_key == nid
+                    if matched:
+                        node_vars.update(var_val)
             eff_cmds: list[str] = []
             for raw_c in cmd_strings:
                 if node_vars:
@@ -514,20 +525,69 @@ class RunHandler:
     ) -> tuple[bool, list[str]]:
         aborted = False
         messages: list[str] = []
-        if isinstance(raw_results, dict):
+        if (
+            isinstance(raw_results, dict)
+            and raw_results
+            and all(
+                isinstance(val, dict)
+                and "status" in val
+                and type(val.get("status")) is int
+                for val in raw_results.values()
+            )
+        ):
             for nid, val in raw_results.items():
-                if isinstance(val, dict) and val.get("status") == 3:
+                if val["status"] == 3:
                     aborted = True
                     err_txt = str(
                         val.get("interactive_error")
                         or "[CONFIRMATION_REQUIRED] Interactive confirmation prompt aborted"
                     )
                     messages.append(f"{nid}: {err_txt}")
+            return aborted, messages
+
+        if not isinstance(raw_results, dict) or not raw_results:
+            return False, []
+
+        exec_svc = getattr(getattr(self.app, "services", None), "execution", None)
+        if exec_svc is None:
+            return False, []
+
+        svc_det = getattr(exec_svc, "last_test_details", None)
+        if isinstance(svc_det, dict):
+            for nid, det in svc_det.items():
+                if isinstance(det, dict) and det.get("status") == 3:
+                    aborted = True
+                    err_txt = str(
+                        det.get("interactive_error")
+                        or "[CONFIRMATION_REQUIRED] Interactive confirmation prompt aborted"
+                    )
+                    messages.append(f"{nid}: {err_txt}")
+
         if not aborted:
-            exec_svc = getattr(getattr(self.app, "services", None), "execution", None)
-            last_exec = getattr(exec_svc, "last_executor", None) if exec_svc is not None else None
+            rem_stub = getattr(exec_svc, "remote_stub", None)
+            rem_det = (
+                getattr(rem_stub, "last_test_details", None)
+                if rem_stub is not None
+                else None
+            )
+            if isinstance(rem_det, dict):
+                for nid, det in rem_det.items():
+                    if isinstance(det, dict) and det.get("status") == 3:
+                        aborted = True
+                        err_txt = str(
+                            det.get("interactive_error")
+                            or "[CONFIRMATION_REQUIRED] Interactive confirmation prompt aborted"
+                        )
+                        messages.append(f"{nid}: {err_txt}")
+
+        if not aborted:
+            last_exec = getattr(exec_svc, "last_executor", None)
             st_map = getattr(last_exec, "status", None) if last_exec is not None else None
-            ie_map = getattr(last_exec, "interactive_errors", None) if last_exec is not None else None
+            ie_map = (
+                getattr(last_exec, "interactive_errors", None)
+                if last_exec is not None
+                else None
+            )
             if isinstance(st_map, dict):
                 for nid, st in st_map.items():
                     if st == 3:
@@ -537,19 +597,6 @@ class RunHandler:
                             if isinstance(ie_map, dict)
                             else ""
                         ) or "[CONFIRMATION_REQUIRED] Interactive confirmation prompt aborted"
-                        messages.append(f"{nid}: {err_txt}")
-        if not aborted:
-            exec_svc = getattr(getattr(self.app, "services", None), "execution", None)
-            rem_stub = getattr(exec_svc, "remote_stub", None) if exec_svc is not None else None
-            rem_det = getattr(rem_stub, "last_test_details", None) if rem_stub is not None else None
-            if isinstance(rem_det, dict):
-                for nid, det in rem_det.items():
-                    if isinstance(det, dict) and det.get("status") == 3:
-                        aborted = True
-                        err_txt = str(
-                            det.get("interactive_error")
-                            or "[CONFIRMATION_REQUIRED] Interactive confirmation prompt aborted"
-                        )
                         messages.append(f"{nid}: {err_txt}")
         return aborted, messages
 

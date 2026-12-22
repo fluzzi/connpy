@@ -1859,3 +1859,70 @@ class TestInteractiveConfirmPromptsSpec42:
             b"Proceed" not in getattr(pat, "pattern", b"")
             for pat in cmd_expect_pats[3:]
         )
+
+    def test_deadline_expiry_during_settle_continuations_sends_ctrl_c_and_times_out(self):
+        from connpy.core import node
+
+        n = node("vsr1", "10.0.0.1", user="admin", tags={"os": "6wind"})
+        child = MagicMock()
+        child.before = b""
+        child.after = b"Overwrite startup configuration? [y/N]\r\n"
+        child.buffer = b""
+        clock_now = [100.0]
+
+        def _fake_expect(pats, timeout=None):
+            idx = len(child.expect.call_args_list) - 1
+            if idx in (0, 1):
+                return 0  # init prompt & setwinsize drain
+            if idx == 2:
+                return 4  # rule match with trailing \r\n -> triggers settle
+            if idx == 3:
+                clock_now[0] = 106.0  # deadline (100 + 5 = 105) expires during settle
+                return 1  # intermediate newline -> continue
+            raise AssertionError(
+                f"Unexpected extra expect call #{idx} after deadline expiry (timeout={timeout})"
+            )
+
+        child.expect.side_effect = _fake_expect
+        n.child = child
+        with patch.object(n, "_connect", return_value=True), \
+             patch("connpy.core._time_mod.monotonic", side_effect=lambda: clock_now[0]):
+            n.run(["copy running startup", "show version"], timeout=5, confirm=True)
+
+        assert n.status == 2
+        assert n.confirmations_sent == 0
+        child.send.assert_any_call("\x03")
+        sent = [c.args[0] for c in child.sendline.call_args_list]
+        assert sent == ["copy running startup"]
+        child.close.assert_called_once()
+
+        # Verify non-expired continuation passes exact remaining timeout (not clamped)
+        n2 = node("vsr2", "10.0.0.2", user="admin", tags={"os": "6wind"})
+        child2 = MagicMock()
+        child2.before = b""
+        child2.after = b"Overwrite startup configuration? [y/N]\r\n"
+        child2.buffer = b""
+        clock2 = [200.0]
+        seen_timeouts = []
+
+        def _fake_expect_rem(pats, timeout=None):
+            seen_timeouts.append(timeout)
+            idx = len(child2.expect.call_args_list) - 1
+            if idx in (0, 1):
+                return 0
+            if idx == 2:
+                return 4
+            if idx == 3:
+                clock2[0] = 202.0  # 3.0s remaining out of 5s
+                return 1
+            return 0  # prompt reached on next expect
+
+        child2.expect.side_effect = _fake_expect_rem
+        n2.child = child2
+        with patch.object(n2, "_connect", return_value=True), \
+             patch("connpy.core._time_mod.monotonic", side_effect=lambda: clock2[0]):
+            n2.run(["copy running startup"], timeout=5, confirm=True)
+
+        assert n2.status == 0
+        assert seen_timeouts[2] == 5
+        assert seen_timeouts[4] == pytest.approx(3.0)

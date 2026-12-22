@@ -426,3 +426,76 @@ tasks:
     assert len(captured[0]["tasks"]) == 1
     assert captured[0]["tasks"][0]["results"][0]["returncode"] == 125
     assert "[CONFIRMATION_REQUIRED]" in captured[0]["tasks"][0]["results"][0]["stderr"]
+
+
+def test_stale_abort_does_not_contaminate_run_and_regex_vars_preflight(app, tmp_path):
+    """Stale status==3 metadata cannot contaminate status==0 run; regex variables trigger 0 ms preflight."""
+    from connpy.cli.run_handler import RunHandler
+
+    exec_svc = app.services.execution
+    exec_svc.last_executor = MagicMock(
+        status={"vsr1": 3},
+        interactive_errors={"vsr1": "[CONFIRMATION_REQUIRED] stale abort"},
+    )
+    exec_svc.last_test_details = {
+        "vsr1": {
+            "status": 3,
+            "interactive_error": "[CONFIRMATION_REQUIRED] stale remote abort",
+        }
+    }
+
+    # 1. Subsequent run_commands returning status==0 must NOT be flagged as aborted
+    with patch("connpy.services.node_service.NodeService.list_nodes", return_value=["vsr1"]), \
+         patch(
+             "connpy.services.execution_service.ExecutionService.run_commands",
+             return_value={"vsr1": {"output": "Version 1.0", "status": 0}},
+         ), \
+         patch("connpy.printer.error") as mock_err:
+        app.start(["run", "vsr1", "show", "version"])
+        mock_err.assert_not_called()
+
+    # 2. Non-detailed test_commands returning literal assertion {"status": True} still consults last_test_details
+    handler = RunHandler(app)
+    aborted, msgs = handler._detect_interactive_abort_in_raw({"vsr1": {"status": True}})
+    assert aborted is True
+    assert any("stale remote abort" in m for m in msgs)
+
+    # 3. Empty dict (e.g. ConnpyError fallback) must not leak stale status==3 metadata
+    assert handler._detect_interactive_abort_in_raw({}) == (False, [])
+
+    # 4. Playbook regex-keyed variables expand before 0 ms preflight check (non-JSON and --json)
+    pb_regex = tmp_path / "pb_regex_vars.yaml"
+    pb_regex.write_text(
+        """
+tasks:
+  - name: regex_save
+    action: run
+    nodes: vsr-edge-01
+    output: stdout
+    variables:
+      "vsr-.*":
+        cmd: copy running startup
+      "[invalid":
+        ignored: true
+    commands:
+      - "{cmd}"
+""".lstrip(),
+        encoding="utf-8",
+    )
+    with patch("connpy.services.node_service.NodeService.list_nodes", return_value=["vsr-edge-01"]), \
+         patch("connpy.services.execution_service.ExecutionService.run_commands") as mock_exec:
+        with pytest.raises(SystemExit) as exc_pf:
+            app.start(["run", str(pb_regex)])
+        assert exc_pf.value.code == 2
+        mock_exec.assert_not_called()
+
+    captured = []
+    with patch("connpy.services.node_service.NodeService.list_nodes", return_value=["vsr-edge-01"]), \
+         patch("connpy.services.execution_service.ExecutionService.run_commands") as mock_exec, \
+         patch("connpy.printer.write_json_stdout", side_effect=captured.append):
+        with pytest.raises(SystemExit) as exc_pf_json:
+            app.start(["run", "--json", str(pb_regex)])
+        assert exc_pf_json.value.code == 2
+        mock_exec.assert_not_called()
+    assert len(captured) == 1
+    assert "[CONFIRMATION_REQUIRED]" in captured[0]["error"]

@@ -416,7 +416,7 @@ def test_grpc_interactive_confirm_roundtrip_and_legacy_unimplemented_guard(popul
                 assert "[CONFIRMATION_REQUIRED]" in det["router1"]["interactive_error"]
                 assert det["router1"]["output"] == "Overwrite? [y/N]"
     finally:
-        srv.stop(0)
+        srv.stop(0).wait(timeout=5)
 
     # Legacy server returning UNIMPLEMENTED on get_execution_capabilities
     class _FakeRpcError(grpc.RpcError):
@@ -443,4 +443,192 @@ def test_grpc_interactive_confirm_roundtrip_and_legacy_unimplemented_guard(popul
         legacy_stub.run_commands("r1", ["copy running startup"], confirm=True)
     legacy_stub.stub.get_execution_capabilities.assert_called_once()
     legacy_stub.stub.run_commands.assert_not_called()
+
+
+def test_grpc_execution_stub_direct_details_dict_items_and_clearing(populated_config):
+    """Direct ExecutionStub.test_commands(include_details=True), dict items, and last_test_details clearing."""
+    from connpy.mcp_core.models import build_node_execution_result
+    from connpy.services.execution_service import ExecutionService
+
+    srv = grpc.server(futures.ThreadPoolExecutor(max_workers=5))
+    exec_servicer = server.ExecutionServicer(populated_config)
+    connpy_pb2_grpc.add_ExecutionServiceServicer_to_server(exec_servicer, srv)
+    port = srv.add_insecure_port("127.0.0.1:0")
+    srv.start()
+    try:
+        with grpc.insecure_channel(f"127.0.0.1:{port}") as ch:
+            direct_stub = stubs.ExecutionStub(ch, "localhost")
+
+            # 1. Direct ExecutionStub.test_commands(include_details=True) with dict item override
+            with patch("connpy.services.execution_service.Nodes") as MockNodes:
+                mock_ex = MockNodes.return_value
+
+                def _fake_test(**kw):
+                    cb = kw.get("on_complete")
+                    mock_ex.nodelist = [
+                        MagicMock(
+                            unique="router1",
+                            confirmations_sent=0,
+                            interactive_error="[CONFIRMATION_REQUIRED] declined",
+                        )
+                    ]
+                    mock_ex.status = {"router1": 3}
+                    mock_ex.output = {"router1": "Overwrite? [y/N]"}
+                    mock_ex.fallback_used = {"router1": False}
+                    mock_ex.durations_ms = {"router1": 4}
+                    mock_ex.confirmations_sent = {"router1": 0}
+                    mock_ex.interactive_errors = {"router1": "[CONFIRMATION_REQUIRED] declined"}
+                    if cb:
+                        cb("router1", "Overwrite? [y/N]", 3, None)
+                    return {"router1": None}
+
+                mock_ex.test.side_effect = _fake_test
+                orig_stub_test = direct_stub.stub.test_commands
+                seen_test_reqs = []
+
+                def _spy_test(req):
+                    seen_test_reqs.append(req)
+                    return orig_stub_test(req)
+
+                direct_stub.stub.test_commands = _spy_test
+                direct_det = direct_stub.test_commands(
+                    "router1",
+                    [{"command": "copy running startup", "confirm": False}],
+                    ["Saved"],
+                    confirm=True,
+                    include_details=True,
+                )
+                assert len(seen_test_reqs) == 1
+                assert seen_test_reqs[0].confirm is False
+                assert list(seen_test_reqs[0].command_confirms) == [False]
+                assert direct_det["router1"]["status"] == 3
+                assert direct_det["router1"]["output"] == "Overwrite? [y/N]"
+                assert "[CONFIRMATION_REQUIRED]" in direct_det["router1"]["interactive_error"]
+                assert direct_stub.last_test_details["router1"]["status"] == 3
+                # Confirm wire override: item.confirm=False overrides confirm=True
+                test_kw = mock_ex.test.call_args[1]
+                assert test_kw.get("confirm", False) is False
+                assert "command_confirms" not in test_kw
+                # Verify status == 3 maps to returncode == 125
+                cli_res = build_node_execution_result(
+                    node_name="router1",
+                    public_meta={},
+                    commands=["copy running startup"],
+                    raw_output=direct_det["router1"]["output"],
+                    node_status=direct_det["router1"]["status"],
+                    duration_ms=4,
+                    fallback_used=False,
+                    known_secrets=set(),
+                    redact_enabled=False,
+                    output_cache=None,
+                    assertions=direct_det["router1"]["assertions"],
+                    interactive_error=direct_det["router1"]["interactive_error"],
+                    confirmations_sent=direct_det["router1"]["confirmations_sent"],
+                )
+                assert cli_res.returncode == 125
+
+            # 2. Subsequent direct ExecutionStub.run_commands clears stale last_test_details
+            with patch("connpy.services.execution_service.Nodes") as MockNodes:
+                mock_ex = MockNodes.return_value
+
+                def _fake_run(**kw):
+                    cb = kw.get("on_complete")
+                    mock_ex.nodelist = [
+                        MagicMock(unique="router1", confirmations_sent=0, interactive_error="")
+                    ]
+                    mock_ex.status = {"router1": 0}
+                    mock_ex.fallback_used = {"router1": False}
+                    mock_ex.durations_ms = {"router1": 2}
+                    mock_ex.confirmations_sent = {"router1": 0}
+                    mock_ex.interactive_errors = {"router1": ""}
+                    if cb:
+                        cb("router1", "ok", 0)
+                    return {"router1": "ok"}
+
+                mock_ex.run.side_effect = _fake_run
+                run_res = direct_stub.run_commands("router1", ["show version"])
+                assert run_res["router1"]["status"] == 0
+                assert direct_stub.last_test_details == {}
+
+            # 3. Invalid dict entry fails closed on ExecutionStub with ConnpyError
+            with pytest.raises(ConnpyError, match="Unsupported key"):
+                direct_stub.run_commands(
+                    "router1",
+                    [{"command": "copy running startup", "answer": "y"}],
+                )
+
+            # 4. ExecutionService copies lazy remote stub last_test_details and clears on run_commands
+            svc = ExecutionService(populated_config, enforce_context=False)
+
+            def _make_transient_stub():
+                return stubs.ExecutionStub(ch, "localhost")
+
+            with patch.object(svc, "_is_remote_backend", return_value=True), \
+                 patch.object(svc, "_get_remote_stub", side_effect=_make_transient_stub), \
+                 patch("connpy.services.execution_service.Nodes") as MockNodes:
+                mock_ex = MockNodes.return_value
+
+                def _fake_lazy_test(**kw):
+                    cb = kw.get("on_complete")
+                    mock_ex.nodelist = [
+                        MagicMock(
+                            unique="router1",
+                            confirmations_sent=0,
+                            interactive_error="[CONFIRMATION_REQUIRED] lazy abort",
+                        )
+                    ]
+                    mock_ex.status = {"router1": 3}
+                    mock_ex.output = {"router1": "Overwrite? [y/N]"}
+                    mock_ex.fallback_used = {"router1": False}
+                    mock_ex.durations_ms = {"router1": 3}
+                    mock_ex.confirmations_sent = {"router1": 0}
+                    mock_ex.interactive_errors = {"router1": "[CONFIRMATION_REQUIRED] lazy abort"}
+                    if cb:
+                        cb("router1", "Overwrite? [y/N]", 3, None)
+                    return {"router1": None}
+
+                mock_ex.test.side_effect = _fake_lazy_test
+                plain = svc.test_commands("router1", ["copy running startup"], ["Saved"])
+                assert plain == {"router1": {}}
+                assert svc.last_test_details["router1"]["status"] == 3
+                assert "lazy abort" in svc.last_test_details["router1"]["interactive_error"]
+
+                def _fake_lazy_run(**kw):
+                    cb = kw.get("on_complete")
+                    mock_ex.nodelist = [
+                        MagicMock(unique="router1", confirmations_sent=0, interactive_error="")
+                    ]
+                    mock_ex.status = {"router1": 0}
+                    mock_ex.fallback_used = {"router1": False}
+                    mock_ex.durations_ms = {"router1": 1}
+                    mock_ex.confirmations_sent = {"router1": 0}
+                    mock_ex.interactive_errors = {"router1": ""}
+                    if cb:
+                        cb("router1", "ok", 0)
+                    return {"router1": "ok"}
+
+                mock_ex.run.side_effect = _fake_lazy_run
+                svc.run_commands("router1", ["show version"])
+                assert svc.last_test_details == {}
+    finally:
+        srv.stop(0).wait(timeout=5)
+
+    # 5. Dict item confirm=False overriding confirm=True makes 0 capability RPCs on legacy server
+    legacy_stub = stubs.ExecutionStub(MagicMock(), "legacy-host")
+    legacy_stub.stub.get_execution_capabilities = MagicMock(
+        side_effect=AssertionError("capability probe must not run when effective confirms are all False")
+    )
+    legacy_stub.stub.run_commands = MagicMock(
+        return_value=iter([connpy_pb2.NodeRunResult(unique_id="r1", output="ok", status=0)])
+    )
+    res_override = legacy_stub.run_commands(
+        "r1",
+        [{"command": "copy running startup", "confirm": False}],
+        confirm=True,
+    )
+    assert res_override["r1"]["status"] == 0
+    legacy_stub.stub.get_execution_capabilities.assert_not_called()
+    sent_req = legacy_stub.stub.run_commands.call_args[0][0]
+    assert sent_req.confirm is False
+    assert list(sent_req.command_confirms) == [False]
 

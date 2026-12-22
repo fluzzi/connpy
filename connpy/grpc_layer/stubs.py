@@ -2342,9 +2342,20 @@ class ExecutionStub:
         command_confirms: Sequence[bool] | None = None,
         **kwargs,
     ):
-        want_confirm = bool(confirm) or (
-            command_confirms is not None and any(bool(x) for x in command_confirms)
-        )
+        from ..mcp_core.models import normalize_command_specs
+
+        self.last_test_details = {}
+        try:
+            cmd_strings, eff_confirms = normalize_command_specs(
+                commands,
+                default_confirm=confirm,
+                command_confirms=command_confirms,
+                allow_dict_items=True,
+            )
+        except (ValueError, TypeError) as exc:
+            raise ConnpyError(str(exc)) from None
+
+        want_confirm = bool(any(eff_confirms))
         if want_confirm:
             self._ensure_interactive_confirm_supported()
 
@@ -2355,17 +2366,16 @@ class ExecutionStub:
         for nodes_list in batches:
             req = connpy_pb2.RunRequest(
                 nodes=nodes_list,
-                commands=commands,
+                commands=cmd_strings,
                 folder=folder or "",
                 prompt=prompt or "",
                 parallel=parallel,
                 timeout=timeout,
                 name=kwargs.get("name", ""),
                 skip_history_capture=(not bool(capture_history)),
-                confirm=bool(confirm),
+                confirm=want_confirm,
             )
-            if command_confirms is not None:
-                req.command_confirms.extend(bool(x) for x in command_confirms)
+            req.command_confirms.extend(eff_confirms)
             if variables is not None:
                 req.vars.CopyFrom(to_struct(variables))
             if req.ByteSize() > MAX_GRPC_PAYLOAD_BYTES:
@@ -2405,31 +2415,41 @@ class ExecutionStub:
         command_confirms: Sequence[bool] | None = None,
         **kwargs,
     ):
-        want_confirm = bool(confirm) or (
-            command_confirms is not None and any(bool(x) for x in command_confirms)
-        )
+        from ..mcp_core.models import normalize_command_specs
+
+        self.last_test_details = {}
+        try:
+            cmd_strings, eff_confirms = normalize_command_specs(
+                commands,
+                default_confirm=confirm,
+                command_confirms=command_confirms,
+                allow_dict_items=True,
+            )
+        except (ValueError, TypeError) as exc:
+            raise ConnpyError(str(exc)) from None
+
+        want_confirm = bool(any(eff_confirms))
         if want_confirm:
             self._ensure_interactive_confirm_supported()
 
+        include_details = bool(kwargs.get("include_details", False))
         batches = self._resolve_remote_batches(nodes_filter)
         final_results = {}
-        self.last_test_details = {}
         on_complete = kwargs.get("on_node_complete")
 
         for nodes_list in batches:
             req = connpy_pb2.TestRequest(
                 nodes=nodes_list,
-                commands=commands,
+                commands=cmd_strings,
                 expected=expected if isinstance(expected, list) else [expected],
                 folder=kwargs.get("folder", ""),
                 prompt=prompt or "",
                 parallel=parallel,
                 timeout=timeout,
                 name=kwargs.get("name", ""),
-                confirm=bool(confirm),
+                confirm=want_confirm,
             )
-            if command_confirms is not None:
-                req.command_confirms.extend(bool(x) for x in command_confirms)
+            req.command_confirms.extend(eff_confirms)
             if variables is not None:
                 req.vars.CopyFrom(to_struct(variables))
             if req.ByteSize() > MAX_GRPC_PAYLOAD_BYTES:
@@ -2445,16 +2465,17 @@ class ExecutionStub:
                     if isinstance(raw_cs, int) and type(raw_cs) is not bool and raw_cs > 0
                     else 0
                 )
-                self.last_test_details[response.unique_id] = {
+                detail_entry = {
                     "assertions": result_dict,
                     "output": response.output,
-                    "status": response.status,
+                    "status": int(response.status),
                     "confirmations_sent": conf_sent,
                     "interactive_error": str(getattr(response, "interactive_error", "") or ""),
                 }
+                self.last_test_details[response.unique_id] = detail_entry
                 if on_complete:
                     on_complete(response.unique_id, response.output, response.status, result_dict)
-                final_results[response.unique_id] = result_dict
+                final_results[response.unique_id] = detail_entry if include_details else result_dict
 
         return final_results
 
