@@ -1773,6 +1773,33 @@ def _is_canonical_echo_off(fd: int | None) -> bool:
         return False
 
 
+def _tokenize_cmd_lower(cmd: str) -> tuple[str, ...]:
+    """Split a command string into lowercase non-empty whitespace-delimited tokens."""
+    return tuple(cmd.lower().split())
+
+
+def _match_anchored_tokens(
+    q_tokens: tuple[str, ...],
+    cmd_tokens: tuple[str, ...],
+    *,
+    has_trailing_space: bool,
+) -> float | None:
+    """Anchored multi-token prefix matcher starting strictly at token 0."""
+    if len(q_tokens) < 2 or len(cmd_tokens) < len(q_tokens):
+        return None
+    exact_token_bonus = 0.0
+    for qt, ct in zip(q_tokens, cmd_tokens, strict=False):
+        if not ct.startswith(qt):
+            return None
+        if ct == qt:
+            exact_token_bonus += 2.0
+    extra = len(cmd_tokens) - len(q_tokens)
+    t_score = 100.0 + exact_token_bonus - (extra * 0.5)
+    if has_trailing_space and len(cmd_tokens) == len(q_tokens):
+        t_score -= 10.0
+    return t_score
+
+
 class BootstrapCache:
     """Thread-safe 0 ms in-RAM completion cache (leaf lock _pool_lock)."""
 
@@ -1780,6 +1807,7 @@ class BootstrapCache:
         self._pool_lock = threading.Lock()
         self._candidates: list[dict[str, Any]] = []
         self._session_cmds: list[dict[str, Any]] = []
+        self._token_cache: dict[str, tuple[str, ...]] = {}
         self.meta: dict[str, Any] = {}
         self.generation: int = 0
 
@@ -1789,10 +1817,32 @@ class BootstrapCache:
         meta: dict[str, Any] | None = None,
     ) -> None:
         normalized = [dict(c) for c in candidates if isinstance(c, dict) and c.get("command")]
+        new_tokens = {
+            str(d["command"]): _tokenize_cmd_lower(str(d["command"]))
+            for d in normalized
+        }
         with self._pool_lock:
+            sess_tokens = {
+                str(item["command"]): (
+                    self._token_cache.get(str(item["command"]))
+                    or _tokenize_cmd_lower(str(item["command"]))
+                )
+                for item in self._session_cmds
+                if item.get("command")
+            }
+            self._token_cache = sess_tokens | new_tokens
             self._candidates = normalized
             if isinstance(meta, dict):
                 self.meta = dict(meta)
+            self.generation += 1
+
+    def clear(self) -> None:
+        """Clear cached candidates, session commands, token cache, and metadata."""
+        with self._pool_lock:
+            self._candidates = []
+            self._session_cmds = []
+            self._token_cache = {}
+            self.meta = {}
             self.generation += 1
 
     def observe_session_command(
@@ -1808,6 +1858,7 @@ class BootstrapCache:
         cmd = command.strip()
         if len(cmd) < 2 or _CTRL_AND_BIDI_RE.search(cmd):
             return
+        cmd_tokens = _tokenize_cmd_lower(cmd)
         now_ms = int(time.time() * 1000)
         with self._pool_lock:
             for idx, item in enumerate(self._session_cmds):
@@ -1821,6 +1872,7 @@ class BootstrapCache:
                     ):
                         updated["risk_tier"] = risk_tier
                     self._session_cmds[idx] = updated
+                    self._token_cache[cmd] = cmd_tokens
                     self.generation += 1
                     return
             self._session_cmds.insert(
@@ -1841,8 +1893,18 @@ class BootstrapCache:
                     "pinned": False,
                 },
             )
+            self._token_cache[cmd] = cmd_tokens
             if len(self._session_cmds) > 200:
+                evicted = self._session_cmds[200:]
                 del self._session_cmds[200:]
+                active_cmds = {
+                    str(c.get("command") or "")
+                    for c in (*self._session_cmds, *self._candidates)
+                }
+                for ev in evicted:
+                    ev_cmd = str(ev.get("command") or "")
+                    if ev_cmd and ev_cmd not in active_cmds:
+                        self._token_cache.pop(ev_cmd, None)
             self.generation += 1
 
     def remove_history_candidate(
@@ -1883,12 +1945,23 @@ class BootstrapCache:
                     kept_sess.append(c)
             self._session_cmds = kept_sess
             if removed:
+                active_cmds = {
+                    str(c.get("command") or "")
+                    for c in (*self._session_cmds, *self._candidates)
+                }
+                self._token_cache = {
+                    k: v for k, v in self._token_cache.items() if k in active_cmds
+                }
                 self.generation += 1
         return removed
 
-    def _merged_locked(self, *, cli_mode: str = "") -> list[dict[str, Any]]:
+    def _merged_with_tokens_locked(
+        self,
+        *,
+        cli_mode: str = "",
+    ) -> list[tuple[dict[str, Any], tuple[str, ...]]]:
         seen: set[tuple[str, str]] = set()
-        out: list[dict[str, Any]] = []
+        out: list[tuple[dict[str, Any], tuple[str, ...]]] = []
         for pool in (self._session_cmds, self._candidates):
             for c in pool:
                 cm = str(c.get("cli_mode") or "exec")
@@ -1899,8 +1972,14 @@ class BootstrapCache:
                 if key in seen:
                     continue
                 seen.add(key)
-                out.append(dict(c))
+                toks = self._token_cache.get(cmd)
+                if toks is None:
+                    toks = _tokenize_cmd_lower(cmd)
+                out.append((dict(c), toks))
         return out
+
+    def _merged_locked(self, *, cli_mode: str = "") -> list[dict[str, Any]]:
+        return [c for c, _ in self._merged_with_tokens_locked(cli_mode=cli_mode)]
 
     def all_candidates(self, *, cli_mode: str = "") -> list[dict[str, Any]]:
         with self._pool_lock:
@@ -1913,21 +1992,26 @@ class BootstrapCache:
         cli_mode: str = "exec",
         limit: int = 20,
     ) -> list[dict[str, Any]]:
-        """Match candidates in 0 ms: exact prefix > case-insensitive prefix > substring."""
+        """Match candidates in 0 ms: exact prefix > ci prefix > anchored token prefix > substr."""
         query = shadow_line or ""
         q_low = query.lower()
         with self._pool_lock:
-            pool = self._merged_locked(cli_mode=cli_mode)
+            pool = self._merged_with_tokens_locked(cli_mode=cli_mode)
             if not pool and cli_mode:
-                pool = self._merged_locked(cli_mode="")
+                pool = self._merged_with_tokens_locked(cli_mode="")
 
         if not query:
-            return pool[:limit]
+            return [c for c, _ in pool[:limit]]
+
+        q_tokens = _tokenize_cmd_lower(q_low)
+        has_trailing_space = query[-1].isspace()
+        use_token_match = len(q_tokens) >= 2
 
         exact_prefix: list[tuple[float, dict[str, Any]]] = []
         ci_prefix: list[tuple[float, dict[str, Any]]] = []
+        token_prefix: list[tuple[float, float, dict[str, Any]]] = []
         substr: list[tuple[float, dict[str, Any]]] = []
-        for cand in pool:
+        for cand, cmd_tokens in pool:
             cmd = str(cand.get("command") or "")
             if cmd == query:
                 continue
@@ -1937,6 +2021,18 @@ class BootstrapCache:
                 exact_prefix.append((score, cand))
             elif cmd_low.startswith(q_low):
                 ci_prefix.append((score, cand))
+            elif (
+                use_token_match
+                and (
+                    t_score := _match_anchored_tokens(
+                        q_tokens,
+                        cmd_tokens,
+                        has_trailing_space=has_trailing_space,
+                    )
+                )
+                is not None
+            ):
+                token_prefix.append((t_score, score, cand))
             elif q_low in cmd_low:
                 substr.append((score, cand))
             else:
@@ -1946,8 +2042,14 @@ class BootstrapCache:
 
         exact_prefix.sort(key=lambda x: (-x[0], str(x[1].get("command") or "")))
         ci_prefix.sort(key=lambda x: (-x[0], str(x[1].get("command") or "")))
+        token_prefix.sort(key=lambda x: (-x[0], -x[1], str(x[2].get("command") or "")))
         substr.sort(key=lambda x: (-x[0], str(x[1].get("command") or "")))
-        merged = [c for _, c in (*exact_prefix, *ci_prefix, *substr)]
+        merged = (
+            [c for _, c in exact_prefix]
+            + [c for _, c in ci_prefix]
+            + [c for _, _, c in token_prefix]
+            + [c for _, c in substr]
+        )
         return merged[:limit]
 
 
@@ -2539,9 +2641,22 @@ _CANONICAL_OS_FAMILIES: frozenset[str] = frozenset({
     "linux",
     "unknown",
 })
+_FAINT_256_GRAYS: frozenset[int] = frozenset(range(232, 248)) | frozenset({8, 59, 102})
+_CTRL_STR_SEQ_RE = re.compile(r"\x1b[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)")
+_TRAILING_INCOMPLETE_STR_ESC_RE = re.compile(r"\x1b[\]PX^_][^\x07\x1b]*\x1b?\Z")
+_TRAILING_INCOMPLETE_ESC_RE = re.compile(r"(?:\x1b\[[0-?]*[ -/]*|\x1bO|\x1b[ -/]+|\x1b)\Z")
+_DEFAULT_PROMPT_REGEX = r">$|#$|\$$|>.$|#.$|\$.$"
+_FALLBACK_PROMPT_RE = re.compile(r"\$[ \t]|#[ \t]|>[ \t]|%[ \t]|\$|#|>|%")
+_PERCENT_PROMPT_TOKEN_CHAR_RE = re.compile(r"[A-Za-z_~\]]")
+_REVERSE_SEARCH_RE = re.compile(
+    r"\((?:(?:failed[ \t]+)?reverse(?:-i)?|i|bck-i)-search[^)]*\)"
+)
+_DISPLAY_POSSIBILITIES_RE = re.compile(
+    r"(?i)display all \d+ possibilities\?\s*\(y or n\)"
+)
 _OSC_SEQ_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _TAIL_LINE_TOKEN_RE = re.compile(
-    r"(\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[ -/]+[0-~]|[0-Z\\^_\x60a-~]|\[[0-?]*[ -/]*\Z|[ -/]*\Z)|\r|\x08|\x7f|[\x00-\x1f]|[^\x1b\r\x08\x7f\x00-\x1f]+)"
+    r"(\x1b(?:\[[0-?]*[ -/]*[@-~]|O[@-~]|[ -/]+[0-~]|[0-NP-Z\\^_\x60a-~]|\[[0-?]*[ -/]*\Z|O\Z|[ -/]*\Z)|\r|\x08|\x7f|[\x00-\x1f]|[^\x1b\r\x08\x7f\x00-\x1f]+)"
 )
 _STANDALONE_PAGER_PROMPT_RE = re.compile(
     r"^(?::|(?:lines[ \t]+\d+-\d+(?:/\d+)?[ \t]*)?\(END\)|(?i:--+[ \t]*more(?:\([0-9]+%\)|[ \t]+[^-\r\n]{1,24})?[ \t]*--+[ \t]*(?:\([0-9]+%\))?|<---+[ \t]*more[^>\r\n]{0,24}---+>|---\([ \t]*more[^)\r\n]{0,24}\)---))$"
@@ -2592,54 +2707,354 @@ def _parse_tail_csi_param(param_str: str, default: int = 1, max_val: int = MAX_T
     return default
 
 
-def _clean_active_tail_line(raw_last_lf: str) -> str:
-    """Resolve single-line cursor movement/erase sequences on the last LF segment."""
-    if not raw_last_lf:
+def _parse_sgr_int(raw: str) -> int | None:
+    if raw and raw.isascii() and raw.isdigit():
+        return int(raw)
+    return None
+
+
+def _is_faint_gray_rgb(r: int, g: int, b: int) -> bool:
+    if not (0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255):
+        return False
+    if (max(r, g, b) - min(r, g, b)) > 24:
+        return False
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) <= 165.0
+
+
+def _apply_sgr_dim_state(param_str: str, sgr_dim: bool, fg_dim: bool) -> tuple[bool, bool]:
+    """Update (sgr_dim, fg_dim) from a CSI SGR parameter string."""
+    if any(c in "?><=" or (0x20 <= ord(c) <= 0x2F) for c in param_str):
+        return sgr_dim, fg_dim
+    if not param_str:
+        return False, False
+    toks = param_str.split(";")
+    k = 0
+    tlen = len(toks)
+    while k < tlen:
+        raw = toks[k]
+        if ":" in raw:
+            sub = raw.split(":")
+            head = sub[0].lstrip("0") or "0"
+            if head == "38" and len(sub) >= 3:
+                mode = sub[1]
+                if mode == "5":
+                    idx = _parse_sgr_int(sub[2])
+                    if idx is not None and 0 <= idx <= 255:
+                        fg_dim = idx in _FAINT_256_GRAYS
+                elif mode == "2":
+                    if len(sub) >= 6:
+                        r = _parse_sgr_int(sub[3])
+                        g = _parse_sgr_int(sub[4])
+                        b = _parse_sgr_int(sub[5])
+                    elif len(sub) >= 5:
+                        r = _parse_sgr_int(sub[2])
+                        g = _parse_sgr_int(sub[3])
+                        b = _parse_sgr_int(sub[4])
+                    else:
+                        r = g = b = None
+                    if r is not None and g is not None and b is not None:
+                        fg_dim = _is_faint_gray_rgb(r, g, b)
+            k += 1
+            continue
+        norm = raw.lstrip("0")
+        if norm in ("", "0"):
+            sgr_dim = False
+            fg_dim = False
+        elif norm == "2":
+            sgr_dim = True
+        elif norm == "22":
+            sgr_dim = False
+        elif norm == "39":
+            fg_dim = False
+        elif norm == "90":
+            fg_dim = True
+        elif norm in (
+            "30",
+            "31",
+            "32",
+            "33",
+            "34",
+            "35",
+            "36",
+            "37",
+            "91",
+            "92",
+            "93",
+            "94",
+            "95",
+            "96",
+            "97",
+        ):
+            fg_dim = False
+        elif norm == "38":
+            nxt = toks[k + 1] if k + 1 < tlen else ""
+            if nxt == "5":
+                if k + 2 < tlen:
+                    idx = _parse_sgr_int(toks[k + 2])
+                    if idx is not None and 0 <= idx <= 255:
+                        fg_dim = idx in _FAINT_256_GRAYS
+                k += 3
+                continue
+            if nxt == "2":
+                if k + 4 < tlen:
+                    r = _parse_sgr_int(toks[k + 2])
+                    g = _parse_sgr_int(toks[k + 3])
+                    b = _parse_sgr_int(toks[k + 4])
+                    if r is not None and g is not None and b is not None:
+                        fg_dim = _is_faint_gray_rgb(r, g, b)
+                k += 5
+                continue
+        elif norm in ("48", "58"):
+            nxt = toks[k + 1] if k + 1 < tlen else ""
+            if nxt == "5":
+                k += 3
+                continue
+            if nxt == "2":
+                k += 5
+                continue
+        k += 1
+    return sgr_dim, fg_dim
+
+
+def _strip_unescaped_dollar_anchors(pattern: str) -> str:
+    """Strip unescaped regex '$' end-anchors outside '[...]' while preserving '\\$' and '[...$...]'."""
+    out: list[str] = []
+    in_class = False
+    class_start = -1
+    escaped = False
+    for idx, ch in enumerate(pattern):
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            out.append(ch)
+            escaped = True
+            continue
+        if in_class:
+            out.append(ch)
+            if ch == "]":
+                is_leading_close = (idx == class_start + 1) or (
+                    idx == class_start + 2 and pattern[class_start + 1] == "^"
+                )
+                if not is_leading_close:
+                    in_class = False
+            continue
+        if ch == "[":
+            in_class = True
+            class_start = idx
+            out.append(ch)
+            continue
+        if ch == "$":
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _normalize_prompt_key(raw: str) -> str:
+    if not raw or raw == _DEFAULT_PROMPT_REGEX:
         return ""
-    no_osc = _OSC_SEQ_RE.sub("", raw_last_lf)
+    return _strip_unescaped_dollar_anchors(raw)
+
+
+def _is_valid_percent_prompt_prefix(prefix: str) -> bool:
+    """Accept '%' prompt delimiters only when preceded by a shell/user/host token."""
+    core = prefix.rstrip(" \t")
+    if not core.endswith("%"):
+        return False
+    body = core[:-1]
+    if not body or body[-1].isspace():
+        return False
+    last_tok = body.rsplit(None, 1)[-1]
+    return bool(_PERCENT_PROMPT_TOKEN_CHAR_RE.search(last_tok))
+
+
+def _iter_fallback_prompt_matches(line: str) -> list[re.Match[str]]:
+    return [
+        m
+        for m in _FALLBACK_PROMPT_RE.finditer(line)
+        if m.end() > 0
+        and (
+            not line[: m.end()].rstrip(" \t").endswith("%")
+            or _is_valid_percent_prompt_prefix(line[: m.end()])
+        )
+    ]
+
+
+def _merge_typeahead_overlap(rem: str, typed: str, pre_sync_shadow: str = "") -> str:
+    """Merge post-Tab typed chars onto echoed remainder without eating pre-Tab suffix matches."""
+    if not typed:
+        return rem
+    if pre_sync_shadow and rem.lower().startswith(pre_sync_shadow.lower()):
+        avail = max(0, len(rem) - len(pre_sync_shadow))
+    else:
+        avail = len(rem)
+    max_k = min(avail, len(typed))
+    for k in range(max_k, 0, -1):
+        if rem.endswith(typed[:k]):
+            return rem + typed[k:]
+    return rem + typed
+
+
+def _chunk_has_literal_bel(
+    text: str,
+    *,
+    starts_in_ctrl_str: bool = False,
+    prev_ends_with_esc: bool = False,
+) -> bool:
+    """Return True iff text contains a literal BEL outside complete or split control strings."""
+    if "\x07" not in text:
+        return False
+    rem_text = text
+    if starts_in_ctrl_str:
+        if prev_ends_with_esc and rem_text.startswith("\\"):
+            rem_text = rem_text[1:]
+        else:
+            bel_idx = rem_text.find("\x07")
+            st_idx = rem_text.find("\x1b\\")
+            if st_idx != -1 and st_idx < bel_idx:
+                rem_text = rem_text[st_idx + 2 :]
+            else:
+                rem_text = rem_text[bel_idx + 1 :]
+    if "\x07" not in rem_text:
+        return False
+    return "\x07" in _CTRL_STR_SEQ_RE.sub("", rem_text)
+
+
+def _clean_active_tail_line_state(raw_last_lf: str) -> tuple[str, int, str, bool]:
+    """Resolve ECMA-48 cursor/edit/SGR sequences -> (full_text, cursor_pos, visible_text, has_incomplete_tail)."""
+    if not raw_last_lf:
+        return "", 0, "", False
+    no_str = _CTRL_STR_SEQ_RE.sub("", raw_last_lf)
+    m_unclosed = _TRAILING_INCOMPLETE_STR_ESC_RE.search(no_str)
+    if m_unclosed is not None:
+        unclosed_len = len(no_str) - m_unclosed.start()
+        no_str = no_str[: m_unclosed.start()]
+        incomplete_str = unclosed_len < 256
+    else:
+        incomplete_str = False
+    m_inc_esc = _TRAILING_INCOMPLETE_ESC_RE.search(no_str)
+    incomplete_esc = (
+        m_inc_esc is not None and (len(no_str) - m_inc_esc.start()) < MAX_ANSI_TAIL_BYTES
+    )
+    bare_trailing_cr = no_str.endswith("\r")
+    has_incomplete_tail = bool(incomplete_str or incomplete_esc or bare_trailing_cr)
+
     buf: list[str] = []
+    dim_buf: list[bool] = []
     cursor = 0
-    for tok in _TAIL_LINE_TOKEN_RE.findall(no_osc):
+    sgr_dim = False
+    fg_dim = False
+    insert_mode = False
+
+    def _pad_to_cursor() -> None:
+        if cursor > len(buf):
+            pad = min(cursor, MAX_TAIL_LINE_COLS) - len(buf)
+            if pad > 0:
+                buf.extend([" "] * pad)
+                dim_buf.extend([False] * pad)
+
+    for tok in _TAIL_LINE_TOKEN_RE.findall(no_str):
         if tok == "\r":
             cursor = 0
         elif tok == "\x1bc":
             buf.clear()
+            dim_buf.clear()
             cursor = 0
+            sgr_dim = False
+            fg_dim = False
+            insert_mode = False
         elif tok in ("\x08", "\x7f"):
             if cursor > 0:
                 cursor -= 1
         elif tok.startswith("\x1b[") and len(tok) >= 3 and 0x40 <= ord(tok[-1]) <= 0x7E:
             final = tok[-1]
-            param_str = tok[2:-1]
-            n = _parse_tail_csi_param(param_str, default=1, max_val=MAX_TAIL_LINE_COLS + 1)
-            if final == "D":
-                cursor = max(0, cursor - n)
-            elif final == "C":
-                cursor = min(len(buf), cursor + n)
-            elif final == "G":
-                cursor = min(MAX_TAIL_LINE_COLS, max(0, n - 1))
-                if cursor > len(buf):
-                    buf.extend([" "] * (cursor - len(buf)))
-            elif final == "K":
-                if n == 0 or param_str == "":
-                    del buf[cursor:]
-                elif n == 1:
-                    buf[:cursor] = [" "] * cursor
-                elif n == 2:
-                    buf.clear()
-                    cursor = 0
+            body = tok[2:-1]
+            if any(c in "?><=" or (0x20 <= ord(c) <= 0x2F) for c in body):
+                continue
+            param_str = body
+            if final == "m":
+                sgr_dim, fg_dim = _apply_sgr_dim_state(param_str, sgr_dim, fg_dim)
+            elif final == "h" and param_str == "4":
+                insert_mode = True
+            elif final == "l" and param_str == "4":
+                insert_mode = False
+            else:
+                n = _parse_tail_csi_param(param_str, default=1, max_val=MAX_TAIL_LINE_COLS + 1)
+                if final == "D":
+                    cursor = max(0, cursor - max(1, n))
+                elif final == "C":
+                    cursor = min(MAX_TAIL_LINE_COLS, cursor + max(1, n))
+                elif final == "G":
+                    cursor = min(MAX_TAIL_LINE_COLS, max(0, n - 1))
+                elif final == "K":
+                    if n == 0 or param_str == "":
+                        if cursor < len(buf):
+                            del buf[cursor:]
+                            del dim_buf[cursor:]
+                    elif n == 1:
+                        _pad_to_cursor()
+                        eff_c = min(cursor, len(buf))
+                        buf[:eff_c] = [" "] * eff_c
+                        dim_buf[:eff_c] = [False] * eff_c
+                    elif n == 2:
+                        buf.clear()
+                        dim_buf.clear()
+                        cursor = 0
+                        insert_mode = False
+                elif final == "P":
+                    if cursor < len(buf):
+                        del_n = max(1, n)
+                        del buf[cursor : cursor + del_n]
+                        del dim_buf[cursor : cursor + del_n]
+                elif final == "@":
+                    _pad_to_cursor()
+                    ins_n = min(max(1, n), max(0, MAX_TAIL_LINE_COLS - cursor))
+                    if ins_n > 0:
+                        buf[cursor:cursor] = [" "] * ins_n
+                        dim_buf[cursor:cursor] = [False] * ins_n
+                        if len(buf) > MAX_TAIL_LINE_COLS:
+                            del buf[MAX_TAIL_LINE_COLS:]
+                            del dim_buf[MAX_TAIL_LINE_COLS:]
         elif tok.startswith("\x1b") or (len(tok) == 1 and ord(tok) < 32):
             continue
         else:
+            is_dim = sgr_dim or fg_dim
+            _pad_to_cursor()
             for ch in tok:
-                if cursor == len(buf):
+                if insert_mode and cursor < len(buf):
+                    buf.insert(cursor, ch)
+                    dim_buf.insert(cursor, is_dim)
+                    cursor = min(MAX_TAIL_LINE_COLS, cursor + 1)
+                    if len(buf) > MAX_TAIL_LINE_COLS:
+                        buf.pop()
+                        dim_buf.pop()
+                elif cursor == len(buf):
                     if len(buf) < MAX_TAIL_LINE_COLS:
                         buf.append(ch)
+                        dim_buf.append(is_dim)
                         cursor += 1
                 else:
                     buf[cursor] = ch
+                    dim_buf[cursor] = is_dim
                     cursor += 1
-    return "".join(buf)
+
+    full_text = "".join(buf)
+    trim_end = len(buf)
+    while trim_end > cursor and dim_buf[trim_end - 1]:
+        trim_end -= 1
+    visible_text = "".join(buf[:trim_end]) if trim_end < len(buf) else full_text
+    return full_text, cursor, visible_text, has_incomplete_tail
+
+
+def _clean_active_tail_line_detailed(raw_last_lf: str) -> tuple[str, int, str]:
+    """Return (full_text, cursor_pos, visible_text) for the last LF segment."""
+    return _clean_active_tail_line_state(raw_last_lf)[:3]
+
+
+def _clean_active_tail_line(raw_last_lf: str) -> str:
+    """Resolve single-line cursor movement/erase/SGR-dim sequences on the last LF segment."""
+    return _clean_active_tail_line_state(raw_last_lf)[2]
 
 
 def _is_wholly_reverse_video_sgr(last_cr: str) -> bool:
@@ -2695,7 +3110,7 @@ def _is_pager_footer_line(active_line: str, raw_last_lf: str) -> bool:
 
 
 class LiveShadowInputTracker:
-    """Tracks live shadow command line, sensitive/echo-off suppression, cli_mode, and mosh guard."""
+    """Tracks live shadow command line, Tab echo resync, sensitive guard, cli_mode, and mosh guard."""
 
     def __init__(
         self,
@@ -2703,10 +3118,13 @@ class LiveShadowInputTracker:
         protocol: str = "ssh",
         os_family: str = "unknown",
         child_fd: int | None = None,
+        prompt_regex: str = "",
     ) -> None:
         self.protocol = str(protocol or "ssh").lower()
         self.os_family = resolve_os_family(os_family) if os_family else "unknown"
         self.child_fd = child_fd
+        self._raw_prompt_regex: str = str(prompt_regex or "")
+        self._prompt_re, self._has_custom_prompt_re = self._compile_prompt_regex(prompt_regex)
         self.shadow_line: str = ""
         self.cursor_pos: int = 0
         self.mid_line_edited: bool = False
@@ -2720,12 +3138,110 @@ class LiveShadowInputTracker:
         self._in_esc_tail: str = ""
         self._paste_skipped_chars: int = 0
         self._paste_saw_newline: bool = False
+        self._last_prompt_prefix: str = ""
+        self._prompt_from_resting: bool = False
+        self._first_input_was_ws: bool = False
+        self._raw_tail_truncated_since_prompt: bool = False
+        self._sync_state: str = "none"
+        self._synced_once: bool = False
+        self._pre_sync_shadow: str = ""
+        self._pre_sync_cursor: int = 0
+        self._post_sync_typed: str = ""
+        self._sync_saw_cr_or_lf: bool = False
+        self._sync_saw_lf: bool = False
+        self._pending_recovery_lf: bool = False
+        self._sync_pre_raw_last_lf: str = ""
+
+    @staticmethod
+    def _compile_prompt_regex(prompt_regex: str) -> tuple[re.Pattern[str], bool]:
+        if not prompt_regex or prompt_regex == _DEFAULT_PROMPT_REGEX:
+            return _FALLBACK_PROMPT_RE, False
+        stripped = _strip_unescaped_dollar_anchors(prompt_regex)
+        if not stripped:
+            return _FALLBACK_PROMPT_RE, False
+        try:
+            return re.compile(stripped), True
+        except re.error:
+            return _FALLBACK_PROMPT_RE, False
+
+    def configure(
+        self,
+        *,
+        prompt_regex: str | None = None,
+        os_family: str | None = None,
+        protocol: str | None = None,
+    ) -> None:
+        """Dynamically reconfigure prompt_regex, os_family, or protocol safely mid-input."""
+        if os_family is not None:
+            self.os_family = resolve_os_family(os_family) if os_family else "unknown"
+        if protocol is not None:
+            self.protocol = str(protocol or "ssh").lower()
+        if prompt_regex is not None:
+            new_raw = str(prompt_regex)
+            if _normalize_prompt_key(new_raw) == _normalize_prompt_key(self._raw_prompt_regex):
+                self._raw_prompt_regex = new_raw
+                if os_family is not None and self._last_prompt_prefix:
+                    self.cli_mode = self._detect_cli_mode(self._last_prompt_prefix)
+                return
+            self._raw_prompt_regex = new_raw
+            self._prompt_re, self._has_custom_prompt_re = self._compile_prompt_regex(new_raw)
+            if (
+                self._sync_state == "none"
+                and not self.shadow_line
+                and not self.line_invalidated
+                and not self.is_sensitive_or_echo_off
+                and not self.pager_active
+                and not self._raw_tail_truncated_since_prompt
+            ):
+                active_tail = _clean_active_tail_line_detailed(
+                    self._raw_tail.rsplit("\n", 1)[-1]
+                )[2]
+                resting = self._match_resting_prompt(active_tail)
+                if resting is not None:
+                    self._last_prompt_prefix = resting
+                    self._prompt_from_resting = True
+                    self.cli_mode = self._detect_cli_mode(resting)
+                else:
+                    self._last_prompt_prefix = ""
+                    self._prompt_from_resting = False
+            elif self._last_prompt_prefix:
+                if self._has_custom_prompt_re:
+                    keep = (
+                        not KEEPALIVE_BLOCKED_TAIL_RE.search(self._last_prompt_prefix)
+                        and any(
+                            m.end() > 0
+                            and not self._last_prompt_prefix[m.end() :].strip()
+                            for m in self._prompt_re.finditer(self._last_prompt_prefix)
+                        )
+                    )
+                else:
+                    keep = self._match_resting_prompt(self._last_prompt_prefix) is not None
+                if keep:
+                    self.cli_mode = self._detect_cli_mode(self._last_prompt_prefix)
+                else:
+                    self._last_prompt_prefix = ""
+                    self._prompt_from_resting = False
+        elif os_family is not None and self._last_prompt_prefix:
+            self.cli_mode = self._detect_cli_mode(self._last_prompt_prefix)
 
     def _effective_os_family(self) -> str:
         fam = str(self.os_family or "unknown")
         if fam in _CANONICAL_OS_FAMILIES:
             return fam
         return resolve_os_family(fam)
+
+    def _clear_sync_state(self) -> None:
+        self._sync_state = "none"
+        self._post_sync_typed = ""
+        self._pre_sync_shadow = ""
+        self._pre_sync_cursor = 0
+        self._sync_saw_cr_or_lf = False
+        self._sync_saw_lf = False
+        self._sync_pre_raw_last_lf = ""
+
+    def _reset_ws_flag_if_empty(self) -> None:
+        if not self.shadow_line:
+            self._first_input_was_ws = False
 
     def clear_mosh_conservative(self) -> None:
         self.mosh_conservative_active = False
@@ -2736,8 +3252,43 @@ class LiveShadowInputTracker:
         self.mid_line_edited = False
         self.mosh_conservative_active = False
         self.line_invalidated = False
+        self._first_input_was_ws = False
+        self._synced_once = False
+        self._pending_recovery_lf = False
+        self._clear_sync_state()
 
     def _invalidate_line(self) -> None:
+        self.shadow_line = ""
+        self.cursor_pos = 0
+        self.mid_line_edited = False
+        self.line_invalidated = True
+        self._pending_recovery_lf = False
+        self._clear_sync_state()
+
+    def _enter_tab_sync(self) -> None:
+        if (
+            self.is_sensitive_or_echo_off
+            or self.pager_active
+            or self.mosh_conservative_active
+        ):
+            self._invalidate_line()
+            return
+        if self._sync_state in ("none", "tab_settled"):
+            if self.line_invalidated:
+                return
+            self._pre_sync_shadow = self.shadow_line
+            self._pre_sync_cursor = self.cursor_pos
+            self._post_sync_typed = ""
+            self._sync_saw_cr_or_lf = False
+            self._sync_saw_lf = False
+            self._pending_recovery_lf = False
+            self._sync_pre_raw_last_lf = self._raw_tail.rsplit("\n", 1)[-1]
+        else:
+            self._post_sync_typed = ""
+            self._sync_saw_lf = False
+            self._pending_recovery_lf = False
+            self._sync_pre_raw_last_lf = self._raw_tail.rsplit("\n", 1)[-1]
+        self._sync_state = "tab"
         self.shadow_line = ""
         self.cursor_pos = 0
         self.mid_line_edited = False
@@ -2755,6 +3306,120 @@ class LiveShadowInputTracker:
         self._in_esc_tail = ""
         self._paste_skipped_chars = 0
         self._paste_saw_newline = False
+        self._synced_once = False
+        self._pending_recovery_lf = False
+        self._first_input_was_ws = clean.startswith((" ", "\t"))
+        self._clear_sync_state()
+
+    def _match_resting_prompt(self, line: str) -> str | None:
+        if (
+            not line
+            or not line.strip()
+            or _REVERSE_SEARCH_RE.search(line)
+            or _DISPLAY_POSSIBILITIES_RE.search(line)
+            or KEEPALIVE_BLOCKED_TAIL_RE.search(line)
+        ):
+            return None
+        if self._has_custom_prompt_re:
+            matches = [m for m in self._prompt_re.finditer(line) if m.end() > 0]
+        else:
+            matches = _iter_fallback_prompt_matches(line)
+        if not matches or line[matches[-1].end() :].strip():
+            fb = _iter_fallback_prompt_matches(line)
+            if fb and not line[fb[-1].end() :].strip():
+                matches = fb
+        if not matches:
+            return None
+        last = matches[-1]
+        if line[last.end() :].strip():
+            return None
+        end_idx = last.end()
+        if (
+            not line[:end_idx].endswith((" ", "\t"))
+            and line[end_idx : end_idx + 1] in (" ", "\t")
+            and line[end_idx + 1 :] == ""
+        ):
+            end_idx += 1
+        prefix = line[:end_idx]
+        if not prefix.strip():
+            return None
+        return prefix
+
+    def _strip_single_prompt_delimiter(self, prefix: str, remainder: str) -> str:
+        if prefix.endswith((" ", "\t")):
+            return remainder
+        had_leading_ws = self._first_input_was_ws or (
+            self._sync_state in ("tab", "tab_settled")
+            and self._pre_sync_shadow.startswith((" ", "\t"))
+        )
+        if self._prompt_from_resting and had_leading_ws:
+            return remainder
+        if remainder.startswith((" ", "\t")):
+            return remainder[1:]
+        return remainder
+
+    def _extract_after_prompt(self, line: str) -> tuple[str, int, str] | None:
+        if (
+            not line
+            or _REVERSE_SEARCH_RE.search(line)
+            or _DISPLAY_POSSIBILITIES_RE.search(line)
+        ):
+            return None
+        if self._last_prompt_prefix:
+            if line.startswith(self._last_prompt_prefix):
+                if KEEPALIVE_BLOCKED_TAIL_RE.search(self._last_prompt_prefix):
+                    return None
+                raw_rem = line[len(self._last_prompt_prefix) :]
+                rem = self._strip_single_prompt_delimiter(
+                    self._last_prompt_prefix, raw_rem
+                )
+                stripped_chars = len(raw_rem) - len(rem)
+                return (
+                    self._last_prompt_prefix,
+                    len(self._last_prompt_prefix) + stripped_chars,
+                    rem,
+                )
+            base_p = self._last_prompt_prefix.rstrip(" \t")
+            if base_p and line.startswith(base_p):
+                after_base = line[len(base_p) :]
+                if after_base == "":
+                    return (base_p, len(base_p), "")
+                if after_base[0] in (" ", "\t"):
+                    rem = self._strip_single_prompt_delimiter(base_p, after_base)
+                    stripped_chars = len(after_base) - len(rem)
+                    return (
+                        base_p + after_base[:stripped_chars],
+                        len(base_p) + stripped_chars,
+                        rem,
+                    )
+            return None
+
+        if not self._sync_saw_cr_or_lf and not self._has_custom_prompt_re:
+            return None
+        matches = (
+            [m for m in self._prompt_re.finditer(line) if m.end() > 0]
+            if self._has_custom_prompt_re
+            else _iter_fallback_prompt_matches(line)
+        )
+        if not matches:
+            return None
+        m = matches[0]
+        prefix = line[: m.end()]
+        if not self._has_custom_prompt_re and not (
+            line.startswith("$ ")
+            or (
+                m.start() >= 1
+                and not line[0].isspace()
+                and bool(prefix.rstrip("#>$% \t"))
+            )
+        ):
+            return None
+        if KEEPALIVE_BLOCKED_TAIL_RE.search(prefix):
+            return None
+        raw_rem = line[m.end() :]
+        rem = self._strip_single_prompt_delimiter(prefix, raw_rem)
+        stripped_chars = len(raw_rem) - len(rem)
+        return (prefix, m.end() + stripped_chars, rem)
 
     def _detect_cli_mode(self, tail: str) -> str:
         low = tail.lower()
@@ -2788,7 +3453,119 @@ class LiveShadowInputTracker:
             self.shadow_line = ""
             self.cursor_pos = 0
             self.mid_line_edited = False
+            self._pending_recovery_lf = False
+            self._clear_sync_state()
         return self.is_sensitive_or_echo_off != prev
+
+    def _try_resync_from_tail(
+        self,
+        data: bytes,
+        raw_last_lf: str,
+        full_text: str,
+        cursor_abs: int,
+        vis_text: str,
+        has_incomplete_tail: bool,
+        *,
+        alt_screen_active: bool,
+        has_bel: bool = False,
+    ) -> bool:
+        if (
+            self._sync_state not in ("tab", "tab_settled")
+            or self.is_sensitive_or_echo_off
+            or self.pager_active
+            or alt_screen_active
+            or self.mosh_conservative_active
+            or self._raw_tail_truncated_since_prompt
+        ):
+            return False
+        if data and (b"\r" in data or b"\n" in data):
+            self._sync_saw_cr_or_lf = True
+        if has_incomplete_tail:
+            return False
+        if (
+            _REVERSE_SEARCH_RE.search(full_text)
+            or _DISPLAY_POSSIBILITIES_RE.search(full_text)
+        ):
+            self._sync_state = "tab"
+            self.shadow_line = ""
+            self.cursor_pos = 0
+            self.mid_line_edited = False
+            self.line_invalidated = True
+            return False
+
+        extracted = self._extract_after_prompt(vis_text)
+        if extracted is None:
+            self._sync_state = "tab"
+            self.shadow_line = ""
+            self.cursor_pos = 0
+            self.mid_line_edited = False
+            self.line_invalidated = True
+            return False
+
+        prompt_used, offset, rem = extracted
+        # Case A: BEL no-op restore (preserve post-Tab typeahead without overlap stripping).
+        if has_bel and rem == self._pre_sync_shadow:
+            if self._post_sync_typed:
+                restored = (rem + self._post_sync_typed)[-1024:]
+                rel_cursor = len(restored)
+            else:
+                restored = rem
+                rel_cursor = max(0, min(len(restored), self._pre_sync_cursor))
+            self.shadow_line = restored
+            self.cursor_pos = rel_cursor
+            self.mid_line_edited = rel_cursor < len(restored)
+            self.line_invalidated = False
+            self._synced_once = True
+            self._sync_state = "tab_settled"
+            self._sync_saw_lf = False
+            self.cli_mode = self._detect_cli_mode(prompt_used)
+            if not self._last_prompt_prefix:
+                self._last_prompt_prefix = prompt_used
+            return True
+
+        # Case B: Multi-chunk prompt reprint awaiting echoed command bytes.
+        if rem == "" and self._pre_sync_shadow:
+            self._sync_state = "tab"
+            self.shadow_line = ""
+            self.cursor_pos = 0
+            self.mid_line_edited = False
+            self.line_invalidated = True
+            return False
+
+        # Case C: Unchanged visible tail without literal BEL/CR/LF while awaiting first echo.
+        if (
+            self._sync_state == "tab"
+            and not has_bel
+            and not self._sync_saw_cr_or_lf
+            and rem == self._pre_sync_shadow
+            and (
+                raw_last_lf == self._sync_pre_raw_last_lf
+                or vis_text == _clean_active_tail_line_state(self._sync_pre_raw_last_lf)[2]
+            )
+        ):
+            return False
+
+        # Case D: Commit or refine resynced echo across split chunks.
+        rel_cursor = max(0, min(len(rem), cursor_abs - offset))
+        if self._post_sync_typed and rel_cursor == len(rem):
+            final_line = _merge_typeahead_overlap(
+                rem, self._post_sync_typed, self._pre_sync_shadow
+            )[-1024:]
+            final_cursor = len(final_line)
+        else:
+            final_line = rem[-1024:]
+            final_cursor = min(rel_cursor, len(final_line))
+        self.shadow_line = final_line
+        self.cursor_pos = final_cursor
+        self.mid_line_edited = final_cursor < len(final_line)
+        self.line_invalidated = False
+        self._synced_once = True
+        self._sync_state = "tab_settled"
+        self._sync_saw_lf = False
+        self.cli_mode = self._detect_cli_mode(prompt_used)
+        if not self._last_prompt_prefix:
+            self._last_prompt_prefix = prompt_used
+        return True
 
     def on_output(
         self,
@@ -2797,24 +3574,74 @@ class LiveShadowInputTracker:
         saw_vertical_cursor_jump: bool = False,
         alt_screen_active: bool = False,
     ) -> bool:
-        """Update sensitive/echo-off, pager, cli_mode, and mosh conservative state from PTY output."""
+        """Update sensitive/echo-off, pager, Tab resync, cli_mode, and mosh state from PTY output."""
         prev_sens = self.is_sensitive_or_echo_off
         prev_mode = self.cli_mode
         prev_mosh = self.mosh_conservative_active
         prev_pager = self.pager_active
         prev_inv = self.line_invalidated
         prev_shadow = self.shadow_line
+        prev_cursor = self.cursor_pos
+        prev_mid = self.mid_line_edited
+
+        has_lf = bool(data and b"\n" in data)
+        need_vertical_scan = (
+            self.protocol == "mosh"
+            or self._sync_state in ("tab", "tab_settled")
+            or (has_lf and (self.line_invalidated or self.bracketed_paste_active))
+        )
+        if data:
+            if need_vertical_scan:
+                text = data.decode("utf-8", errors="replace")
+            else:
+                tail_bytes = data[-4099:] if len(data) > 4099 else data
+                text = tail_bytes.decode("utf-8", errors="replace")
+        else:
+            text = ""
+        has_vertical_up = bool(saw_vertical_cursor_jump) or (
+            need_vertical_scan
+            and bool(text)
+            and bool(VERTICAL_CURSOR_UP_RE.search(text))
+        )
+
+        has_bel = False
+        if data and b"\x07" in data and self._sync_state in ("tab", "tab_settled"):
+            prev_last_lf = self._raw_tail.rsplit("\n", 1)[-1]
+            prev_no_str = _CTRL_STR_SEQ_RE.sub("", prev_last_lf)
+            prev_unclosed = _TRAILING_INCOMPLETE_STR_ESC_RE.search(prev_no_str)
+            starts_in_ctrl_str = prev_unclosed is not None
+            prev_ends_with_esc = starts_in_ctrl_str and prev_no_str.endswith("\x1b")
+            has_bel = _chunk_has_literal_bel(
+                text,
+                starts_in_ctrl_str=starts_in_ctrl_str,
+                prev_ends_with_esc=prev_ends_with_esc,
+            )
 
         if data:
-            text = data.decode("utf-8", errors="replace")
-            if self.protocol == "mosh" and (
-                saw_vertical_cursor_jump or bool(VERTICAL_CURSOR_UP_RE.search(text))
-            ):
+            if self.protocol == "mosh" and has_vertical_up:
                 self.mosh_conservative_active = True
-            self._raw_tail = (self._raw_tail + text)[-1024:]
+            combined = self._raw_tail + text
+            if len(combined) > 1024:
+                self._raw_tail = combined[-1024:]
+                self._raw_tail_truncated_since_prompt = "\n" not in self._raw_tail
+            else:
+                self._raw_tail = combined
+                if has_lf:
+                    self._raw_tail_truncated_since_prompt = False
+
+        if has_lf:
+            if self._sync_state in ("tab", "tab_settled"):
+                self._sync_saw_lf = True
+            elif (
+                (self.line_invalidated or self.bracketed_paste_active)
+                and not has_vertical_up
+            ):
+                self._pending_recovery_lf = True
 
         raw_last_lf = self._raw_tail.rsplit("\n", 1)[-1]
-        active_line = _clean_active_tail_line(raw_last_lf)
+        full_text, cursor_abs, active_line, has_incomplete_tail = (
+            _clean_active_tail_line_state(raw_last_lf)
+        )
 
         is_pager_footer = (not alt_screen_active) and _is_pager_footer_line(
             active_line, raw_last_lf
@@ -2827,9 +3654,11 @@ class LiveShadowInputTracker:
             self.cursor_pos = 0
             self.mid_line_edited = False
             self.line_invalidated = False
+            self._pending_recovery_lf = False
+            self._clear_sync_state()
         elif self.pager_active:
             keep_pager = not active_line.strip() or (
-                b"\n" not in data
+                not has_lf
                 and active_line.lstrip().startswith(
                     ("/", "?", "Pattern not found", "Examine:")
                 )
@@ -2849,28 +3678,100 @@ class LiveShadowInputTracker:
             self.shadow_line = ""
             self.cursor_pos = 0
             self.mid_line_edited = False
-        elif not alt_screen_active and not self.pager_active and active_line.strip():
-            stripped = active_line.rstrip()
-            has_lf = bool(data and b"\n" in data)
-            if stripped.endswith(("#", ">", "$", "%")):
+            self._pending_recovery_lf = False
+            self._clear_sync_state()
+        elif (
+            self._sync_state in ("tab", "tab_settled")
+            and (
+                has_vertical_up
+                or alt_screen_active
+                or self.mosh_conservative_active
+                or self._raw_tail_truncated_since_prompt
+            )
+        ):
+            self._invalidate_line()
+        elif not alt_screen_active and not self.pager_active:
+            if self._sync_state in ("tab", "tab_settled"):
+                resynced = self._try_resync_from_tail(
+                    data,
+                    raw_last_lf,
+                    full_text,
+                    cursor_abs,
+                    active_line,
+                    has_incomplete_tail,
+                    alt_screen_active=alt_screen_active,
+                    has_bel=has_bel,
+                )
                 if (
-                    (not self.shadow_line and not self.line_invalidated)
-                    or (
-                        has_lf
-                        and not (
-                            bool(self.shadow_line)
-                            and stripped.endswith(self.shadow_line.rstrip())
+                    not resynced
+                    and self._sync_saw_lf
+                    and not has_incomplete_tail
+                    and not self._raw_tail_truncated_since_prompt
+                    and self._last_prompt_prefix
+                ):
+                    resting = self._match_resting_prompt(active_line)
+                    if (
+                        resting is not None
+                        and resting.rstrip(" \t")
+                        != self._last_prompt_prefix.rstrip(" \t")
+                    ):
+                        prev_mosh_now = self.mosh_conservative_active
+                        self.reset_line()
+                        self.mosh_conservative_active = prev_mosh_now
+                        self._last_prompt_prefix = resting
+                        self._prompt_from_resting = True
+                        self.cli_mode = self._detect_cli_mode(resting)
+            elif active_line.strip() and not has_incomplete_tail:
+                stripped = active_line.rstrip()
+                if stripped.endswith(("#", ">", "$", "%")) or self._has_custom_prompt_re:
+                    resting = self._match_resting_prompt(active_line)
+                    can_update_prompt = (
+                        (not self.shadow_line and not self.line_invalidated)
+                        or (
+                            has_lf
+                            and not (
+                                bool(self.shadow_line)
+                                and stripped.endswith(self.shadow_line.rstrip())
+                            )
                         )
                     )
-                ):
-                    self.cli_mode = self._detect_cli_mode(active_line)
-                if has_lf and (self.line_invalidated or self.bracketed_paste_active):
-                    prev_mosh_now = self.mosh_conservative_active
-                    self.reset_line()
-                    self.mosh_conservative_active = prev_mosh_now
-                    self.bracketed_paste_active = False
-                    self._paste_skipped_chars = 0
-                    self._paste_saw_newline = False
+                    if can_update_prompt and (
+                        resting is not None
+                        or (
+                            stripped.endswith(("#", ">", "$"))
+                            and not KEEPALIVE_BLOCKED_TAIL_RE.search(active_line)
+                            and not _REVERSE_SEARCH_RE.search(active_line)
+                            and not _DISPLAY_POSSIBILITIES_RE.search(active_line)
+                        )
+                    ):
+                        self.cli_mode = self._detect_cli_mode(resting or active_line)
+                        if resting is not None:
+                            self._last_prompt_prefix = resting
+                            self._prompt_from_resting = True
+                    if (
+                        self._pending_recovery_lf
+                        and not self._raw_tail_truncated_since_prompt
+                        and (self.line_invalidated or self.bracketed_paste_active)
+                        and (
+                            resting is not None
+                            or (
+                                stripped.endswith(("#", ">", "$"))
+                                and not KEEPALIVE_BLOCKED_TAIL_RE.search(active_line)
+                                and not _REVERSE_SEARCH_RE.search(active_line)
+                                and not _DISPLAY_POSSIBILITIES_RE.search(active_line)
+                            )
+                        )
+                    ):
+                        prev_mosh_now = self.mosh_conservative_active
+                        self.reset_line()
+                        self.mosh_conservative_active = prev_mosh_now
+                        self.bracketed_paste_active = False
+                        self._paste_skipped_chars = 0
+                        self._paste_saw_newline = False
+                        if resting is not None:
+                            self._last_prompt_prefix = resting
+                            self._prompt_from_resting = True
+                            self.cli_mode = self._detect_cli_mode(resting)
 
         return (
             self.is_sensitive_or_echo_off != prev_sens
@@ -2879,6 +3780,8 @@ class LiveShadowInputTracker:
             or self.pager_active != prev_pager
             or self.line_invalidated != prev_inv
             or self.shadow_line != prev_shadow
+            or self.cursor_pos != prev_cursor
+            or self.mid_line_edited != prev_mid
         )
 
     def _submit_current_line(self, observed: list[str]) -> None:
@@ -2985,6 +3888,11 @@ class LiveShadowInputTracker:
                     i = j + 1
                     if self.pager_active:
                         continue
+                    if seq in ("\x1b[9u", "\x1b[9;1u"):
+                        self._enter_tab_sync()
+                        continue
+                    if self._sync_state == "tab_settled":
+                        self._clear_sync_state()
                     if seq == "\x1b[200~":
                         self.bracketed_paste_active = True
                         self._paste_skipped_chars = 0
@@ -2995,8 +3903,6 @@ class LiveShadowInputTracker:
                         self._submit_current_line(observed)
                         continue
                     if seq in (
-                        "\x1b[9u",
-                        "\x1b[9;1u",
                         "\x1b[A",
                         "\x1b[B",
                         "\x1b[1;5A",
@@ -3005,6 +3911,15 @@ class LiveShadowInputTracker:
                         "\x1b[5B",
                     ):
                         self._invalidate_line()
+                        continue
+                    if self._sync_state == "tab":
+                        if seq in ("\x1b[127u", "\x1b[127;1u"):
+                            if self._post_sync_typed:
+                                self._post_sync_typed = self._post_sync_typed[:-1]
+                            else:
+                                self._invalidate_line()
+                        else:
+                            self._invalidate_line()
                         continue
                     if self.line_invalidated or self.is_sensitive_or_echo_off:
                         continue
@@ -3043,6 +3958,7 @@ class LiveShadowInputTracker:
                             self.cursor_pos -= 1
                             if was_mid:
                                 self.mid_line_edited = True
+                            self._reset_ws_flag_if_empty()
                     elif seq == "\x1b[3~":
                         if self.cursor_pos < len(self.shadow_line):
                             self.shadow_line = (
@@ -3050,6 +3966,7 @@ class LiveShadowInputTracker:
                                 + self.shadow_line[self.cursor_pos + 1 :]
                             )
                             self.mid_line_edited = True
+                            self._reset_ws_flag_if_empty()
                     elif (
                         seq in ("\x1b[3;5~", "\x1b[3;3~")
                         and self.cursor_pos < len(self.shadow_line)
@@ -3062,6 +3979,7 @@ class LiveShadowInputTracker:
                             + self.shadow_line[end_p:]
                         )
                         self.mid_line_edited = True
+                        self._reset_ws_flag_if_empty()
                     continue
                 if nxt == "O":
                     if i + 2 >= n:
@@ -3071,7 +3989,9 @@ class LiveShadowInputTracker:
                     i += 3
                     if self.pager_active:
                         continue
-                    if final in ("A", "B"):
+                    if self._sync_state == "tab_settled":
+                        self._clear_sync_state()
+                    if final in ("A", "B") or self._sync_state == "tab":
                         self._invalidate_line()
                         continue
                     if self.line_invalidated or self.is_sensitive_or_echo_off:
@@ -3100,7 +4020,14 @@ class LiveShadowInputTracker:
                         )
                     continue
                 i += 2
-                if self.pager_active or self.line_invalidated or self.is_sensitive_or_echo_off:
+                if self.pager_active:
+                    continue
+                if self._sync_state == "tab_settled":
+                    self._clear_sync_state()
+                if self._sync_state == "tab":
+                    self._invalidate_line()
+                    continue
+                if self.line_invalidated or self.is_sensitive_or_echo_off:
                     continue
                 if nxt in ("b", "B"):
                     new_p = _word_left_pos(self.shadow_line, self.cursor_pos)
@@ -3122,6 +4049,7 @@ class LiveShadowInputTracker:
                         self.cursor_pos = new_p
                         if was_mid:
                             self.mid_line_edited = True
+                        self._reset_ws_flag_if_empty()
                 elif nxt in ("d", "D") and self.cursor_pos < len(self.shadow_line):
                     end_p = _word_right_pos(self.shadow_line, self.cursor_pos)
                     self.shadow_line = (
@@ -3129,6 +4057,7 @@ class LiveShadowInputTracker:
                         + self.shadow_line[end_p:]
                     )
                     self.mid_line_edited = True
+                    self._reset_ws_flag_if_empty()
                 continue
 
             if ch == "\x03":  # Ctrl+C
@@ -3140,6 +4069,14 @@ class LiveShadowInputTracker:
                 i += 1
                 continue
 
+            if ch == "\t":
+                self._enter_tab_sync()
+                i += 1
+                continue
+
+            if self._sync_state == "tab_settled":
+                self._clear_sync_state()
+
             if ch in ("\r", "\n"):
                 self._submit_current_line(observed)
                 i += 1
@@ -3150,8 +4087,28 @@ class LiveShadowInputTracker:
                 i += 1
                 continue
 
-            if ch in ("\t", "\x10", "\x0e", "\x12"):  # Tab, ^P, ^N, ^R
+            if ch in ("\x10", "\x0e", "\x12"):  # ^P, ^N, ^R (remain fail-closed)
                 self._invalidate_line()
+                i += 1
+                continue
+
+            if self._sync_state == "tab":
+                if ch in ("\x7f", "\x08"):
+                    if self._post_sync_typed:
+                        self._post_sync_typed = self._post_sync_typed[:-1]
+                    else:
+                        self._invalidate_line()
+                elif ch == "?" and self._effective_os_family().startswith("nos_"):
+                    pass
+                elif ord(ch) >= 32:
+                    if self.is_sensitive_or_echo_off:
+                        pass
+                    elif len(self._post_sync_typed) < 1024:
+                        self._post_sync_typed += ch
+                    else:
+                        self._invalidate_line()
+                else:
+                    self._invalidate_line()
                 i += 1
                 continue
 
@@ -3194,6 +4151,7 @@ class LiveShadowInputTracker:
                     self.cursor_pos -= 1
                     if was_mid:
                         self.mid_line_edited = True
+                    self._reset_ws_flag_if_empty()
                 i += 1
                 continue
 
@@ -3204,6 +4162,7 @@ class LiveShadowInputTracker:
                         + self.shadow_line[self.cursor_pos + 1 :]
                     )
                     self.mid_line_edited = True
+                    self._reset_ws_flag_if_empty()
                 i += 1
                 continue
 
@@ -3211,6 +4170,7 @@ class LiveShadowInputTracker:
                 if self.cursor_pos < len(self.shadow_line):
                     self.shadow_line = self.shadow_line[: self.cursor_pos]
                     self.mid_line_edited = True
+                    self._reset_ws_flag_if_empty()
                 i += 1
                 continue
 
@@ -3226,6 +4186,7 @@ class LiveShadowInputTracker:
                     self.cursor_pos = cut
                     if was_mid:
                         self.mid_line_edited = True
+                    self._reset_ws_flag_if_empty()
                 i += 1
                 continue
 
@@ -3238,6 +4199,8 @@ class LiveShadowInputTracker:
                 i += 1
                 continue
 
+            if not self.shadow_line:
+                self._first_input_was_ws = ch == " "
             if self.cursor_pos < len(self.shadow_line):
                 self.mid_line_edited = True
             self.shadow_line = (
@@ -3257,7 +4220,8 @@ class LiveShadowInputTracker:
         """Build safe PTY insertion bytes for accepted completion (NEVER includes \\r/\\n)."""
         safe_cmd = command.replace("\r", "").replace("\n", "")
         if (
-            len(self.shadow_line) > 0
+            not self._synced_once
+            and len(self.shadow_line) > 0
             and not self.mid_line_edited
             and self.cursor_pos == len(self.shadow_line)
             and safe_cmd.startswith(self.shadow_line)
@@ -3293,6 +4257,7 @@ class HudTerminalMux:
         write_fn: Callable[[int, memoryview | bytes], int] | None = None,
         wait_writable_fn: Callable[[int], None] | None = None,
         theme: Mapping[str, str] | HudPalette | None = None,
+        prompt_regex: str = "",
     ) -> None:
         self._lock = threading.RLock()
         if theme is None:
@@ -3322,7 +4287,11 @@ class HudTerminalMux:
         self.tracker = (
             tracker
             if tracker is not None
-            else LiveShadowInputTracker(protocol=self.protocol, os_family=self.os_alias)
+            else LiveShadowInputTracker(
+                protocol=self.protocol,
+                os_family=self.os_alias,
+                prompt_regex=prompt_regex,
+            )
         )
         self.sanitizer = HudStreamSanitizer(self.rows, self.cols)
         self._local_overlay_sanitizer = HudStreamSanitizer(self.rows, self.cols)

@@ -2870,7 +2870,8 @@ class node:
                 from .cli.hud_mux import HudHotkeyScanner
 
                 hotkey_scanner = HudHotkeyScanner(hud_mux.hotkeys, include_copilot_hotkey=True)
-                hud_mux.tracker.child_fd = child_fd
+                with hud_mux._lock:
+                    hud_mux.tracker.child_fd = child_fd
 
                 def _loop_timer_scheduler(delay: float, cb):
                     handle = loop.call_later(max(0.0, float(delay)), cb)
@@ -2924,11 +2925,16 @@ class node:
                 child_fd=child_fd,
             )
             self._completion_line_tracker = _line_tracker
+            if use_hud and _prompt_re_str:
+                with hud_mux._lock:
+                    if not hud_mux.tracker._raw_prompt_regex:
+                        hud_mux.tracker.configure(prompt_regex=_prompt_re_str)
             if not use_hud:
                 _non_hud_tracker = LiveShadowInputTracker(
                     protocol=_eff_proto,
                     os_family=resolve_completion_os_family(_os_hint),
                     child_fd=child_fd,
+                    prompt_regex=_prompt_re_str,
                 )
 
             # 1. Flush initial TUI handoff or ghost buffer (Clean UX)
@@ -2947,11 +2953,13 @@ class node:
                     await local_stream.write(stream_payload)
                     if use_hud:
                         saw_v = hud_mux.consume_vertical_jump()
-                        hud_mux.tracker.on_output(
-                            replay_bytes,
-                            saw_vertical_cursor_jump=saw_v,
-                            alt_screen_active=hud_mux.alt_screen_active,
-                        )
+                        alt_now = hud_mux.alt_screen_active
+                        with hud_mux._lock:
+                            hud_mux.tracker.on_output(
+                                replay_bytes,
+                                saw_vertical_cursor_jump=saw_v,
+                                alt_screen_active=alt_now,
+                            )
                         hud_mux.refresh_hud()
                     elif _non_hud_sanitizer is not None and _non_hud_tracker is not None:
                         _nh_res = _non_hud_sanitizer.advance_state_only(
@@ -2981,8 +2989,28 @@ class node:
                 if ghost_buffer:
                     # Add a single clean newline so it doesn't merge with the Connected message
                     await local_stream.write(b"\r\n" + ghost_buffer)
+                    if use_hud:
+                        saw_v = hud_mux.consume_vertical_jump()
+                        alt_now = hud_mux.alt_screen_active
+                        with hud_mux._lock:
+                            hud_mux.tracker.on_output(
+                                b"\r\n" + ghost_buffer,
+                                saw_vertical_cursor_jump=saw_v,
+                                alt_screen_active=alt_now,
+                            )
+                        hud_mux.refresh_hud()
+                    elif _non_hud_sanitizer is not None and _non_hud_tracker is not None:
+                        _nh_res = _non_hud_sanitizer.advance_state_only(
+                            b"\r\n" + ghost_buffer, now=_time_mod.monotonic()
+                        )
+                        _non_hud_tracker.on_output(
+                            b"\r\n" + ghost_buffer,
+                            saw_vertical_cursor_jump=_nh_res.saw_vertical_jump,
+                            alt_screen_active=_non_hud_sanitizer.alt_screen_active,
+                        )
                     if hasattr(self, "mylog"):
                         self.mylog.write(b"\n" + ghost_buffer)
+                    _line_tracker.on_output(b"\n" + ghost_buffer)
 
                 self._mark_keepalive_pre_auth_baseline()
 
@@ -3381,11 +3409,14 @@ class node:
                         await local_stream.write(combined_data)
                         if use_hud:
                             saw_v = hud_mux.consume_vertical_jump()
-                            if hud_mux.tracker.on_output(
-                                combined_data,
-                                saw_vertical_cursor_jump=saw_v,
-                                alt_screen_active=hud_mux.alt_screen_active,
-                            ):
+                            alt_now = hud_mux.alt_screen_active
+                            with hud_mux._lock:
+                                _trk_changed = hud_mux.tracker.on_output(
+                                    combined_data,
+                                    saw_vertical_cursor_jump=saw_v,
+                                    alt_screen_active=alt_now,
+                                )
+                            if _trk_changed:
                                 hud_mux.refresh_hud()
                         elif _non_hud_sanitizer is not None and _non_hud_tracker is not None:
                             _nh_res = _non_hud_sanitizer.advance_state_only(
@@ -3740,10 +3771,17 @@ class node:
 
                     tags_dict = self.tags if isinstance(self.tags, dict) else {}
                     raw_os = str(tags_dict.get("os") or "")
+                    raw_prompt = (
+                        str(tags_dict.get("prompt") or "")
+                        if isinstance(tags_dict.get("prompt"), str)
+                        else ""
+                    )
                     eff_proto = str(getattr(self, "_orig_protocol", None) or getattr(self, "protocol", "ssh") or "ssh")
                     cache = BootstrapCache()
                     tracker = LiveShadowInputTracker(
-                        protocol=eff_proto, os_family=resolve_completion_os_family(raw_os)
+                        protocol=eff_proto,
+                        os_family=resolve_completion_os_family(raw_os),
+                        prompt_regex=raw_prompt,
                     )
                     self._hud_os_refresh_lock = threading.Lock()
                     self._hud_os_refresh_seq = [0]
@@ -3797,10 +3835,26 @@ class node:
                                         res.get("candidates") or [], meta=res.get("meta")
                                     )
                                     meta = res.get("meta") or {}
-                                    if meta.get("os_family"):
+                                    if meta.get("os_family") or (
+                                        meta.get("prompt_regex") and not raw_prompt
+                                    ):
                                         with hud_mux._lock:
-                                            tracker.os_family = resolve_completion_os_family(
-                                                str(meta["os_family"])
+                                            tracker.configure(
+                                                prompt_regex=(
+                                                    str(meta["prompt_regex"])
+                                                    if (
+                                                        meta.get("prompt_regex")
+                                                        and not raw_prompt
+                                                    )
+                                                    else None
+                                                ),
+                                                os_family=(
+                                                    resolve_completion_os_family(
+                                                        str(meta["os_family"])
+                                                    )
+                                                    if meta.get("os_family")
+                                                    else None
+                                                ),
                                             )
                                     if meta.get("os_alias"):
                                         hud_mux.set_session_meta(os_alias=str(meta["os_alias"]))
@@ -4000,7 +4054,7 @@ class node:
                                 my_seq = os_refresh_seq[0]
                                 hud_mux.set_session_meta(os_alias=clean_os)
                                 with hud_mux._lock:
-                                    hud_mux.tracker.os_family = resolved_fam
+                                    hud_mux.tracker.configure(os_family=resolved_fam)
                                 hud_mux.refresh_hud()
                             if config not in ("", None):
                                 _cfg_ref = config
@@ -4037,8 +4091,10 @@ class node:
                                             )
                                             meta = res.get("meta") or {}
                                             with hud_mux._lock:
-                                                hud_mux.tracker.os_family = resolve_completion_os_family(
-                                                    str(meta.get("os_family") or os_hint)
+                                                hud_mux.tracker.configure(
+                                                    os_family=resolve_completion_os_family(
+                                                        str(meta.get("os_family") or os_hint)
+                                                    )
                                                 )
                                             hud_mux.set_session_meta(
                                                 os_alias=str(meta.get("os_alias") or raw_clean)
@@ -4087,6 +4143,15 @@ class node:
                                 action, commands, custom_cmd = await interface.run_session(
                                     **run_kwargs
                                 )
+                                new_p = interface.session_state.get("prompt")
+                                if isinstance(new_p, str) and new_p.strip():
+                                    lt_p = getattr(self, "_completion_line_tracker", None)
+                                    if lt_p is not None and callable(
+                                        getattr(lt_p, "configure", None)
+                                    ):
+                                        lt_p.configure(prompt_regex=str(new_p))
+                                    with hud_mux._lock:
+                                        hud_mux.tracker.configure(prompt_regex=str(new_p))
 
                                 if action == "silent_cancel":
                                     break
@@ -4184,7 +4249,9 @@ class node:
                                     with os_refresh_lock:
                                         hud_mux.set_session_meta(os_alias=os_val)
                                         with hud_mux._lock:
-                                            hud_mux.tracker.os_family = resolved_os_val
+                                            hud_mux.tracker.configure(
+                                                os_family=resolved_os_val
+                                            )
                             cur_raw = self.mylog.getvalue()
                             eff_positions = (
                                 self.cmd_byte_positions

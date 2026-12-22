@@ -1925,12 +1925,28 @@ def test_spec37_live_shadow_tracker_os_family_pager_tab_fresh_prompt_and_editing
     assert t_paste3.bracketed_paste_active is False
     assert t_paste3.line_invalidated is True
 
-    # Tab & history recall invalidation
-    for seq in (b"\t", b"\x1b[9u", b"\x1b[A", b"\x1b[B", b"\x1bOA", b"\x10", b"\x0e", b"\x12"):
+    # History recall keys remain permanently invalidated even after prompt-anchored echo
+    for seq in (b"\x1b[A", b"\x1b[B", b"\x1bOA", b"\x10", b"\x0e", b"\x12"):
         ti = LiveShadowInputTracker(protocol="ssh", os_family="6wind")
+        ti.on_output(b"6WIND-PE1> ")
         ti.on_input(b"sh" + seq + b"x")
         assert ti.line_invalidated is True, f"expected invalidation for {seq!r}"
         assert ti.shadow_line == ""
+        ti.on_output(b"\r\x1b[K6WIND-PE1> show x")
+        assert ti.line_invalidated is True, f"expected permanent invalidation for {seq!r}"
+        assert ti.shadow_line == ""
+
+    # Tab stays fail-closed while awaiting echo, then resyncs on valid prompt-anchored echo
+    for seq in (b"\t", b"\x1b[9u", b"\x1b[9;1u"):
+        tt = LiveShadowInputTracker(protocol="ssh", os_family="6wind")
+        tt.on_output(b"6WIND-PE1> ")
+        tt.on_input(b"sh" + seq + b"x")
+        assert tt.line_invalidated is True, f"expected pending sync invalidation for {seq!r}"
+        assert tt.shadow_line == ""
+        tt.on_output(b"\r\x1b[K6WIND-PE1> show ")
+        assert tt.line_invalidated is False, f"expected Tab resync for {seq!r}"
+        assert tt.shadow_line == "show x"
+        assert tt._synced_once is True
 
     # Editing keys & mid_line_edited accuracy
     te = LiveShadowInputTracker(protocol="ssh", os_family="linux")
