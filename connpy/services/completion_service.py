@@ -93,9 +93,11 @@ _TEMPLATE_VAR_RE = re.compile(r"\{[A-Za-z0-9_.-]+\}")
 _COMPOUND_SPLIT_RE = re.compile(r"(?:&&|\|\||[;&|])+")
 _TRAILING_UNESCAPED_DOLLAR_RE = re.compile(r"(?<!\\)\$")
 _OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-_ANSI_SCROLL_HINT_RE = re.compile(r"(\x08|\x1b\[[0-9;?]*[ -/]*[@-~]|\r)")
+_ANSI_SCROLL_HINT_RE = re.compile(
+    r"(\x08|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[0-Z\\^_\x60a-~]|\x1b\[[0-?]*[ -/]*\Z|\x1b[ -/]*\Z|\r)"
+)
 _TRAILING_WS_BEFORE_SGR_RE = re.compile(
-    r"([ \t])(?:\x08|\x1b\[1?D)?(?:\x1b\[[0-9;?]*[mhl]|\x1b\([0-9A-Za-z])*\Z"
+    r"([ \t])(?:\x08|\x1b\[1?D)?(?:\x1b\[[0-?]*[ -/]*[mhl]|\x1b[ -/]+[0-~]|\x1b[0-Z\\^_\x60a-~])*(?:\x1b\[[0-?]*[ -/]*|\x1b[ -/]*)?\Z"
 )
 _TRAILING_CURSOR_LEFT_RE = re.compile(r"(?:\x08|\x7f|\x1b\[\d*D)\Z")
 _CR_OR_CHA_RESET_RE = re.compile(r"\r(?=.)|\x1b\[\d*G")

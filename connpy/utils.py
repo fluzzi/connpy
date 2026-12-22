@@ -122,7 +122,7 @@ TRAILING_INCOMPLETE_ALT_RE = re.compile(rb"\x1b(?:\[(?:\?[0-9;]{0,64})?)?\Z")
 ALT_SCREEN_CSI_RE = re.compile(rb"\x1b\[\?([0-9;]{1,64})([hl])|\x1bc")
 VERTICAL_CURSOR_UP_RE = re.compile(r"\x1b\[[0-9;]{0,32}[AHf]|\x1bM")
 TRAILING_SPACE_BEFORE_ANSI_RE = re.compile(
-    r"[ \t](?:\x1b\[[0-9;?]{0,64}[ -/]*[@-~]|\x1b\([0-9A-Za-z]|\x1b\][^\x07\x1b]{0,256}(?:\x07|\x1b\\))*\Z"
+    r"[ \t](?:\x1b\[[0-?]{0,64}[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b\][^\x07\x1b]{0,256}(?:\x07|\x1b\\)|\x1b[0-Z\\^_\x60a-~])*\Z"
 )
 KEEPALIVE_BLOCKED_TAIL_RE = re.compile(
     r"(?i:"
@@ -150,7 +150,21 @@ _CISCO_SCROLL_RE = re.compile(
 )
 _SH_COL1_REDRAW_RE = re.compile(r"\x1b\[1?G[ \t]*\$")
 _OSC_STRIP_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-_CSI_ESC_STRIP_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+MAX_LOG_LINE_COLS = 4096
+_CSI_ESC_STRIP_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[0-Z\\^_\x60a-~]|\x1b\[[0-?]*[ -/]*\Z|\x1b[ -/]*\Z"
+)
+
+
+def _parse_csi_param(param_str: str, default: int = 1, max_val: int = MAX_LOG_LINE_COLS + 1) -> int:
+    if param_str and param_str.isascii() and param_str.isdigit():
+        nz = param_str.lstrip("0")
+        if not nz:
+            return 0
+        if len(nz) > 12:
+            return max_val
+        return min(int(nz), max_val)
+    return default
 
 
 def log_cleaner(data: str) -> str:
@@ -166,13 +180,16 @@ def log_cleaner(data: str) -> str:
     lines = data.split('\n')
     cleaned_lines = []
     
-    # Regex to capture: ANSI sequences, control characters (\r, \b, etc), and plain text chunks
-    token_re = re.compile(r'(\x1B(?:[\x30-\x5A\x5C-\x7E]|\[[0-?]*[ -/ ]*[@-~])|\r|\b|\x7f|[\x00-\x1F]|[^\x1B\r\b\x7f\x00-\x1F]+)')
+    # Regex to capture: ANSI sequences (CSI, nF, Fp/Fe/Fs, truncated tail), control characters, and plain text
+    token_re = re.compile(
+        r'(\x1B(?:\[[0-?]*[ -/]*[@-~]|[ -/]+[0-~]|[0-Z\\^_\x60a-~]|\[[0-?]*[ -/]*\Z|[ -/]*\Z)|\r|\b|\x7f|[\x00-\x1F]|[^\x1B\r\b\x7f\x00-\x1F]+)'
+    )
     
     for line in lines:
         buffer = []
         cursor = 0
         insert_mode = False
+        max_line_cols = max(MAX_LOG_LINE_COLS, len(line))
         
         for token in token_re.findall(line):
             if token == '\r':
@@ -184,11 +201,11 @@ def log_cleaner(data: str) -> str:
             elif token in ('\b', '\x7f'):
                 if cursor > 0:
                     cursor -= 1
-            elif token.startswith('\x1B[') and len(token) >= 3:
+            elif token.startswith('\x1B[') and len(token) >= 3 and 0x40 <= ord(token[-1]) <= 0x7E:
                 # Parse CSI: \x1B[ <params> <final_char>
                 final = token[-1]
                 param_str = token[2:-1]
-                n = int(param_str) if param_str.isdigit() else 1
+                n = _parse_csi_param(param_str, default=1, max_val=max_line_cols + 1)
 
                 if final == 'D':   # CUB – Cursor Back
                     cursor = max(0, cursor - n)
@@ -204,14 +221,16 @@ def log_cleaner(data: str) -> str:
                         cursor = 0
                         insert_mode = False
                 elif final == 'G': # CHA – Cursor Horizontal Absolute (1-indexed)
-                    cursor = max(0, n - 1)
-                    # Pad buffer if cursor is beyond current length
+                    cursor = min(max_line_cols, max(0, n - 1))
+                    # Pad buffer if cursor is beyond current length (bounded by max_line_cols)
                     if cursor > len(buffer):
                         buffer.extend([' '] * (cursor - len(buffer)))
                 elif final == 'P': # DCH – Delete Characters
-                    del buffer[cursor:cursor + n]
-                elif final == '@': # ICH – Insert Characters
-                    buffer[cursor:cursor] = [' '] * n
+                    del buffer[cursor:cursor + min(n, len(buffer))]
+                elif final == '@': # ICH – Insert Characters (bounded by max_line_cols)
+                    ins_n = min(n, max(0, max_line_cols - len(buffer)))
+                    if ins_n > 0:
+                        buffer[cursor:cursor] = [' '] * ins_n
                 elif final == 'h' and param_str == '4': # IRM – Insert Mode On
                     insert_mode = True
                 elif final == 'l' and param_str == '4': # IRM – Insert Mode Off
@@ -225,13 +244,23 @@ def log_cleaner(data: str) -> str:
                 for char in token:
                     if insert_mode:
                         if cursor > len(buffer):
-                            buffer.extend([' '] * (cursor - len(buffer)))
-                        buffer.insert(cursor, char)
+                            pad_len = min(cursor - len(buffer), max(0, max_line_cols - len(buffer)))
+                            if pad_len > 0:
+                                buffer.extend([' '] * pad_len)
+                            cursor = min(cursor, len(buffer))
+                        if len(buffer) < max_line_cols:
+                            buffer.insert(cursor, char)
+                            cursor += 1
+                        elif cursor < len(buffer):
+                            buffer[cursor] = char
+                            cursor += 1
                     elif cursor == len(buffer):
-                        buffer.append(char)
+                        if len(buffer) < max_line_cols:
+                            buffer.append(char)
+                            cursor += 1
                     else:
                         buffer[cursor] = char
-                    cursor += 1
+                        cursor += 1
         cleaned_lines.append("".join(buffer))
         
     return "\n".join(cleaned_lines).replace('\n\n', '\n').strip()

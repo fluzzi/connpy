@@ -56,7 +56,12 @@ _BRACKETED_PASTE_END = b"\x1b[201~"
 _TRUNCATION_MARKER = b"\r\n[... output truncated while popup open ...]\r\n"
 
 _ANSI_STRIP_RE = re.compile(
-    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]"
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b[ -/]+[0-~]"
+    r"|\x1b[0-Z\\^_\x60a-~]"
+    r"|\x1b\[[0-?]*[ -/]*\Z"
+    r"|\x1b[ -/]*\Z"
 )
 _CTRL_AND_BIDI_RE = re.compile(
     r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]"
@@ -2525,6 +2530,7 @@ class HudHotkeyScanner:
 
 
 MAX_PASTE_SKIP_CHARS = 256 * 1024
+MAX_TAIL_LINE_COLS = 4096
 _CANONICAL_OS_FAMILIES: frozenset[str] = frozenset({
     "nos_6wind",
     "nos_cisco",
@@ -2535,7 +2541,7 @@ _CANONICAL_OS_FAMILIES: frozenset[str] = frozenset({
 })
 _OSC_SEQ_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _TAIL_LINE_TOKEN_RE = re.compile(
-    r"(\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])|\r|\x08|\x7f|[\x00-\x1f]|[^\x1b\r\x08\x7f\x00-\x1f]+)"
+    r"(\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[ -/]+[0-~]|[0-Z\\^_\x60a-~]|\[[0-?]*[ -/]*\Z|[ -/]*\Z)|\r|\x08|\x7f|[\x00-\x1f]|[^\x1b\r\x08\x7f\x00-\x1f]+)"
 )
 _STANDALONE_PAGER_PROMPT_RE = re.compile(
     r"^(?::|(?:lines[ \t]+\d+-\d+(?:/\d+)?[ \t]*)?\(END\)|(?i:--+[ \t]*more(?:\([0-9]+%\)|[ \t]+[^-\r\n]{1,24})?[ \t]*--+[ \t]*(?:\([0-9]+%\))?|<---+[ \t]*more[^>\r\n]{0,24}---+>|---\([ \t]*more[^)\r\n]{0,24}\)---))$"
@@ -2545,11 +2551,12 @@ _VERBOSE_PAGER_STATUS_RE = re.compile(
 )
 _SGR_TOKEN_RE = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
-    r"|\x1b[()*+][0-9A-Za-z]"
     r"|\x1b\[([0-9;:]*)m"
-    r"|\x1b\[[0-9;?]*[ -/]*[@-ln-~]"
-    r"|\x1b[=>]"
-    r"|\x1b[@-Z\\-_]"
+    r"|\x1b\[[0-?]*[ -/]*[@-ln-~]"
+    r"|\x1b[ -/]+[0-~]"
+    r"|\x1b[0-Z\\^_\x60a-~]"
+    r"|\x1b\[[0-?]*[ -/]*\Z"
+    r"|\x1b[ -/]*\Z"
     r"|[\x00-\x1f\x7f]"
     r"|([^\x1b\x00-\x1f\x7f]+)"
 )
@@ -2574,6 +2581,17 @@ def _word_right_pos(s: str, pos: int) -> int:
     return p
 
 
+def _parse_tail_csi_param(param_str: str, default: int = 1, max_val: int = MAX_TAIL_LINE_COLS + 1) -> int:
+    if param_str and param_str.isascii() and param_str.isdigit():
+        nz = param_str.lstrip("0")
+        if not nz:
+            return 0
+        if len(nz) > 12:
+            return max_val
+        return min(int(nz), max_val)
+    return default
+
+
 def _clean_active_tail_line(raw_last_lf: str) -> str:
     """Resolve single-line cursor movement/erase sequences on the last LF segment."""
     if not raw_last_lf:
@@ -2590,16 +2608,16 @@ def _clean_active_tail_line(raw_last_lf: str) -> str:
         elif tok in ("\x08", "\x7f"):
             if cursor > 0:
                 cursor -= 1
-        elif tok.startswith("\x1b[") and len(tok) >= 3:
+        elif tok.startswith("\x1b[") and len(tok) >= 3 and 0x40 <= ord(tok[-1]) <= 0x7E:
             final = tok[-1]
             param_str = tok[2:-1]
-            n = int(param_str) if param_str.isdigit() else 1
+            n = _parse_tail_csi_param(param_str, default=1, max_val=MAX_TAIL_LINE_COLS + 1)
             if final == "D":
                 cursor = max(0, cursor - n)
             elif final == "C":
                 cursor = min(len(buf), cursor + n)
             elif final == "G":
-                cursor = max(0, n - 1)
+                cursor = min(MAX_TAIL_LINE_COLS, max(0, n - 1))
                 if cursor > len(buf):
                     buf.extend([" "] * (cursor - len(buf)))
             elif final == "K":
@@ -2615,10 +2633,12 @@ def _clean_active_tail_line(raw_last_lf: str) -> str:
         else:
             for ch in tok:
                 if cursor == len(buf):
-                    buf.append(ch)
+                    if len(buf) < MAX_TAIL_LINE_COLS:
+                        buf.append(ch)
+                        cursor += 1
                 else:
                     buf[cursor] = ch
-                cursor += 1
+                    cursor += 1
     return "".join(buf)
 
 

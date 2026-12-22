@@ -784,8 +784,8 @@ def test_c1_atomic_os_refresh_toctou_teardown_and_error_rollback():
         )
 
     assert post_race_state["os_alias"] == "iosxr"
-    assert post_race_state["tracker_os"] == "iosxr"
-    assert post_race_state["line_tracker_os"] == "iosxr"
+    assert post_race_state["tracker_os"] == "nos_cisco"
+    assert post_race_state["line_tracker_os"] == "nos_cisco"
     assert post_race_state["cmds"] == ["show bgp summary"]
     # After failing broken_os bootstrap, cache still preserves iosxr candidates
     cmds = [c["command"] for c in mux.bootstrap_cache.all_candidates()]
@@ -1809,6 +1809,8 @@ def test_spec37_live_shadow_tracker_os_family_pager_tab_fresh_prompt_and_editing
     for footer in (
         b"\r\n\x1b[7m(END)\x1b[m",
         b"\r\n\x1b[7m(END)\x1b[27m",
+        b"\r\n\x1b[?1h\x1b=:\x1b[K",
+        b"\r\n\x1b[?1h\x1b=\x1b[7m(END)\x1b[27m",
         b"\r\n\x1b[?1h\x1b=\x1b[7mlines 1-20/40 50%\x1b[27m",
         b"\r\n--More--(45%)",
         b"\r\n<--- More --->",
@@ -1816,6 +1818,33 @@ def test_spec37_live_shadow_tracker_os_family_pager_tab_fresh_prompt_and_editing
         t6.on_output(footer)
         assert t6.pager_active is True, f"expected pager_active for {footer!r}"
         assert t6.shadow_line == ""
+
+    # Non-CSI ECMA-48/VT100/xterm escapes: zero leakage, RIS reachability, truncated tail, bounded CHA
+    assert hud_mux._clean_active_tail_line("\x1b[?1h\x1b=:\x1b[K") == ":"
+    assert hud_mux._clean_active_tail_line("\x1b[?1h\x1b=\x1b[7m(END)\x1b[27m") == "(END)"
+    assert hud_mux._clean_active_tail_line("\x1b[32m6WIND-PE1>\x1b(B\x1b[m ") == "6WIND-PE1> "
+    assert hud_mux._clean_active_tail_line("Password:\x1b(B\x1b[m ") == "Password: "
+    assert hud_mux._clean_active_tail_line("stale\x1bc6WIND-PE1> ") == "6WIND-PE1> "
+    assert hud_mux._clean_active_tail_line("stale\x1b[12;3") == "stale"
+    assert hud_mux._clean_active_tail_line("stale\x1b(") == "stale"
+    assert len(hud_mux._clean_active_tail_line("abc\x1b[9999999999Gx")) <= hud_mux.MAX_TAIL_LINE_COLS
+    assert (
+        len(hud_mux._clean_active_tail_line("abc\x1b[" + "9" * 5000 + "G"))
+        <= hud_mux.MAX_TAIL_LINE_COLS
+    )
+
+    t_sgr0 = LiveShadowInputTracker(protocol="ssh", os_family="6wind")
+    t_sgr0.on_output(b"\x1b[32m6WIND-PE1>\x1b(B\x1b[m ")
+    assert t_sgr0.pager_active is False
+    assert t_sgr0.cli_mode == "exec"
+    assert t_sgr0.is_sensitive_or_echo_off is False
+
+    t_pw = LiveShadowInputTracker(protocol="ssh", os_family="6wind")
+    t_pw.on_output(b"Password:\x1b(B\x1b[m ")
+    assert t_pw.is_sensitive_or_echo_off is True
+    assert hud_mux.KEEPALIVE_BLOCKED_TAIL_RE.search(
+        hud_mux._clean_active_tail_line("Password:\x1b(B\x1b[m ")
+    ) is not None
 
     # Clean exit from pager restores cli_mode & captures next command from char 1
     assert t6.on_output(b":\x1b[K\x07\r\x1b[K\x1b[?1l\x1b>6WIND-PE1> ") is True
@@ -2473,3 +2502,70 @@ def test_spec37_local_and_remote_grpc_verified_stdout_session_cmds_and_drop_filt
         assert not t.is_alive(), "deadlock detected in lock hierarchy stress test"
     assert stop_ev.is_set()
     assert errors == []
+
+    # core.py completeness: real TerminalLineTracker.configure() on _on_local_os_change/finally
+    # and non-HUD Copilot exit (normal & exception) notifying _completion_line_tracker.on_input(b"\x15\r")
+    n_cfg = node("r1", "10.0.0.1", protocol="ssh", config=None)
+    n_cfg.mylog = io.BytesIO(b"r1# ")
+    n_cfg.cmd_byte_positions = [(0, None)]
+    real_lt = _TLT(os_family="6wind", protocol="ssh")
+    n_cfg._completion_line_tracker = real_lt
+    n_cfg.child = MagicMock()
+    n_cfg.child.child_fd = 1
+    mux_cfg, _ = _make_mux(rows=24, cols=80, os_alias="6wind")
+    mux_cfg.enter()
+
+    async def _run_os_cfg_session(**kw):
+        kw["on_os_change"]("iosxr")
+        return "silent_cancel", None, None
+
+    stream_cfg = SimpleNamespace(
+        stdin_fd=0,
+        copilot_state={"os": "6wind"},
+        stop_reading=lambda: None,
+        start_reading=lambda: None,
+        reinstall_sigwinch_and_catchup=lambda: None,
+    )
+    h_cfg = n_cfg._build_local_copilot_handler(ai_service=AIService(None))
+    with (
+        patch.object(real_lt, "configure", wraps=real_lt.configure) as spy_cfg,
+        patch.object(CopilotInterface, "run_session", side_effect=_run_os_cfg_session),
+        patch("tty.setraw"),
+    ):
+        asyncio.run(
+            asyncio.wait_for(
+                h_cfg(b"r1# ", {"name": "r1"}, stream_cfg, 1, [(0, None)], hud_mux=mux_cfg),
+                timeout=5.0,
+            )
+        )
+    assert real_lt.os_family == "nos_6wind"
+    assert mux_cfg.tracker.os_family == "nos_6wind"
+    assert [c.kwargs.get("os_family") for c in spy_cfg.call_args_list] == ["iosxr", "6wind"]
+
+    from contextlib import nullcontext
+
+    async def _cancel_run(**_kw):
+        return ("cancel", None, None)
+
+    for exc_mode in (False, True):
+        n_nh = node("r1", "10.0.0.1", protocol="ssh", config=None)
+        n_nh.mylog = io.BytesIO(b"r1# ")
+        n_nh.cmd_byte_positions = [(0, None)]
+        lt_nh = _TLT(os_family="6wind", protocol="ssh")
+        n_nh._completion_line_tracker = lt_nh
+        h_nh = n_nh._build_local_copilot_handler(ai_service=AIService(None))
+        run_side_effect = RuntimeError("boom") if exc_mode else _cancel_run
+        with (
+            patch("connpy.core.copilot_terminal_mode", return_value=nullcontext()),
+            patch("os.write") as mock_os_write,
+            patch.object(lt_nh, "on_input", wraps=lt_nh.on_input) as spy_on_in,
+            patch.object(CopilotInterface, "run_session", side_effect=run_side_effect),
+        ):
+            asyncio.run(
+                asyncio.wait_for(
+                    h_nh(b"r1# ", {"name": "r1"}, stream_cfg, 9, [(0, None)]),
+                    timeout=5.0,
+                )
+            )
+        mock_os_write.assert_called_once_with(9, b"\x15\r")
+        spy_on_in.assert_called_once_with(b"\x15\r")

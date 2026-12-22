@@ -1446,6 +1446,28 @@ def test_spec37_clean_cisco_scrolling_ansi_edits_vs_genuine_dollar_scroll():
         "Router#show ip route brief"
     )
 
+    # Non-CSI ECMA-48/VT100/xterm escape stripping & bounded CSI allocation (DoS/OOM guard)
+    assert connpy_utils.log_cleaner("\x1b[32m6WIND-PE1>\x1b(B\x1b[m ") == "6WIND-PE1>"
+    assert clean_cisco_scrolling("\x1b[32m6WIND-PE1>\x1b(B\x1b[m ") == "6WIND-PE1>"
+    assert connpy_utils.log_cleaner("Password:\x1b(B\x1b[m ") == "Password:"
+    assert KEEPALIVE_BLOCKED_TAIL_RE.search(connpy_utils.log_cleaner("Password:\x1b(B\x1b[m ")) is not None
+    assert connpy_utils.log_cleaner("\x1b[?1h\x1b=:\x1b[K") == ":"
+    assert connpy_utils.log_cleaner("a\x1b)0\x1b#8\x1b=\x1b>\x1b7\x1b8b") == "ab"
+    assert connpy_utils.log_cleaner("a\x1b[12;3") == "a"
+    assert connpy_utils.log_cleaner("a\x1b(") == "a"
+    assert len(connpy_utils.log_cleaner("abc\x1b[9999999999Gx")) <= connpy_utils.MAX_LOG_LINE_COLS
+    assert len(connpy_utils.log_cleaner("abc\x1b[9999999999@x")) <= connpy_utils.MAX_LOG_LINE_COLS
+    assert (
+        len(connpy_utils.log_cleaner("abc\x1b[4h\x1b[9999999999Gx"))
+        <= connpy_utils.MAX_LOG_LINE_COLS
+    )
+    assert (
+        len(connpy_utils.log_cleaner("abc\x1b[" + "9" * 5000 + "G"))
+        <= connpy_utils.MAX_LOG_LINE_COLS
+    )
+    long_line = "x" * 5000
+    assert connpy_utils.log_cleaner(long_line + "\x1b[3Dyyy") == "x" * 4997 + "yyy"
+
     # Exhaustive resolve_os_family parity across utils, mcp_core.policy, and standalone hud_mux
     assert connpy_utils.OS_FAMILIES == mcp_policy.OS_FAMILIES
     assert connpy_utils.OS_ALIAS_MAP == mcp_policy.OS_ALIAS_MAP
@@ -1665,3 +1687,10 @@ def test_spec37_terminal_line_tracker_6wind_prompt_ignorespace_midline_symbols_a
     sw.on_output(b"end\r\n")
     assert sw._wrapped_segments == []
     assert sw._wrap_depth == 0
+
+    # Non-CSI (B sequence never leaks into TerminalLineTracker prompts or Password: guard
+    sw.on_output(b"\x1b[32m6WIND-PE1>\x1b(B\x1b[m ")
+    assert sw._last_prompt_prefix == "6WIND-PE1> "
+    assert sw._last_prompt_blocked is False
+    sw.on_output(b"\rPassword:\x1b(B\x1b[m ")
+    assert sw._last_prompt_blocked is True

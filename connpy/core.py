@@ -3449,7 +3449,9 @@ class node:
                                         meta = res.get("meta") or {}
                                         if meta.get("os_family"):
                                             with hud_mux._lock:
-                                                tracker.os_family = str(meta["os_family"]).lower()
+                                                tracker.os_family = resolve_os_family(
+                                                    str(meta["os_family"])
+                                                )
                                         if meta.get("os_alias"):
                                             hud_mux.set_session_meta(os_alias=str(meta["os_alias"]))
                                         hud_mux.refresh_hud()
@@ -3617,6 +3619,7 @@ class node:
                             count_captured_command_blocks,
                             format_insert_without_enter,
                         )
+                        from .utils import resolve_os_family
 
                         os_refresh_lock = getattr(self, "_hud_os_refresh_lock", None)
                         if os_refresh_lock is None:
@@ -3631,16 +3634,20 @@ class node:
                             clean_os = sanitize_hud_text(new_os).strip()
                             if not clean_os:
                                 return
+                            resolved_fam = resolve_os_family(clean_os)
                             node_info["os"] = clean_os
                             lt = getattr(self, "_completion_line_tracker", None)
                             if lt is not None:
-                                lt.os_family = clean_os.lower()
+                                if callable(getattr(lt, "configure", None)):
+                                    lt.configure(os_family=clean_os)
+                                else:
+                                    lt.os_family = resolved_fam
                             with os_refresh_lock:
                                 os_refresh_seq[0] += 1
                                 my_seq = os_refresh_seq[0]
                                 hud_mux.set_session_meta(os_alias=clean_os)
                                 with hud_mux._lock:
-                                    hud_mux.tracker.os_family = clean_os.lower()
+                                    hud_mux.tracker.os_family = resolved_fam
                                 hud_mux.refresh_hud()
                             if config not in ("", None):
                                 _cfg_ref = config
@@ -3677,9 +3684,9 @@ class node:
                                             )
                                             meta = res.get("meta") or {}
                                             with hud_mux._lock:
-                                                hud_mux.tracker.os_family = str(
-                                                    meta.get("os_family") or os_hint
-                                                ).lower()
+                                                hud_mux.tracker.os_family = resolve_os_family(
+                                                    str(meta.get("os_family") or os_hint)
+                                                )
                                             hud_mux.set_session_meta(
                                                 os_alias=str(meta.get("os_alias") or raw_clean)
                                             )
@@ -3813,10 +3820,17 @@ class node:
                                     str(interface.session_state["os"])
                                 ).strip()
                                 if os_val:
+                                    resolved_os_val = resolve_os_family(os_val)
+                                    lt_fin = getattr(self, "_completion_line_tracker", None)
+                                    if lt_fin is not None:
+                                        if callable(getattr(lt_fin, "configure", None)):
+                                            lt_fin.configure(os_family=os_val)
+                                        else:
+                                            lt_fin.os_family = resolved_os_val
                                     with os_refresh_lock:
                                         hud_mux.set_session_meta(os_alias=os_val)
                                         with hud_mux._lock:
-                                            hud_mux.tracker.os_family = os_val.lower()
+                                            hud_mux.tracker.os_family = resolved_os_val
                             cur_raw = self.mylog.getvalue()
                             eff_positions = (
                                 self.cmd_byte_positions
@@ -3881,6 +3895,9 @@ class node:
                                     continue
                                 break
                         os.write(child_fd, b'\x15\r')
+                        lt_exit = getattr(self, "_completion_line_tracker", None)
+                        if lt_exit is not None and callable(getattr(lt_exit, "on_input", None)):
+                            lt_exit.on_input(b"\x15\r")
                 finally:
                     if not use_hud_micro:
                         print("\033[2m Returning to session...\033[0m", flush=True)
@@ -3912,6 +3929,9 @@ class node:
                     print(f"\n[ERROR in Copilot Handler] {e}", flush=True)
                     traceback.print_exc()
                     os.write(child_fd, b'\x15\r')
+                    lt_err = getattr(self, "_completion_line_tracker", None)
+                    if lt_err is not None and callable(getattr(lt_err, "on_input", None)):
+                        lt_err.on_input(b"\x15\r")
 
         return handler
 

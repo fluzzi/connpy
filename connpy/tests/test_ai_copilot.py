@@ -722,6 +722,7 @@ def test_spec37_copilot_context_blocks_6wind_ansi_backspace_and_tab_edits():
         b"6WIND-PE1> show xxxxx\x08\x08\x08\x08\x08\x1b[Kstate\r\n",
         b"6WIND-PE1> sh\x1b[12Gshow state\r\n",
         b":\x1b[K\x07\r\x1b[K\x1b[?1l\x1b>6WIND-PE1> show state\r\n",
+        b"\x1b[32m6WIND-PE1>\x1b(B\x1b[m show state\r\n",
     ]
     for raw in cases:
         raw_bytes = raw + b"eth0 UP\r\n6WIND-PE1> "
@@ -732,3 +733,17 @@ def test_spec37_copilot_context_blocks_6wind_ansi_backspace_and_tab_edits():
         assert valid_blocks[0][2] == "6WIND-PE1> show state", (
             f"unexpected preview for {raw!r}: {valid_blocks[0][2]!r}"
         )
+
+    # Explicit Cisco '$' horizontal-scroll regression assertion
+    cisco_part1 = 'RP/0/RP0/CPU0:xrd#show interfaces * | inc "rate|up|descr$'
+    cisco_part2 = 'up|descr|extra"'
+    cisco_raw = (cisco_part1 + "\r" + cisco_part2 + "\r\n").encode()
+    cisco_bytes = cisco_raw + b"GigE0/0/0/0 up\r\nRP/0/RP0/CPU0:xrd# "
+    cisco_blocks = svc.build_context_blocks(
+        cisco_bytes,
+        [(0, None), (len(cisco_raw), None)],
+        {"prompt": "RP/0/RP0/CPU0:xrd#"},
+    )
+    cisco_valid = [b for b in cisco_blocks if "CURRENT CONTEXT" not in b[2]]
+    assert len(cisco_valid) == 1
+    assert 'show interfaces * | inc "rate|up|descr|extra"' in cisco_valid[0][2]

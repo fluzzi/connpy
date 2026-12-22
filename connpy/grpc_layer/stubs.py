@@ -259,6 +259,7 @@ class NodeStub:
             format_insert_without_enter,
         )
         from ..core import copilot_terminal_mode
+        from ..utils import resolve_os_family
         from . import connpy_pb2
 
         eff_os_lock = os_refresh_lock if os_refresh_lock is not None else threading.Lock()
@@ -434,7 +435,7 @@ class NodeStub:
                 my_seq = eff_os_seq[0]
                 hud_mux.set_session_meta(os_alias=clean_os)
                 with hud_mux._lock:
-                    hud_mux.tracker.os_family = clean_os.lower()
+                    hud_mux.tracker.os_family = resolve_os_family(clean_os)
                 if callable(on_line_tracker_os_change):
                     on_line_tracker_os_change(clean_os)
                 hud_mux.refresh_hud()
@@ -465,7 +466,7 @@ class NodeStub:
                             b_meta = b_res.get("meta") or {}
                             resolved_os = str(b_meta.get("os_family") or os_hint)
                             with hud_mux._lock:
-                                hud_mux.tracker.os_family = resolved_os.lower()
+                                hud_mux.tracker.os_family = resolve_os_family(resolved_os)
                             if callable(on_line_tracker_os_change):
                                 on_line_tracker_os_change(resolved_os)
                             hud_mux.set_session_meta(
@@ -636,7 +637,7 @@ class NodeStub:
                         with eff_os_lock:
                             hud_mux.set_session_meta(os_alias=os_val)
                             with hud_mux._lock:
-                                hud_mux.tracker.os_family = os_val.lower()
+                                hud_mux.tracker.os_family = resolve_os_family(os_val)
                             if callable(on_line_tracker_os_change):
                                 on_line_tracker_os_change(os_val)
                 final_buf = _snapshot_buffer()
