@@ -435,7 +435,9 @@ class NodeStub:
                 my_seq = eff_os_seq[0]
                 hud_mux.set_session_meta(os_alias=clean_os)
                 with hud_mux._lock:
-                    hud_mux.tracker.os_family = resolve_completion_os_family(clean_os)
+                    hud_mux.tracker.configure(
+                        os_family=resolve_completion_os_family(clean_os)
+                    )
                 if callable(on_line_tracker_os_change):
                     on_line_tracker_os_change(clean_os)
                 hud_mux.refresh_hud()
@@ -466,7 +468,9 @@ class NodeStub:
                             b_meta = b_res.get("meta") or {}
                             resolved_os = str(b_meta.get("os_family") or os_hint)
                             with hud_mux._lock:
-                                hud_mux.tracker.os_family = resolve_completion_os_family(resolved_os)
+                                hud_mux.tracker.configure(
+                                    os_family=resolve_completion_os_family(resolved_os)
+                                )
                             if callable(on_line_tracker_os_change):
                                 on_line_tracker_os_change(resolved_os)
                             hud_mux.set_session_meta(
@@ -497,6 +501,10 @@ class NodeStub:
                     if has_var_kw or "on_os_change" in run_session_params:
                         run_kwargs["on_os_change"] = _on_remote_os_change
                     action, commands, custom_cmd = await interface.run_session(**run_kwargs)
+                    new_p = interface.session_state.get("prompt")
+                    if isinstance(new_p, str) and new_p.strip() and hud_mux is not None:
+                        with hud_mux._lock:
+                            hud_mux.tracker.configure(prompt_regex=str(new_p))
                 else:
                     action, commands, custom_cmd = await interface.run_session(
                         raw_bytes=_snapshot_buffer(),
@@ -637,7 +645,9 @@ class NodeStub:
                         with eff_os_lock:
                             hud_mux.set_session_meta(os_alias=os_val)
                             with hud_mux._lock:
-                                hud_mux.tracker.os_family = resolve_completion_os_family(os_val)
+                                hud_mux.tracker.configure(
+                                    os_family=resolve_completion_os_family(os_val)
+                                )
                             if callable(on_line_tracker_os_change):
                                 on_line_tracker_os_change(os_val)
                 final_buf = _snapshot_buffer()
@@ -878,7 +888,9 @@ class NodeStub:
                         remote_known_secrets = (pw,)
                 bootstrap_cache = BootstrapCache()
                 live_tracker = LiveShadowInputTracker(
-                    protocol=init_proto, os_family=resolve_completion_os_family(init_os)
+                    protocol=init_proto,
+                    os_family=resolve_completion_os_family(init_os),
+                    prompt_regex=init_prompt,
                 )
                 remote_line_tracker = TerminalLineTracker(
                     prompt_regex=init_prompt or r">$|#$|\$$|>.$|#.$|\$.$",
@@ -1355,11 +1367,19 @@ class NodeStub:
                                 )
                                 if live_tracker is not None:
                                     with hud_mux._lock:
-                                        live_tracker.protocol = hud_mux.protocol.lower()
-                                        if sm_dict.get("os_alias"):
-                                            live_tracker.os_family = resolve_completion_os_family(
-                                                str(sm_dict["os_alias"])
-                                            )
+                                        live_tracker.configure(
+                                            prompt_regex=(
+                                                str(sm_dict.get("prompt_regex") or "") or None
+                                            ),
+                                            os_family=(
+                                                resolve_completion_os_family(
+                                                    str(sm_dict["os_alias"])
+                                                )
+                                                if sm_dict.get("os_alias")
+                                                else None
+                                            ),
+                                            protocol=hud_mux.protocol.lower(),
+                                        )
                                 if remote_line_tracker is not None:
                                     with line_tracker_lock:
                                         remote_line_tracker.configure(
@@ -1375,10 +1395,12 @@ class NodeStub:
                             ):
                                 _meta_os = str(sm_dict.get("os_alias") or "")
                                 _meta_proto = str(sm_dict.get("protocol") or hud_mux.protocol)
+                                _meta_prompt_regex = str(sm_dict.get("prompt_regex") or "")
 
                                 def _bg_remote_bootstrap(
                                     meta_os: str = _meta_os,
                                     meta_proto: str = _meta_proto,
+                                    meta_prompt_regex: str = _meta_prompt_regex,
                                 ) -> None:
                                     try:
                                         with os_refresh_lock:
@@ -1398,10 +1420,30 @@ class NodeStub:
                                                 b_res.get("candidates") or [], meta=b_res.get("meta")
                                             )
                                             b_meta = b_res.get("meta") or {}
-                                            if live_tracker is not None and b_meta.get("os_family"):
+                                            if live_tracker is not None and (
+                                                b_meta.get("os_family")
+                                                or (
+                                                    b_meta.get("prompt_regex")
+                                                    and not meta_prompt_regex
+                                                )
+                                            ):
                                                 with hud_mux._lock:
-                                                    live_tracker.os_family = resolve_completion_os_family(
-                                                        str(b_meta["os_family"])
+                                                    live_tracker.configure(
+                                                        os_family=(
+                                                            resolve_completion_os_family(
+                                                                str(b_meta["os_family"])
+                                                            )
+                                                            if b_meta.get("os_family")
+                                                            else None
+                                                        ),
+                                                        prompt_regex=(
+                                                            str(b_meta["prompt_regex"])
+                                                            if (
+                                                                b_meta.get("prompt_regex")
+                                                                and not meta_prompt_regex
+                                                            )
+                                                            else None
+                                                        ),
                                                     )
                                             if remote_line_tracker is not None and b_meta.get("os_family"):
                                                 with line_tracker_lock:
