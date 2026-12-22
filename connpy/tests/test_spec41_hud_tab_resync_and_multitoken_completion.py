@@ -716,6 +716,49 @@ def test_feature_b_fail_closed_counterexamples():
         assert tu.line_invalidated is True
         assert tu.shadow_line == ""
 
+    # OSC window-title terminator \x07 (complete or split) MUST NOT spoof a BEL no-op Tab resync
+    for osc_chunks in (
+        (b"\x1b]0;user@host\x07",),
+        (b"\x1b]0;user@host", b"\x07"),
+    ):
+        t_osc = LiveShadowInputTracker(protocol="ssh", os_family="linux")
+        t_osc.on_output(b"user@host$ ")
+        t_osc.on_input(b"cat a")
+        t_osc.on_output(b"cat a")
+        t_osc.on_input(b"\ta")
+        for chunk in osc_chunks:
+            t_osc.on_output(chunk)
+        assert t_osc._sync_state == "tab"
+        assert t_osc.line_invalidated is True
+        assert t_osc.shadow_line == ""
+        assert t_osc._synced_once is False
+
+    # Split OSC closed by \x1b\ + literal \x07 bell MUST still fire BEL no-op restore
+    t_osc_bel = LiveShadowInputTracker(protocol="ssh", os_family="linux")
+    t_osc_bel.on_output(b"user@host$ ")
+    t_osc_bel.on_input(b"cat a")
+    t_osc_bel.on_output(b"cat a")
+    t_osc_bel.on_input(b"\ta")
+    t_osc_bel.on_output(b"\x1b]0;user@host\x1b")
+    assert t_osc_bel._sync_state == "tab"
+    t_osc_bel.on_output(b"\\\x07")
+    assert t_osc_bel._sync_state == "tab_settled"
+    assert t_osc_bel.line_invalidated is False
+    assert t_osc_bel.shadow_line == "cat aa"
+
+    # Split OSC closed by \x07 followed immediately by literal \x07 bell MUST still fire BEL restore
+    t_osc_bel2 = LiveShadowInputTracker(protocol="ssh", os_family="linux")
+    t_osc_bel2.on_output(b"user@host$ ")
+    t_osc_bel2.on_input(b"cat a")
+    t_osc_bel2.on_output(b"cat a")
+    t_osc_bel2.on_input(b"\ta")
+    t_osc_bel2.on_output(b"\x1b]0;user@host")
+    assert t_osc_bel2._sync_state == "tab"
+    t_osc_bel2.on_output(b"\x07\x07")
+    assert t_osc_bel2._sync_state == "tab_settled"
+    assert t_osc_bel2.line_invalidated is False
+    assert t_osc_bel2.shadow_line == "cat aa"
+
 
 # =========================================================================
 # 4. Live /bin/bash PTY, Local core.py, Remote gRPC, Concurrency & AST

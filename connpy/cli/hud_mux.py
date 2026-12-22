@@ -2896,6 +2896,31 @@ def _merge_typeahead_overlap(rem: str, typed: str, pre_sync_shadow: str = "") ->
     return rem + typed
 
 
+def _chunk_has_literal_bel(
+    text: str,
+    *,
+    starts_in_ctrl_str: bool = False,
+    prev_ends_with_esc: bool = False,
+) -> bool:
+    """Return True iff text contains a literal BEL outside complete or split control strings."""
+    if "\x07" not in text:
+        return False
+    rem_text = text
+    if starts_in_ctrl_str:
+        if prev_ends_with_esc and rem_text.startswith("\\"):
+            rem_text = rem_text[1:]
+        else:
+            bel_idx = rem_text.find("\x07")
+            st_idx = rem_text.find("\x1b\\")
+            if st_idx != -1 and st_idx < bel_idx:
+                rem_text = rem_text[st_idx + 2 :]
+            else:
+                rem_text = rem_text[bel_idx + 1 :]
+    if "\x07" not in rem_text:
+        return False
+    return "\x07" in _CTRL_STR_SEQ_RE.sub("", rem_text)
+
+
 def _clean_active_tail_line_state(raw_last_lf: str) -> tuple[str, int, str, bool]:
     """Resolve ECMA-48 cursor/edit/SGR sequences -> (full_text, cursor_pos, visible_text, has_incomplete_tail)."""
     if not raw_last_lf:
@@ -3442,6 +3467,7 @@ class LiveShadowInputTracker:
         has_incomplete_tail: bool,
         *,
         alt_screen_active: bool,
+        has_bel: bool = False,
     ) -> bool:
         if (
             self._sync_state not in ("tab", "tab_settled")
@@ -3454,7 +3480,6 @@ class LiveShadowInputTracker:
             return False
         if data and (b"\r" in data or b"\n" in data):
             self._sync_saw_cr_or_lf = True
-        has_bel = bool(data and b"\x07" in data)
         if has_incomplete_tail:
             return False
         if (
@@ -3507,13 +3532,16 @@ class LiveShadowInputTracker:
             self.line_invalidated = True
             return False
 
-        # Case C: Unchanged tail without BEL/CR/LF while still awaiting first echo.
+        # Case C: Unchanged visible tail without literal BEL/CR/LF while awaiting first echo.
         if (
             self._sync_state == "tab"
             and not has_bel
             and not self._sync_saw_cr_or_lf
-            and raw_last_lf == self._sync_pre_raw_last_lf
             and rem == self._pre_sync_shadow
+            and (
+                raw_last_lf == self._sync_pre_raw_last_lf
+                or vis_text == _clean_active_tail_line_state(self._sync_pre_raw_last_lf)[2]
+            )
         ):
             return False
 
@@ -3575,6 +3603,19 @@ class LiveShadowInputTracker:
             and bool(text)
             and bool(VERTICAL_CURSOR_UP_RE.search(text))
         )
+
+        has_bel = False
+        if data and b"\x07" in data and self._sync_state in ("tab", "tab_settled"):
+            prev_last_lf = self._raw_tail.rsplit("\n", 1)[-1]
+            prev_no_str = _CTRL_STR_SEQ_RE.sub("", prev_last_lf)
+            prev_unclosed = _TRAILING_INCOMPLETE_STR_ESC_RE.search(prev_no_str)
+            starts_in_ctrl_str = prev_unclosed is not None
+            prev_ends_with_esc = starts_in_ctrl_str and prev_no_str.endswith("\x1b")
+            has_bel = _chunk_has_literal_bel(
+                text,
+                starts_in_ctrl_str=starts_in_ctrl_str,
+                prev_ends_with_esc=prev_ends_with_esc,
+            )
 
         if data:
             if self.protocol == "mosh" and has_vertical_up:
@@ -3659,6 +3700,7 @@ class LiveShadowInputTracker:
                     active_line,
                     has_incomplete_tail,
                     alt_screen_active=alt_screen_active,
+                    has_bel=has_bel,
                 )
                 if (
                     not resynced
