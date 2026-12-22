@@ -2072,3 +2072,138 @@ def test_skip_prompt_wait_validation_banner_delay_blocked_tail_and_custom_prompt
         assert n_batch.status == 1
         assert n_batch.result is None
         ch_batch.sendline.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 5. SPEC-43: Mosh --no-init Default, -n Non-Confusion, Precedence & Handoff
+# ---------------------------------------------------------------------------
+
+
+def test_spec43_mosh_no_init_hud_default_precedence_and_n_flag_counterexample() -> None:
+    # Default: hud_active=True adds --no-init; hud_active=False omits it
+    n_def = node("m43_def", "10.0.0.1", user="admin", protocol="mosh")
+    assert n_def._generate_mosh_cmd(hud_active=True) == "mosh --no-init -- admin@10.0.0.1"
+    assert n_def._generate_mosh_cmd(hud_active=False) == "mosh -- admin@10.0.0.1"
+    assert n_def._get_cmd(hud_active=True) == "mosh --no-init -- admin@10.0.0.1"
+
+    # Counterexample: -n is --predict=never in /usr/bin/mosh, NOT --no-init!
+    n_pred = node("m43_pred", "10.0.0.1", user="admin", protocol="mosh", options="-n")
+    assert n_pred._generate_mosh_cmd(hud_active=True) == "mosh --no-init -n -- admin@10.0.0.1"
+    assert n_pred._generate_mosh_cmd(hud_active=False) == "mosh -n -- admin@10.0.0.1"
+
+    # Explicit options (--init, --no-init, --noinit) ALWAYS win without duplication
+    n_init = node("m43_init", "10.0.0.1", user="admin", protocol="mosh", options="--init", tags={"mosh_no_init": True})
+    assert n_init._generate_mosh_cmd(hud_active=True) == "mosh --init -- admin@10.0.0.1"
+
+    n_noinit1 = node("m43_ni1", "10.0.0.1", user="admin", protocol="mosh", options="--no-init")
+    assert n_noinit1._generate_mosh_cmd(hud_active=True) == "mosh --no-init -- admin@10.0.0.1"
+
+    n_noinit2 = node("m43_ni2", "10.0.0.1", user="admin", protocol="mosh", options="--noinit")
+    assert n_noinit2._generate_mosh_cmd(hud_active=True) == "mosh --noinit -- admin@10.0.0.1"
+
+    # Explicit tags.mosh_no_init bool overrides hud_active default
+    n_tag_false = node("m43_tf", "10.0.0.1", user="admin", protocol="mosh", tags={"mosh_no_init": False})
+    assert n_tag_false._generate_mosh_cmd(hud_active=True) == "mosh -- admin@10.0.0.1"
+
+    n_tag_true = node("m43_tt", "10.0.0.1", user="admin", protocol="mosh", tags={"mosh_no_init": True})
+    assert n_tag_true._generate_mosh_cmd(hud_active=False) == "mosh --no-init -- admin@10.0.0.1"
+
+    # Validation order: non-bool tags.mosh_no_init raises ValueError before pexpect.spawn
+    n_bad = node("m43_bad", "10.0.0.1", user="admin", protocol="mosh", tags={"mosh_no_init": "true"})
+    with (
+        patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+        patch("connpy.core.pexpect.spawn") as mock_spawn,
+    ):
+        with pytest.raises(ValueError, match=r"tags\.mosh_no_init"):
+            n_bad._connect(interactive=True, hud_active=True)
+        mock_spawn.assert_not_called()
+        assert not hasattr(n_bad, "child")
+
+
+def test_spec43_mosh_no_init_interactive_fast_handoff_and_negative_controls() -> None:
+    # 1. Login TUI frame under mosh --no-init hands off cleanly without ?1049h
+    n_tui = node("m43_tui", "10.0.0.1", user="ray", protocol="mosh")
+    ch_tui = _make_mock_child(
+        expect_fn=lambda _p, timeout=None: (
+            setattr(ch_tui, "before", b"\x1b[H\x1b[2J\x1b[?1h\x1b=Welcome TUI"),
+            setattr(ch_tui, "after", pexpect.TIMEOUT),
+            12,
+        )[-1]
+    )
+    with (
+        patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+        patch("connpy.core.pexpect.spawn", return_value=ch_tui) as mock_sp,
+        patch("pexpect.fdpexpect.fdspawn", return_value=MagicMock()),
+    ):
+        res_tui = n_tui._connect(interactive=True, hud_active=True)
+    assert res_tui is True
+    assert "--no-init" in mock_sp.call_args[0][1]
+    assert getattr(n_tui, "_handoff_is_tui", False) is True
+    assert b"Welcome TUI" in getattr(n_tui, "_handoff_initial_bytes", b"")
+
+    # 2. Custom prompt (Starship) with skip_prompt_wait=True hands off cleanly
+    clk = {"t": 0.0}
+    step = {"i": 0}
+    n_prompt = node("m43_spw", "10.0.0.1", user="ray", protocol="mosh", tags={"skip_prompt_wait": True})
+    ch_p = _make_mock_child()
+
+    def _exp_p(_p, timeout=None):
+        clk["t"] += 0.6 if step["i"] > 0 else 0.0
+        step["i"] += 1
+        ch_p.before = "\x1b[H\x1b[2Jray@home ❯ ".encode()
+        ch_p.after = pexpect.TIMEOUT
+        return 12
+
+    ch_p.expect.side_effect = _exp_p
+    with (
+        patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+        patch("connpy.core.pexpect.spawn", return_value=ch_p),
+        patch("pexpect.fdpexpect.fdspawn", return_value=MagicMock()),
+    ):
+        res_p = n_prompt._connect(interactive=True, hud_active=True, clock=lambda: clk["t"])
+    assert res_p is True
+    assert b"ray@home" in getattr(n_prompt, "_handoff_initial_bytes", b"")
+
+    # 3. Negative control: options="-n" with hud_active=False does NOT activate mosh_no_init fast-handoff
+    clk_n = {"t": 0.0}
+    n_only_n = node("m43_n", "10.0.0.1", user="ray", protocol="mosh", options="-n")
+    ch_n = _make_mock_child()
+
+    def _exp_n(_p, timeout=None):
+        clk_n["t"] += 8.0
+        ch_n.before = b"\x1b[H\x1b[2J\x1b[?1h\x1b=Welcome TUI"
+        ch_n.after = pexpect.TIMEOUT
+        return 12
+
+    ch_n.expect.side_effect = _exp_n
+    with (
+        patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+        patch("connpy.core.pexpect.spawn", return_value=ch_n),
+    ):
+        res_n = n_only_n._connect(
+            interactive=True, hud_active=False, max_attempts=1, clock=lambda: clk_n["t"]
+        )
+    assert res_n is not True
+    assert "Connection failed code: 12" in str(res_n)
+
+    # 4. Negative control: Password: prompt under mosh --no-init never prematurely fast-hands-off
+    clk_pw = {"t": 0.0}
+    n_pw = node("m43_pw", "10.0.0.1", user="ray", protocol="mosh")
+    ch_pw = _make_mock_child()
+
+    def _exp_pw(_p, timeout=None):
+        clk_pw["t"] += 8.0
+        ch_pw.before = b"\x1b[H\x1b[2JPassword: "
+        ch_pw.after = pexpect.TIMEOUT
+        return 12
+
+    ch_pw.expect.side_effect = _exp_pw
+    with (
+        patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+        patch("connpy.core.pexpect.spawn", return_value=ch_pw),
+    ):
+        res_pw = n_pw._connect(
+            interactive=True, hud_active=True, max_attempts=1, clock=lambda: clk_pw["t"]
+        )
+    assert res_pw is not True
+    assert "Connection failed code: 12" in str(res_pw)
