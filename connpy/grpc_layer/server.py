@@ -533,11 +533,26 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
         else:
             remote_logger = None
 
+        raw_rows = getattr(first_req, "rows", 0)
+        raw_cols = getattr(first_req, "cols", 0)
+        init_dims = (
+            (raw_rows, raw_cols)
+            if (
+                type(raw_rows) is int
+                and type(raw_cols) is int
+                and 1 <= raw_rows <= 65535
+                and 1 <= raw_cols <= 65535
+            )
+            else None
+        )
+
         try:
             connect = n._connect(
                 debug=debug,
                 logger=remote_logger,
                 attempt_tracker=getattr(provider, "auth_tracker", None),
+                interactive=(not bool(sftp)),
+                dimensions=init_dims,
             )
         except Exception as exc:  # noqa: BLE001
             connect = str(sanitize_exception(exc, code="AUTH_FAILED"))
@@ -577,9 +592,9 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
         yield connpy_pb2.InteractResponse(success=True, session_meta=session_meta)
 
         # Set initial window size if provided
-        if first_req.cols > 0 and first_req.rows > 0:
+        if init_dims is not None:
             try:
-                n.child.setwinsize(first_req.rows, first_req.cols)
+                n.child.setwinsize(init_dims[0], init_dims[1])
             except Exception:
                 pass
 

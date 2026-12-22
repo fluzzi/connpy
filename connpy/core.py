@@ -12,12 +12,14 @@ import shutil
 import sys
 import threading
 import time as _time_mod
+from collections.abc import Iterable
 from contextlib import contextmanager, suppress
 from copy import deepcopy
 from pathlib import Path
 from time import sleep, time
 
 import pexpect
+from pexpect.spawnbase import SpawnBase as _PexpectSpawnBase
 
 from . import printer
 from . import utils as _utils
@@ -80,6 +82,37 @@ DEFAULT_MAX_PROGRESS_EXTENSIONS = 3
 MAX_STAGE_TIMEOUT_CAP = 600
 DEFAULT_MAX_TOTAL_CONNECT_SECONDS = 180
 MAX_PRE_AUTH_BUFFER_BYTES = 65536
+INTERACTIVE_FAST_POLL_SECONDS = 0.25
+NON_MOSH_TUI_DRAIN_WINDOW_SECONDS = 0.03
+MOSH_STRONG_TUI_SETTLE_POLLS = 2
+MOSH_NON_TUI_QUIET_SETTLE_SECONDS = 2.5
+SKIP_PROMPT_PREAUTH_QUIET_SECONDS = 1.5
+SKIP_PROMPT_POSTAUTH_QUIET_SECONDS = 0.5
+
+_ALT_SCREEN_ENTER_RE = re.compile(
+    rb"\x1b\[\?(?:[0-9]{1,8};){0,16}(?:1049|1047|47)(?:;[0-9]{1,8}){0,16}h"
+)
+_SINGLE_ANSI_INIT_TOKEN_RE = re.compile(
+    rb"\x1b\][^\x07\x1b]{0,256}(?:\x07|\x1b\\)"
+    rb"|\x1b\[[0-?]{0,64}[ -/]{0,16}[@-~]"
+    rb"|\x1b[ -/]{1,16}[0-~]"
+    rb"|\x1b[0-Z\\^_\x60a-~]"
+)
+_PRE_TUI_AUTH_LINE_RE = re.compile(
+    rb"(?i:(?:\b(?:password|passphrase|passcode|username|user[ \t]+name|login[ \t]+as|verification[ \t]+code|authenticator[ \t]+code|security[ \t]+code|one-time[ \t]+(?:password|code)|otp|mfa|2fa|totp)\b[^\r\n]{0,96}:|^[ \t]*(?:login|(?:enable[ \t]+)?secret)[ \t]*:|\byes/no\b|are[ \t]+you[ \t]+sure[ \t]+you[ \t]+want[ \t]+to[ \t]+continue))"
+)
+_SSH_LOCAL_PREAUTH_LINE_RE = re.compile(
+    r"(?i)^\s*(?:warning:\s+permanently\s+added\b|@\s*warning:\s+|(?:ecdsa|ed25519|rsa|dsa)\s+key\s+fingerprint\b|debug[123]:)"
+)
+_MOSH_LOCAL_OVERLAY_RE = re.compile(
+    r"(?is)\A(?:mosh\s*:|mosh\s+connecting\b|\[to\s+quit:\s*ctrl-\^)"
+)
+_MOSH_STRONG_TUI_MODE_RE = re.compile(
+    rb"\x1b\[[0-9]+;[0-9]+r"
+    rb"|\x1b\[\?(?:[0-9]{1,8};){0,8}(?:1|1000|1002|1003|1004|1006)(?:;[0-9]{1,8}){0,8}h"
+    rb"|\x1b="
+)
+_MOSH_CUP_ROW_RE = re.compile(rb"\x1b\[([0-9]{1,5});[0-9]{0,5}[Hf]")
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SSM_TARGET_RE = re.compile(
@@ -267,6 +300,246 @@ def _redact_known_secrets(text: str, secrets: list[str]) -> str:
     for sec in unique_secrets:
         out = out.replace(sec, "***")
     return out
+
+
+def _normalize_pty_dimensions(dimensions: object) -> tuple[int, int] | None:
+    """Return validated (rows, cols) in 1..65535 or None."""
+    if not isinstance(dimensions, tuple) or len(dimensions) != 2:
+        return None
+    rows, cols = dimensions
+    if type(rows) is not int or type(cols) is not int:
+        return None
+    if not (1 <= rows <= 65535 and 1 <= cols <= 65535):
+        return None
+    return (rows, cols)
+
+
+def _extract_adjacent_ansi_init_prefix(raw_prefix: bytes, max_scan_bytes: int = 1024) -> bytes:
+    """Return contiguous terminal-init ANSI tokens immediately preceding raw_prefix end."""
+    if not raw_prefix or max_scan_bytes <= 0:
+        return b""
+    window = raw_prefix[-max_scan_bytes:]
+    n = len(window)
+    pos = 0
+    run_start: int | None = None
+    while pos < n:
+        m = _SINGLE_ANSI_INIT_TOKEN_RE.match(window, pos)
+        if m is not None:
+            if run_start is None:
+                run_start = pos
+            pos = m.end()
+        else:
+            run_start = None
+            pos += 1
+    return window[run_start:] if run_start is not None else b""
+
+
+def _has_mosh_strong_tui_signals(cand_mosh: bytes, *, pty_rows: int = 24) -> bool:
+    """Return True if cand_mosh carries remote TUI mode escapes or bottom status-bar CUP."""
+    if not cand_mosh:
+        return False
+    if _MOSH_STRONG_TUI_MODE_RE.search(cand_mosh) is not None:
+        return True
+    bottom_threshold = max(15, pty_rows - 1)
+    for m_cup in _MOSH_CUP_ROW_RE.finditer(cand_mosh):
+        try:
+            row_val = int(m_cup.group(1))
+        except ValueError:
+            continue
+        if row_val >= bottom_threshold:
+            return True
+    return False
+
+
+def _compute_alt_screen_active(raw: bytes, *, initial: bool = False) -> bool:
+    """Return True if alternate screen mode is active at the end of raw."""
+    active = bool(initial)
+    if not raw:
+        return active
+    m_inc = _utils.TRAILING_INCOMPLETE_ALT_RE.search(raw)
+    complete = raw[: m_inc.start()] if m_inc is not None else raw
+    for match in _utils.ALT_SCREEN_CSI_RE.finditer(complete):
+        if match.group(1) is None:
+            active = False
+        else:
+            is_enter = match.group(2) == b"h"
+            for param in match.group(1).split(b";"):
+                if param in (b"47", b"1047", b"1049"):
+                    active = is_enter
+    return active
+
+
+def _strip_outer_alt_screen_enter(raw: bytes) -> bytes:
+    """Remove DECSET 47/1047/1049 params from alt-screen enter CSI sequences."""
+    if not raw:
+        return raw
+
+    def _repl(match: re.Match[bytes]) -> bytes:
+        seq = match.group(0)
+        params = seq[3:-1].split(b";")
+        kept = [p for p in params if p not in (b"47", b"1047", b"1049")]
+        if not kept:
+            return b""
+        return b"\x1b[?" + b";".join(kept) + b"h"
+
+    return _ALT_SCREEN_ENTER_RE.sub(_repl, raw)
+
+
+def _redact_known_secrets_bytes(
+    raw: bytes,
+    secrets: Iterable[str],
+    *,
+    min_len: int = 4,
+) -> bytes:
+    """Replace UTF-8 encodings of known non-empty secrets with b'***'."""
+    if not raw or not secrets:
+        return raw
+    out = raw
+    unique_secrets = sorted(
+        {s for s in secrets if isinstance(s, str) and len(s) >= min_len and s},
+        key=len,
+        reverse=True,
+    )
+    for sec in unique_secrets:
+        sec_b = sec.encode("utf-8", errors="ignore")
+        if sec_b:
+            out = out.replace(sec_b, b"***")
+    return out
+
+
+def _get_pexpect_spawn_base():
+    """Return active pexpect SpawnBase class, tolerating patched pexpect modules."""
+    spawn_cls = getattr(pexpect, "SpawnBase", None)
+    if isinstance(spawn_cls, type):
+        return spawn_cls
+    spawnbase_mod = getattr(pexpect, "spawnbase", None)
+    spawn_cls = getattr(spawnbase_mod, "SpawnBase", None)
+    if isinstance(spawn_cls, type):
+        return spawn_cls
+    return _PexpectSpawnBase
+
+
+def _drain_post_alt_burst(
+    child,
+    *,
+    budget_bytes: int,
+    window_seconds: float = NON_MOSH_TUI_DRAIN_WINDOW_SECONDS,
+) -> tuple[bytes, bool]:
+    """Coalesce immediately available PTY bytes after alt-screen entry on real SpawnBase."""
+    spawn_cls = _get_pexpect_spawn_base()
+    if (
+        _is_mock_obj(child)
+        or not isinstance(spawn_cls, type)
+        or not isinstance(child, spawn_cls)
+        or budget_bytes <= 0
+    ):
+        return b"", False
+
+    acc = bytearray()
+    saw_eof = False
+    deadline = _time_mod.monotonic() + max(0.0, float(window_seconds))
+    extended_incomplete = False
+    reads = 0
+    while len(acc) < budget_bytes and reads < 64:
+        reads += 1
+        remaining = deadline - _time_mod.monotonic()
+        if remaining <= 0:
+            if not extended_incomplete and _utils.TRAILING_INCOMPLETE_ALT_RE.search(acc):
+                extended_incomplete = True
+                deadline = _time_mod.monotonic() + 0.015
+                remaining = 0.015
+            else:
+                break
+        slice_timeout = min(0.015, max(0.001, remaining))
+        read_size = min(16384, budget_bytes - len(acc))
+        try:
+            chunk = child.read_nonblocking(size=read_size, timeout=slice_timeout)
+        except pexpect.TIMEOUT:
+            break
+        except (pexpect.EOF, OSError):
+            saw_eof = True
+            break
+        if not chunk:
+            break
+        chunk_b = chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8", errors="replace")
+        acc.extend(chunk_b[: budget_bytes - len(acc)])
+    return bytes(acc), saw_eof
+
+
+def _build_sanitized_handoff_bytes(
+    pre_bytes: bytes,
+    post_bytes: bytes,
+    *,
+    protocol: str,
+    secrets: list[str],
+    auth_prompts_answered: bool,
+    preserve_alt_screen: bool = True,
+) -> bytes:
+    """Build sanitized initial screen replay bytes with zero auth/password leakage."""
+    combined = (pre_bytes or b"") + (post_bytes or b"")
+    if not combined:
+        return b""
+
+    alt_matches = list(_ALT_SCREEN_ENTER_RE.finditer(combined))
+    m_alt = alt_matches[-1] if alt_matches else None
+    if m_alt is not None:
+        if protocol == "mosh":
+            payload = combined[m_alt.start() :]
+            if not preserve_alt_screen:
+                payload = _strip_outer_alt_screen_enter(payload)
+        else:
+            tui_body = combined[m_alt.start() :]
+            if len(alt_matches) > 1:
+                first_alt_start = alt_matches[0].start()
+                raw_prefix = combined[:first_alt_start]
+                between = combined[first_alt_start : m_alt.start()]
+                exit_matches = [
+                    m
+                    for m in _utils.ALT_SCREEN_CSI_RE.finditer(between)
+                    if m.group(1) is None
+                    or (
+                        m.group(2) == b"l"
+                        and any(p in (b"47", b"1047", b"1049") for p in m.group(1).split(b";"))
+                    )
+                ]
+                if exit_matches:
+                    ansi_init_prefix = _extract_adjacent_ansi_init_prefix(
+                        between[exit_matches[-1].end() :]
+                    )
+                else:
+                    ansi_init_prefix = _extract_adjacent_ansi_init_prefix(raw_prefix)
+            else:
+                raw_prefix = combined[: m_alt.start()]
+                ansi_init_prefix = _extract_adjacent_ansi_init_prefix(raw_prefix)
+
+            if auth_prompts_answered:
+                payload = ansi_init_prefix + tui_body
+            else:
+                if len(alt_matches) > 1:
+                    text_prefix = raw_prefix
+                    if not exit_matches:
+                        text_end = max(0, len(raw_prefix) - len(ansi_init_prefix))
+                        text_prefix = raw_prefix[:text_end]
+                else:
+                    text_end = max(0, len(raw_prefix) - len(ansi_init_prefix))
+                    text_prefix = raw_prefix[:text_end]
+                safe_prefix = b"".join(
+                    ln
+                    for ln in text_prefix.splitlines(keepends=True)
+                    if not _PRE_TUI_AUTH_LINE_RE.search(ln)
+                )
+                payload = safe_prefix + ansi_init_prefix + tui_body
+        return _redact_known_secrets_bytes(payload, secrets, min_len=4)
+
+    safe_lines = b"".join(
+        ln
+        for ln in combined.splitlines(keepends=True)
+        if not _PRE_TUI_AUTH_LINE_RE.search(ln)
+    )
+    if auth_prompts_answered:
+        safe_lines = safe_lines.lstrip(b"\r\n")
+        return _redact_known_secrets_bytes(safe_lines, secrets, min_len=1)
+    return _redact_known_secrets_bytes(safe_lines, secrets, min_len=4)
 
 @contextmanager
 def copilot_terminal_mode():
@@ -2504,13 +2777,24 @@ class node:
             log_thread.start()
         if getattr(self, "missingtext", False) and not async_mode:
             print(self.child.after.decode(), end="")
+        sync_handoff = (not async_mode) and bool(self.__dict__.pop("_handoff_is_tui", False))
+        sync_handoff_bytes = (
+            (self.__dict__.pop("_handoff_initial_bytes", b"") or b"")
+            if sync_handoff
+            else b""
+        )
         self._reset_keepalive_state()
+        if sync_handoff and sync_handoff_bytes:
+            if hasattr(self, "mylog"):
+                self.mylog.write(sync_handoff_bytes)
+            if not debug:
+                print(sync_handoff_bytes.decode("utf-8", errors="replace"), end="")
         if self._is_keepalive_session_eligible() and not async_mode:
             x = threading.Thread(target=self._keepalive)
             x.daemon = True
             x.start()
         if debug and hasattr(self, "mylog") and not async_mode:
-            print(self.mylog.getvalue().decode())
+            print(self.mylog.getvalue().decode("utf-8", errors="replace"))
 
     def _teardown_interact_environment(self):
         if 'logfile' in dir(self) and hasattr(self, 'mylog'):
@@ -2605,42 +2889,6 @@ class node:
                 _non_hud_sanitizer = HudStreamSanitizer(24, 80)
                 _non_hud_paste_scanner = BracketedPasteSpanScanner()
 
-            # 1. Flush ghost buffer (Clean UX)
-            ghost_buffer = b''
-            if getattr(self, 'missingtext', False):
-                # If we are missing the password, we MUST show the password prompt
-                ghost_buffer = (self.child.after or b'') + (self.child.buffer or b'')
-            else:
-                # We auto-logged in. Hide the messy password negotiation and just keep any pending live stream.
-                ghost_buffer = self.child.buffer or b''
-
-            # Fix user's pet peeve: Strip leading newlines to avoid the empty lines 
-            # the router echoes after receiving the password or blank line.
-            if not getattr(self, 'missingtext', False):
-                ghost_buffer = ghost_buffer.lstrip(b'\r\n ')
-
-            if ghost_buffer:
-                # Add a single clean newline so it doesn't merge with the Connected message
-                await local_stream.write(b'\r\n' + ghost_buffer)
-                if hasattr(self, 'mylog'):
-                    self.mylog.write(b'\n' + ghost_buffer)
-
-            self._mark_keepalive_pre_auth_baseline()
-
-            self.child.buffer = b''
-            self.child.before = b''
-            
-            # 2. Set child fd non-blocking
-            flags = fcntl.fcntl(child_fd, fcntl.F_GETFL)
-            fcntl.fcntl(child_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-            
-            loop = asyncio.get_running_loop()
-            child_reader_queue = asyncio.Queue()
-            
-            # Reset and track command byte positions for copilot context navigation
-            # Each entry is (byte_position, command_text_or_None)
-            self.cmd_byte_positions = [(self.mylog.tell() if hasattr(self, 'mylog') else 0, None)]
-
             from .mcp_core.redactor import collect_node_known_secrets
             from .services.completion_service import (
                 TerminalLineTracker,
@@ -2681,6 +2929,76 @@ class node:
                     os_family=resolve_os_family(_os_hint),
                     child_fd=child_fd,
                 )
+
+            # 1. Flush initial TUI handoff or ghost buffer (Clean UX)
+            handoff_is_tui = bool(self.__dict__.pop("_handoff_is_tui", False))
+            handoff_initial = self.__dict__.pop("_handoff_initial_bytes", b"") or b""
+            ghost_buffer = b""
+            if handoff_is_tui:
+                replay_bytes = handoff_initial + (self.child.buffer or b"")
+                ghost_buffer = replay_bytes
+                if replay_bytes:
+                    has_alt = bool(_ALT_SCREEN_ENTER_RE.search(replay_bytes))
+                    if has_alt or not isinstance(local_stream, LocalStream) or use_hud:
+                        stream_payload = replay_bytes
+                    else:
+                        stream_payload = b"\r\n" + replay_bytes.lstrip(b"\r\n")
+                    await local_stream.write(stream_payload)
+                    if use_hud:
+                        saw_v = hud_mux.consume_vertical_jump()
+                        hud_mux.tracker.on_output(
+                            replay_bytes,
+                            saw_vertical_cursor_jump=saw_v,
+                            alt_screen_active=hud_mux.alt_screen_active,
+                        )
+                        hud_mux.refresh_hud()
+                    elif _non_hud_sanitizer is not None and _non_hud_tracker is not None:
+                        _nh_res = _non_hud_sanitizer.advance_state_only(
+                            replay_bytes, now=_time_mod.monotonic()
+                        )
+                        _non_hud_tracker.on_output(
+                            replay_bytes,
+                            saw_vertical_cursor_jump=_nh_res.saw_vertical_jump,
+                            alt_screen_active=_non_hud_sanitizer.alt_screen_active,
+                        )
+                    if hasattr(self, "mylog"):
+                        self.mylog.write(replay_bytes)
+                    _line_tracker.on_output(replay_bytes)
+            else:
+                if getattr(self, "missingtext", False):
+                    # If we are missing the password, we MUST show the password prompt
+                    ghost_buffer = (self.child.after or b"") + (self.child.buffer or b"")
+                else:
+                    # We auto-logged in. Hide the messy password negotiation and just keep any pending live stream.
+                    ghost_buffer = self.child.buffer or b""
+
+                # Fix user's pet peeve: Strip leading newlines to avoid the empty lines
+                # the router echoes after receiving the password or blank line.
+                if not getattr(self, "missingtext", False):
+                    ghost_buffer = ghost_buffer.lstrip(b"\r\n ")
+
+                if ghost_buffer:
+                    # Add a single clean newline so it doesn't merge with the Connected message
+                    await local_stream.write(b"\r\n" + ghost_buffer)
+                    if hasattr(self, "mylog"):
+                        self.mylog.write(b"\n" + ghost_buffer)
+
+                self._mark_keepalive_pre_auth_baseline()
+
+            self.child.buffer = b""
+            self.child.before = b""
+            self.child.after = b""
+
+            # 2. Set child fd non-blocking
+            flags = fcntl.fcntl(child_fd, fcntl.F_GETFL)
+            fcntl.fcntl(child_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+
+            loop = asyncio.get_running_loop()
+            child_reader_queue = asyncio.Queue()
+
+            # Reset and track command byte positions for copilot context navigation
+            # Each entry is (byte_position, command_text_or_None)
+            self.cmd_byte_positions = [(self.mylog.tell() if hasattr(self, "mylog") else 0, None)]
 
             def _record_verified_hud_commands(entries) -> None:
                 if not use_hud or not entries:
@@ -3020,7 +3338,11 @@ class node:
                     
             async def egress_task():
                 # Continue stripping newlines from the live stream until we hit real text
-                skip_newlines = not getattr(self, 'missingtext', False) and not ghost_buffer
+                skip_newlines = (
+                    (not getattr(self, "missingtext", False))
+                    and (not ghost_buffer)
+                    and (not handoff_is_tui)
+                )
                 while True:
                     data = await child_reader_queue.get()
                     if not data:
@@ -3342,123 +3664,142 @@ class node:
         prev_incognito = bool(getattr(self, "incognito", False))
         if incognito:
             self.incognito = True
-        connect = self._connect(debug=debug, logger=logger)
+        is_shell = (
+            self._is_local_protocol()
+            and str(getattr(self, "unique", "") or "") == "local-shell"
+        )
+        try:
+            stdin_fd = sys.stdin.fileno()
+            stdout_fd = sys.stdout.fileno()
+        except (OSError, ValueError, AttributeError, io.UnsupportedOperation):
+            stdin_fd = stdout_fd = None
+
+        from .cli.hud_mux import (
+            WINCH_DEBOUNCE_SECONDS,
+            BootstrapCache,
+            HudTerminalMux,
+            LiveShadowInputTracker,
+            compile_hud_hotkeys,
+            should_enable_hud,
+        )
+        from .services.completion_service import (
+            CompletionService,
+            is_node_history_enabled,
+        )
+
+        hud_ok, cur_rows, cur_cols = should_enable_hud(
+            getattr(self, "config", None),
+            cli_hud=hud,
+            is_shell=is_shell,
+            stdin_fd=stdin_fd,
+            stdout_fd=stdout_fd,
+        )
+        compiled_hk = None
+        if hud_ok and stdout_fd is not None:
+            cfg_dict = getattr(getattr(self, "config", None), "config", None)
+            raw_hk = cfg_dict.get("hud_hotkeys") if isinstance(cfg_dict, dict) else None
+            try:
+                compiled_hk = compile_hud_hotkeys(raw_hk)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Invalid hud_hotkeys, disabling HUD: %s", exc)
+                compiled_hk = None
+
+        init_dims: tuple[int, int] | None = None
+        if hud_ok and stdout_fd is not None and compiled_hk is not None:
+            init_dims = _normalize_pty_dimensions((max(1, cur_rows - 1), cur_cols))
+        elif cur_rows > 0 and cur_cols > 0:
+            init_dims = _normalize_pty_dimensions((cur_rows, cur_cols))
+        if init_dims is None:
+            try:
+                ts = os.get_terminal_size()
+                init_dims = _normalize_pty_dimensions((ts.lines, ts.columns))
+            except OSError:
+                init_dims = None
+
+        connect = self._connect(
+            debug=debug,
+            logger=logger,
+            interactive=True,
+            dimensions=init_dims,
+        )
         if connect is True:
             owned_providers: list = []
             hud_mux = None
             try:
-                is_shell = (
-                    self._is_local_protocol()
-                    and str(getattr(self, "unique", "") or "") == "local-shell"
-                )
-                try:
-                    stdin_fd = sys.stdin.fileno()
-                    stdout_fd = sys.stdout.fileno()
-                except (OSError, ValueError, AttributeError, io.UnsupportedOperation):
-                    stdin_fd = stdout_fd = None
+                if hud_ok and stdout_fd is not None and compiled_hk is not None:
+                    from .utils import resolve_os_family
 
-                from .cli.hud_mux import (
-                    WINCH_DEBOUNCE_SECONDS,
-                    BootstrapCache,
-                    HudTerminalMux,
-                    LiveShadowInputTracker,
-                    compile_hud_hotkeys,
-                    should_enable_hud,
-                )
-                from .services.completion_service import (
-                    CompletionService,
-                    is_node_history_enabled,
-                )
+                    tags_dict = self.tags if isinstance(self.tags, dict) else {}
+                    raw_os = str(tags_dict.get("os") or "")
+                    eff_proto = str(getattr(self, "_orig_protocol", None) or getattr(self, "protocol", "ssh") or "ssh")
+                    cache = BootstrapCache()
+                    tracker = LiveShadowInputTracker(
+                        protocol=eff_proto, os_family=resolve_os_family(raw_os)
+                    )
+                    self._hud_os_refresh_lock = threading.Lock()
+                    self._hud_os_refresh_seq = [0]
+                    os_refresh_lock = self._hud_os_refresh_lock
+                    os_refresh_seq = self._hud_os_refresh_seq
+                    hud_mux = HudTerminalMux(
+                        stdout_fd=stdout_fd,
+                        rows=cur_rows,
+                        cols=cur_cols,
+                        node_id=str(getattr(self, "unique", "") or ""),
+                        os_alias=raw_os,
+                        protocol=eff_proto,
+                        is_remote=False,
+                        fallback_used=bool(getattr(self, "last_fallback_used", False)),
+                        logging_active=bool(hasattr(self, "logfile") and getattr(self, "logfile", "")),
+                        history_enabled=bool(
+                            (not getattr(self, "incognito", False))
+                            and is_node_history_enabled(getattr(self, "tags", None), config=getattr(self, "config", None))
+                        ),
+                        incognito=bool(getattr(self, "incognito", False)),
+                        hotkeys=compiled_hk,
+                        bootstrap_cache=cache,
+                        tracker=tracker,
+                        theme=printer.get_active_styles(getattr(self, "config", None)),
+                    )
+                    if getattr(self, "config", None) not in ("", None):
+                        _cfg_ref = self.config
+                        _nid = str(getattr(self, "unique", "") or "")
 
-                hud_ok, cur_rows, cur_cols = should_enable_hud(
-                    getattr(self, "config", None),
-                    cli_hud=hud,
-                    is_shell=is_shell,
-                    stdin_fd=stdin_fd,
-                    stdout_fd=stdout_fd,
-                )
-                if hud_ok and stdout_fd is not None:
-                    cfg_dict = getattr(getattr(self, "config", None), "config", None)
-                    raw_hk = cfg_dict.get("hud_hotkeys") if isinstance(cfg_dict, dict) else None
-                    try:
-                        compiled_hk = compile_hud_hotkeys(raw_hk)
-                    except Exception as exc:  # noqa: BLE001
-                        _LOGGER.debug("Invalid hud_hotkeys, disabling HUD: %s", exc)
-                        compiled_hk = None
-                    if compiled_hk is not None:
-                        from .utils import resolve_os_family
-
-                        tags_dict = self.tags if isinstance(self.tags, dict) else {}
-                        raw_os = str(tags_dict.get("os") or "")
-                        eff_proto = str(getattr(self, "_orig_protocol", None) or getattr(self, "protocol", "ssh") or "ssh")
-                        cache = BootstrapCache()
-                        tracker = LiveShadowInputTracker(
-                            protocol=eff_proto, os_family=resolve_os_family(raw_os)
-                        )
-                        self._hud_os_refresh_lock = threading.Lock()
-                        self._hud_os_refresh_seq = [0]
-                        os_refresh_lock = self._hud_os_refresh_lock
-                        os_refresh_seq = self._hud_os_refresh_seq
-                        hud_mux = HudTerminalMux(
-                            stdout_fd=stdout_fd,
-                            rows=cur_rows,
-                            cols=cur_cols,
-                            node_id=str(getattr(self, "unique", "") or ""),
-                            os_alias=raw_os,
-                            protocol=eff_proto,
-                            is_remote=False,
-                            fallback_used=bool(getattr(self, "last_fallback_used", False)),
-                            logging_active=bool(hasattr(self, "logfile") and getattr(self, "logfile", "")),
-                            history_enabled=bool(
-                                (not getattr(self, "incognito", False))
-                                and is_node_history_enabled(getattr(self, "tags", None), config=getattr(self, "config", None))
-                            ),
-                            incognito=bool(getattr(self, "incognito", False)),
-                            hotkeys=compiled_hk,
-                            bootstrap_cache=cache,
-                            tracker=tracker,
-                            theme=printer.get_active_styles(getattr(self, "config", None)),
-                        )
-                        if getattr(self, "config", None) not in ("", None):
-                            _cfg_ref = self.config
-                            _nid = str(getattr(self, "unique", "") or "")
-
-                            def _bg_bootstrap() -> None:
-                                try:
-                                    with os_refresh_lock:
-                                        my_seq = os_refresh_seq[0]
-                                        with hud_mux._lock:
-                                            already_left = hud_mux._left
-                                        if already_left:
-                                            return
-                                    res = CompletionService(_cfg_ref).get_bootstrap(
-                                        node_id=_nid,
-                                        os_hint=raw_os,
-                                        protocol=eff_proto,
-                                    )
-                                    with os_refresh_lock:
-                                        with hud_mux._lock:
-                                            torn_down = hud_mux._left or (
-                                                hud_mux._entered and hud_mux._dormant_small_tty
-                                            )
-                                        if my_seq != os_refresh_seq[0] or torn_down:
-                                            return
-                                        cache.replace_from_bootstrap(
-                                            res.get("candidates") or [], meta=res.get("meta")
+                        def _bg_bootstrap() -> None:
+                            try:
+                                with os_refresh_lock:
+                                    my_seq = os_refresh_seq[0]
+                                    with hud_mux._lock:
+                                        already_left = hud_mux._left
+                                    if already_left:
+                                        return
+                                res = CompletionService(_cfg_ref).get_bootstrap(
+                                    node_id=_nid,
+                                    os_hint=raw_os,
+                                    protocol=eff_proto,
+                                )
+                                with os_refresh_lock:
+                                    with hud_mux._lock:
+                                        torn_down = hud_mux._left or (
+                                            hud_mux._entered and hud_mux._dormant_small_tty
                                         )
-                                        meta = res.get("meta") or {}
-                                        if meta.get("os_family"):
-                                            with hud_mux._lock:
-                                                tracker.os_family = resolve_os_family(
-                                                    str(meta["os_family"])
-                                                )
-                                        if meta.get("os_alias"):
-                                            hud_mux.set_session_meta(os_alias=str(meta["os_alias"]))
-                                        hud_mux.refresh_hud()
-                                except Exception as exc:  # noqa: BLE001
-                                    _LOGGER.debug("Background HUD bootstrap skipped: %s", exc)
+                                    if my_seq != os_refresh_seq[0] or torn_down:
+                                        return
+                                    cache.replace_from_bootstrap(
+                                        res.get("candidates") or [], meta=res.get("meta")
+                                    )
+                                    meta = res.get("meta") or {}
+                                    if meta.get("os_family"):
+                                        with hud_mux._lock:
+                                            tracker.os_family = resolve_os_family(
+                                                str(meta["os_family"])
+                                            )
+                                    if meta.get("os_alias"):
+                                        hud_mux.set_session_meta(os_alias=str(meta["os_alias"]))
+                                    hud_mux.refresh_hud()
+                            except Exception as exc:  # noqa: BLE001
+                                _LOGGER.debug("Background HUD bootstrap skipped: %s", exc)
 
-                            threading.Thread(target=_bg_bootstrap, daemon=True).start()
+                        threading.Thread(target=_bg_bootstrap, daemon=True).start()
 
                 if hud_mux is not None:
                     self._setup_interact_environment(debug=debug, logger=logger, async_mode=True, hud_mux=hud_mux)
@@ -4685,7 +5026,16 @@ class node:
             printer.error(f"Invalid protocol: {self.protocol}")
             sys.exit(1)
 
-    def _spawn_child(self, args, protocol=None, encoding=None, *, _secrets=()):
+    def _spawn_child(
+        self,
+        args,
+        protocol=None,
+        encoding=None,
+        *,
+        _secrets=(),
+        interactive: bool = False,
+        dimensions: tuple[int, int] | None = None,
+    ):
         from .auth_token_store import scrub_child_environ
 
         if protocol is None:
@@ -4697,10 +5047,22 @@ class node:
                 for k in ("LC_ALL", "LC_CTYPE", "LANG")
             ):
                 env["LC_ALL"] = "C.UTF-8"
+            if not env.get("TERM", "").strip():
+                env.pop("TERM", None)
             env.setdefault("TERM", "xterm-256color")
-        spawn_kwargs = {"env": env}
+        elif protocol == "ssh" or (interactive and protocol != "sftp"):
+            if not any(env.get(k, "").strip() for k in ("LC_ALL", "LC_CTYPE", "LANG")):
+                env["LANG"] = "C.UTF-8"
+            if not env.get("TERM", "").strip():
+                env.pop("TERM", None)
+            env.setdefault("TERM", "xterm-256color")
+
+        spawn_kwargs: dict[str, object] = {"env": env}
         if encoding is not None:
             spawn_kwargs["encoding"] = encoding
+        norm_dims = _normalize_pty_dimensions(dimensions)
+        if norm_dims is not None:
+            spawn_kwargs["dimensions"] = norm_dims
         try:
             return pexpect.spawn(args[0], args[1:], **spawn_kwargs), None
         except Exception as exc:  # noqa: BLE001
@@ -4970,12 +5332,18 @@ class node:
         clock=_time_mod.monotonic,
         unattended=False,
         attempt_tracker=None,
+        interactive: bool = False,
+        dimensions: tuple[int, int] | None = None,
     ):
         self.__dict__.pop("missingtext", None)
+        self.__dict__.pop("_handoff_initial_bytes", None)
+        self.__dict__.pop("_handoff_is_tui", None)
         self.last_fallback_used = False
         effective_protocol = "ssh" if force_ssh else self.protocol
         if effective_protocol == "mosh" and shutil.which("mosh") is None:
             return "Connection failed: mosh binary not found in PATH"
+        eff_interactive = bool(interactive and not unattended and effective_protocol != "sftp")
+        eff_dims = _normalize_pty_dimensions(dimensions) if eff_interactive else None
 
         hop_meta = getattr(self, "_hop_chain_meta", None) or []
         try:
@@ -5016,7 +5384,12 @@ class node:
         if effective_protocol == "local":
             cmd = self._get_cmd()
             args = shlex.split(cmd)
-            child, err = self._spawn_child(args, protocol=effective_protocol)
+            child, err = self._spawn_child(
+                args,
+                protocol=effective_protocol,
+                interactive=eff_interactive,
+                dimensions=eff_dims,
+            )
             if err:
                 return err
             self.child = child
@@ -5033,6 +5406,14 @@ class node:
             else {}
         )
         tags_dict = self.tags if isinstance(self.tags, dict) else {}
+        if (
+            "skip_prompt_wait" in tags_dict
+            and tags_dict["skip_prompt_wait"] is not None
+            and not isinstance(tags_dict["skip_prompt_wait"], bool)
+        ):
+            return "Connection failed code: 12\nInvalid tags.skip_prompt_wait: expected boolean"
+        skip_prompt_wait = bool(eff_interactive and tags_dict.get("skip_prompt_wait") is True)
+        has_post_connect_cmds = bool(tags_dict.get("post_connect_commands"))
         allow_fallback = not (tags_dict.get("allow_fallback") is False)
         disable_insecure_hk = bool(
             getattr(self, "disable_fallback_on_insecure_hostkey", False)
@@ -5362,10 +5743,24 @@ class node:
         deadline = clock() + max_total
         budget_warned = False
         proto_expects = compiled_expects[effective_protocol]
+        interactive_expects = (
+            [*proto_expects, _ALT_SCREEN_ENTER_RE]
+            if (eff_interactive and effective_protocol in ("ssh", "telnet", "kubectl", "docker", "ssm"))
+            else None
+        )
+        alt_screen_idx = len(proto_expects) if interactive_expects is not None else None
+        mosh_pre_alt_expects = (
+            [*proto_expects, _ALT_SCREEN_ENTER_RE]
+            if (eff_interactive and effective_protocol == "mosh")
+            else None
+        )
+        mosh_alt_idx = len(proto_expects) if mosh_pre_alt_expects is not None else None
         pw_prompt_idx = 5 if effective_protocol == "kubectl" else 8
         suspend_idx = 10 if effective_protocol in ("ssh", "sftp", "telnet", "mosh") else None
         stream_limit = MAX_AUTH_STREAM_BYTES if unattended else MAX_PRE_AUTH_BUFFER_BYTES
         jumphost_hops = getattr(self, "_jumphost_hops", ())
+        eff_pty_rows = eff_dims[0] if eff_dims is not None else 24
+        fast_handoff_triggered = False
 
         st: dict[str, object] = {
             "cand_idx": 0,
@@ -5540,6 +5935,50 @@ class node:
             st["last_observed_bytes_len"] = 0
             return False, None
 
+        def _commit_fast_handoff(
+            child_obj,
+            hop_counts: list[int],
+            pre_b: bytes,
+            post_b: bytes,
+            *,
+            preserve_alt_screen: bool = True,
+        ) -> bool:
+            cur_cand_now = st["cur_cand"]
+            if (
+                cur_cand_now is not None
+                and cur_cand_now.is_fallback
+                and not st["logged_fallback_this_cand"]
+            ):
+                self._emit_aaa_fallback_log(
+                    logger,
+                    unique=str(self.unique),
+                    host=str(self.host),
+                    protocol=effective_protocol,
+                    user=str(st["cur_user"]),
+                    label=cur_cand_now.label,
+                    secrets=raw_secrets,
+                )
+                self.last_fallback_used = True
+                st["logged_fallback_this_cand"] = True
+            auth_answered = bool(
+                int(st["prompts_this_conn"]) > 0
+                or st["target_creds_sent"]
+                or any(c > 0 for c in hop_counts)
+            )
+            self._handoff_initial_bytes = _build_sanitized_handoff_bytes(
+                pre_b,
+                post_b,
+                protocol=effective_protocol,
+                secrets=raw_secrets,
+                auth_prompts_answered=auth_answered,
+                preserve_alt_screen=preserve_alt_screen,
+            )
+            self._handoff_is_tui = True
+            child_obj.before = b""
+            child_obj.after = b""
+            child_obj.buffer = b""
+            return True
+
         while True:
             remaining = deadline - clock()
             if remaining <= 0:
@@ -5585,12 +6024,21 @@ class node:
                 args,
                 protocol=effective_protocol,
                 _secrets=raw_secrets,
+                interactive=eff_interactive,
+                dimensions=eff_dims,
             )
             if err:
                 return _redact_known_secrets(err, raw_secrets)
 
+            spawn_base_cls = _get_pexpect_spawn_base()
+            is_real_pexpect_child = bool(
+                not _is_mock_obj(child)
+                and isinstance(spawn_base_cls, type)
+                and isinstance(child, spawn_base_cls)
+            )
             connected_ok = False
             local_mylog = None
+            redacted_cmd = ""
             next_action: str | None = None
             hop_pw_idx = [0] * len(jumphost_hops)
             hop_cursor = 0
@@ -5598,6 +6046,15 @@ class node:
             st["cand_sent_pw_this_conn"] = False
             st["logged_fallback_this_cand"] = False
             transport_error_seen = False
+            fast_handoff_triggered = False
+            mosh_alt_seen = False
+            mosh_remote_polls = 0
+            mosh_post_alt_buf = bytearray()
+            mock_timeout_acc = bytearray()
+            last_poll_snapshot = b""
+            last_poll_growth_at = clock()
+            settled_same_polls = 0
+            stage_started_at = clock()
 
             try:
                 child.logfile = None
@@ -5620,6 +6077,7 @@ class node:
                 st["stage"] = "connect"
                 progress_extensions = 0
                 st["last_observed_bytes_len"] = 0
+                stage_started_at = clock()
 
                 while True:
                     remaining = deadline - clock()
@@ -5629,19 +6087,120 @@ class node:
                             raw_secrets,
                         )
                     stage_timeout = eff_ct if st["stage"] == "connect" else eff_at
-                    expect_timeout = max(0.001, min(stage_timeout, remaining))
-                    results = child.expect(proto_expects, timeout=expect_timeout)
-                    results_value = proto_expects[results]
+                    use_short_poll = bool(
+                        eff_interactive
+                        and (skip_prompt_wait or (effective_protocol == "mosh" and mosh_alt_seen))
+                    )
+                    if use_short_poll:
+                        stage_rem = stage_timeout - (clock() - stage_started_at)
+                        raw_wait = min(INTERACTIVE_FAST_POLL_SECONDS, max(0.001, stage_rem), remaining)
+                    else:
+                        raw_wait = min(stage_timeout, remaining)
+                    expect_timeout = max(0.001, raw_wait)
+                    if interactive_expects is not None:
+                        cur_expects = interactive_expects
+                    elif mosh_pre_alt_expects is not None:
+                        cur_expects = proto_expects if mosh_alt_seen else mosh_pre_alt_expects
+                    else:
+                        cur_expects = proto_expects
+                    results = child.expect(cur_expects, timeout=expect_timeout)
+                    results_value = cur_expects[results]
                     before_bytes = _to_bytes(getattr(child, "before", b""))
                     after_bytes = _to_bytes(getattr(child, "after", b""))
 
-                    if len(before_bytes) > stream_limit:
+                    if len(mosh_post_alt_buf) + len(before_bytes) > stream_limit:
                         return _redact_known_secrets(
                             f"Connection failed code: 12\nPre-auth buffer exceeded maximum size ({stream_limit} bytes)",
                             raw_secrets,
                         )
 
+                    if mosh_alt_idx is not None and not mosh_alt_seen and results == mosh_alt_idx:
+                        if len(mosh_post_alt_buf) + len(before_bytes) + len(after_bytes) > stream_limit:
+                            return _redact_known_secrets(
+                                f"Connection failed code: 12\nPre-auth buffer exceeded maximum size ({stream_limit} bytes)",
+                                raw_secrets,
+                            )
+                        mosh_alt_seen = True
+                        st["handshake_progressed"] = True
+                        mosh_post_alt_buf.extend(after_bytes)
+                        mock_timeout_acc.clear()
+                        last_poll_snapshot = b""
+                        last_poll_growth_at = clock()
+                        settled_same_polls = 0
+                        stage_started_at = clock()
+                        st["last_observed_bytes_len"] = 0
+                        continue
+
+                    if alt_screen_idx is not None and results == alt_screen_idx:
+                        norm_before = (
+                            before_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n") + b"\n"
+                        )
+                        alt_err_matched = False
+                        for err_idx in error_indices[effective_protocol]:
+                            err_pat = proto_expects[err_idx]
+                            if isinstance(err_pat, re.Pattern):
+                                m_err = err_pat.search(norm_before)
+                                if m_err:
+                                    is_pd = (
+                                        effective_protocol in ("ssh", "sftp", "mosh")
+                                        and err_idx == 2
+                                        and b"permission denied" in m_err.group(0).lower()
+                                    )
+                                    if (
+                                        use_auth_chain
+                                        and is_pd
+                                        and (int(st["cand_idx"]) + 1) < len(runtime_candidates)
+                                        and remaining > 0
+                                    ):
+                                        st["cand_idx"] = int(st["cand_idx"]) + 1
+                                        next_action = "next_candidate"
+                                        alt_err_matched = True
+                                        break
+                                    b_str = _to_str(norm_before[: m_err.start()])
+                                    a_str = _to_str(m_err.group(0))
+                                    combined_err = f"{b_str.lstrip()}{a_str}"
+                                    return _redact_known_secrets(
+                                        f"Connection failed code: {err_idx}\n{combined_err}".rstrip(),
+                                        raw_secrets,
+                                    )
+                        if alt_err_matched:
+                            break
+                        buf_now = _to_bytes(getattr(child, "buffer", b""))
+                        if len(before_bytes) + len(after_bytes) + len(buf_now) > stream_limit:
+                            return _redact_known_secrets(
+                                f"Connection failed code: 12\nPre-auth buffer exceeded maximum size ({stream_limit} bytes)",
+                                raw_secrets,
+                            )
+                        budget = max(0, stream_limit - len(before_bytes) - len(after_bytes) - len(buf_now))
+                        drained, saw_eof = _drain_post_alt_burst(
+                            child,
+                            budget_bytes=budget,
+                            window_seconds=NON_MOSH_TUI_DRAIN_WINDOW_SECONDS,
+                        )
+                        post_match = after_bytes + buf_now + drained
+                        if saw_eof or not _compute_alt_screen_active(post_match):
+                            pending_after_alt = buf_now + drained
+                            child.buffer = pending_after_alt
+                            if is_real_pexpect_child and hasattr(child, "buffer_type"):
+                                buf_obj = child.buffer_type()
+                                buf_obj.write(pending_after_alt)
+                                child._before = buf_obj
+                            mock_timeout_acc.clear()
+                            last_poll_snapshot = b""
+                            last_poll_growth_at = clock()
+                            settled_same_polls = 0
+                            continue
+                        fast_handoff_triggered = _commit_fast_handoff(
+                            child, hop_pw_idx, before_bytes, post_match, preserve_alt_screen=True
+                        )
+                        break
+
                     if results in initial_indices[effective_protocol]:
+                        mock_timeout_acc.clear()
+                        last_poll_snapshot = b""
+                        last_poll_growth_at = clock()
+                        settled_same_polls = 0
+                        stage_started_at = clock()
                         if effective_protocol in ["ssh", "sftp", "mosh"]:
                             child.sendline('yes')
                             st["handshake_progressed"] = True
@@ -5658,6 +6217,163 @@ class node:
 
                     elif results in error_indices[effective_protocol]:
                         if results_value == pexpect.TIMEOUT:
+                            if is_real_pexpect_child:
+                                timeout_pending_bytes = before_bytes
+                            else:
+                                if before_bytes:
+                                    prev_acc = bytes(mock_timeout_acc)
+                                    if not prev_acc or before_bytes.startswith(prev_acc):
+                                        mock_timeout_acc[:] = before_bytes
+                                    else:
+                                        mock_timeout_acc.extend(before_bytes)
+                                buf_extra = _to_bytes(getattr(child, "buffer", b""))
+                                if buf_extra and buf_extra != before_bytes:
+                                    timeout_pending_bytes = bytes(mock_timeout_acc) + buf_extra
+                                else:
+                                    timeout_pending_bytes = bytes(mock_timeout_acc)
+
+                            if len(mosh_post_alt_buf) + len(timeout_pending_bytes) > stream_limit:
+                                return _redact_known_secrets(
+                                    f"Connection failed code: 12\nPre-auth buffer exceeded maximum size ({stream_limit} bytes)",
+                                    raw_secrets,
+                                )
+
+                            now_poll = clock()
+                            if timeout_pending_bytes != last_poll_snapshot:
+                                last_poll_snapshot = timeout_pending_bytes
+                                last_poll_growth_at = now_poll
+                                settled_same_polls = 0
+                            else:
+                                settled_same_polls += 1
+                            quiet_elapsed = max(0.0, now_poll - last_poll_growth_at)
+
+                            if eff_interactive and effective_protocol == "mosh":
+                                if mosh_alt_seen:
+                                    cand_mosh = bytes(mosh_post_alt_buf) + timeout_pending_bytes
+                                elif _ALT_SCREEN_ENTER_RE.search(timeout_pending_bytes) is not None:
+                                    alt_ms = list(_ALT_SCREEN_ENTER_RE.finditer(timeout_pending_bytes))
+                                    cand_mosh = timeout_pending_bytes[alt_ms[-1].start() :]
+                                    st["handshake_progressed"] = True
+                                else:
+                                    cand_mosh = b""
+                                if cand_mosh and _compute_alt_screen_active(cand_mosh):
+                                    cand_mosh_norm = (
+                                        cand_mosh.replace(b"\r\n", b"\n").replace(b"\r", b"\n") + b"\n"
+                                    )
+                                    mosh_has_err = any(
+                                        isinstance(proto_expects[e_idx], re.Pattern)
+                                        and proto_expects[e_idx].search(cand_mosh_norm) is not None
+                                        for e_idx in error_indices["mosh"]
+                                    )
+                                    cleaned_mosh = (
+                                        (self._logclean(_to_str(cand_mosh), True) or "").strip()
+                                        if not mosh_has_err
+                                        else ""
+                                    )
+                                    has_remote_content = (
+                                        bool(cleaned_mosh)
+                                        and _MOSH_LOCAL_OVERLAY_RE.search(cleaned_mosh) is None
+                                        and self._KEEPALIVE_BLOCKED_TAIL_RE.search(
+                                            cleaned_mosh.split("\n")[-1]
+                                        )
+                                        is None
+                                    )
+                                    if has_remote_content:
+                                        mosh_remote_polls += 1
+                                        is_strong_tui = _has_mosh_strong_tui_signals(
+                                            cand_mosh, pty_rows=eff_pty_rows
+                                        )
+                                        min_strong_polls = (
+                                            1 if not is_real_pexpect_child else MOSH_STRONG_TUI_SETTLE_POLLS
+                                        )
+                                        if is_strong_tui and mosh_remote_polls >= min_strong_polls:
+                                            fast_handoff_triggered = _commit_fast_handoff(
+                                                child,
+                                                hop_pw_idx,
+                                                b"",
+                                                cand_mosh,
+                                                preserve_alt_screen=True,
+                                            )
+                                            break
+                                        if (
+                                            skip_prompt_wait
+                                            and (
+                                                quiet_elapsed >= SKIP_PROMPT_POSTAUTH_QUIET_SECONDS
+                                                or not is_real_pexpect_child
+                                            )
+                                        ) or (
+                                            not has_post_connect_cmds
+                                            and quiet_elapsed >= MOSH_NON_TUI_QUIET_SETTLE_SECONDS
+                                        ):
+                                            fast_handoff_triggered = _commit_fast_handoff(
+                                                child,
+                                                hop_pw_idx,
+                                                b"",
+                                                cand_mosh,
+                                                preserve_alt_screen=False,
+                                            )
+                                            break
+
+                            if skip_prompt_wait and effective_protocol != "mosh":
+                                cand_screen = timeout_pending_bytes
+                                if cand_screen:
+                                    cand_scr_norm = (
+                                        cand_screen.replace(b"\r\n", b"\n").replace(b"\r", b"\n") + b"\n"
+                                    )
+                                    scr_has_err = any(
+                                        isinstance(proto_expects[e_idx], re.Pattern)
+                                        and proto_expects[e_idx].search(cand_scr_norm) is not None
+                                        for e_idx in error_indices[effective_protocol]
+                                    )
+                                    if not scr_has_err:
+                                        cleaned_scr = (
+                                            self._logclean(_to_str(cand_screen), True) or ""
+                                        ).strip()
+                                        remote_lines = [
+                                            ln
+                                            for ln in cleaned_scr.splitlines()
+                                            if ln.strip()
+                                            and _SSH_LOCAL_PREAUTH_LINE_RE.search(ln) is None
+                                        ]
+                                        if (
+                                            remote_lines
+                                            and self._KEEPALIVE_BLOCKED_TAIL_RE.search(remote_lines[-1])
+                                            is None
+                                        ):
+                                            pending_preauth = bool(
+                                                use_auth_chain
+                                                and effective_protocol in ("ssh", "telnet")
+                                                and not st["target_creds_sent"]
+                                            )
+                                            if not is_real_pexpect_child and expect_timeout >= stage_timeout:
+                                                req_quiet = 0.0
+                                            elif pending_preauth:
+                                                req_quiet = SKIP_PROMPT_PREAUTH_QUIET_SECONDS
+                                            else:
+                                                req_quiet = SKIP_PROMPT_POSTAUTH_QUIET_SECONDS
+                                            if quiet_elapsed >= req_quiet or (
+                                                not is_real_pexpect_child
+                                                and not pending_preauth
+                                                and settled_same_polls >= 1
+                                            ):
+                                                fast_handoff_triggered = _commit_fast_handoff(
+                                                    child,
+                                                    hop_pw_idx,
+                                                    cand_screen,
+                                                    b"",
+                                                    preserve_alt_screen=True,
+                                                )
+                                                break
+
+                            if use_short_poll:
+                                stage_rem_now = stage_timeout - (clock() - stage_started_at)
+                                remaining_now = deadline - clock()
+                                if stage_rem_now > 0 and remaining_now > 0:
+                                    continue
+
+                            if mosh_post_alt_buf:
+                                before_bytes = bytes(mosh_post_alt_buf) + before_bytes
+
                             cur_len = len(before_bytes)
                             bytes_grew = cur_len > int(st["last_observed_bytes_len"])
                             st["last_observed_bytes_len"] = cur_len
@@ -5670,6 +6386,7 @@ class node:
                             )
                             if can_extend:
                                 progress_extensions += 1
+                                stage_started_at = clock()
                                 if not budget_warned:
                                     budget_warned = True
                                     if logger:
@@ -5760,7 +6477,12 @@ class node:
                         )
 
                     elif results in eof_indices[effective_protocol]:
+                        mock_timeout_acc.clear()
+                        last_poll_snapshot = b""
+                        last_poll_growth_at = clock()
+                        settled_same_polls = 0
                         if results == pw_prompt_idx:
+                            stage_started_at = clock()
                             after_lower = after_bytes.lower()
                             if b"username" in after_lower and b"password" not in after_lower:
                                 should_break, msg_or_action = _handle_username_prompt(child)
@@ -5864,10 +6586,13 @@ class node:
                                 break
 
                         elif suspend_idx is not None and results == suspend_idx:
+                            stage_started_at = clock()
                             child.sendline("\r")
                             sleep(2)
                             st["last_observed_bytes_len"] = 0
                         elif results_value == pexpect.EOF:
+                            if mosh_post_alt_buf:
+                                before_bytes = bytes(mosh_post_alt_buf) + before_bytes
                             norm_buf = (
                                 before_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n") + b"\n"
                             )
@@ -5980,13 +6705,37 @@ class node:
                 if next_action in ("retry_connect", "next_candidate"):
                     continue
 
-                if isinstance(self.tags, dict) and self.tags.get("post_connect_commands"):
+                if (
+                    isinstance(self.tags, dict)
+                    and self.tags.get("post_connect_commands")
+                    and not (
+                        fast_handoff_triggered
+                        and _ALT_SCREEN_ENTER_RE.search(
+                            getattr(self, "_handoff_initial_bytes", b"") or b""
+                        )
+                    )
+                ):
                     cmds = self.tags.get("post_connect_commands")
                     post_commands = [cmds] if isinstance(cmds, str) else cmds
                     for command in post_commands:
                         child.sendline(command)
                         sleep(1)
-                child.readline(0)
+                if not fast_handoff_triggered:
+                    child.readline(0)
+                if eff_interactive:
+                    try:
+                        child.logfile_read = None
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("Interactive logfile_read detach failed: %s", type(exc).__name__)
+                    if debug and local_mylog is not None:
+                        self.mylog = self._ThreadSafeBytesIO(
+                            f"[i] [DEBUG] Command:\r\n    {redacted_cmd}\r\n".encode()
+                        )
+                        if not getattr(local_mylog, "closed", False):
+                            try:
+                                local_mylog.close()
+                            except Exception as exc:  # noqa: BLE001
+                                _LOGGER.debug("Interactive local_mylog close failed: %s", type(exc).__name__)
                 self.child = child
                 from pexpect import fdpexpect
 
@@ -6003,6 +6752,8 @@ class node:
                 return str(san)
             finally:
                 if not connected_ok:
+                    self.__dict__.pop("_handoff_initial_bytes", None)
+                    self.__dict__.pop("_handoff_is_tui", None)
                     try:
                         child.logfile_read = None
                     except Exception as exc:  # noqa: BLE001

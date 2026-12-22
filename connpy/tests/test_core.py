@@ -1453,3 +1453,110 @@ class TestMoshProtocol:
             mock_child2.terminate.assert_called()
             assert "Connection failed code: 18" in res2
             assert "UDP traffic is blocked or unreachable" in res2
+
+    def test_ssh_spawn_child_headless_term_and_utf8_locale_fallback(self):
+        """Headless container envs without TERM/locale get xterm-256color and LANG=C.UTF-8 on ssh."""
+        from connpy.core import node
+
+        n_ssh = node("s1", "10.0.0.1", protocol="ssh")
+        n_mosh = node("m1", "10.0.0.1", protocol="mosh")
+        n_telnet = node("t1", "10.0.0.1", protocol="telnet")
+        n_sftp = node("sf1", "10.0.0.1", protocol="sftp")
+
+        # 1. Completely unset TERM/locale on ssh -> inject TERM and LANG, scrub secrets
+        with patch.dict(
+            os.environ,
+            {
+                "CONNPY_TOKEN": "secret-tok",
+                "CONNPY_JWT_SECRET": "secret-jwt",
+            },
+            clear=True,
+        ), patch("pexpect.spawn") as mock_spawn:
+            mock_spawn.return_value = MagicMock()
+            n_ssh._spawn_child(["ssh", "10.0.0.1"], protocol="ssh")
+            _, kwargs = mock_spawn.call_args
+            env = kwargs["env"]
+            assert env["TERM"] == "xterm-256color"
+            assert env["LANG"] == "C.UTF-8"
+            assert "LC_ALL" not in env
+            assert "CONNPY_TOKEN" not in env
+            assert "CONNPY_JWT_SECRET" not in env
+            assert "dimensions" not in kwargs
+
+        # 2. Empty/whitespace TERM and locale on ssh & mosh -> fallback applied
+        with patch.dict(
+            os.environ,
+            {"TERM": "   ", "LANG": "", "LC_ALL": "  ", "LC_CTYPE": ""},
+            clear=True,
+        ), patch("pexpect.spawn") as mock_spawn:
+            mock_spawn.return_value = MagicMock()
+            n_ssh._spawn_child(["ssh", "10.0.0.1"], protocol="ssh")
+            ssh_env = mock_spawn.call_args[1]["env"]
+            assert ssh_env["TERM"] == "xterm-256color"
+            assert ssh_env["LANG"] == "C.UTF-8"
+
+            n_mosh._spawn_child(["mosh", "10.0.0.1"], protocol="mosh")
+            mosh_env = mock_spawn.call_args[1]["env"]
+            assert mosh_env["TERM"] == "xterm-256color"
+            assert mosh_env["LC_ALL"] == "C.UTF-8"
+
+        # 3. interactive=True applies fallback on telnet, never on sftp
+        with patch.dict(os.environ, {}, clear=True), patch("pexpect.spawn") as mock_spawn:
+            mock_spawn.return_value = MagicMock()
+            n_telnet._spawn_child(["telnet", "10.0.0.1"], protocol="telnet", interactive=True)
+            tel_env = mock_spawn.call_args[1]["env"]
+            assert tel_env["TERM"] == "xterm-256color"
+            assert tel_env["LANG"] == "C.UTF-8"
+
+            n_sftp._spawn_child(["sftp", "10.0.0.1"], protocol="sftp", interactive=True)
+            sftp_env = mock_spawn.call_args[1]["env"]
+            assert "TERM" not in sftp_env
+            assert "LANG" not in sftp_env
+
+    def test_spawn_child_preserves_custom_term_and_non_utf8_locale_on_ssh(self):
+        """Explicit TERM is preserved for ssh/mosh; explicit non-UTF-8 locale is preserved on ssh."""
+        from connpy.core import node
+
+        n_ssh = node("s1", "10.0.0.1", protocol="ssh")
+        n_mosh = node("m1", "10.0.0.1", protocol="mosh")
+
+        with patch.dict(
+            os.environ,
+            {"TERM": "vt100", "LC_ALL": "C", "LANG": "en_US.ISO-8859-1"},
+            clear=True,
+        ), patch("pexpect.spawn") as mock_spawn:
+            mock_spawn.return_value = MagicMock()
+            n_ssh._spawn_child(["ssh", "10.0.0.1"], protocol="ssh")
+            ssh_env = mock_spawn.call_args[1]["env"]
+            assert ssh_env["TERM"] == "vt100"
+            assert ssh_env["LC_ALL"] == "C"
+            assert ssh_env["LANG"] == "en_US.ISO-8859-1"
+
+            n_mosh._spawn_child(["mosh", "10.0.0.1"], protocol="mosh")
+            mosh_env = mock_spawn.call_args[1]["env"]
+            assert mosh_env["TERM"] == "vt100"
+            assert mosh_env["LC_ALL"] == "C.UTF-8"
+
+    def test_spawn_child_dimensions_forwarding_and_invalid_counterexamples(self):
+        """Valid (rows, cols) forwards dimensions to pexpect.spawn; invalid values omit it."""
+        from connpy.core import node
+
+        n = node("s1", "10.0.0.1", protocol="ssh")
+        with patch("pexpect.spawn") as mock_spawn:
+            mock_spawn.return_value = MagicMock()
+            n._spawn_child(["ssh", "10.0.0.1"], protocol="ssh", dimensions=(52, 118))
+            assert mock_spawn.call_args[1]["dimensions"] == (52, 118)
+
+            for bad_dims in [
+                (0, 80),
+                (-1, 80),
+                (True, 80),
+                (70000, 80),
+                (24, 0),
+                (24, 70000),
+                ("24", 80),
+                (24,),
+                None,
+            ]:
+                n._spawn_child(["ssh", "10.0.0.1"], protocol="ssh", dimensions=bad_dims)
+                assert "dimensions" not in mock_spawn.call_args[1]

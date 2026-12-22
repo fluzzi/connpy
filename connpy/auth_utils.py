@@ -115,6 +115,7 @@ _NON_SECRET_KEYS: frozenset[str] = frozenset({
     "allow_fallback",
     "allow_ambiguous_single_hop_prompt",
     "disable_fallback_on_insecure_hostkey",
+    "skip_prompt_wait",
     "max_auth_prompts",
     "max_total_auth_attempts",
     "max_hop_host_attempts",
@@ -1271,6 +1272,7 @@ def validate_auth_budget_tags(tags: Any) -> None:
         "allow_fallback",
         "allow_ambiguous_single_hop_prompt",
         "disable_fallback_on_insecure_hostkey",
+        "skip_prompt_wait",
     ):
         if bool_key in tags and tags[bool_key] is not None and not isinstance(tags[bool_key], bool):
             raise ValueError(f"Invalid tags.{bool_key}: expected boolean")

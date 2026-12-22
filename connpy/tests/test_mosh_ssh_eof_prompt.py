@@ -1079,3 +1079,996 @@ def test_prompt_redos_linear_time_counterexamples(protocol: str) -> None:
     elapsed_ws = time.perf_counter() - t0_ws
     assert m_ws is None
     assert elapsed_ws < 0.25, f"64KB whitespace scan exceeded budget ({elapsed_ws:.4f}s) for {protocol}"
+
+
+# ---------------------------------------------------------------------------
+# 5. SPEC-38: Interactive TUI Auto-Attach, Replay, skip_prompt_wait & Guards
+# ---------------------------------------------------------------------------
+
+
+class _StubLocalStream:
+    """Minimal LocalStream subclass usable under pytest without live TTY fds."""
+
+    @staticmethod
+    def build(output_writer):
+        import asyncio
+
+        from connpy.tunnels import LocalStream
+
+        class _Impl(LocalStream):
+            def __init__(self, writer):
+                self.stdin_fd = -1
+                self.stdout_fd = -1
+                self.original_tty_settings = None
+                self.resize_callback = None
+                self.winch_debounce_seconds = 0.0
+                self.output_writer = writer
+                self._winch_timer_handle = None
+                self._reader_queue = asyncio.Queue()
+                self._loop = None
+
+            def setup(self, resize_callback=None):
+                self._loop = asyncio.get_running_loop()
+                self.resize_callback = resize_callback
+
+            def stop_reading(self):
+                pass
+
+            def start_reading(self):
+                pass
+
+            def teardown(self):
+                pass
+
+        return _Impl(output_writer)
+
+
+def _make_test_hud_mux(stdout_fd: int, *, protocol: str = "ssh", rows: int = 24, cols: int = 80):
+    from connpy import printer
+    from connpy.cli.hud_mux import (
+        BootstrapCache,
+        HudTerminalMux,
+        LiveShadowInputTracker,
+        compile_hud_hotkeys,
+    )
+
+    return HudTerminalMux(
+        stdout_fd=stdout_fd,
+        rows=rows,
+        cols=cols,
+        node_id="tui_node",
+        os_alias="linux",
+        protocol=protocol,
+        is_remote=False,
+        fallback_used=False,
+        logging_active=False,
+        history_enabled=False,
+        incognito=True,
+        hotkeys=compile_hud_hotkeys(None),
+        bootstrap_cache=BootstrapCache(),
+        tracker=LiveShadowInputTracker(protocol=protocol, os_family="linux"),
+        theme=printer.get_active_styles(None),
+    )
+
+
+def _real_pty_spawn_factory(
+    script: str,
+    captured_kwargs: list[dict] | None = None,
+    spawned: list | None = None,
+):
+    import sys
+
+    real_spawn = pexpect.spawn
+
+    def _spawn(_cmd, _args, **kwargs):
+        if captured_kwargs is not None:
+            captured_kwargs.append(dict(kwargs))
+        child = real_spawn(sys.executable, ["-u", "-c", script], **kwargs)
+        if spawned is not None:
+            spawned.append(child)
+        return child
+
+    return _spawn
+
+
+def _cleanup_spawned_children(spawned: list) -> None:
+    from contextlib import suppress
+
+    for ch in spawned:
+        with suppress(Exception):
+            ch.terminate(force=True)
+        with suppress(Exception):
+            ch.close(force=True)
+
+
+def _make_servicer_provider(tmp_path: Path):
+    from types import SimpleNamespace
+
+    cfg = _make_config(tmp_path)
+    return SimpleNamespace(
+        mode="local",
+        nodes=MagicMock(),
+        profiles=MagicMock(),
+        ai=MagicMock(),
+        config=cfg,
+        auth_tracker=None,
+        is_remote_user_workspace=True,
+    )
+
+
+@pytest.mark.parametrize("protocol", ["ssh", "mosh"], ids=["ssh", "mosh"])
+@pytest.mark.parametrize(
+    "enter_seq",
+    [b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h", b"\x1b[?1000;1006;1049h"],
+    ids=["decset_1049", "decset_1047", "decset_47", "compound_1000_1006_1049"],
+)
+def test_byobu_copy_mode_powerline_and_alt_modes_fast_handoff_ssh_and_mosh(
+    protocol: str,
+    enter_seq: bytes,
+) -> None:
+    body = (
+        "\x1b[1;1H(null):0: no currenttarget [0/0]"
+        "\x1b[24;1HCOPY 1  0:-*  45,429  24°C  12-21 23:39 \ue0d2"
+        "\x1b[24;30H12-21 23:40"
+    ).encode()
+    payload = enter_seq + body
+    logs: list[tuple[str, str]] = []
+    n = node("byobu_node", "10.0.0.1", user="ray", protocol=protocol)
+
+    if protocol == "ssh":
+        def _expect_ssh(pats, timeout=None):
+            alt_idx = len(pats) - 1
+            m = pats[alt_idx].search(payload)
+            assert m is not None
+            child.before = payload[: m.start()]
+            child.after = m.group(0)
+            child.buffer = payload[m.end() :]
+            return alt_idx
+
+        child = _make_mock_child(expect_fn=_expect_ssh)
+    else:
+        step = {"i": 0}
+
+        def _expect_mosh(pats, timeout=None):
+            idx = step["i"]
+            step["i"] += 1
+            if idx == 0:
+                assert len(pats) == 22
+                child.before = b""
+                child.after = enter_seq
+                child.buffer = body
+                return 21
+            assert len(pats) == 21
+            child.before = body
+            child.after = pexpect.TIMEOUT
+            return 12
+
+        child = _make_mock_child(expect_fn=_expect_mosh)
+
+    with (
+        patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+        patch("connpy.core.pexpect.spawn", return_value=child) as mock_spawn,
+        patch("pexpect.fdpexpect.fdspawn", return_value=MagicMock()),
+    ):
+        res = n._connect(interactive=True, logger=lambda lvl, msg: logs.append((lvl, msg)))
+
+    assert res is True
+    assert mock_spawn.call_count == 1
+    child.sendline.assert_not_called()
+    assert getattr(n, "_handoff_is_tui", False) is True
+    handoff = getattr(n, "_handoff_initial_bytes", b"")
+    assert enter_seq in handoff
+    assert "\ue0d2".encode() in handoff
+    assert b"12-21 23:40" in handoff
+    assert not any(lvl == "warning" for lvl, _ in logs)
+
+
+def test_real_pty_byobu_interact_node_replay_and_winsize(tmp_path: Path) -> None:
+    import json
+    import queue
+    import threading
+
+    from connpy.grpc_layer import connpy_pb2
+    from connpy.grpc_layer.server import NodeServicer
+
+    child_script = r"""
+import fcntl, os, select, struct, sys, termios, time
+raw = fcntl.ioctl(1, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+rows, cols, _, _ = struct.unpack("HHHH", raw)
+frame = (
+    "\x1b[?1049h\x1b[1;1H(null):0: no currenttarget [0/0] "
+    f"{rows}x{cols}"
+    f"\x1b[{rows};1HCOPY 1  0:-*  45,429  24°C  12-21 23:39 \ue0d2"
+)
+sys.stdout.buffer.write(frame.encode("utf-8"))
+sys.stdout.buffer.flush()
+time.sleep(0.05)
+sys.stdout.buffer.write(f"\x1b[{rows};30H12-21 23:40".encode("utf-8"))
+sys.stdout.buffer.flush()
+deadline = time.monotonic() + 1.0
+while time.monotonic() < deadline:
+    r, _, _ = select.select([0], [], [], 0.05)
+    if r:
+        data = os.read(0, 1024)
+        if not data:
+            break
+        sys.stdout.buffer.write(b"STDIN_GOT:" + repr(data).encode("ascii"))
+        sys.stdout.buffer.flush()
+time.sleep(0.1)
+"""
+    captured_kwargs: list[dict] = []
+    spawned: list = []
+    done_evt = threading.Event()
+    resp_q: queue.Queue = queue.Queue()
+    sentinel = object()
+    first_req = connpy_pb2.InteractRequest(
+        id="dynamic",
+        rows=48,
+        cols=108,
+        connection_params_json=json.dumps(
+            {
+                "host": "10.0.0.1",
+                "user": "ray",
+                "protocol": "ssh",
+                "tags": {"connect_timeout": 5},
+            }
+        ),
+    )
+
+    def _req_iter():
+        yield first_req
+        done_evt.wait(timeout=5.0)
+
+    provider = _make_servicer_provider(tmp_path)
+    servicer = NodeServicer(provider)
+    ctx = MagicMock()
+    responses = []
+
+    def _consume() -> None:
+        try:
+            for item in servicer.interact_node(_req_iter(), ctx):
+                resp_q.put(item)
+                if done_evt.is_set():
+                    break
+        except BaseException as exc:  # noqa: BLE001
+            resp_q.put(exc)
+        finally:
+            resp_q.put(sentinel)
+
+    t_consumer = threading.Thread(target=_consume, daemon=True)
+    with (
+        patch.dict(os.environ, {}, clear=True),
+        patch(
+            "connpy.core.pexpect.spawn",
+            side_effect=_real_pty_spawn_factory(child_script, captured_kwargs, spawned),
+        ),
+    ):
+        try:
+            t_consumer.start()
+            while True:
+                item = resp_q.get(timeout=15.0)
+                if item is sentinel:
+                    break
+                if isinstance(item, BaseException):
+                    raise item
+                responses.append(item)
+                joined = b"".join(r.stdout_data for r in responses if r.stdout_data)
+                if b"COPY 1" in joined and "\ue0d2".encode() in joined:
+                    done_evt.set()
+                    break
+        finally:
+            done_evt.set()
+            t_consumer.join(timeout=2.0)
+            _cleanup_spawned_children(spawned)
+            if t_consumer.is_alive():
+                t_consumer.join(timeout=1.0)
+
+    assert captured_kwargs
+    assert captured_kwargs[0]["dimensions"] == (48, 108)
+    assert captured_kwargs[0]["env"]["TERM"] == "xterm-256color"
+    assert captured_kwargs[0]["env"]["LANG"] == "C.UTF-8"
+    assert responses[0].success is True
+    assert responses[0].session_meta.protocol == "ssh"
+    streamed = b"".join(r.stdout_data for r in responses[1:] if r.stdout_data)
+    assert b"\x1b[?1049h" in streamed
+    assert b"48x108" in streamed
+    assert b"COPY 1" in streamed
+    assert "\ue0d2".encode() in streamed
+    assert b"STDIN_GOT:" not in streamed
+
+
+@pytest.mark.parametrize("debug", [False, True], ids=["debug_false", "debug_true"])
+def test_real_pty_async_loop_hud_keepalive_and_exit_debug_modes(debug: bool) -> None:
+    import asyncio
+    from contextlib import suppress
+
+    child_script = r"""
+import sys, time
+frame = (
+    "\x1b[?1049h\x1b[1;1H(null):0: no currenttarget [0/0]"
+    "\x1b[24;1HCOPY 1  0:-*  45,429  24°C  12-21 23:39 \ue0d2"
+)
+sys.stdout.buffer.write(frame.encode("utf-8"))
+sys.stdout.buffer.flush()
+time.sleep(0.30)
+sys.stdout.buffer.write(b"\x1b[5;1Hray@home:~$ ")
+sys.stdout.buffer.flush()
+time.sleep(0.35)
+sys.stdout.buffer.write(b"\x1b[?1049lray@home:~$ ")
+sys.stdout.buffer.flush()
+time.sleep(0.45)
+"""
+    n = node("tui_hud", "10.0.0.1", user="ray", protocol="ssh")
+    n.idletime = 0.04
+    spawned: list = []
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(r_fd, False)
+    os.set_blocking(w_fd, False)
+
+    try:
+        hud_mux = _make_test_hud_mux(w_fd, protocol="ssh", rows=24, cols=80)
+        with patch(
+            "connpy.core.pexpect.spawn",
+            side_effect=_real_pty_spawn_factory(child_script, spawned=spawned),
+        ):
+            res = n._connect(
+                debug=debug,
+                interactive=True,
+                dimensions=(24, 80),
+                connect_timeout=5,
+                max_attempts=1,
+            )
+        assert res is True
+        assert getattr(n, "_handoff_is_tui", False) is True
+
+        n._setup_interact_environment(debug=debug, async_mode=True, hud_mux=hud_mux)
+        stream = _StubLocalStream.build(hud_mux.write_remote_output)
+
+        async def _driver():
+            snapshots: dict[str, object] = {}
+            loop_task = asyncio.create_task(
+                n._async_interact_loop(stream, lambda _r, _c: None, hud_mux=hud_mux)
+            )
+            await asyncio.sleep(0.12)
+            snapshots["init_hud_alt"] = hud_mux.alt_screen_active
+            snapshots["init_lt_alt"] = n._completion_line_tracker.alt_screen_active
+            snapshots["init_ka"] = n._should_send_keepalive()
+            snapshots["init_mylog_count"] = n.mylog.getvalue().count(b"\x1b[?1049h")
+
+            # After pane update ending in "$ " while still inside alternate screen
+            await asyncio.sleep(0.32)
+            snapshots["mid_hud_alt"] = hud_mux.alt_screen_active
+            snapshots["mid_ka"] = n._should_send_keepalive()
+
+            # After emitting "\x1b[?1049lray@home:~$ "
+            await asyncio.sleep(0.40)
+            snapshots["exit_hud_alt"] = hud_mux.alt_screen_active
+            snapshots["exit_lt_alt"] = n._completion_line_tracker.alt_screen_active
+            snapshots["exit_ka"] = n._should_send_keepalive()
+
+            await stream._reader_queue.put(b"")
+            await asyncio.wait_for(loop_task, timeout=2.0)
+            return snapshots
+
+        snaps = asyncio.run(_driver())
+        assert snaps["init_hud_alt"] is True
+        assert snaps["init_lt_alt"] is True
+        assert snaps["init_ka"] is False
+        assert snaps["init_mylog_count"] == 1
+        assert snaps["mid_hud_alt"] is True
+        assert snaps["mid_ka"] is False
+        assert snaps["exit_hud_alt"] is False
+        assert snaps["exit_lt_alt"] is False
+        assert snaps["exit_ka"] is True
+        assert n.mylog.getvalue().count(b"\x1b[?1049h") == 1
+    finally:
+        _cleanup_spawned_children(spawned)
+        with suppress(OSError):
+            os.close(r_fd)
+        with suppress(OSError):
+            os.close(w_fd)
+
+
+def test_real_pty_mosh_split_chunk_udp_error_byobu_and_normal_motd(tmp_path: Path) -> None:
+    import asyncio
+    from contextlib import suppress
+
+    # Subcase A: Split UDP error across 0.25s short-poll boundary
+    udp_script = r"""
+import sys, time
+sys.stdout.buffer.write(b"\x1b[?1049h")
+sys.stdout.buffer.flush()
+time.sleep(0.05)
+sys.stdout.buffer.write(b"mosh: Nothing ")
+sys.stdout.buffer.flush()
+time.sleep(0.32)
+sys.stdout.buffer.write(b"received from server on UDP port 60001\r\n")
+sys.stdout.buffer.flush()
+time.sleep(0.5)
+"""
+    spawned_udp: list = []
+    n_udp = node("m_split_udp", "10.0.0.1", user="ray", protocol="mosh")
+    try:
+        with (
+            patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+            patch(
+                "connpy.core.pexpect.spawn",
+                side_effect=_real_pty_spawn_factory(udp_script, spawned=spawned_udp),
+            ),
+        ):
+            res_udp = n_udp._connect(
+                interactive=True,
+                dimensions=(24, 80),
+                connect_timeout=5,
+                max_attempts=1,
+            )
+    finally:
+        _cleanup_spawned_children(spawned_udp)
+
+    assert res_udp is not True
+    assert "Connection failed code: 18" in str(res_udp)
+    assert "UDP traffic is blocked" in str(res_udp)
+
+    # Subcase B: Multi-chunk byobu frame across 0.25s short-poll boundary with zero byte loss/duplication
+    byobu_script = r"""
+import os, select, sys, time
+sys.stdout.buffer.write(b"\x1b[?1049h\x1b[1;1H(null):0: no currenttarget [0/0]")
+sys.stdout.buffer.flush()
+time.sleep(0.30)
+sys.stdout.buffer.write("\x1b[24;1HCOPY 1  0:-*  45,429  24°C  12-21 23:39 \ue0d2".encode("utf-8"))
+sys.stdout.buffer.flush()
+deadline = time.monotonic() + 1.5
+while time.monotonic() < deadline:
+    r, _, _ = select.select([0], [], [], 0.05)
+    if r:
+        data = os.read(0, 1024)
+        if not data:
+            break
+        sys.stdout.buffer.write(b"GOT_STDIN:" + repr(data).encode("ascii"))
+        sys.stdout.buffer.flush()
+"""
+    spawned_byobu: list = []
+    n_byobu = node("m_split_byobu", "10.0.0.1", user="ray", protocol="mosh")
+    try:
+        with (
+            patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+            patch(
+                "connpy.core.pexpect.spawn",
+                side_effect=_real_pty_spawn_factory(byobu_script, spawned=spawned_byobu),
+            ),
+        ):
+            res_byobu = n_byobu._connect(
+                interactive=True,
+                dimensions=(24, 80),
+                connect_timeout=5,
+                max_attempts=1,
+            )
+
+        assert res_byobu is True
+        assert getattr(n_byobu, "_handoff_is_tui", False) is True
+        init_b = getattr(n_byobu, "_handoff_initial_bytes", b"")
+        assert init_b.count(b"\x1b[?1049h") == 1
+        assert b"no currenttarget" in init_b
+        assert b"COPY 1" in init_b
+        assert b"GOT_STDIN:" not in init_b
+    finally:
+        _cleanup_spawned_children(spawned_byobu)
+
+    # Subcase C: Normal Mosh bash session with multi-line MOTD and >0.6s prompt delay
+    marker = tmp_path / "post_cmd_ran"
+    motd_script = f"""
+import os, select, sys, time
+sys.stdout.buffer.write(b"\\x1b[?1049h\\x1b[1;1HWelcome to Ubuntu\\x1b[2;1HSystem load: 0.12\\x1b[3;1HLast login: Mon")
+sys.stdout.buffer.flush()
+time.sleep(0.70)
+sys.stdout.buffer.write(b"ray@home:~$ ")
+sys.stdout.buffer.flush()
+deadline = time.monotonic() + 2.0
+buf = b""
+while time.monotonic() < deadline:
+    r, _, _ = select.select([0], [], [], 0.05)
+    if r:
+        chunk = os.read(0, 1024)
+        if not chunk:
+            break
+        buf += chunk
+        if b"export FOO=1" in buf:
+            with open({str(marker)!r}, "w", encoding="utf-8") as fh:
+                fh.write("ok")
+            time.sleep(0.05)
+            sys.stdout.buffer.write(b"ray@home:~$ ")
+            sys.stdout.buffer.flush()
+            break
+time.sleep(2.0)
+"""
+    spawned_motd: list = []
+    n_motd = node(
+        "m_normal_motd",
+        "10.0.0.1",
+        user="ray",
+        protocol="mosh",
+        tags={"post_connect_commands": "export FOO=1"},
+    )
+    n_motd.idletime = 0.04
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(r_fd, False)
+    os.set_blocking(w_fd, False)
+    try:
+        hud_mux = _make_test_hud_mux(w_fd, protocol="mosh", rows=24, cols=80)
+        with (
+            patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+            patch(
+                "connpy.core.pexpect.spawn",
+                side_effect=_real_pty_spawn_factory(motd_script, spawned=spawned_motd),
+            ),
+        ):
+            res_motd = n_motd._connect(
+                interactive=True,
+                dimensions=(24, 80),
+                connect_timeout=5,
+                max_attempts=1,
+            )
+
+        assert res_motd is True
+        assert getattr(n_motd, "_handoff_is_tui", False) is False
+        assert marker.exists()
+
+        n_motd._setup_interact_environment(debug=False, async_mode=True, hud_mux=hud_mux)
+        stream = _StubLocalStream.build(hud_mux.write_remote_output)
+
+        async def _motd_loop():
+            loop_task = asyncio.create_task(
+                n_motd._async_interact_loop(stream, lambda _r, _c: None, hud_mux=hud_mux)
+            )
+            await asyncio.sleep(0.20)
+            alt_val = hud_mux.alt_screen_active
+            ka_val = n_motd._should_send_keepalive()
+            await stream._reader_queue.put(b"")
+            await asyncio.wait_for(loop_task, timeout=2.0)
+            return alt_val, ka_val
+
+        alt_val, ka_val = asyncio.run(_motd_loop())
+        assert alt_val is False
+        assert ka_val is True
+    finally:
+        _cleanup_spawned_children(spawned_motd)
+        with suppress(OSError):
+            os.close(r_fd)
+        with suppress(OSError):
+            os.close(w_fd)
+
+
+@pytest.mark.parametrize("debug", [False, True], ids=["debug_false", "debug_true"])
+def test_aaa_fallback_secret_redaction_splash_slice_and_redos_bound(debug: bool) -> None:
+    import asyncio
+
+    from connpy.core import (
+        _extract_adjacent_ansi_init_prefix,
+        _strip_outer_alt_screen_enter,
+    )
+
+    primary_secret = "PrimarySecret!"
+    backup_secret = "S3cr3tBackup!"
+    logs: list[tuple[str, str]] = []
+    n = node(
+        "fb_tui",
+        "10.0.0.1",
+        user="ray",
+        password=primary_secret,
+        fallback=[{"user": "ray", "password": backup_secret}],
+        protocol="ssh",
+    )
+    attempt = {"num": 0}
+
+    def _spawn(*_a, **_kw):
+        attempt["num"] += 1
+        cur_attempt = attempt["num"]
+        step = {"i": 0}
+        ch = _make_mock_child()
+
+        def _expect(pats, timeout=None):
+            i = step["i"]
+            step["i"] += 1
+            if cur_attempt == 1:
+                if i == 0:
+                    ch.before = b""
+                    ch.after = b"Password:"
+                    return 8
+                ch.before = b""
+                ch.after = b"Permission denied (publickey,password).\r\n"
+                return 2
+            if i == 0:
+                ch.before = b""
+                ch.after = b"Password:"
+                return 8
+            alt_idx = len(pats) - 1
+            ch.before = f"Password:\r\n{backup_secret}\r\n".encode()
+            ch.after = b"\x1b[?1049h"
+            ch.buffer = (
+                b"OLD_SPLASH\x1b[?1049l\x1b[?1049h\x1b[1;1HBYOBU_ACTIVE"
+                + "\x1b[24;1HCOPY 1 \ue0d2".encode()
+            )
+            return alt_idx
+
+        ch.expect.side_effect = _expect
+        return ch
+
+    with (
+        patch("connpy.core.pexpect.spawn", side_effect=_spawn),
+        patch("pexpect.fdpexpect.fdspawn", return_value=MagicMock()),
+    ):
+        res = n._connect(
+            debug=debug,
+            interactive=True,
+            logger=lambda lvl, msg: logs.append((lvl, msg)),
+        )
+
+    assert res is True
+    assert n.last_fallback_used is True
+    assert any("[AAA-FALLBACK]" in msg for _, msg in logs)
+    handoff = getattr(n, "_handoff_initial_bytes", b"")
+    assert b"BYOBU_ACTIVE" in handoff
+    assert b"OLD_SPLASH" not in handoff
+    assert b"Password:" not in handoff
+    assert primary_secret.encode() not in handoff
+    assert backup_secret.encode() not in handoff
+
+    # Replay via _async_interact_loop and confirm mylog contains zero secrets and no duplication
+    r_fd, w_fd = os.pipe()
+    try:
+        n.child.child_fd = r_fd
+        n._setup_interact_environment(debug=debug, async_mode=True)
+        written: list[bytes] = []
+
+        async def _write(data: bytes) -> None:
+            written.append(data)
+
+        fake_stream = MagicMock()
+        fake_stream.setup = MagicMock()
+        fake_stream.teardown = MagicMock()
+        fake_stream.write = _write
+
+        async def _fake_read() -> bytes:
+            await asyncio.sleep(0.01)
+            return b""
+
+        fake_stream.read = _fake_read
+        asyncio.run(
+            asyncio.wait_for(
+                n._async_interact_loop(fake_stream, lambda _r, _c: None),
+                timeout=5.0,
+            )
+        )
+        replayed = b"".join(written)
+        mylog_val = n.mylog.getvalue()
+        for blob in (replayed, mylog_val):
+            assert b"BYOBU_ACTIVE" in blob
+            assert b"OLD_SPLASH" not in blob
+            assert b"Password:" not in blob
+            assert primary_secret.encode() not in blob
+            assert backup_secret.encode() not in blob
+        assert mylog_val.count(b"BYOBU_ACTIVE") == 1
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
+
+    # O(1) bounded ANSI init prefix scan (zero ReDoS) and outer alt-screen stripper
+    t0 = time.perf_counter()
+    assert _extract_adjacent_ansi_init_prefix(b"\x1b=" * 32768 + b"X") == b""
+    assert (time.perf_counter() - t0) < 0.02
+    assert _extract_adjacent_ansi_init_prefix(b"banner\x1b[?1h\x1b=") == b"\x1b[?1h\x1b="
+    assert (
+        _strip_outer_alt_screen_enter(b"\x1b[?1000;1049;1006hhi\x1b[?47h")
+        == b"\x1b[?1000;1006hhi"
+    )
+
+
+def test_alt_screen_immediate_exit_and_eof_fail_closed() -> None:
+    n = node("alt_exit", "10.0.0.1", user="ray", protocol="ssh")
+    step = {"i": 0}
+    child = _make_mock_child()
+
+    def _expect(pats, timeout=None):
+        i = step["i"]
+        step["i"] += 1
+        if i == 0:
+            child.before = b""
+            child.after = b"\x1b[?1049h"
+            child.buffer = b"transient\x1b[?1049lConnection to 10.0.0.1 closed.\r\n"
+            return len(pats) - 1
+        child.before = b"transient\x1b[?1049l"
+        child.after = b"Connection to 10.0.0.1 closed.\r\n"
+        return 7
+
+    child.expect.side_effect = _expect
+    with patch("connpy.core.pexpect.spawn", return_value=child):
+        res = n._connect(interactive=True)
+
+    assert res is not True
+    assert "Connection failed code: 7" in str(res)
+    assert not hasattr(n, "child")
+    assert not hasattr(n, "_handoff_initial_bytes")
+    assert not hasattr(n, "_handoff_is_tui")
+
+
+def test_mosh_blank_alt_screen_and_overlay_udp_errors_fail_closed() -> None:
+    # 1. Bare alt-screen then UDP-blocked error (code 18)
+    n1 = node("m_blank_udp", "10.0.0.1", user="ray", protocol="mosh")
+    step1 = {"i": 0}
+    ch1 = _make_mock_child()
+
+    def _exp1(pats, timeout=None):
+        i = step1["i"]
+        step1["i"] += 1
+        if i == 0:
+            ch1.after = b"\x1b[?1049h"
+            ch1.buffer = b"\x1b[1;1H"
+            return 21
+        if i == 1:
+            ch1.before = b"\x1b[1;1H"
+            ch1.after = pexpect.TIMEOUT
+            return 12
+        ch1.before = b"\x1b[1;1H"
+        ch1.after = b"mosh: Nothing received from server on UDP port 60001\r\n"
+        return 18
+
+    ch1.expect.side_effect = _exp1
+    with (
+        patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+        patch("connpy.core.pexpect.spawn", return_value=ch1),
+    ):
+        res1 = n1._connect(interactive=True)
+
+    assert res1 is not True
+    assert "Connection failed code: 18" in str(res1)
+    assert "UDP traffic is blocked" in str(res1)
+
+    # 2. Local overlay "mosh: Connecting..." followed by EOF (code 11)
+    n2 = node("m_overlay_eof", "10.0.0.1", user="ray", protocol="mosh")
+    step2 = {"i": 0}
+    ch2 = _make_mock_child()
+
+    def _exp2(pats, timeout=None):
+        i = step2["i"]
+        step2["i"] += 1
+        if i == 0:
+            ch2.after = b"\x1b[?1049h"
+            return 21
+        if i == 1:
+            ch2.before = b"mosh: Connecting..."
+            ch2.after = pexpect.TIMEOUT
+            return 12
+        ch2.before = b"mosh: Connecting..."
+        ch2.after = pexpect.EOF
+        return 11
+
+    ch2.expect.side_effect = _exp2
+    with (
+        patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+        patch("connpy.core.pexpect.spawn", return_value=ch2),
+    ):
+        res2 = n2._connect(interactive=True)
+
+    assert res2 is not True
+    assert "Connection failed code: 11" in str(res2)
+
+    # 3. Local overlay hanging past 15s stage timeout -> code 12 without retry
+    n3 = node("m_overlay_to", "10.0.0.1", user="ray", protocol="mosh")
+    fake_now = {"t": 0.0}
+    step3 = {"i": 0}
+    ch3 = _make_mock_child()
+
+    def _exp3(pats, timeout=None):
+        i = step3["i"]
+        step3["i"] += 1
+        if i == 0:
+            ch3.after = b"\x1b[?1049h"
+            return 21
+        fake_now["t"] += 8.0
+        ch3.before = b"mosh: Connecting..."
+        ch3.after = pexpect.TIMEOUT
+        return 12
+
+    ch3.expect.side_effect = _exp3
+    with (
+        patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+        patch("connpy.core.pexpect.spawn", return_value=ch3) as mock_spawn3,
+    ):
+        res3 = n3._connect(interactive=True, max_attempts=3, clock=lambda: fake_now["t"])
+
+    assert res3 is not True
+    assert mock_spawn3.call_count == 1
+    assert "Connection failed code: 12" in str(res3)
+    assert "Connection timeout" in str(res3)
+
+    # 4. Single-call TIMEOUT mock containing UDP error after alt-screen never returns True
+    n4 = node("m_single_to_udp", "10.0.0.1", user="ray", protocol="mosh")
+    ch4 = _make_mock_child(
+        expect_fn=lambda _p, timeout=None: (
+            setattr(ch4, "before", b"\x1b[?1049hmosh: Nothing received from server on UDP port 60001\r\n"),
+            setattr(ch4, "after", pexpect.TIMEOUT),
+            12,
+        )[-1]
+    )
+    with (
+        patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+        patch("connpy.core.pexpect.spawn", return_value=ch4),
+    ):
+        res4 = n4._connect(interactive=True)
+
+    assert res4 is not True
+
+
+def test_skip_prompt_wait_validation_banner_delay_blocked_tail_and_custom_prompt(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    import grpc
+
+    from connpy.auth_utils import validate_auth_budget_tags
+    from connpy.grpc_layer import connpy_pb2
+    from connpy.grpc_layer.server import NodeServicer
+
+    # 1. Strict boolean validation
+    for ok_val in (True, False, None):
+        validate_auth_budget_tags({"skip_prompt_wait": ok_val})
+    for bad_val in ("true", 1, [], {}):
+        with pytest.raises(ValueError, match=r"tags\.skip_prompt_wait"):
+            validate_auth_budget_tags({"skip_prompt_wait": bad_val})
+
+    # 2. gRPC interact_node aborts INVALID_ARGUMENT on non-bool skip_prompt_wait
+    class _AbortError(Exception):
+        pass
+
+    provider = _make_servicer_provider(tmp_path)
+    servicer = NodeServicer(provider)
+    ctx = MagicMock()
+    ctx.abort.side_effect = _AbortError("aborted_invalid")
+    bad_req = connpy_pb2.InteractRequest(
+        id="dynamic",
+        connection_params_json=json.dumps(
+            {"host": "10.0.0.1", "protocol": "ssh", "tags": {"skip_prompt_wait": "true"}}
+        ),
+    )
+    with pytest.raises(_AbortError, match="aborted_invalid"):
+        list(servicer.interact_node(iter([bad_req]), ctx))
+    ctx.abort.assert_called_once()
+    assert ctx.abort.call_args[0][0] == grpc.StatusCode.INVALID_ARGUMENT
+
+    # 3. Direct node._connect rejects non-bool skip_prompt_wait
+    n_bad = node("spw_bad", "10.0.0.1", user="ray", protocol="ssh", tags={"skip_prompt_wait": "true"})
+    res_bad = n_bad._connect(interactive=True)
+    assert "Invalid tags.skip_prompt_wait: expected boolean" in str(res_bad)
+
+    # 4. Pre-auth SSH warning + /etc/issue.net banner + delayed Password: + AAA fallback -> custom prompt
+    now_box = {"t": 0.0}
+    attempt = {"num": 0}
+    sent_pws: list[str] = []
+    n_spw = node(
+        "spw_auth",
+        "10.0.0.1",
+        user="ray",
+        password="p1",
+        fallback=[{"user": "ray", "password": "p2"}],
+        protocol="ssh",
+        tags={"skip_prompt_wait": True},
+    )
+
+    def _spawn_spw(*_a, **_kw):
+        attempt["num"] += 1
+        cur = attempt["num"]
+        step = {"i": 0}
+        ch = _make_mock_child()
+        ch.sendline.side_effect = lambda val="": sent_pws.append(val)
+
+        def _expect(_p, timeout=None):
+            i = step["i"]
+            step["i"] += 1
+            if cur == 1:
+                if i == 0:
+                    now_box["t"] = 0.0
+                    ch.before = (
+                        b"Warning: Permanently added '10.0.0.1' (ED25519) to the list of known hosts.\r\n"
+                        b"Authorized users only!\r\n"
+                    )
+                    ch.after = pexpect.TIMEOUT
+                    return 12
+                if i == 1:
+                    now_box["t"] = 0.6
+                    ch.before = b""
+                    ch.after = b"Password:"
+                    return 8
+                now_box["t"] = 0.7
+                ch.before = b""
+                ch.after = b"Permission denied (publickey,password).\r\n"
+                return 2
+            if i == 0:
+                now_box["t"] = 0.8
+                ch.before = b""
+                ch.after = b"Password:"
+                return 8
+            if i == 1:
+                now_box["t"] = 0.9
+                ch.before = "ray@home ❯ ".encode()
+                ch.after = pexpect.TIMEOUT
+                return 12
+            now_box["t"] = 1.5
+            ch.before = "ray@home ❯ ".encode()
+            ch.after = pexpect.TIMEOUT
+            return 12
+
+        ch.expect.side_effect = _expect
+        return ch
+
+    with (
+        patch("connpy.core.pexpect.spawn", side_effect=_spawn_spw),
+        patch("pexpect.fdpexpect.fdspawn", return_value=MagicMock()),
+    ):
+        res_spw = n_spw._connect(interactive=True, clock=lambda: now_box["t"])
+
+    assert res_spw is True
+    assert n_spw.last_fallback_used is True
+    assert sent_pws == ["p1", "p2"]
+    init_spw = getattr(n_spw, "_handoff_initial_bytes", b"")
+    assert b"ray@home" in init_spw
+    assert b"p1" not in init_spw
+    assert b"p2" not in init_spw
+
+    # 5. Blocked tail ("Verification code: "), silent TCP, and local-warning-only all fail closed
+    for label, raw_before in [
+        ("mfa_prompt", b"Verification code: "),
+        ("silent_tcp", b""),
+        ("local_warning_only", b"Warning: Permanently added '10.0.0.1' (ED25519) to the list of known hosts.\r\n"),
+    ]:
+        clk = {"t": 0.0}
+        n_blk = node(
+            f"spw_{label}",
+            "10.0.0.1",
+            user="ray",
+            protocol="ssh",
+            tags={"skip_prompt_wait": True},
+        )
+        ch_blk = _make_mock_child()
+
+        def _exp_blk(_p, timeout=None, _clk=clk, _b=raw_before, _ch=ch_blk):
+            _clk["t"] += 6.0
+            _ch.before = _b
+            _ch.after = pexpect.TIMEOUT
+            return 12
+
+        ch_blk.expect.side_effect = _exp_blk
+        with patch("connpy.core.pexpect.spawn", return_value=ch_blk):
+            res_blk = n_blk._connect(interactive=True, max_attempts=1, clock=lambda _c=clk: _c["t"])
+
+        assert res_blk is not True, f"{label} should have failed closed"
+        assert "Connection failed code: 12" in str(res_blk)
+
+    # 6. Unattended run() and test() ignore skip_prompt_wait and TUI alt-screen fast-handoff
+    n_batch = node(
+        "spw_batch",
+        "10.0.0.1",
+        user="ray",
+        protocol="ssh",
+        tags={"skip_prompt_wait": True},
+    )
+    byobu_raw = (
+        "\x1b[?1049h\x1b[1;1H(null):0: no currenttarget [0/0]"
+        "\x1b[24;1HCOPY 1  0:-*  45,429  24°C  12-21 23:39 \ue0d2"
+    ).encode()
+    ch_batch = _make_mock_child(
+        expect_fn=lambda _p, timeout=None: (
+            setattr(ch_batch, "before", byobu_raw),
+            setattr(ch_batch, "after", pexpect.TIMEOUT),
+            12,
+        )[-1]
+    )
+    with patch("connpy.core.pexpect.spawn", return_value=ch_batch):
+        n_batch.run(["uptime"])
+        assert n_batch.status == 1
+        ch_batch.sendline.assert_not_called()
+
+        n_batch.test(["uptime"], "load")
+        assert n_batch.status == 1
+        assert n_batch.result is None
+        ch_batch.sendline.assert_not_called()
