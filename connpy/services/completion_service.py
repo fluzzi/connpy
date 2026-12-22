@@ -26,6 +26,7 @@ from ..mcp_core.policy import (
     CommandTier,
     classify_command,
     normalize_os_alias,
+    normalize_os_raw,
     resolve_os_family,
 )
 from ..mcp_core.redactor import collect_node_known_secrets, redact_output
@@ -111,6 +112,56 @@ _CANONICAL_OS_FAMILIES: frozenset[str] = frozenset({
     "linux",
     "unknown",
 })
+
+CISCO_SUB_PLATFORMS: frozenset[str] = frozenset({"ios", "iosxr", "nxos"})
+ALL_CISCO_COMPLETION_SCOPES: frozenset[str] = frozenset({"ios", "iosxr", "nxos", "nos_cisco"})
+
+_CISCO_IOSXR_TOKENS: frozenset[str] = frozenset({
+    "iosxr",
+    "ios-xr",
+    "ios xr",
+    "cisco_xr",
+    "cisco-xr",
+    "cisco ios xr",
+    "cisco ios-xr",
+    "cisco_ios_xr",
+    "cisco-ios-xr",
+})
+
+_CISCO_NXOS_TOKENS: frozenset[str] = frozenset({
+    "nxos",
+    "nx-os",
+    "nx os",
+    "cisco_nxos",
+    "cisco-nxos",
+    "cisco nxos",
+    "cisco nx-os",
+    "cisco-nx-os",
+    "cisco_nx_os",
+})
+
+_CISCO_IOS_ONLY_TOKENS: frozenset[str] = frozenset({
+    "ios",
+    "cisco_ios",
+    "cisco-ios",
+    "cisco ios",
+})
+
+_CISCO_IOSXE_TOKENS: frozenset[str] = frozenset({
+    "iosxe",
+    "ios-xe",
+    "ios xe",
+    "cisco_xe",
+    "cisco-xe",
+    "cisco ios xe",
+    "cisco ios-xe",
+    "cisco_ios_xe",
+    "cisco-ios-xe",
+})
+
+_CISCO_IOS_PLATFORM_TOKENS: frozenset[str] = (
+    _CISCO_IOS_ONLY_TOKENS | _CISCO_IOSXE_TOKENS | frozenset({"cisco"})
+)
 
 _TRIVIAL_NOISE_COMMANDS = frozenset({
     "y",
@@ -207,7 +258,7 @@ _OS_CATALOG: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("docker ps", "List running containers", "exec"),
         ("kubectl get pods -A", "List Kubernetes pods across namespaces", "exec"),
     ),
-    "nos_cisco": (
+    "ios": (
         ("show version", "Display OS version and hardware uptime", "exec"),
         ("show ip interface brief", "Summary of IPv4 interfaces", "exec"),
         ("show interfaces status", "Summary of interface link states", "exec"),
@@ -224,6 +275,54 @@ _OS_CATALOG: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("show arp", "Display ARP cache", "exec"),
         ("configure terminal", "Enter global configuration mode", "exec"),
         ("write memory", "Save running configuration", "exec"),
+        ("end", "Exit configuration mode to privileged EXEC", "config"),
+    ),
+    "iosxr": (
+        ("show version", "Display IOS-XR software version and uptime", "exec"),
+        ("show ipv4 interface brief", "Summary of IPv4 interfaces and states", "exec"),
+        ("show interfaces brief", "Compact summary of interface states", "exec"),
+        ("show interfaces description", "Display interface descriptions and states", "exec"),
+        ("show route", "Display IPv4 unicast routing table", "exec"),
+        ("show route summary", "Display routing table prefix summary", "exec"),
+        ("show bgp ipv4 unicast summary", "Display IPv4 unicast BGP neighbor summary", "exec"),
+        ("show bgp summary", "Display BGP neighbor summary", "exec"),
+        ("show isis neighbors", "Display IS-IS neighbor adjacencies", "exec"),
+        ("show ospf neighbor", "Display OSPF neighbor adjacencies", "exec"),
+        ("show running-config", "Display active running configuration", "exec"),
+        ("show lldp neighbors", "Display LLDP neighbor discovery table", "exec"),
+        ("show arp", "Display ARP cache entries", "exec"),
+        ("show logging", "Display system log buffer", "exec"),
+        ("show platform", "Display node and card operational state", "exec"),
+        ("configure", "Enter XR target configuration mode", "exec"),
+        ("show configuration", "Display uncommitted target configuration changes", "config"),
+        ("show configuration failed", "Display failed configuration statements", "config"),
+        ("commit", "Commit target configuration to running-config", "config"),
+        ("commit check", "Validate target configuration without applying", "config"),
+        ("commit confirmed 60", "Commit with automatic rollback unless confirmed", "config"),
+        ("abort", "Discard uncommitted changes and exit config mode", "config"),
+    ),
+    "nxos": (
+        ("show version", "Display NX-OS version and chassis uptime", "exec"),
+        ("show interface status", "Summary of interface link and VLAN states", "exec"),
+        ("show interface brief", "Compact summary of all interfaces", "exec"),
+        ("show ip interface brief", "Summary of IPv4 routed interfaces", "exec"),
+        ("show ip route", "Display IPv4 unicast routing table", "exec"),
+        ("show bgp ipv4 unicast summary", "Display BGP IPv4 unicast neighbor summary", "exec"),
+        ("show ip ospf neighbors", "Display OSPF neighbor adjacencies", "exec"),
+        ("show vpc", "Display vPC domain and peer-link status", "exec"),
+        ("show port-channel summary", "Display port-channel bundle summary", "exec"),
+        ("show vlan brief", "Display VLAN summary table", "exec"),
+        ("show mac address-table", "Display MAC address forwarding table", "exec"),
+        ("show cdp neighbors", "Display CDP neighbor discovery table", "exec"),
+        ("show lldp neighbors", "Display LLDP neighbor discovery table", "exec"),
+        ("show running-config", "Display active configuration", "exec"),
+        ("show inventory", "Display chassis hardware inventory", "exec"),
+        ("show environment", "Display power, fan, and temperature status", "exec"),
+        ("show logging last 50", "Display last 50 system log entries", "exec"),
+        ("configure terminal", "Enter global configuration mode", "exec"),
+        ("copy running-config startup-config", "Save running configuration to startup", "exec"),
+        ("show running-config diff", "Show differences against startup configuration", "config"),
+        ("end", "Exit configuration mode to EXEC", "config"),
     ),
     "nos_6wind": (
         ("show state", "Display operational state tree", "exec"),
@@ -294,6 +393,8 @@ CREATE INDEX IF NOT EXISTS idx_cmd_hist_scope_used
     ON command_history (node_scope, last_used_ms DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_cmd_hist_os_mode
     ON command_history (os_family, cli_mode, last_used_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_cmd_hist_os_alias_mode
+    ON command_history (os_family, os_alias, cli_mode, last_used_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_cmd_hist_last_used
     ON command_history (last_used_ms ASC, id ASC);
 
@@ -583,28 +684,128 @@ def classify_completion_risk_tier(command: str, *, os_family: str = "unknown") -
     if not isinstance(command, str) or not command.strip():
         return CommandTier.UNKNOWN_CMD.value
 
+    eff_fam = resolve_completion_os_family(os_family)
     substituted = _TEMPLATE_VAR_RE.sub("placeholder", command)
-    tier, _reason = classify_command(substituted, os_family=os_family)
+    tier, _reason = classify_command(substituted, os_family=eff_fam)
     if tier != CommandTier.BLOCKED_INJECTION:
         return tier.value
 
     parts = [p.strip() for p in _COMPOUND_SPLIT_RE.split(substituted) if p.strip()]
     if len(parts) > 1:
         for seg in parts:
-            seg_tier, _ = classify_command(seg, os_family=os_family)
+            seg_tier, _ = classify_command(seg, os_family=eff_fam)
             if seg_tier == CommandTier.L2_DESTRUCTIVE:
                 return CommandTier.L2_DESTRUCTIVE.value
     return CommandTier.UNKNOWN_CMD.value
 
 
-def _resolve_os_pair(raw_os: str) -> tuple[str, str]:
-    if not raw_os:
+def _resolve_os_pair(raw_os: Any) -> tuple[str, str]:
+    """Single source of truth mapping raw OS tokens to (os_family, os_alias) without collapsing Cisco."""
+    if not isinstance(raw_os, str) or not raw_os.strip():
         return ("unknown", "")
+    collapsed = normalize_os_raw(raw_os)
+    if collapsed == "nos_cisco":
+        return ("nos_cisco", "nos_cisco")
+    if collapsed in _CISCO_IOSXR_TOKENS:
+        return ("nos_cisco", "iosxr")
+    if collapsed in _CISCO_NXOS_TOKENS:
+        return ("nos_cisco", "nxos")
+    if collapsed in _CISCO_IOS_ONLY_TOKENS:
+        return ("nos_cisco", "ios")
+    if collapsed in _CISCO_IOSXE_TOKENS:
+        return ("nos_cisco", "iosxe")
+    if collapsed == "cisco":
+        return ("nos_cisco", "cisco")
     alias = normalize_os_alias(raw_os)
     fam = resolve_os_family(raw_os)
     if alias == "unknown":
         alias = raw_os.strip().lower()
     return (fam, alias)
+
+
+def resolve_completion_os_family(raw_os: Any) -> str:
+    """Resolve an OS token to its completion family (mapping extra Cisco underscore/hyphen tokens)."""
+    if not isinstance(raw_os, str) or not raw_os.strip():
+        return "unknown"
+    return _resolve_os_pair(raw_os)[0]
+
+
+def normalize_completion_os_alias(raw_os: Any) -> str:
+    """Wire-safe alias normalizer for InteractSessionMeta.os_alias ('' on empty/unknown/invalid)."""
+    if not isinstance(raw_os, str) or not raw_os.strip():
+        return ""
+    collapsed = normalize_os_raw(raw_os)
+    if collapsed == "unknown":
+        return ""
+    return _resolve_os_pair(collapsed)[1]
+
+
+def resolve_completion_os_scope(raw_os: Any) -> str:
+    """Map any OS token to its canonical completion scope ('ios', 'iosxr', 'nxos', 'nos_cisco', etc.)."""
+    if not isinstance(raw_os, str) or not raw_os.strip():
+        return ""
+    stripped_low = raw_os.strip().lower()
+    collapsed = normalize_os_raw(raw_os)
+    if collapsed == "unknown" and re.sub(r" +", " ", stripped_low) != "unknown":
+        return stripped_low
+    if collapsed == "unknown":
+        return "unknown"
+    if collapsed == "nos_cisco":
+        return "nos_cisco"
+    if collapsed in _CISCO_IOSXR_TOKENS:
+        return "iosxr"
+    if collapsed in _CISCO_NXOS_TOKENS:
+        return "nxos"
+    if collapsed in _CISCO_IOS_PLATFORM_TOKENS:
+        return "ios"
+    fam = resolve_os_family(collapsed)
+    return fam if fam != "unknown" else collapsed
+
+
+def _row_completion_scope(row_os_family: str, row_os_alias: str) -> str:
+    alias_scope = resolve_completion_os_scope(row_os_alias)
+    if alias_scope not in ("", "unknown"):
+        return alias_scope
+    fam_scope = resolve_completion_os_scope(row_os_family)
+    if fam_scope != "":
+        return fam_scope
+    return "unknown"
+
+
+def _matches_snippet_target_scope(snippet_os: str, target_scope: str) -> bool:
+    s_scope = resolve_completion_os_scope(snippet_os)
+    if not s_scope or target_scope in ("", "unknown") or s_scope == target_scope:
+        return True
+    return (
+        (s_scope == "nos_cisco" and target_scope in ALL_CISCO_COMPLETION_SCOPES)
+        or (target_scope == "nos_cisco" and s_scope in ALL_CISCO_COMPLETION_SCOPES)
+    )
+
+
+def _matches_snippet_filter_scope(snippet_os: str, filter_scope: str) -> bool:
+    if not filter_scope:
+        return True
+    s_scope = resolve_completion_os_scope(snippet_os)
+    if not s_scope:
+        return False
+    if filter_scope == "nos_cisco":
+        return s_scope in ALL_CISCO_COMPLETION_SCOPES
+    return s_scope == filter_scope
+
+
+def _matches_history_os_filter(row_os_family: str, row_os_alias: str, filter_scope: str) -> bool:
+    if not filter_scope:
+        return True
+    r_scope = _row_completion_scope(row_os_family, row_os_alias)
+    if filter_scope == "nos_cisco":
+        return r_scope in ALL_CISCO_COMPLETION_SCOPES
+    return r_scope == filter_scope
+
+
+def _get_catalog_entries_for_scope(target_scope: str) -> tuple[tuple[str, str, str], ...]:
+    if target_scope == "nos_cisco":
+        return _OS_CATALOG["ios"] + _OS_CATALOG["iosxr"] + _OS_CATALOG["nxos"]
+    return _OS_CATALOG.get(target_scope, ())
 
 
 def _resolve_public_target_meta(
@@ -912,8 +1113,12 @@ def parse_and_validate_sync_snapshot(raw_data: bytes | str) -> dict[str, Any]:
             )
         node_scope = _validate_node_scope(item.get("node_scope"))
         last_node_id = _validate_node_id(item.get("last_node_id", ""))
-        os_family = _validate_os_token(item.get("os_family", "unknown"), "os_family")
-        os_alias = _validate_os_token(item.get("os_alias", ""), "os_alias")
+        os_family = _validate_os_token(item.get("os_family", "unknown"), "os_family").strip()
+        os_alias = _validate_os_token(item.get("os_alias", ""), "os_alias").strip()
+        if os_family in ("", "unknown") and os_alias:
+            inferred_fam = resolve_completion_os_family(os_alias)
+            if inferred_fam != "unknown":
+                os_family = inferred_fam
         protocol = _validate_protocol(item.get("protocol", ""))
         cli_mode = _validate_cli_mode(item.get("cli_mode"), allow_empty=False)
         raw_cmd = item.get("command")
@@ -963,7 +1168,7 @@ def parse_and_validate_sync_snapshot(raw_data: bytes | str) -> dict[str, Any]:
         title = _validate_title(item.get("title"))
         command_template = _validate_command_template(item.get("command_template"))
         description = _validate_description(item.get("description", ""))
-        os_family = _validate_os_token(item.get("os_family", ""), "os_family")
+        os_family = _validate_os_token(item.get("os_family", ""), "os_family").strip()
         protocol = _validate_protocol(item.get("protocol", ""))
         folder_scope = _validate_folder_scope(item.get("folder_scope", ""))
         pinned = item.get("pinned", False)
@@ -999,7 +1204,8 @@ def parse_and_validate_sync_snapshot(raw_data: bytes | str) -> dict[str, Any]:
 
 def _row_to_snippet_dict(row: tuple[Any, ...], *, os_family_hint: str = "") -> dict[str, Any]:
     snippet_id, title, cmd_tpl, desc, os_fam, proto, folder_scope, pinned, use_cnt, last_ms, upd_ms = row
-    eff_fam = resolve_os_family(os_fam or os_family_hint) if (os_fam or os_family_hint) else "unknown"
+    raw_os = str(os_fam or os_family_hint)
+    eff_fam = resolve_completion_os_family(raw_os) if raw_os else "unknown"
     return {
         "snippet_id": str(snippet_id),
         "title": str(title),
@@ -1257,6 +1463,23 @@ class CompletionStore:
             count_expr = "MIN(?, MAX(command_history.use_count, excluded.use_count))"
         else:
             count_expr = "MIN(?, command_history.use_count + excluded.use_count)"
+        pair_update_cond = (
+            "(excluded.os_alias != '' OR excluded.os_family NOT IN ('', 'unknown')) "
+            "AND ("
+            "    (command_history.os_alias = '' AND command_history.os_family IN ('', 'unknown')) "
+            "    OR excluded.last_used_ms >= command_history.last_used_ms "
+            "    OR ("
+            "        command_history.os_alias = '' "
+            "        AND excluded.os_alias != '' "
+            "        AND excluded.os_family = command_history.os_family"
+            "    )"
+            ") "
+            "AND NOT ("
+            "    excluded.os_alias = '' "
+            "    AND command_history.os_alias != '' "
+            "    AND excluded.os_family = command_history.os_family"
+            ")"
+        )
         conn.execute(
             f"""
             INSERT INTO command_history (
@@ -1273,12 +1496,13 @@ class CompletionStore:
                     ELSE command_history.last_node_id
                 END,
                 os_family = CASE
-                    WHEN excluded.os_family != 'unknown' AND excluded.os_family != ''
+                    WHEN {pair_update_cond}
                     THEN excluded.os_family
                     ELSE command_history.os_family
                 END,
                 os_alias = CASE
-                    WHEN excluded.os_alias != '' THEN excluded.os_alias
+                    WHEN {pair_update_cond}
+                    THEN excluded.os_alias
                     ELSE command_history.os_alias
                 END,
                 protocol = CASE
@@ -1422,6 +1646,11 @@ class CompletionStore:
                 continue
             accepted.append((raw_cmd.strip(), cli_mode, _validate_record_timestamp_ms(ts_ms, now_ms)))
 
+        rec_fam = str(meta.get("os_family") or "unknown")
+        rec_alias = str(meta.get("os_alias") or "")
+        if rec_fam in ("", "unknown") and rec_alias and resolve_completion_os_family(rec_alias) != "unknown":
+            rec_fam, rec_alias = _resolve_os_pair(rec_alias)
+
         with self._db_lock:
             self._assert_open_public_locked()
             if not accepted and not client_event_id and not os.path.lexists(self.db_path) and self._conn is None:
@@ -1451,8 +1680,8 @@ class CompletionStore:
                         conn,
                         node_scope=meta["node_scope"],
                         last_node_id=node_id,
-                        os_family=meta["os_family"],
-                        os_alias=meta["os_alias"],
+                        os_family=rec_fam,
+                        os_alias=rec_alias,
                         protocol=meta["protocol"],
                         cli_mode=mode,
                         command=cmd,
@@ -1515,12 +1744,16 @@ class CompletionStore:
         now_ms = _now_ms()
         q_low = query.strip().lower()
         node_scope = meta["node_scope"]
-        os_family = meta["os_family"]
+        os_family = str(meta.get("os_family") or "unknown")
+        os_alias = str(meta.get("os_alias") or "")
         protocol = meta["protocol"]
+        target_scope = _row_completion_scope(os_family, os_alias)
+        eff_risk_fam = resolve_completion_os_family(os_alias or os_family)
 
         node_rows: list[tuple[Any, ...]] = []
         snippet_rows: list[tuple[Any, ...]] = []
         os_rows: list[tuple[Any, ...]] = []
+        cisco_rows: list[tuple[Any, ...]] = []
 
         with self._db_lock:
             self._assert_open_public_locked()
@@ -1537,12 +1770,32 @@ class CompletionStore:
                     "folder_scope, pinned, use_count, last_used_ms, updated_ms "
                     "FROM user_snippets ORDER BY pinned DESC, updated_ms DESC, snippet_id ASC"
                 ).fetchall()
-                if os_family and os_family != "unknown":
+                if target_scope in ALL_CISCO_COMPLETION_SCOPES:
+                    cisco_rows = conn.execute(
+                        "SELECT os_family, os_alias, command, cmd_hash, cli_mode, use_count, last_used_ms "
+                        "FROM command_history "
+                        "WHERE ("
+                        "    os_family IN ('nos_cisco', 'ios', 'iosxe', 'iosxr', 'nxos', 'cisco') "
+                        "    OR (os_family = 'unknown' AND os_alias != '')"
+                        ") "
+                        "  AND cli_mode = ? "
+                        "  AND node_scope != ?",
+                        (cli_mode, node_scope),
+                    ).fetchall()
+                elif os_family and os_family != "unknown":
                     os_rows = conn.execute(
                         "SELECT command, cmd_hash, cli_mode, SUM(use_count) AS total_use, MAX(last_used_ms) AS max_last "
                         "FROM command_history WHERE os_family = ? AND cli_mode = ? AND node_scope != ? "
                         "GROUP BY command, cmd_hash, cli_mode",
                         (os_family, cli_mode, node_scope),
+                    ).fetchall()
+                elif target_scope not in ("", "unknown"):
+                    os_rows = conn.execute(
+                        "SELECT command, cmd_hash, cli_mode, SUM(use_count) AS total_use, MAX(last_used_ms) AS max_last "
+                        "FROM command_history "
+                        "WHERE os_family = 'unknown' AND LOWER(os_alias) = ? AND cli_mode = ? AND node_scope != ? "
+                        "GROUP BY command, cmd_hash, cli_mode",
+                        (target_scope, cli_mode, node_scope),
                     ).fetchall()
 
         best_by_key: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1562,7 +1815,7 @@ class CompletionStore:
             _consider({
                 "command": str(cmd),
                 "source": "node_history",
-                "risk_tier": classify_completion_risk_tier(str(cmd), os_family=os_family),
+                "risk_tier": classify_completion_risk_tier(str(cmd), os_family=eff_risk_fam),
                 "cli_mode": str(mode),
                 "score": score,
                 "use_count": min(MAX_USE_COUNT, int(ucnt)),
@@ -1578,10 +1831,8 @@ class CompletionStore:
         # Tier 2: snippets
         for row in snippet_rows:
             sid, title, cmd_tpl, desc, s_os, s_proto, _folder, pinned, ucnt, last_ms, upd_ms = row
-            if s_os and os_family not in ("", "unknown"):
-                s_fam = resolve_os_family(str(s_os))
-                if str(s_os).lower() != os_family.lower() and (s_fam == "unknown" or s_fam != os_family):
-                    continue
+            if not _matches_snippet_target_scope(str(s_os), target_scope):
+                continue
             if s_proto and protocol and str(s_proto).lower() != protocol.lower():
                 continue
             cmd_bonus = _match_bonus(q_low, str(cmd_tpl).lower())
@@ -1600,7 +1851,7 @@ class CompletionStore:
             _consider({
                 "command": str(cmd_tpl),
                 "source": "snippet",
-                "risk_tier": classify_completion_risk_tier(str(cmd_tpl), os_family=os_family),
+                "risk_tier": classify_completion_risk_tier(str(cmd_tpl), os_family=eff_risk_fam),
                 "cli_mode": cli_mode,
                 "score": score,
                 "use_count": min(MAX_USE_COUNT, int(ucnt)),
@@ -1613,31 +1864,139 @@ class CompletionStore:
                 "pinned": bool(pinned),
             })
 
-        # Tier 3: os_history (SUM(use_count) clamped to MAX_USE_COUNT)
-        for cmd, chash, mode, total_use, max_last in os_rows:
-            bonus = _match_bonus(q_low, str(cmd).lower())
-            if bonus < 0:
-                continue
-            clamped_use = min(MAX_USE_COUNT, max(0, int(total_use or 0)))
-            score = 300.0 + _frecency_score(clamped_use, int(max_last or 0), now_ms) + bonus
-            _consider({
-                "command": str(cmd),
-                "source": "os_history",
-                "risk_tier": classify_completion_risk_tier(str(cmd), os_family=os_family),
-                "cli_mode": str(mode),
-                "score": score,
-                "use_count": clamped_use,
-                "last_used_ms": int(max_last or 0),
-                "title": "",
-                "description": "",
-                "snippet_id": "",
-                "history_id": 0,
-                "cmd_hash": str(chash),
-                "pinned": False,
-            })
+        # Tier 3: os_history (granular Cisco sub-OS isolation + bounded legacy [200.0, 299.0] fallback)
+        if target_scope in ALL_CISCO_COMPLETION_SCOPES:
+            if target_scope == "nos_cisco":
+                all_agg: dict[tuple[str, str, str], list[int]] = {}
+                for r_fam, r_alias, cmd, chash, mode, ucnt, last_ms in cisco_rows:
+                    r_scope = _row_completion_scope(str(r_fam), str(r_alias))
+                    if r_scope not in ALL_CISCO_COMPLETION_SCOPES:
+                        continue
+                    key = (str(cmd), str(chash), str(mode))
+                    u_val = max(0, int(ucnt or 0))
+                    l_val = int(last_ms or 0)
+                    acc = all_agg.get(key)
+                    if acc is None:
+                        all_agg[key] = [min(MAX_USE_COUNT, u_val), l_val]
+                    else:
+                        acc[0] = min(MAX_USE_COUNT, acc[0] + u_val)
+                        acc[1] = max(acc[1], l_val)
+                for (cmd, chash, mode), (total_use, max_last) in all_agg.items():
+                    bonus = _match_bonus(q_low, cmd.lower())
+                    if bonus < 0:
+                        continue
+                    clamped_use = min(MAX_USE_COUNT, max(0, int(total_use)))
+                    score = 300.0 + _frecency_score(clamped_use, int(max_last), now_ms) + bonus
+                    _consider({
+                        "command": cmd,
+                        "source": "os_history",
+                        "risk_tier": classify_completion_risk_tier(cmd, os_family=eff_risk_fam),
+                        "cli_mode": mode,
+                        "score": score,
+                        "use_count": clamped_use,
+                        "last_used_ms": int(max_last),
+                        "title": "",
+                        "description": "",
+                        "snippet_id": "",
+                        "history_id": 0,
+                        "cmd_hash": chash,
+                        "pinned": False,
+                    })
+            else:
+                exact_agg: dict[tuple[str, str, str], list[int]] = {}
+                legacy_agg: dict[tuple[str, str, str], list[int]] = {}
+                for r_fam, r_alias, cmd, chash, mode, ucnt, last_ms in cisco_rows:
+                    r_scope = _row_completion_scope(str(r_fam), str(r_alias))
+                    key = (str(cmd), str(chash), str(mode))
+                    u_val = max(0, int(ucnt or 0))
+                    l_val = int(last_ms or 0)
+                    if r_scope == target_scope:
+                        acc = exact_agg.get(key)
+                        if acc is None:
+                            exact_agg[key] = [min(MAX_USE_COUNT, u_val), l_val]
+                        else:
+                            acc[0] = min(MAX_USE_COUNT, acc[0] + u_val)
+                            acc[1] = max(acc[1], l_val)
+                    elif r_scope == "nos_cisco":
+                        acc = legacy_agg.get(key)
+                        if acc is None:
+                            legacy_agg[key] = [min(MAX_USE_COUNT, u_val), l_val]
+                        else:
+                            acc[0] = min(MAX_USE_COUNT, acc[0] + u_val)
+                            acc[1] = max(acc[1], l_val)
+                for (cmd, chash, mode), (total_use, max_last) in exact_agg.items():
+                    bonus = _match_bonus(q_low, cmd.lower())
+                    if bonus < 0:
+                        continue
+                    clamped_use = min(MAX_USE_COUNT, max(0, int(total_use)))
+                    score = 300.0 + _frecency_score(clamped_use, int(max_last), now_ms) + bonus
+                    _consider({
+                        "command": cmd,
+                        "source": "os_history",
+                        "risk_tier": classify_completion_risk_tier(cmd, os_family=eff_risk_fam),
+                        "cli_mode": mode,
+                        "score": score,
+                        "use_count": clamped_use,
+                        "last_used_ms": int(max_last),
+                        "title": "",
+                        "description": "",
+                        "snippet_id": "",
+                        "history_id": 0,
+                        "cmd_hash": chash,
+                        "pinned": False,
+                    })
+                for key, (total_use, max_last) in legacy_agg.items():
+                    if key in exact_agg:
+                        continue
+                    cmd, chash, mode = key
+                    bonus = _match_bonus(q_low, cmd.lower())
+                    if bonus < 0:
+                        continue
+                    clamped_use = min(MAX_USE_COUNT, max(0, int(total_use)))
+                    score = 200.0 + min(
+                        99.0,
+                        0.5 * (_frecency_score(clamped_use, int(max_last), now_ms) + bonus),
+                    )
+                    _consider({
+                        "command": cmd,
+                        "source": "os_history",
+                        "risk_tier": classify_completion_risk_tier(cmd, os_family=eff_risk_fam),
+                        "cli_mode": mode,
+                        "score": score,
+                        "use_count": clamped_use,
+                        "last_used_ms": int(max_last),
+                        "title": "",
+                        "description": "",
+                        "snippet_id": "",
+                        "history_id": 0,
+                        "cmd_hash": chash,
+                        "pinned": False,
+                    })
+        else:
+            for cmd, chash, mode, total_use, max_last in os_rows:
+                bonus = _match_bonus(q_low, str(cmd).lower())
+                if bonus < 0:
+                    continue
+                clamped_use = min(MAX_USE_COUNT, max(0, int(total_use or 0)))
+                score = 300.0 + _frecency_score(clamped_use, int(max_last or 0), now_ms) + bonus
+                _consider({
+                    "command": str(cmd),
+                    "source": "os_history",
+                    "risk_tier": classify_completion_risk_tier(str(cmd), os_family=eff_risk_fam),
+                    "cli_mode": str(mode),
+                    "score": score,
+                    "use_count": clamped_use,
+                    "last_used_ms": int(max_last or 0),
+                    "title": "",
+                    "description": "",
+                    "snippet_id": "",
+                    "history_id": 0,
+                    "cmd_hash": str(chash),
+                    "pinned": False,
+                })
 
         # Tier 4: open-source OS catalog
-        cat_entries = _OS_CATALOG.get(os_family, ())
+        cat_entries = _get_catalog_entries_for_scope(target_scope)
         for cmd, desc, mode in cat_entries:
             if mode != cli_mode:
                 continue
@@ -1650,7 +2009,7 @@ class CompletionStore:
             _consider({
                 "command": cmd,
                 "source": "catalog",
-                "risk_tier": classify_completion_risk_tier(cmd, os_family=os_family),
+                "risk_tier": classify_completion_risk_tier(cmd, os_family=eff_risk_fam),
                 "cli_mode": mode,
                 "score": score,
                 "use_count": 0,
@@ -1678,8 +2037,9 @@ class CompletionStore:
         cli_mode: str = "",
         limit: int = DEFAULT_LIST_HISTORY_LIMIT,
     ) -> list[dict[str, Any]]:
-        """Read-only history query (create=False) ordered by recency."""
+        """Read-only history query (create=False) ordered by recency with granular OS filtering."""
         q_low = query.strip().lower()
+        filter_scope = resolve_completion_os_scope(os_family)
         with self._db_lock:
             self._assert_open_public_locked()
             conn = self._ensure_conn_locked(create=False)
@@ -1690,9 +2050,6 @@ class CompletionStore:
             if node_scope and node_scope != "global":
                 clauses.append("node_scope = ?")
                 params.append(node_scope)
-            if os_family:
-                clauses.append("os_family = ?")
-                params.append(os_family)
             if cli_mode:
                 clauses.append("cli_mode = ?")
                 params.append(cli_mode)
@@ -1701,24 +2058,33 @@ class CompletionStore:
                 clauses.append("LOWER(command) LIKE ? ESCAPE '\\'")
                 params.append(f"%{escaped}%")
             where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-            params.append(int(limit))
+            if filter_scope:
+                limit_sql = ""
+            else:
+                params.append(int(limit))
+                limit_sql = " LIMIT ?"
             rows = conn.execute(
                 "SELECT id, node_scope, last_node_id, os_family, os_alias, protocol, "
                 "cli_mode, command, cmd_hash, use_count, first_seen_ms, last_used_ms "
                 f"FROM command_history{where_sql} "
-                "ORDER BY last_used_ms DESC, id DESC LIMIT ?",
+                f"ORDER BY last_used_ms DESC, id DESC{limit_sql}",
                 tuple(params),
             ).fetchall()
 
         out: list[dict[str, Any]] = []
         for r in rows:
             hid, sc, last_nid, row_os_fam, row_os_alias, proto, mode, cmd, chash, ucnt, first_ms, last_ms = r
+            row_fam_str = str(row_os_fam)
+            row_alias_str = str(row_os_alias)
+            if filter_scope and not _matches_history_os_filter(row_fam_str, row_alias_str, filter_scope):
+                continue
+            risk_os = row_fam_str if row_fam_str not in ("", "unknown") else row_alias_str
             out.append({
                 "history_id": int(hid),
                 "node_scope": str(sc),
                 "last_node_id": str(last_nid),
-                "os_family": str(row_os_fam),
-                "os_alias": str(row_os_alias),
+                "os_family": row_fam_str,
+                "os_alias": row_alias_str,
                 "protocol": str(proto),
                 "cli_mode": str(mode),
                 "command": str(cmd),
@@ -1726,8 +2092,10 @@ class CompletionStore:
                 "use_count": min(MAX_USE_COUNT, int(ucnt)),
                 "first_seen_ms": int(first_ms),
                 "last_used_ms": int(last_ms),
-                "risk_tier": classify_completion_risk_tier(str(cmd), os_family=str(row_os_fam)),
+                "risk_tier": classify_completion_risk_tier(str(cmd), os_family=risk_os),
             })
+            if len(out) >= limit:
+                break
         return out
 
     def delete_history_entry(
@@ -1781,6 +2149,7 @@ class CompletionStore:
         os_family: str = "",
         clear_all: bool = False,
     ) -> int:
+        filter_scope = resolve_completion_os_scope(os_family)
         with self._db_lock:
             self._assert_open_public_locked()
             conn = self._ensure_conn_locked(create=False)
@@ -1790,17 +2159,39 @@ class CompletionStore:
             try:
                 if clear_all:
                     cur = conn.execute("DELETE FROM command_history")
-                elif node_scope and node_scope != "global":
+                    deleted = max(0, int(cur.rowcount or 0))
+                elif node_scope and node_scope != "global" and not filter_scope:
                     cur = conn.execute(
                         "DELETE FROM command_history WHERE node_scope = ?",
                         (node_scope,),
                     )
+                    deleted = max(0, int(cur.rowcount or 0))
+                elif not filter_scope:
+                    deleted = 0
                 else:
-                    cur = conn.execute(
-                        "DELETE FROM command_history WHERE os_family = ?",
-                        (os_family,),
-                    )
-                deleted = max(0, int(cur.rowcount or 0))
+                    if node_scope and node_scope != "global":
+                        rows = conn.execute(
+                            "SELECT id, os_family, os_alias FROM command_history WHERE node_scope = ?",
+                            (node_scope,),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT id, os_family, os_alias FROM command_history"
+                        ).fetchall()
+                    target_ids = [
+                        int(r[0])
+                        for r in rows
+                        if _matches_history_os_filter(str(r[1]), str(r[2]), filter_scope)
+                    ]
+                    deleted = 0
+                    for i in range(0, len(target_ids), 500):
+                        chunk = target_ids[i : i + 500]
+                        placeholders = ",".join("?" for _ in chunk)
+                        cur = conn.execute(
+                            f"DELETE FROM command_history WHERE id IN ({placeholders})",
+                            tuple(chunk),
+                        )
+                        deleted += max(0, int(cur.rowcount or 0))
                 conn.execute("COMMIT")
                 return deleted
             except BaseException:
@@ -1923,7 +2314,7 @@ class CompletionStore:
         query: str = "",
     ) -> list[dict[str, Any]]:
         q_low = query.strip().lower()
-        req_fam = resolve_os_family(os_family) if os_family else ""
+        filter_scope = resolve_completion_os_scope(os_family)
         with self._db_lock:
             self._assert_open_public_locked()
             conn = self._ensure_conn_locked(create=False)
@@ -1938,11 +2329,8 @@ class CompletionStore:
         out: list[dict[str, Any]] = []
         for row in rows:
             d = _row_to_snippet_dict(row)
-            if os_family:
-                row_os = d["os_family"]
-                row_fam = resolve_os_family(row_os) if row_os else ""
-                if row_os.lower() != os_family.lower() and (not req_fam or req_fam == "unknown" or row_fam != req_fam):
-                    continue
+            if filter_scope and not _matches_snippet_filter_scope(d["os_family"], filter_scope):
+                continue
             if protocol and d["protocol"].lower() != protocol.lower():
                 continue
             if folder_scope and d["folder_scope"] != folder_scope:
@@ -2032,7 +2420,7 @@ class CompletionStore:
         top_history: list[dict[str, Any]] = []
         for _sc, entry in scored_history:
             sc_key = entry["node_scope"]
-            os_key = entry["os_family"]
+            os_key = _row_completion_scope(entry["os_family"], entry["os_alias"])
             if per_scope.get(sc_key, 0) >= SYNC_CAP_PER_NODE_SCOPE:
                 continue
             if per_os.get(os_key, 0) >= SYNC_CAP_PER_OS_FAMILY:
@@ -2379,7 +2767,7 @@ class TerminalLineTracker:
         clock: Callable[[], float] = time.monotonic,
         enter_ttl_seconds: float = PENDING_ENTER_TTL_SECONDS,
     ) -> None:
-        self.os_family = resolve_os_family(os_family) if os_family else "unknown"
+        self.os_family = resolve_completion_os_family(os_family) if os_family else "unknown"
         self.protocol = str(protocol or "ssh").lower()
         self._child_fd = child_fd
         self._clock = clock
@@ -2403,7 +2791,7 @@ class TerminalLineTracker:
         fam = str(self.os_family or "unknown")
         if fam in _CANONICAL_OS_FAMILIES:
             return fam
-        return resolve_os_family(fam)
+        return resolve_completion_os_family(fam)
 
     def reset_pending_line(self) -> None:
         """Clear pending enters, wrapped segments, input flags, and cached prompt state."""
@@ -2426,7 +2814,7 @@ class TerminalLineTracker:
     ) -> None:
         """Dynamically reconfigure prompt_regex, os_family, or protocol without losing buffered lines."""
         if os_family is not None:
-            self.os_family = resolve_os_family(os_family) if os_family else "unknown"
+            self.os_family = resolve_completion_os_family(os_family) if os_family else "unknown"
         if protocol is not None:
             self.protocol = str(protocol or "ssh").lower()
         if prompt_regex is not None:
@@ -2955,7 +3343,7 @@ class CompletionService:
         """Read-only filtered history listing (empty cli_mode returns both exec and config)."""
         v_query = _validate_query(query)
         v_node = _validate_node_id(node_id)
-        v_os = _validate_os_token(os_family, "os_family")
+        v_os = _validate_os_token(os_family, "os_family").strip()
         v_mode = ""
         if cli_mode:
             v_mode = _validate_cli_mode(cli_mode, allow_empty=False)
@@ -2970,14 +3358,11 @@ class CompletionService:
         if v_node:
             meta = _resolve_public_target_meta(self.config, v_node)
             node_scope = meta["node_scope"]
-        eff_os = resolve_os_family(v_os) if v_os else ""
-        if eff_os == "unknown" and v_os:
-            eff_os = v_os.strip().lower()
         return self._call_with_retry(
             lambda st: st.list_history(
                 query=v_query,
                 node_scope=node_scope,
-                os_family=eff_os,
+                os_family=v_os,
                 cli_mode=v_mode,
                 limit=eff_limit,
             )
@@ -3034,7 +3419,7 @@ class CompletionService:
         all: bool = False,
     ) -> int:
         v_node = _validate_node_id(node_id)
-        v_os = _validate_os_token(os_family, "os_family")
+        v_os = _validate_os_token(os_family, "os_family").strip()
         if not all and not v_node and not v_os:
             raise InvalidConfigurationError(
                 "clear_history requires one of node_id, os_family, or all=True"
@@ -3043,14 +3428,11 @@ class CompletionService:
         if v_node:
             meta = _resolve_public_target_meta(self.config, v_node)
             node_scope = meta["node_scope"]
-        eff_os = resolve_os_family(v_os) if v_os else ""
-        if eff_os == "unknown" and v_os:
-            eff_os = v_os.strip().lower()
         return int(
             self._call_with_retry(
                 lambda st: st.clear_history(
                     node_scope=node_scope,
-                    os_family=eff_os,
+                    os_family=v_os,
                     clear_all=bool(all),
                 )
             )
