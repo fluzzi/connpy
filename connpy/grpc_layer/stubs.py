@@ -239,6 +239,7 @@ class NodeStub:
         os_refresh_lock=None,
         os_refresh_seq=None,
         node_id: str = "",
+        on_line_tracker_os_change=None,
     ):
         import asyncio
         import copy
@@ -434,6 +435,8 @@ class NodeStub:
                 hud_mux.set_session_meta(os_alias=clean_os)
                 with hud_mux._lock:
                     hud_mux.tracker.os_family = clean_os.lower()
+                if callable(on_line_tracker_os_change):
+                    on_line_tracker_os_change(clean_os)
                 hud_mux.refresh_hud()
             if self._channel is not None and not _is_mock_obj(self._channel):
                 eff_nid = node_id or str(node_info.get("name") or "")
@@ -460,10 +463,11 @@ class NodeStub:
                                 b_res.get("candidates") or [], meta=b_res.get("meta")
                             )
                             b_meta = b_res.get("meta") or {}
+                            resolved_os = str(b_meta.get("os_family") or os_hint)
                             with hud_mux._lock:
-                                hud_mux.tracker.os_family = str(
-                                    b_meta.get("os_family") or os_hint
-                                ).lower()
+                                hud_mux.tracker.os_family = resolved_os.lower()
+                            if callable(on_line_tracker_os_change):
+                                on_line_tracker_os_change(resolved_os)
                             hud_mux.set_session_meta(
                                 os_alias=str(b_meta.get("os_alias") or raw_clean)
                             )
@@ -633,6 +637,8 @@ class NodeStub:
                             hud_mux.set_session_meta(os_alias=os_val)
                             with hud_mux._lock:
                                 hud_mux.tracker.os_family = os_val.lower()
+                            if callable(on_line_tracker_os_change):
+                                on_line_tracker_os_change(os_val)
                 final_buf = _snapshot_buffer()
                 final_cnt = (
                     int(node_info["valid_cmd_count"])
@@ -699,6 +705,7 @@ class NodeStub:
         import tty
 
         from ..auth_token_store import _is_mock_obj
+        from ..auth_utils import is_enc_v2_blob, is_rsa_blob
         from ..cli.hud_mux import (
             WINCH_DEBOUNCE_SECONDS,
             BootstrapCache,
@@ -709,6 +716,12 @@ class NodeStub:
             query_terminal_winsize,
             should_enable_hud,
         )
+        from ..services.completion_service import (
+            TerminalLineTracker,
+            classify_completion_risk_tier,
+            should_drop_command,
+        )
+        from ..utils import resolve_os_family
 
         _ = logger
         _LOCAL_POPUP_SENTINEL = object()
@@ -813,10 +826,13 @@ class NodeStub:
 
         os_refresh_lock = threading.Lock()
         os_refresh_seq = [0]
+        line_tracker_lock = threading.Lock()
         hud_mux = None
         hotkey_scanner = None
         bootstrap_cache = None
         live_tracker = None
+        remote_line_tracker = None
+        remote_known_secrets: tuple[str, ...] = ()
         init_enabled, init_rows, init_cols = should_enable_hud(
             self.config,
             cli_hud=hud,
@@ -832,14 +848,6 @@ class NodeStub:
             except Exception:  # noqa: BLE001
                 compiled_hk = None
             if compiled_hk is not None:
-                bootstrap_cache = BootstrapCache()
-                live_tracker = LiveShadowInputTracker(protocol="ssh", os_family="unknown")
-                hotkey_scanner = HudHotkeyScanner(compiled_hk, include_copilot_hotkey=True)
-                display_name = (
-                    str(connection_params.get("name") or unique_id)
-                    if isinstance(connection_params, dict)
-                    else str(unique_id)
-                )
                 init_proto = (
                     "sftp"
                     if sftp
@@ -849,12 +857,46 @@ class NodeStub:
                         else "ssh"
                     )
                 )
+                init_tags = (
+                    connection_params.get("tags")
+                    if isinstance(connection_params, dict)
+                    and isinstance(connection_params.get("tags"), dict)
+                    else {}
+                )
+                init_os = str(init_tags.get("os") or "")
+                init_prompt = str(init_tags.get("prompt") or "")
+                if isinstance(connection_params, dict):
+                    pw = connection_params.get("password")
+                    if (
+                        isinstance(pw, str)
+                        and pw
+                        and not is_enc_v2_blob(pw)
+                        and not is_rsa_blob(pw)
+                        and not pw.startswith(("$", "@"))
+                    ):
+                        remote_known_secrets = (pw,)
+                bootstrap_cache = BootstrapCache()
+                live_tracker = LiveShadowInputTracker(
+                    protocol=init_proto, os_family=resolve_os_family(init_os)
+                )
+                remote_line_tracker = TerminalLineTracker(
+                    prompt_regex=init_prompt or r">$|#$|\$$|>.$|#.$|\$.$",
+                    os_family=init_os,
+                    protocol=init_proto,
+                    child_fd=None,
+                )
+                hotkey_scanner = HudHotkeyScanner(compiled_hk, include_copilot_hotkey=True)
+                display_name = (
+                    str(connection_params.get("name") or unique_id)
+                    if isinstance(connection_params, dict)
+                    else str(unique_id)
+                )
                 hud_mux = HudTerminalMux(
                     stdout_fd=stdout_fd,
                     rows=init_rows,
                     cols=init_cols,
                     node_id=display_name,
-                    os_alias="",
+                    os_alias=init_os,
                     protocol=init_proto,
                     is_remote=True,
                     history_enabled=(not bool(incognito)),
@@ -864,6 +906,35 @@ class NodeStub:
                     tracker=live_tracker,
                     theme=printer.get_active_styles(self.config),
                 )
+
+        def _record_remote_verified_commands(entries, *, os_family: str) -> bool:
+            if hud_mux is None or bootstrap_cache is None or not entries:
+                return False
+            recorded_any = False
+            incog = bool(incognito) or hud_mux.incognito
+            hist_on = hud_mux.history_enabled
+            for raw_cmd, cmd_mode in entries:
+                if should_drop_command(
+                    raw_cmd,
+                    incognito=incog,
+                    history_enabled=hist_on,
+                    known_secrets=remote_known_secrets,
+                ):
+                    continue
+                clean_cmd = raw_cmd.strip()
+                if not clean_cmd:
+                    continue
+                rtier = classify_completion_risk_tier(clean_cmd, os_family=os_family)
+                bootstrap_cache.observe_session_command(
+                    clean_cmd, cli_mode=cmd_mode, risk_tier=rtier
+                )
+                recorded_any = True
+            return recorded_any
+
+        def _on_remote_lt_os_change(new_os: str) -> None:
+            if remote_line_tracker is not None:
+                with line_tracker_lock:
+                    remote_line_tracker.configure(os_family=new_os)
 
         init_pty_rows = max(1, init_rows - 1) if hud_mux is not None else init_rows
         init_pty_cols = init_cols
@@ -912,14 +983,9 @@ class NodeStub:
                     if live_tracker is not None and raw:
                         if hud_mux is not None:
                             with hud_mux._lock:
-                                observed = live_tracker.on_input(raw)
+                                live_tracker.on_input(raw)
                         else:
-                            observed = live_tracker.on_input(raw)
-                        if bootstrap_cache is not None:
-                            for ocmd in observed:
-                                bootstrap_cache.observe_session_command(
-                                    ocmd, cli_mode=live_tracker.cli_mode
-                                )
+                            live_tracker.on_input(raw)
                         if hud_mux is not None:
                             hud_mux.refresh_hud()
                     if raw:
@@ -990,6 +1056,29 @@ class NodeStub:
 
         params_json = json.dumps(connection_params) if connection_params is not None else ""
 
+        def _observe_outgoing_pty_request(req) -> None:
+            if remote_line_tracker is None:
+                return
+            if req.stdin_data and req.stdin_data != b"\x00":
+                with line_tracker_lock:
+                    remote_line_tracker.on_input(req.stdin_data)
+            elif req.copilot_action:
+                act = req.copilot_action
+                if act.startswith("insert:"):
+                    ins = act[7:].replace("\r", "").replace("\n", "")
+                    if ins:
+                        with line_tracker_lock:
+                            remote_line_tracker.on_input(b"\x05\x15" + ins.encode("utf-8"))
+                elif act == "cancel":
+                    with line_tracker_lock:
+                        remote_line_tracker.on_input(b"\x15\r")
+                elif act == "send_all" or act.startswith("custom:"):
+                    if hud_mux is not None and live_tracker is not None:
+                        with hud_mux._lock:
+                            live_tracker.reset_line()
+                    with line_tracker_lock:
+                        remote_line_tracker.reset_pending_line()
+
         def request_generator():
             req_gen_started[0] = True
             try:
@@ -1019,6 +1108,7 @@ class NodeStub:
                             req = request_queue.get_nowait()
                             if req is None:
                                 return
+                            _observe_outgoing_pty_request(req)
                             yield req
                     except queue.Empty:
                         pass
@@ -1039,6 +1129,7 @@ class NodeStub:
                         expired = hotkey_scanner.flush_expired(now)
                         if expired:
                             for req_item in _handle_remote_input_events(expired):
+                                _observe_outgoing_pty_request(req_item)
                                 yield req_item
 
                     timeout_s = 0.05
@@ -1084,9 +1175,12 @@ class NodeStub:
                             if hotkey_scanner is not None:
                                 events = hotkey_scanner.feed(data, time.monotonic())
                                 for req_item in _handle_remote_input_events(events):
+                                    _observe_outgoing_pty_request(req_item)
                                     yield req_item
                             else:
-                                yield connpy_pb2.InteractRequest(stdin_data=data)
+                                req_item = connpy_pb2.InteractRequest(stdin_data=data)
+                                _observe_outgoing_pty_request(req_item)
+                                yield req_item
                         except OSError:
                             break
             finally:
@@ -1163,6 +1257,37 @@ class NodeStub:
                                         )
                                     if changed and not hud_mux.modal_suspended:
                                         hud_mux.refresh_hud()
+                            if remote_line_tracker is not None and hud_mux is not None:
+                                with line_tracker_lock:
+                                    captured_remote = remote_line_tracker.on_output(r.stdout_data)
+                                    eff_fam = remote_line_tracker._effective_os_family()
+                                if (
+                                    captured_remote
+                                    and _record_remote_verified_commands(
+                                        captured_remote, os_family=eff_fam
+                                    )
+                                    and not hud_mux.modal_suspended
+                                ):
+                                    hud_mux.refresh_hud()
+                        if (
+                            r.copilot_injected_command
+                            and remote_line_tracker is not None
+                            and hud_mux is not None
+                        ):
+                            with hud_mux._lock:
+                                inj_mode = (
+                                    live_tracker.cli_mode if live_tracker is not None else "exec"
+                                )
+                            with line_tracker_lock:
+                                eff_fam = remote_line_tracker._effective_os_family()
+                            if (
+                                _record_remote_verified_commands(
+                                    [(r.copilot_injected_command, inj_mode)],
+                                    os_family=eff_fam,
+                                )
+                                and not hud_mux.modal_suspended
+                            ):
+                                hud_mux.refresh_hud()
                         if (
                             r.copilot_prompt
                             or r.copilot_stream_chunk
@@ -1190,6 +1315,15 @@ class NodeStub:
                         if debug:
                             data = data.replace(b"\x1b[H\x1b[2J", b"").replace(b"\x1bc", b"").replace(b"\x1b[3J", b"")
                         _write_raw_fd_all(stdout_fd, data)
+                        if hud_mux is not None and live_tracker is not None:
+                            with hud_mux._lock:
+                                live_tracker.on_output(
+                                    res.stdout_data,
+                                    alt_screen_active=hud_mux.sanitizer.alt_screen_active,
+                                )
+                        if remote_line_tracker is not None:
+                            with line_tracker_lock:
+                                remote_line_tracker.on_output(res.stdout_data)
 
                     if res.success:
                         if res.HasField("session_meta"):
@@ -1219,9 +1353,19 @@ class NodeStub:
                                     history_enabled=bool(sm_dict.get("history_enabled", True)) and not bool(incognito),
                                 )
                                 if live_tracker is not None:
-                                    live_tracker.protocol = hud_mux.protocol.lower()
-                                    if sm_dict.get("os_alias"):
-                                        live_tracker.os_family = str(sm_dict["os_alias"]).lower()
+                                    with hud_mux._lock:
+                                        live_tracker.protocol = hud_mux.protocol.lower()
+                                        if sm_dict.get("os_alias"):
+                                            live_tracker.os_family = resolve_os_family(
+                                                str(sm_dict["os_alias"])
+                                            )
+                                if remote_line_tracker is not None:
+                                    with line_tracker_lock:
+                                        remote_line_tracker.configure(
+                                            prompt_regex=str(sm_dict.get("prompt_regex") or "") or None,
+                                            os_family=str(sm_dict.get("os_alias") or "") or None,
+                                            protocol=str(sm_dict.get("protocol") or hud_mux.protocol),
+                                        )
                             hud_mux.enter()
                             if (
                                 self._channel is not None
@@ -1255,7 +1399,14 @@ class NodeStub:
                                             b_meta = b_res.get("meta") or {}
                                             if live_tracker is not None and b_meta.get("os_family"):
                                                 with hud_mux._lock:
-                                                    live_tracker.os_family = str(b_meta["os_family"]).lower()
+                                                    live_tracker.os_family = resolve_os_family(
+                                                        str(b_meta["os_family"])
+                                                    )
+                                            if remote_line_tracker is not None and b_meta.get("os_family"):
+                                                with line_tracker_lock:
+                                                    remote_line_tracker.configure(
+                                                        os_family=str(b_meta["os_family"])
+                                                    )
                                             if b_meta.get("os_alias"):
                                                 hud_mux.set_session_meta(os_alias=str(b_meta["os_alias"]))
                                             hud_mux.refresh_hud()
@@ -1391,6 +1542,7 @@ class NodeStub:
                         os_refresh_lock=os_refresh_lock,
                         os_refresh_seq=os_refresh_seq,
                         node_id=unique_id,
+                        on_line_tracker_os_change=_on_remote_lt_os_change,
                     )
                     continue
         finally:

@@ -708,3 +708,27 @@ def test_copilot_mission_pause_feedback_and_cancel():
     # Mission should now be paused (active=True, paused=True)
     assert interface.session_state['mission']['active'] is True
     assert interface.session_state['mission']['paused'] is True
+
+
+def test_spec37_copilot_context_blocks_6wind_ansi_backspace_and_tab_edits():
+    from connpy.services.ai_service import AIService
+
+    svc = AIService(None)
+    node_info = {"prompt": "6WIND-PE1>"}
+
+    cases = [
+        b"6WIND-PE1> show statx\x1b[1D\x1b[Ke\r\n",
+        b"6WIND-PE1> show statx\x1b[1D \x1b[1De\r\n",
+        b"6WIND-PE1> show xxxxx\x08\x08\x08\x08\x08\x1b[Kstate\r\n",
+        b"6WIND-PE1> sh\x1b[12Gshow state\r\n",
+        b":\x1b[K\x07\r\x1b[K\x1b[?1l\x1b>6WIND-PE1> show state\r\n",
+    ]
+    for raw in cases:
+        raw_bytes = raw + b"eth0 UP\r\n6WIND-PE1> "
+        positions = [(0, None), (len(raw), None)]
+        blocks = svc.build_context_blocks(raw_bytes, positions, node_info)
+        valid_blocks = [b for b in blocks if "CURRENT CONTEXT" not in b[2]]
+        assert len(valid_blocks) == 1, f"expected 1 block for {raw!r}, got {blocks!r}"
+        assert valid_blocks[0][2] == "6WIND-PE1> show state", (
+            f"unexpected preview for {raw!r}: {valid_blocks[0][2]!r}"
+        )

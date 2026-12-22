@@ -81,6 +81,7 @@ PENDING_ENTER_TTL_SECONDS = 5.0
 _MAX_PENDING_BATCHES = 256
 _WORKER_DRAIN_CHUNK = 32
 _DEFAULT_PROMPT_REGEX = r">$|#$|\$$|>.$|#.$|\$.$"
+_DEFAULT_FALLBACK_PROMPT_RE = re.compile(r"\$[ \t]|#[ \t]|>[ \t]|\$|#|>")
 
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _DESC_CTRL_CHAR_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -93,6 +94,21 @@ _COMPOUND_SPLIT_RE = re.compile(r"(?:&&|\|\||[;&|])+")
 _TRAILING_UNESCAPED_DOLLAR_RE = re.compile(r"(?<!\\)\$")
 _OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ANSI_SCROLL_HINT_RE = re.compile(r"(\x08|\x1b\[[0-9;?]*[ -/]*[@-~]|\r)")
+_TRAILING_WS_BEFORE_SGR_RE = re.compile(
+    r"([ \t])(?:\x08|\x1b\[1?D)?(?:\x1b\[[0-9;?]*[mhl]|\x1b\([0-9A-Za-z])*\Z"
+)
+_TRAILING_CURSOR_LEFT_RE = re.compile(r"(?:\x08|\x7f|\x1b\[\d*D)\Z")
+_CR_OR_CHA_RESET_RE = re.compile(r"\r(?=.)|\x1b\[\d*G")
+_MAX_WRAPPED_SEGMENTS = 16
+_MAX_WRAPPED_CHARS = 4096
+_CANONICAL_OS_FAMILIES: frozenset[str] = frozenset({
+    "nos_6wind",
+    "nos_cisco",
+    "nos_junos",
+    "nos_arista",
+    "linux",
+    "unknown",
+})
 
 _TRIVIAL_NOISE_COMMANDS = frozenset({
     "y",
@@ -2321,8 +2337,35 @@ def enqueue_captured_commands_nowait(
         return False
 
 
+def _has_odd_trailing_backslash(s: str) -> bool:
+    return ((len(s) - len(s.rstrip("\\"))) % 2) == 1
+
+
+def _join_wrapped_segments(
+    segments: list[str], cur: str, *, allow_backslash_cont: bool
+) -> str:
+    parts = list(segments) + [cur]
+    acc = parts[0]
+    for nxt in parts[1:]:
+        if allow_backslash_cont and _has_odd_trailing_backslash(acc):
+            acc = acc[:-1]
+            nxt = nxt.removeprefix("> ")
+        acc += nxt
+    return acc
+
+
 class TerminalLineTracker:
     """Zero-disk-I/O PTY stdout-echo line tracker with alt-screen, ignorespace, ECHO, and cli_mode."""
+
+    @staticmethod
+    def _compile_prompt_regex(prompt_regex: str) -> re.Pattern[str]:
+        if not prompt_regex or prompt_regex == _DEFAULT_PROMPT_REGEX:
+            return re.compile(r"\$[ \t]|#[ \t]|>[ \t]|\$|#|>")
+        stripped_prompt = _TRAILING_UNESCAPED_DOLLAR_RE.sub("", prompt_regex)
+        try:
+            return re.compile(stripped_prompt)
+        except re.error:
+            return re.compile(r"\$[ \t]|#[ \t]|>[ \t]|\$|#|>")
 
     def __init__(
         self,
@@ -2339,15 +2382,7 @@ class TerminalLineTracker:
         self._child_fd = child_fd
         self._clock = clock
         self._enter_ttl_seconds = float(enter_ttl_seconds)
-
-        if not prompt_regex or prompt_regex == _DEFAULT_PROMPT_REGEX:
-            self._prompt_re = re.compile(r"\$[ \t]|#[ \t]|>[ \t]|\$|#|>")
-        else:
-            stripped_prompt = _TRAILING_UNESCAPED_DOLLAR_RE.sub("", prompt_regex)
-            try:
-                self._prompt_re = re.compile(stripped_prompt)
-            except re.error:
-                self._prompt_re = re.compile(r"\$[ \t]|#[ \t]|>[ \t]|\$|#|>")
+        self._prompt_re = self._compile_prompt_regex(prompt_regex)
 
         self.alt_screen_active = False
         self._incomplete_esc_buf = b""
@@ -2356,6 +2391,51 @@ class TerminalLineTracker:
         self._last_prompt_prefix = ""
         self._last_prompt_blocked = False
         self._last_cli_mode = "exec"
+        self._has_user_input_on_line = False
+        self._first_input_was_ws = False
+        self._prompt_from_resting = False
+        self._wrapped_segments: list[str] = []
+        self._wrap_depth = 0
+
+    def _effective_os_family(self) -> str:
+        fam = str(self.os_family or "unknown")
+        if fam in _CANONICAL_OS_FAMILIES:
+            return fam
+        return resolve_os_family(fam)
+
+    def reset_pending_line(self) -> None:
+        """Clear pending enters, wrapped segments, input flags, and cached prompt state."""
+        self._pending_enters.clear()
+        self._line_buf = ""
+        self._wrapped_segments.clear()
+        self._wrap_depth = 0
+        self._has_user_input_on_line = False
+        self._first_input_was_ws = False
+        self._last_prompt_prefix = ""
+        self._last_prompt_blocked = False
+        self._prompt_from_resting = False
+
+    def configure(
+        self,
+        *,
+        prompt_regex: str | None = None,
+        os_family: str | None = None,
+        protocol: str | None = None,
+    ) -> None:
+        """Dynamically reconfigure prompt_regex, os_family, or protocol without losing buffered lines."""
+        if os_family is not None:
+            self.os_family = resolve_os_family(os_family) if os_family else "unknown"
+        if protocol is not None:
+            self.protocol = str(protocol or "ssh").lower()
+        if prompt_regex is not None:
+            self._prompt_re = self._compile_prompt_regex(prompt_regex)
+            self._last_prompt_prefix = ""
+            self._last_prompt_blocked = False
+            self._prompt_from_resting = False
+            if self._line_buf:
+                self._update_prompt_state(self._line_buf)
+        elif os_family is not None and self._last_prompt_prefix:
+            self._last_cli_mode = self._detect_cli_mode(self._last_prompt_prefix)
 
     def _is_local_echo_enabled(self) -> bool:
         if self.protocol != "local" or self._child_fd is None:
@@ -2376,9 +2456,10 @@ class TerminalLineTracker:
         low = prompt_prefix.lower()
         if "(config" in low or "config-" in low:
             return "config"
-        if self.os_family == "nos_6wind" and ("running" in low or "candidate" in low or "config" in low):
+        eff_fam = self._effective_os_family()
+        if eff_fam == "nos_6wind" and ("running" in low or "candidate" in low or "config" in low):
             return "config"
-        if self.os_family == "nos_junos":
+        if eff_fam == "nos_junos":
             stripped = prompt_prefix.rstrip()
             if stripped.endswith("#"):
                 return "config"
@@ -2387,21 +2468,56 @@ class TerminalLineTracker:
         return "exec"
 
     @staticmethod
-    def _clean_line_preserve_ws(raw_line: str) -> str:
-        """Clean ANSI/OSC/scroll artifacts while preserving bash prompt trailing space."""
+    def _clean_line_preserve_ws(
+        raw_line: str, *, preserve_leading_ws: bool = False
+    ) -> str:
+        """Clean ANSI/OSC/scroll artifacts while preserving bash prompt trailing (and optional leading) ws."""
         no_osc = _OSC_RE.sub("", raw_line)
         if not _ANSI_SCROLL_HINT_RE.search(no_osc):
             return no_osc
         trailing_ws = ""
-        if no_osc.endswith((" ", "\t")):
-            trailing_ws = no_osc[-1]
+        m_tws = _TRAILING_WS_BEFORE_SGR_RE.search(no_osc)
+        if m_tws is not None:
+            tws_tail = m_tws.group(0)
+            has_cursor_back = tws_tail.startswith((
+                " \x08",
+                "\t\x08",
+                " \x1b[D",
+                "\t\x1b[D",
+                " \x1b[1D",
+                "\t\x1b[1D",
+            ))
+            if not has_cursor_back or not _TRAILING_CURSOR_LEFT_RE.search(
+                no_osc[: m_tws.start()]
+            ):
+                trailing_ws = m_tws.group(1)
+        leading_ws = ""
+        if (
+            preserve_leading_ws
+            and not _CR_OR_CHA_RESET_RE.search(no_osc)
+            and no_osc.startswith((" ", "\t"))
+        ):
+            leading_ws = no_osc[: len(no_osc) - len(no_osc.lstrip(" \t"))]
         cleaned = clean_cisco_scrolling(no_osc)
+        if leading_ws and cleaned and not cleaned.startswith((" ", "\t")):
+            cleaned = leading_ws + cleaned
         if trailing_ws and cleaned and not cleaned.endswith((" ", "\t")):
             cleaned += trailing_ws
         return cleaned
 
-    def _extract_command_from_line(self, raw_line: str) -> tuple[str, str] | None:
-        cleaned_line = self._clean_line_preserve_ws(raw_line)
+    def _strip_single_prompt_delimiter(self, prefix: str, remainder: str) -> str:
+        if prefix.endswith((" ", "\t")):
+            return remainder
+        if self._prompt_from_resting and self._first_input_was_ws:
+            return remainder
+        if remainder.startswith((" ", "\t")):
+            return remainder[1:]
+        return remainder
+
+    def _extract_command_from_line(
+        self, raw_line: str, *, is_precleaned: bool = False
+    ) -> tuple[str, str] | None:
+        cleaned_line = raw_line if is_precleaned else self._clean_line_preserve_ws(raw_line)
         if not cleaned_line:
             return None
 
@@ -2409,7 +2525,10 @@ class TerminalLineTracker:
         if self._last_prompt_prefix and cleaned_line.startswith(self._last_prompt_prefix):
             if self._last_prompt_blocked:
                 return None
-            remainder = cleaned_line[len(self._last_prompt_prefix):]
+            remainder = self._strip_single_prompt_delimiter(
+                self._last_prompt_prefix,
+                cleaned_line[len(self._last_prompt_prefix):],
+            )
             if not remainder.strip():
                 return None
             return (remainder, self._detect_cli_mode(self._last_prompt_prefix))
@@ -2419,11 +2538,15 @@ class TerminalLineTracker:
 
         match = self._prompt_re.search(cleaned_line)
         if match is None:
+            match = _DEFAULT_FALLBACK_PROMPT_RE.search(cleaned_line)
+        if match is None:
             return None
         prefix = cleaned_line[:match.end()]
         if KEEPALIVE_BLOCKED_TAIL_RE.search(prefix):
             return None
-        remainder = cleaned_line[match.end():]
+        remainder = self._strip_single_prompt_delimiter(
+            prefix, cleaned_line[match.end():]
+        )
         if not remainder.strip():
             return None
         return (remainder, self._detect_cli_mode(prefix))
@@ -2434,14 +2557,78 @@ class TerminalLineTracker:
         cleaned = self._clean_line_preserve_ws(partial_line)
         if not cleaned:
             return
+        # 1. Settled prompt prefix matches: never let mid-line >, #, or password: clobber it.
+        if (
+            self._last_prompt_prefix
+            and not self._last_prompt_blocked
+            and cleaned.startswith(self._last_prompt_prefix)
+        ):
+            if self._wrapped_segments:
+                self._wrapped_segments.clear()
+                self._wrap_depth = 0
+            tail_after = cleaned[len(self._last_prompt_prefix):]
+            if not self._has_user_input_on_line and tail_after.strip():
+                if not KEEPALIVE_BLOCKED_TAIL_RE.search(cleaned):
+                    reprompt_matches = list(self._prompt_re.finditer(cleaned))
+                    fb_matches = list(_DEFAULT_FALLBACK_PROMPT_RE.finditer(cleaned))
+                    ends_with_prompt = bool(
+                        reprompt_matches
+                        and not cleaned[reprompt_matches[-1].end():].strip()
+                    ) or bool(
+                        fb_matches and not cleaned[fb_matches[-1].end():].strip()
+                    )
+                    if not ends_with_prompt:
+                        return
+            else:
+                if (
+                    not self._has_user_input_on_line
+                    and not self._last_prompt_prefix.endswith((" ", "\t"))
+                    and tail_after in (" ", "\t")
+                ):
+                    self._last_prompt_prefix = cleaned
+                    self._prompt_from_resting = True
+                return
+        # 2. Active soft-wrap or backslash continuation: preserve prompt across continuation lines.
+        if self._wrapped_segments and not self._last_prompt_blocked:
+            return
+        # 3. Initial prompt evaluation (or overwrite via \r / CHA / reset / configure).
         if KEEPALIVE_BLOCKED_TAIL_RE.search(cleaned):
             self._last_prompt_blocked = True
             self._last_prompt_prefix = cleaned
+            self._prompt_from_resting = False
             return
+        if "\r" in partial_line:
+            cr_tail_clean = self._clean_line_preserve_ws(
+                partial_line.rsplit("\r", 1)[-1]
+            )
+            if cr_tail_clean and KEEPALIVE_BLOCKED_TAIL_RE.search(cr_tail_clean):
+                self._last_prompt_blocked = True
+                self._last_prompt_prefix = cr_tail_clean
+                self._prompt_from_resting = False
+                return
         matches = list(self._prompt_re.finditer(cleaned))
+        if not self._has_user_input_on_line and (
+            not matches or bool(cleaned[matches[-1].end():].strip())
+        ):
+            fb_matches = list(_DEFAULT_FALLBACK_PROMPT_RE.finditer(cleaned))
+            if fb_matches and not cleaned[fb_matches[-1].end():].strip():
+                matches = fb_matches
         if matches:
-            match = matches[-1] if not cleaned[matches[-1].end():].strip() else matches[0]
-            self._last_prompt_prefix = cleaned[:match.end()]
+            if not self._has_user_input_on_line and not cleaned[matches[-1].end():].strip():
+                match = matches[-1]
+            else:
+                match = matches[0]
+            end_idx = match.end()
+            self._prompt_from_resting = False
+            if not self._has_user_input_on_line:
+                if (
+                    not cleaned[:end_idx].endswith((" ", "\t"))
+                    and cleaned[end_idx:] in (" ", "\t")
+                ):
+                    end_idx += 1
+                if cleaned[end_idx:] == "":
+                    self._prompt_from_resting = True
+            self._last_prompt_prefix = cleaned[:end_idx]
             self._last_prompt_blocked = False
             self._last_cli_mode = self._detect_cli_mode(self._last_prompt_prefix)
 
@@ -2451,9 +2638,21 @@ class TerminalLineTracker:
             if not data:
                 return
             if b"\x03" in data:
-                self._pending_enters.clear()
-                self._line_buf = ""
-                return
+                self.reset_pending_line()
+                data = data[data.rfind(b"\x03") + 1:]
+                if not data:
+                    return
+            eff_input = data
+            if b"\x15" in eff_input:
+                self._has_user_input_on_line = False
+                if not self._wrapped_segments:
+                    self._first_input_was_ws = False
+                eff_input = eff_input[eff_input.rfind(b"\x15") + 1:]
+            probe = eff_input.lstrip(b"\x01\x05\r\n")
+            if probe and not self._has_user_input_on_line:
+                self._has_user_input_on_line = True
+                if not self._wrapped_segments:
+                    self._first_input_was_ws = probe[:1] in (b" ", b"\t")
             now = self._clock()
             self._expire_enters(now)
             echo_ok = self._is_local_echo_enabled()
@@ -2489,6 +2688,13 @@ class TerminalLineTracker:
                 if match.group(1) is None:
                     self.alt_screen_active = False
                     self._line_buf = ""
+                    self._wrapped_segments.clear()
+                    self._wrap_depth = 0
+                    self._last_prompt_prefix = ""
+                    self._last_prompt_blocked = False
+                    self._prompt_from_resting = False
+                    self._has_user_input_on_line = False
+                    self._first_input_was_ws = False
                 else:
                     is_enter = match.group(2) == b"h"
                     for param in match.group(1).split(b";"):
@@ -2497,6 +2703,13 @@ class TerminalLineTracker:
                             if is_enter:
                                 self._line_buf = ""
                                 self._pending_enters.clear()
+                                self._wrapped_segments.clear()
+                                self._wrap_depth = 0
+                                self._last_prompt_prefix = ""
+                                self._last_prompt_blocked = False
+                                self._prompt_from_resting = False
+                                self._has_user_input_on_line = False
+                                self._first_input_was_ws = False
                 pos = match.end()
             if not self.alt_screen_active and pos < len(complete):
                 text_segments.append(complete[pos:].decode("utf-8", errors="replace"))
@@ -2506,20 +2719,85 @@ class TerminalLineTracker:
 
             now = self._clock()
             self._expire_enters(now)
+            allow_bs = self._effective_os_family() in ("linux", "unknown")
             stream_text = "".join(text_segments).replace("\r\n", "\n")
 
             for ch in stream_text:
                 if ch == "\n":
                     raw_line = self._line_buf
                     self._line_buf = ""
-                    if self._pending_enters:
+                    if not self._pending_enters:
+                        if self._has_user_input_on_line and not self._last_prompt_blocked:
+                            cleaned_seg = self._clean_line_preserve_ws(
+                                raw_line,
+                                preserve_leading_ws=bool(self._wrapped_segments),
+                            )
+                            if self._last_prompt_prefix and cleaned_seg.startswith(self._last_prompt_prefix):
+                                if cleaned_seg[len(self._last_prompt_prefix):].strip():
+                                    self._wrapped_segments = [cleaned_seg]
+                                    self._wrap_depth = 1
+                                else:
+                                    self._wrapped_segments.clear()
+                                    self._wrap_depth = 0
+                            elif self._wrapped_segments:
+                                cur_chars = sum(len(s) for s in self._wrapped_segments) + len(cleaned_seg)
+                                if (
+                                    self._wrap_depth < _MAX_WRAPPED_SEGMENTS
+                                    and cur_chars <= _MAX_WRAPPED_CHARS
+                                ):
+                                    self._wrapped_segments.append(cleaned_seg)
+                                    self._wrap_depth += 1
+                            elif (
+                                self._extract_command_from_line(cleaned_seg, is_precleaned=True) is not None
+                                and len(cleaned_seg) <= _MAX_WRAPPED_CHARS
+                            ):
+                                self._wrapped_segments = [cleaned_seg]
+                                self._wrap_depth = 1
+                        elif not self._wrapped_segments:
+                            self._last_prompt_prefix = ""
+                            self._last_prompt_blocked = False
+                            self._prompt_from_resting = False
+                    else:
                         _ts, echo_ok = self._pending_enters.popleft()
-                        if echo_ok and not self._last_prompt_blocked:
-                            extracted = self._extract_command_from_line(raw_line)
-                            if extracted is not None:
-                                results.append(extracted)
-                    self._last_prompt_prefix = ""
-                    self._last_prompt_blocked = False
+                        cleaned_cur = self._clean_line_preserve_ws(
+                            raw_line,
+                            preserve_leading_ws=bool(self._wrapped_segments),
+                        )
+                        if self._last_prompt_prefix and cleaned_cur.startswith(self._last_prompt_prefix):
+                            self._wrapped_segments.clear()
+                            self._wrap_depth = 0
+                        full_line = _join_wrapped_segments(
+                            self._wrapped_segments,
+                            cleaned_cur,
+                            allow_backslash_cont=allow_bs,
+                        )
+                        if (
+                            echo_ok
+                            and not self._last_prompt_blocked
+                            and allow_bs
+                            and _has_odd_trailing_backslash(full_line)
+                            and (self._wrap_depth + 1) < _MAX_WRAPPED_SEGMENTS
+                            and len(full_line) <= _MAX_WRAPPED_CHARS
+                        ):
+                            self._wrapped_segments = [full_line]
+                            self._wrap_depth += 1
+                            if not self._pending_enters:
+                                self._has_user_input_on_line = False
+                        else:
+                            if echo_ok and not self._last_prompt_blocked:
+                                extracted = self._extract_command_from_line(
+                                    full_line, is_precleaned=True
+                                )
+                                if extracted is not None:
+                                    results.append(extracted)
+                            self._wrapped_segments.clear()
+                            self._wrap_depth = 0
+                            self._last_prompt_prefix = ""
+                            self._last_prompt_blocked = False
+                            self._prompt_from_resting = False
+                            if not self._pending_enters:
+                                self._has_user_input_on_line = False
+                                self._first_input_was_ws = False
                 else:
                     self._line_buf += ch
                     if len(self._line_buf) > 8192:

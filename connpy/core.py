@@ -2641,10 +2641,14 @@ class node:
             # Each entry is (byte_position, command_text_or_None)
             self.cmd_byte_positions = [(self.mylog.tell() if hasattr(self, 'mylog') else 0, None)]
 
+            from .mcp_core.redactor import collect_node_known_secrets
             from .services.completion_service import (
                 TerminalLineTracker,
+                classify_completion_risk_tier,
                 enqueue_captured_commands_nowait,
+                should_drop_command,
             )
+            from .utils import resolve_os_family
 
             _node_tags = getattr(self, "tags", None)
             _prompt_re_str = (
@@ -2658,6 +2662,12 @@ class node:
                 else ""
             )
             _eff_proto = str(getattr(self, "_orig_protocol", None) or getattr(self, "protocol", "ssh") or "ssh")
+            _session_known_secrets = collect_node_known_secrets(
+                str(getattr(self, "unique", "") or ""),
+                getattr(self, "config", None),
+                decrypt_secrets=False,
+            )
+            self._session_known_secrets = _session_known_secrets
             _line_tracker = TerminalLineTracker(
                 prompt_regex=_prompt_re_str or r">$|#$|\$$|>.$|#.$|\$.$",
                 os_family=_os_hint,
@@ -2668,9 +2678,35 @@ class node:
             if not use_hud:
                 _non_hud_tracker = LiveShadowInputTracker(
                     protocol=_eff_proto,
-                    os_family=_os_hint,
+                    os_family=resolve_os_family(_os_hint),
                     child_fd=child_fd,
                 )
+
+            def _record_verified_hud_commands(entries) -> None:
+                if not use_hud or not entries:
+                    return
+                recorded_any = False
+                eff_fam = _line_tracker._effective_os_family()
+                incog = bool(getattr(self, "incognito", False)) or hud_mux.incognito
+                hist_on = hud_mux.history_enabled
+                for raw_cmd, cmd_mode in entries:
+                    if should_drop_command(
+                        raw_cmd,
+                        incognito=incog,
+                        history_enabled=hist_on,
+                        known_secrets=_session_known_secrets,
+                    ):
+                        continue
+                    clean_cmd = raw_cmd.strip()
+                    if not clean_cmd:
+                        continue
+                    rtier = classify_completion_risk_tier(clean_cmd, os_family=eff_fam)
+                    hud_mux.bootstrap_cache.observe_session_command(
+                        clean_cmd, cli_mode=cmd_mode, risk_tier=rtier
+                    )
+                    recorded_any = True
+                if recorded_any and not hud_mux.modal_suspended:
+                    hud_mux.refresh_hud()
             
             def _child_read_ready():
                 try:
@@ -2748,8 +2784,12 @@ class node:
                     if popup_res is not None and popup_res.action == "accept" and popup_res.command:
                         payload = hud_mux.tracker.build_accept_payload(popup_res.command)
                         if payload:
+                            wrote_ok = False
                             with suppress(OSError):
                                 os.write(child_fd, payload)
+                                wrote_ok = True
+                            if wrote_ok and callable(getattr(_line_tracker, "on_input", None)):
+                                _line_tracker.on_input(payload)
                         hud_mux.tracker.apply_accepted_command(popup_res.command)
                         hud_mux.refresh_hud(force=True)
                 finally:
@@ -2762,6 +2802,8 @@ class node:
                     os.write(child_fd, raw)
                 except OSError:
                     return False
+                if callable(getattr(_line_tracker, "on_input", None)):
+                    _line_tracker.on_input(raw)
                 if use_hud:
                     if hud_mux.clear_transient_status():
                         hud_mux.refresh_hud()
@@ -2869,11 +2911,7 @@ class node:
                     return False
                 _line_tracker.on_input(raw_bytes)
                 if use_hud:
-                    observed_cmds = hud_mux.tracker.on_input(raw_bytes)
-                    for ocmd in observed_cmds:
-                        hud_mux.bootstrap_cache.observe_session_command(
-                            ocmd, cli_mode=hud_mux.tracker.cli_mode
-                        )
+                    hud_mux.tracker.on_input(raw_bytes)
                     hud_mux.refresh_hud()
                 self.lastinput = time()
                 return True
@@ -2932,6 +2970,8 @@ class node:
                                     os.write(child_fd, payload)
                                 except OSError:
                                     return False
+                                if callable(getattr(_line_tracker, "on_input", None)):
+                                    _line_tracker.on_input(payload)
                             hud_mux.tracker.apply_accepted_command(cmd_txt)
                             hud_mux.refresh_hud(force=True)
                     elif action == "next":
@@ -3036,17 +3076,20 @@ class node:
                         if hasattr(self, 'mylog'):
                             self.mylog.write(combined_data)
                         captured_cmds = _line_tracker.on_output(combined_data)
-                        if captured_cmds and not getattr(self, "incognito", False):
-                            enqueue_captured_commands_nowait(
-                                getattr(self, "config", None),
-                                node_id=str(getattr(self, "unique", "") or ""),
-                                node_unique_id=str(getattr(self, "unique_id", "") or ""),
-                                entries=captured_cmds,
-                                os_hint=_os_hint,
-                                protocol=_eff_proto,
-                                incognito=bool(getattr(self, "incognito", False)),
-                                tags=getattr(self, "tags", None),
-                            )
+                        if captured_cmds:
+                            if use_hud:
+                                _record_verified_hud_commands(captured_cmds)
+                            if not getattr(self, "incognito", False):
+                                enqueue_captured_commands_nowait(
+                                    getattr(self, "config", None),
+                                    node_id=str(getattr(self, "unique", "") or ""),
+                                    node_unique_id=str(getattr(self, "unique_id", "") or ""),
+                                    entries=captured_cmds,
+                                    os_hint=_os_hint,
+                                    protocol=_eff_proto,
+                                    incognito=bool(getattr(self, "incognito", False)),
+                                    tags=getattr(self, "tags", None),
+                                )
                     
                     if has_eof:
                         break
@@ -3186,8 +3229,15 @@ class node:
         if not commands:
             return
 
-        # 0. Clear line
+        # 0. Clear line and discard any stale partial line/prompt tracking state
         os.write(child_fd, b'\x15')
+        lt = getattr(self, "_completion_line_tracker", None)
+        if lt is not None and callable(getattr(lt, "reset_pending_line", None)):
+            lt.reset_pending_line()
+        active_mux = getattr(self, "_active_hud_mux", None)
+        if active_mux is not None:
+            with active_mux._lock:
+                active_mux.tracker.reset_line()
         await asyncio.sleep(0.1)
 
         # 1. Prepare list (prepend screen_length if exists)
@@ -3216,24 +3266,69 @@ class node:
                     on_inject(cmd)
 
             # Hook 2: Enqueue injected Copilot command (zero disk I/O, catch-all)
-            if cmd != slc and not getattr(self, "incognito", False):
-                from .services.completion_service import (
-                    enqueue_captured_commands_nowait,
-                )
-
+            if cmd != slc:
                 _inj_tags = getattr(self, "tags", None)
                 _inj_os = str(_inj_tags.get("os") or "") if isinstance(_inj_tags, dict) else ""
                 _inj_proto = str(getattr(self, "_orig_protocol", None) or getattr(self, "protocol", "ssh") or "ssh")
-                enqueue_captured_commands_nowait(
-                    getattr(self, "config", None),
-                    node_id=str(getattr(self, "unique", "") or ""),
-                    node_unique_id=str(getattr(self, "unique_id", "") or ""),
-                    commands=(cmd,),
-                    os_hint=_inj_os,
-                    protocol=_inj_proto,
-                    incognito=bool(getattr(self, "incognito", False)),
-                    tags=_inj_tags,
-                )
+                if not getattr(self, "incognito", False):
+                    from .services.completion_service import (
+                        enqueue_captured_commands_nowait,
+                    )
+
+                    enqueue_captured_commands_nowait(
+                        getattr(self, "config", None),
+                        node_id=str(getattr(self, "unique", "") or ""),
+                        node_unique_id=str(getattr(self, "unique_id", "") or ""),
+                        commands=(cmd,),
+                        os_hint=_inj_os,
+                        protocol=_inj_proto,
+                        incognito=bool(getattr(self, "incognito", False)),
+                        tags=_inj_tags,
+                    )
+                active_mux = getattr(self, "_active_hud_mux", None)
+                if active_mux is not None:
+                    from .mcp_core.redactor import collect_node_known_secrets
+                    from .services.completion_service import (
+                        classify_completion_risk_tier,
+                        should_drop_command,
+                    )
+
+                    _inj_secrets = getattr(self, "_session_known_secrets", None)
+                    if _inj_secrets is None:
+                        _inj_secrets = collect_node_known_secrets(
+                            str(getattr(self, "unique", "") or ""),
+                            getattr(self, "config", None),
+                            decrypt_secrets=False,
+                        )
+                    if not should_drop_command(
+                        cmd,
+                        incognito=bool(getattr(self, "incognito", False)) or active_mux.incognito,
+                        history_enabled=active_mux.history_enabled,
+                        known_secrets=_inj_secrets,
+                    ):
+                        _clean_inj = cmd.strip()
+                        if _clean_inj:
+                            _lt_inj = getattr(self, "_completion_line_tracker", None)
+                            if _lt_inj is not None and callable(
+                                getattr(_lt_inj, "_effective_os_family", None)
+                            ):
+                                _eff_inj_fam = _lt_inj._effective_os_family()
+                            else:
+                                from .utils import resolve_os_family
+
+                                _eff_inj_fam = resolve_os_family(_inj_os)
+                            _inj_rtier = classify_completion_risk_tier(
+                                _clean_inj, os_family=_eff_inj_fam
+                            )
+                            with active_mux._lock:
+                                _inj_mode = active_mux.tracker.cli_mode
+                            active_mux.bootstrap_cache.observe_session_command(
+                                _clean_inj,
+                                cli_mode=_inj_mode,
+                                risk_tier=_inj_rtier,
+                            )
+                            if not active_mux.modal_suspended:
+                                active_mux.refresh_hud()
 
             # Delay to avoid overwhelming the router
             await asyncio.sleep(0.8)
@@ -3291,11 +3386,15 @@ class node:
                         _LOGGER.debug("Invalid hud_hotkeys, disabling HUD: %s", exc)
                         compiled_hk = None
                     if compiled_hk is not None:
+                        from .utils import resolve_os_family
+
                         tags_dict = self.tags if isinstance(self.tags, dict) else {}
                         raw_os = str(tags_dict.get("os") or "")
                         eff_proto = str(getattr(self, "_orig_protocol", None) or getattr(self, "protocol", "ssh") or "ssh")
                         cache = BootstrapCache()
-                        tracker = LiveShadowInputTracker(protocol=eff_proto, os_family=raw_os)
+                        tracker = LiveShadowInputTracker(
+                            protocol=eff_proto, os_family=resolve_os_family(raw_os)
+                        )
                         self._hud_os_refresh_lock = threading.Lock()
                         self._hud_os_refresh_seq = [0]
                         os_refresh_lock = self._hud_os_refresh_lock
@@ -3633,6 +3732,9 @@ class node:
                                     break
                                 if action == "cancel":
                                     os.write(child_fd, b"\x15\r")
+                                    lt = getattr(self, "_completion_line_tracker", None)
+                                    if lt is not None and callable(getattr(lt, "on_input", None)):
+                                        lt.on_input(b"\x15\r")
                                     break
                                 if action == "insert":
                                     cmd_str, note = format_insert_without_enter(
@@ -3641,7 +3743,11 @@ class node:
                                     if note:
                                         interface.session_state["last_hud_status_msg"] = note
                                     if cmd_str:
-                                        os.write(child_fd, b"\x05\x15" + cmd_str.encode("utf-8"))
+                                        ins_payload = b"\x05\x15" + cmd_str.encode("utf-8")
+                                        os.write(child_fd, ins_payload)
+                                        lt = getattr(self, "_completion_line_tracker", None)
+                                        if lt is not None and callable(getattr(lt, "on_input", None)):
+                                            lt.on_input(ins_payload)
                                         hud_mux.tracker.apply_accepted_command(cmd_str)
                                     break
                                 if action in ("send_all", "custom"):

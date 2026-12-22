@@ -1753,3 +1753,723 @@ def test_spec36_accept_injects_full_unfolded_command_and_resize_storm_anti_autow
         for raw in (raw_cfg, raw_exec):
             assert display_width(_strip_ansi(raw)) <= max(1, cols - 1)
             assert raw.endswith(mux.palette.bce_tail)
+
+
+# =========================================================================
+# 8. SPEC-37: LiveShadowInputTracker, Verified stdout Recall & gRPC Parity
+# =========================================================================
+
+
+def test_spec37_live_shadow_tracker_os_family_pager_tab_fresh_prompt_and_editing_keys():
+    import importlib.util
+
+    # Immediate os_family normalization in LiveShadowInputTracker & HudTerminalMux fallback
+    t6 = LiveShadowInputTracker(protocol="ssh", os_family="6wind")
+    assert t6.os_family == "nos_6wind"
+    mux_fb = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        os_alias="6wind",
+        write_fn=lambda _fd, mv: len(mv),
+    )
+    assert mux_fb.tracker.os_family == "nos_6wind"
+    assert t6.on_output(b"6WIND-PE1 running config# ") is True
+    assert t6.cli_mode == "config"
+    assert t6.on_output(b"\r\n6WIND-PE1> ") is True
+    assert t6.cli_mode == "exec"
+
+    # Standalone spec_from_file_location isolation
+    hud_path = Path(__file__).resolve().parents[1] / "cli" / "hud_mux.py"
+    spec = importlib.util.spec_from_file_location("hud_mux_spec37_iso", str(hud_path))
+    assert spec is not None and spec.loader is not None
+    iso_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = iso_mod
+    try:
+        spec.loader.exec_module(iso_mod)
+    finally:
+        sys.modules.pop(spec.name, None)
+    assert iso_mod.resolve_os_family("6wind") == "nos_6wind"
+    assert iso_mod.LiveShadowInputTracker(os_family="iosxr").os_family == "nos_cisco"
+
+    # 6WIND ':' & less -FX pager state machine
+    t6.on_input(b"show state")
+    assert t6.shadow_line == "show state"
+    assert t6.on_output(b"\r\n:\x1b[K") is True
+    assert t6.pager_active is True
+    assert t6.shadow_line == ""
+    assert t6.on_input(b"q/gre2\r") == []
+    assert t6.shadow_line == ""
+    # In-place less -FX /gre2 search keeps pager_active True
+    assert t6.on_output(b"\r\x1b[K/") is False
+    assert t6.pager_active is True
+    assert t6.on_output(b"gre2") is False
+    assert t6.pager_active is True
+    # Reverse-video (END) and verbose less -M footers keep pager_active True
+    for footer in (
+        b"\r\n\x1b[7m(END)\x1b[m",
+        b"\r\n\x1b[7m(END)\x1b[27m",
+        b"\r\n\x1b[?1h\x1b=\x1b[7mlines 1-20/40 50%\x1b[27m",
+        b"\r\n--More--(45%)",
+        b"\r\n<--- More --->",
+    ):
+        t6.on_output(footer)
+        assert t6.pager_active is True, f"expected pager_active for {footer!r}"
+        assert t6.shadow_line == ""
+
+    # Clean exit from pager restores cli_mode & captures next command from char 1
+    assert t6.on_output(b":\x1b[K\x07\r\x1b[K\x1b[?1l\x1b>6WIND-PE1> ") is True
+    assert t6.pager_active is False
+    assert t6.cli_mode == "exec"
+    t6.on_input(b"show state")
+    assert t6.shadow_line == "show state"
+
+    # Counterexamples: SGR-37/256-color prompts, powerline, 'more' paths, normal ':' output
+    for non_pager in (
+        b"\r\n\x1b[37mbaltimore-pe1> \x1b[0m",
+        b"\r\n\x1b[38;5;75muser@host:~/more-tests$ \x1b[0m",
+        b"\r\n\x1b[7m baltimore \x1b[27m$ \x1b[0m",
+        b"\r\n\x1b[38;5;7mlines 1-20/40 50%\x1b[0m",
+        b"\r\n\x1b[38;2;7;7;7mlines 1-20/40 50%\x1b[0m",
+        b"\r\n\x1b[7m baltimore \x1b[27mlines 1-20/40 50%",
+        b"\r\neth0: up\r\n",
+    ):
+        tp = LiveShadowInputTracker(protocol="ssh", os_family="6wind")
+        tp.on_output(non_pager)
+        assert tp.pager_active is False, f"false-positive pager_active for {non_pager!r}"
+
+    # Mid-command echoed '>' / '#' never wipes shadow_line or flips cli_mode to config
+    t_echo = LiveShadowInputTracker(protocol="ssh", os_family="6wind")
+    t_echo.on_output(b"6WIND-PE1> ")
+    t_echo.on_input(b"show config >")
+    t_echo.on_output(b"show config >")
+    assert t_echo.shadow_line == "show config >"
+    assert t_echo.cli_mode == "exec"
+    t_echo.on_input(b"\x15echo running >")
+    t_echo.on_output(b"\r\n6WIND-PE1> echo running >")
+    assert t_echo.cli_mode == "exec"
+
+    # WAN typeahead preserved on delayed \r\n prompt; \r-only recall does not clear invalidation
+    t_wan = LiveShadowInputTracker(protocol="ssh", os_family="6wind")
+    t_wan.on_output(b"6WIND-PE1> ")
+    t_wan.on_input(b"cmd1\rsho")
+    t_wan.on_output(b"\r\n6WIND-PE1> ")
+    assert t_wan.shadow_line == "sho"
+
+    t_wan.on_input(b"\x1b[A")
+    assert t_wan.line_invalidated is True
+    t_wan.on_output(b"\r\x1b[K6WIND-PE1> show log | match eth0$")
+    assert t_wan.line_invalidated is True
+    t_wan.on_output(b"\r\n6WIND-PE1> ")
+    assert t_wan.line_invalidated is False
+
+    # Chunk-split bracketed paste liveness counterexamples
+    t_paste1 = LiveShadowInputTracker(protocol="ssh", os_family="linux")
+    t_paste1.on_input(b"\x1b[200~abc\r\x1b[20")
+    assert t_paste1.bracketed_paste_active is True
+    t_paste1.on_input(b"1~")
+    assert t_paste1.bracketed_paste_active is False
+    assert t_paste1.line_invalidated is False
+    t_paste1.on_input(b"sho")
+    assert t_paste1.shadow_line == "sho"
+
+    t_paste2 = LiveShadowInputTracker(protocol="ssh", os_family="linux")
+    t_paste2.on_input(b"\x1b[200~abc\x1b[20")
+    assert t_paste2.bracketed_paste_active is True
+    t_paste2.on_input(b"1~")
+    assert t_paste2.bracketed_paste_active is False
+    assert t_paste2.line_invalidated is True
+    t_paste2.on_input(b"sho")
+    assert t_paste2.shadow_line == ""
+    t_paste2.on_input(b"\rsho")
+    assert t_paste2.line_invalidated is False
+    assert t_paste2.shadow_line == "sho"
+
+    t_paste3 = LiveShadowInputTracker(protocol="ssh", os_family="linux")
+    t_paste3.on_input(b"\x1b[200~x\x1b\x1b[201~\r")
+    assert t_paste3.bracketed_paste_active is False
+    assert t_paste3.line_invalidated is False
+    t_paste3.on_input(b"\x1b[200~x\x1b[20\x03")
+    assert t_paste3.bracketed_paste_active is False
+    assert t_paste3.line_invalidated is False
+    t_paste3.on_input(b"\x1b[200~" + b"a" * hud_mux.MAX_PASTE_SKIP_CHARS)
+    assert t_paste3.bracketed_paste_active is False
+    assert t_paste3.line_invalidated is True
+
+    # Tab & history recall invalidation
+    for seq in (b"\t", b"\x1b[9u", b"\x1b[A", b"\x1b[B", b"\x1bOA", b"\x10", b"\x0e", b"\x12"):
+        ti = LiveShadowInputTracker(protocol="ssh", os_family="6wind")
+        ti.on_input(b"sh" + seq + b"x")
+        assert ti.line_invalidated is True, f"expected invalidation for {seq!r}"
+        assert ti.shadow_line == ""
+
+    # Editing keys & mid_line_edited accuracy
+    te = LiveShadowInputTracker(protocol="ssh", os_family="linux")
+    te.on_input(b"alpha beta gamma")
+    assert te.mid_line_edited is False
+    te.on_input(b"\x04")  # Ctrl+D at EOL is no-op
+    assert te.shadow_line == "alpha beta gamma"
+    assert te.mid_line_edited is False
+    te.on_input(b"\x1b[1~")  # Home
+    assert te.cursor_pos == 0 and te.mid_line_edited is True
+    te.on_input(b"\x1b[3~")  # Delete 'a'
+    assert te.shadow_line == "lpha beta gamma"
+    te.on_input(b"\x1b[4~")  # End
+    assert te.cursor_pos == len(te.shadow_line)
+    te.on_input(b"\x1b[7~")  # Home (rxvt)
+    te.on_input(b"\x1b[8~")  # End (rxvt)
+    te.on_input(b"\x1b[1;5D")  # Ctrl+Left before 'gamma'
+    te.on_input(b"\x0b")  # Ctrl+K kill 'gamma'
+    assert te.shadow_line == "lpha beta "
+    te.on_input(b"\x1b\x7f")  # Alt+Backspace deletes 'beta'
+    assert te.shadow_line == "lpha "
+    te.on_input(b"one two three\x1bb\x1bb\x1bd")  # Alt+B, Alt+B, Alt+D deletes 'two'
+    assert te.shadow_line == "lpha one  three"
+    te.on_input(b"\x1bf")  # Alt+F moves past 'three'
+    assert te.cursor_pos == len(te.shadow_line)
+    te.on_input(b"\x1b[1;5D\x04")  # Ctrl+Left + mid-line Ctrl+D
+    assert te.shadow_line == "lpha one  hree"
+    te.on_input(b"\x1b[1;5C")  # Ctrl+Right
+    assert te.cursor_pos == len(te.shadow_line)
+    # Empty-line Ctrl+D is no-op
+    te.on_input(b"\x15\x04")
+    assert te.shadow_line == "" and te.mid_line_edited is False
+
+    # Copy-on-write risk_tier upgrade in BootstrapCache.observe_session_command
+    bc = BootstrapCache()
+    bc.observe_session_command("show state", cli_mode="exec", risk_tier="UNKNOWN_CMD")
+    old_ref = bc._session_cmds[0]
+    bc.observe_session_command("show state", cli_mode="exec", risk_tier="L0_READONLY")
+    new_ref = bc._session_cmds[0]
+    assert old_ref is not new_ref
+    assert old_ref["risk_tier"] == "UNKNOWN_CMD"
+    assert new_ref["risk_tier"] == "L0_READONLY"
+    assert new_ref["use_count"] == 2
+    bc.observe_session_command("show state", cli_mode="exec", risk_tier="UNKNOWN_CMD")
+    assert bc._session_cmds[0]["risk_tier"] == "L0_READONLY"
+
+
+def test_spec37_local_and_remote_grpc_verified_stdout_session_cmds_and_drop_filters(tmp_path: Path):
+    import termios as _termios
+    import tty as _tty
+
+    # --- Part A: Local PTY (connpy/core.py) verified-echo capture & Copilot reset ---
+    class _SecretConfig(_MockConfig):
+        def getitem(self, node_id: str, extract: bool = True):
+            if node_id == "pe1":
+                return {"password": "VaultNodePassword99!", "tags": {"os": "6wind"}}
+            return None
+
+    n = node("pe1", "10.0.0.1")
+    n.config = _SecretConfig({"ai": {}, "hud_enabled": True})
+    n.config.defaultdir = str(tmp_path / "local_cfg")
+    Path(n.config.defaultdir).mkdir(parents=True, exist_ok=True)
+    n.tags = {"os": "6wind", "prompt": "6WIND-PE1>", "password": "VaultNodePassword99!"}
+    n.protocol = "ssh"
+    n.unique = "pe1"
+    n.host = "10.0.0.1"
+    n.mylog = io.BytesIO()
+    n.incognito = False
+    n.idletime = 0
+    if hasattr(n, "logfile"):
+        delattr(n, "logfile")
+
+    master_fd, slave_fd = os.openpty()
+    _tty.setraw(slave_fd)
+    _tty.setraw(master_fd)
+    attrs = _termios.tcgetattr(slave_fd)
+    attrs[3] &= ~_termios.ECHO
+    _termios.tcsetattr(slave_fd, _termios.TCSANOW, attrs)
+    n.child = SimpleNamespace(child_fd=master_fd, buffer=b"", before=b"", after=b"", pid=12345)
+    mux, _ = _make_mux(node_id="pe1", os_alias="6wind", protocol="ssh")
+    mux.bootstrap_cache.replace_from_bootstrap(
+        [{"command": "show interfaces brief", "cli_mode": "exec", "risk_tier": "L0_READONLY", "score": 900.0}]
+    )
+    mux.enter()
+
+    from connpy.tunnels import LocalStream as _LocalStream
+
+    class _SyncStream(_LocalStream):
+        def __init__(self) -> None:
+            self.stdin_fd = 0
+            self.stdout_fd = 1
+            self.original_tty_settings = None
+            self.resize_callback = None
+            self.winch_debounce_seconds = 0.0
+            self.output_writer = None
+            self._winch_timer_handle = None
+            self._reader_queue = asyncio.Queue()
+            self._loop = None
+            self._q: asyncio.Queue[bytes] = asyncio.Queue()
+            self.out = bytearray()
+
+        def setup(self, resize_callback=None) -> None:
+            self.resize_callback = resize_callback
+
+        def teardown(self) -> None:
+            pass
+
+        def start_reading(self) -> None:
+            pass
+
+        def stop_reading(self) -> None:
+            pass
+
+        def reinstall_sigwinch_and_catchup(self) -> None:
+            pass
+
+        async def read(self) -> bytes:
+            return await self._q.get()
+
+        async def write(self, data: bytes) -> None:
+            self.out.extend(data)
+
+    async def _run_local() -> None:
+        loop = asyncio.get_running_loop()
+        stream = _SyncStream()
+        slave_buf = bytearray()
+        slave_event = asyncio.Event()
+
+        def _on_slave_readable() -> None:
+            try:
+                chunk = os.read(slave_fd, 65536)
+                if chunk:
+                    slave_buf.extend(chunk)
+                    slave_event.set()
+            except OSError:
+                slave_event.set()
+
+        loop.add_reader(slave_fd, _on_slave_readable)
+
+        async def _wait_for_slave(needle: bytes) -> None:
+            while needle not in slave_buf:
+                slave_event.clear()
+                if needle in slave_buf:
+                    return
+                await slave_event.wait()
+            slave_buf.clear()
+
+        async def _drive_pty() -> None:
+            try:
+                # 1. Initial prompt
+                os.write(slave_fd, b"6WIND-PE1> ")
+                await asyncio.sleep(0.03)
+                # 2. Tab-expanded command: stdin 'sh\t st\t\r', verified echo 'show state\r\n'
+                await stream._q.put(b"sh\t st\t\r")
+                await _wait_for_slave(b"sh\t st\t\r")
+                os.write(slave_fd, b"show state\r\n6WIND-PE1> ")
+                await asyncio.sleep(0.03)
+                # 3. HUD Ctrl+F accept path: type 'show inter', press Ctrl+F (0x06), then Enter
+                await stream._q.put(b"show inter")
+                await _wait_for_slave(b"show inter")
+                await stream._q.put(b"\x06\r")
+                await _wait_for_slave(b"faces brief\r")
+                os.write(slave_fd, b"show interfaces brief\r\n6WIND-PE1> ")
+                await asyncio.sleep(0.03)
+                # 4. Secret, ignorespace, known password, noise dropped
+                for raw_in, raw_echo in (
+                    (b"mysql -uroot -pSecret123\r", b"mysql -uroot -pSecret123\r\n6WIND-PE1> "),
+                    (b"echo VaultNodePassword99!\r", b"echo VaultNodePassword99!\r\n6WIND-PE1> "),
+                    (b" secret_cmd\r", b" secret_cmd\r\n6WIND-PE1> "),
+                    (b"exit\r", b"exit\r\n6WIND-PE1> "),
+                ):
+                    await stream._q.put(raw_in)
+                    await _wait_for_slave(raw_in)
+                    os.write(slave_fd, raw_echo)
+                    await asyncio.sleep(0.03)
+                # 5. Pre-Copilot @query + inject_commands('edit running') -> config mode -> manual commit
+                await stream._q.put(b"@explain")
+                await _wait_for_slave(b"@explain")
+                inj_task = asyncio.create_task(n.inject_commands(["edit running"], master_fd))
+                await _wait_for_slave(b"edit running\n")
+                os.write(slave_fd, b"edit running\r\n6WIND-PE1 running config# ")
+                await inj_task
+                await asyncio.sleep(0.03)
+                await stream._q.put(b"commit\r")
+                await _wait_for_slave(b"commit\r")
+                os.write(slave_fd, b"commit\r\n")
+                await asyncio.sleep(0.05)
+                await stream._q.put(b"")
+            finally:
+                with suppress(Exception):
+                    loop.remove_reader(slave_fd)
+                with suppress(OSError):
+                    os.close(slave_fd)
+
+        loop_task = asyncio.create_task(
+            n._async_interact_loop(stream, lambda _r, _c: None, hud_mux=mux)
+        )
+        driver_task = asyncio.create_task(_drive_pty())
+        await asyncio.wait_for(asyncio.gather(loop_task, driver_task), timeout=8.0)
+
+    try:
+        asyncio.run(_run_local())
+    finally:
+        with suppress(OSError):
+            os.close(master_fd)
+        with suppress(OSError):
+            os.close(slave_fd)
+        with suppress(Exception):
+            from connpy.services.completion_service import CompletionStoreHub as _CSH
+
+            _CSH.get_store(n.config).close(drain=True, drain_timeout=1.0)
+
+    local_cmds = {
+        (c["command"], c["cli_mode"], c["risk_tier"])
+        for c in mux.bootstrap_cache._session_cmds
+    }
+    assert ("show state", "exec", "L0_READONLY") in local_cmds
+    assert ("show interfaces brief", "exec", "L0_READONLY") in local_cmds
+    assert all(c["command"] != "sh st" for c in mux.bootstrap_cache._session_cmds)
+    assert all("Secret123" not in c["command"] for c in mux.bootstrap_cache._session_cmds)
+    assert all("VaultNodePassword99!" not in c["command"] for c in mux.bootstrap_cache._session_cmds)
+    assert all(c["command"].strip() != "secret_cmd" for c in mux.bootstrap_cache._session_cmds)
+    assert all(c["command"] != "exit" for c in mux.bootstrap_cache._session_cmds)
+    assert any(c["command"] == "edit running" for c in mux.bootstrap_cache._session_cmds)
+    assert any(
+        c["command"] == "commit" and c["cli_mode"] == "config"
+        for c in mux.bootstrap_cache._session_cmds
+    )
+
+    # Incognito / history_enabled=False negative check on local loop
+    n_inc = node("pe1", "10.0.0.1")
+    n_inc.config = _MockConfig({"ai": {}, "hud_enabled": True})
+    n_inc.config.defaultdir = str(tmp_path / "inc_cfg")
+    Path(n_inc.config.defaultdir).mkdir(parents=True, exist_ok=True)
+    n_inc.tags = {"os": "6wind", "prompt": "6WIND-PE1>"}
+    n_inc.protocol = "ssh"
+    n_inc.unique = "pe1"
+    n_inc.mylog = io.BytesIO()
+    n_inc.incognito = True
+    n_inc.idletime = 0
+    if hasattr(n_inc, "logfile"):
+        delattr(n_inc, "logfile")
+    m_inc, s_inc = os.openpty()
+    _tty.setraw(s_inc)
+    _tty.setraw(m_inc)
+    attrs_inc = _termios.tcgetattr(s_inc)
+    attrs_inc[3] &= ~_termios.ECHO
+    _termios.tcsetattr(s_inc, _termios.TCSANOW, attrs_inc)
+    n_inc.child = SimpleNamespace(child_fd=m_inc, buffer=b"", before=b"", after=b"", pid=12346)
+    mux_inc, _ = _make_mux(node_id="pe1", os_alias="6wind", protocol="ssh", incognito=True)
+    mux_inc.enter()
+
+    try:
+        async def _both_inc() -> None:
+            si = _SyncStream()
+
+            async def _drv() -> None:
+                os.write(s_inc, b"6WIND-PE1> ")
+                await asyncio.sleep(0.02)
+                await si._q.put(b"show state\r")
+                await asyncio.sleep(0.02)
+                os.write(s_inc, b"show state\r\n")
+                await asyncio.sleep(0.03)
+                await si._q.put(b"")
+                with suppress(OSError):
+                    os.close(s_inc)
+
+            await asyncio.wait_for(
+                asyncio.gather(
+                    n_inc._async_interact_loop(si, lambda _r, _c: None, hud_mux=mux_inc),
+                    _drv(),
+                ),
+                timeout=5.0,
+            )
+
+        asyncio.run(_both_inc())
+    finally:
+        with suppress(OSError):
+            os.close(m_inc)
+        with suppress(OSError):
+            os.close(s_inc)
+    assert mux_inc.bootstrap_cache._session_cmds == []
+
+    # --- Part B: Remote gRPC NodeStub._run_interactive_session verified-echo & concurrency ---
+    resp_q: queue.Queue = queue.Queue()
+    stdin_r, stdin_w = os.pipe()
+    stdout_r, stdout_w = os.pipe()
+    phase2_started = threading.Event()
+    step_events: dict[bytes, threading.Event] = {
+        k: threading.Event()
+        for k in (
+            b"sh\t st\t\r",
+            b"mysql -uroot -pSecret123\r",
+            b"echo TopSecretPw!\r",
+            b" secret_skip\r",
+            b"exit\r",
+            b"@query",
+            b"commit\r",
+        )
+    }
+    copilot_custom_echoed = threading.Event()
+
+    def _fake_interact_node(req_iter):
+        def _consume_reqs() -> None:
+            for rq in req_iter:
+                if rq.copilot_action == "custom:edit running":
+                    resp_q.put(
+                        connpy_pb2.InteractResponse(
+                            stdout_data=b"edit running\r\n6WIND-PE1 running config# "
+                        )
+                    )
+                    resp_q.put(
+                        connpy_pb2.InteractResponse(
+                            copilot_prompt=True,
+                            copilot_node_info_json='{"hud_micro_v1": true, "os": "6wind"}',
+                        )
+                    )
+                    copilot_custom_echoed.set()
+                    continue
+                if rq.stdin_data == b"sh\t st\t\r":
+                    resp_q.put(connpy_pb2.InteractResponse(stdout_data=b"show state\r\n6WIND-PE1> "))
+                    step_events[rq.stdin_data].set()
+                elif rq.stdin_data in (
+                    b"mysql -uroot -pSecret123\r",
+                    b"echo TopSecretPw!\r",
+                    b" secret_skip\r",
+                    b"exit\r",
+                ):
+                    resp_q.put(
+                        connpy_pb2.InteractResponse(
+                            stdout_data=rq.stdin_data[:-1] + b"\r\n6WIND-PE1> "
+                        )
+                    )
+                    step_events[rq.stdin_data].set()
+                elif rq.stdin_data == b"@query":
+                    step_events[rq.stdin_data].set()
+                elif rq.stdin_data == b"commit\r":
+                    resp_q.put(connpy_pb2.InteractResponse(stdout_data=b"commit\r\n6WIND-PE1 running config# "))
+                    step_events[rq.stdin_data].set()
+
+        t_req = threading.Thread(target=_consume_reqs, daemon=True)
+        t_req.start()
+
+        # Phase 1: emit buffered prompt before session_meta arrives
+        yield connpy_pb2.InteractResponse(stdout_data=b"admin>6WIND-PE1> ")
+        yield connpy_pb2.InteractResponse(
+            success=True,
+            session_meta=connpy_pb2.InteractSessionMeta(
+                os_alias="6wind",
+                protocol="ssh",
+                history_enabled=True,
+                prompt_regex="6WIND-PE1>",
+            ),
+        )
+        phase2_started.set()
+        while True:
+            item = resp_q.get()
+            if item is None:
+                break
+            yield item
+
+    stub = NodeStub.__new__(NodeStub)
+    stub.config = _MockConfig({"ai": {}, "hud_enabled": True})
+    stub.config.defaultdir = str(tmp_path / "remote_cfg")
+    Path(stub.config.defaultdir).mkdir(parents=True, exist_ok=True)
+    stub._channel = MagicMock()
+    stub.remote_host = "127.0.0.1:8048"
+    stub.stub = SimpleNamespace(interact_node=_fake_interact_node)
+
+    created_caches: list[BootstrapCache] = []
+    real_bc = BootstrapCache
+
+    def _spy_bc():
+        c = real_bc()
+        created_caches.append(c)
+        return c
+
+    copilot_calls = [0]
+
+    async def _fake_copilot_run_session(self, **_kwargs):
+        copilot_calls[0] += 1
+        if copilot_calls[0] == 1:
+            return ("custom", [], ["edit running"])
+        return ("silent_cancel", [], [])
+
+    class _FakeCopilotInterface:
+        def __init__(self, _cfg, history=None, session_state=None) -> None:
+            self.history = list(history or [])
+            self.session_state = dict(session_state or {})
+
+        run_session = _fake_copilot_run_session
+
+    in_errors: list[BaseException] = []
+    drain_stop = threading.Event()
+    real_isatty = os.isatty
+
+    def _fake_isatty(fd):
+        return True if fd in (stdin_r, stdout_w) else real_isatty(fd)
+
+    def _feed_stdin() -> None:
+        try:
+            assert phase2_started.wait(timeout=3.0)
+            time.sleep(0.08)
+            for cmd_bytes in (
+                b"sh\t st\t\r",
+                b"mysql -uroot -pSecret123\r",
+                b"echo TopSecretPw!\r",
+                b" secret_skip\r",
+                b"exit\r",
+                b"@query",
+            ):
+                os.write(stdin_w, cmd_bytes)
+                assert step_events[cmd_bytes].wait(timeout=3.0), f"timed out waiting for {cmd_bytes!r}"
+                time.sleep(0.04)
+            # Copilot injected commands (allowed + secret)
+            resp_q.put(connpy_pb2.InteractResponse(copilot_injected_command="show bgp summary"))
+            resp_q.put(connpy_pb2.InteractResponse(copilot_injected_command="mysql -uroot -pDropMe"))
+            time.sleep(0.05)
+            # Remote prompt-changing Copilot custom command resets pending @query & wrapped state
+            resp_q.put(
+                connpy_pb2.InteractResponse(
+                    copilot_prompt=True,
+                    copilot_node_info_json='{"hud_micro_v1": true, "os": "6wind"}',
+                )
+            )
+            assert copilot_custom_echoed.wait(timeout=3.0)
+            time.sleep(0.12)
+            os.write(stdin_w, b"commit\r")
+            assert step_events[b"commit\r"].wait(timeout=3.0)
+            time.sleep(0.06)
+        except BaseException as exc:  # noqa: BLE001
+            in_errors.append(exc)
+        finally:
+            resp_q.put(None)
+
+    def _drain_stdout() -> None:
+        while not drain_stop.is_set():
+            try:
+                r, _, _ = select.select([stdout_r], [], [], 0.1)
+                if stdout_r in r:
+                    chunk = os.read(stdout_r, 65536)
+                    if not chunk:
+                        break
+            except OSError:
+                break
+
+    t_in = threading.Thread(target=_feed_stdin, daemon=True)
+    t_out = threading.Thread(target=_drain_stdout, daemon=True)
+    fake_stdin = SimpleNamespace(fileno=lambda: stdin_r, isatty=lambda: True, encoding="utf-8")
+    fake_stdout = SimpleNamespace(
+        fileno=lambda: stdout_w,
+        write=lambda _s: len(_s),
+        flush=lambda: None,
+        isatty=lambda: True,
+        encoding="utf-8",
+        closed=False,
+    )
+    watchdog = threading.Timer(15.0, lambda: resp_q.put(None))
+    watchdog.daemon = True
+    try:
+        watchdog.start()
+        t_in.start()
+        t_out.start()
+        with patch.object(hud_mux, "BootstrapCache", side_effect=_spy_bc), patch.object(
+            hud_mux, "should_enable_hud", return_value=(True, 24, 80)
+        ), patch.object(
+            terminal_ui, "CopilotInterface", _FakeCopilotInterface
+        ), patch("connpy.printer.success"), patch(
+            "os.isatty", side_effect=_fake_isatty
+        ), patch(
+            "fcntl.ioctl", return_value=struct.pack("HHHH", 24, 80, 0, 0)
+        ), patch("termios.tcgetattr", return_value=[0] * 7), patch(
+            "termios.tcsetattr"
+        ), patch("tty.setraw"), patch.object(
+            sys, "stdin", fake_stdin
+        ), patch.object(
+            sys, "stdout", fake_stdout
+        ), patch(
+            "sqlite3.connect", side_effect=AssertionError("zero client disk SQLite I/O allowed")
+        ):
+            stub._run_interactive_session(
+                unique_id="pe1",
+                connection_params={
+                    "name": "pe1",
+                    "host": "10.0.0.1",
+                    "protocol": "ssh",
+                    "password": "TopSecretPw!",
+                    "tags": {"os": "6wind", "prompt": "6WIND-PE1>"},
+                },
+            )
+    finally:
+        watchdog.cancel()
+        drain_stop.set()
+        resp_q.put(None)
+        t_in.join(timeout=1.0)
+        for fd in (stdin_r, stdin_w, stdout_r, stdout_w):
+            with suppress(OSError):
+                os.close(fd)
+        t_out.join(timeout=1.0)
+
+    assert not in_errors, f"Remote feeder thread failed: {in_errors!r}"
+    assert copilot_custom_echoed.is_set()
+    assert len(created_caches) == 1
+    remote_cmds = [c["command"] for c in created_caches[0]._session_cmds]
+    assert "show state" in remote_cmds
+    assert "show bgp summary" in remote_cmds
+    assert "sh st" not in remote_cmds
+    assert all("Secret123" not in cmd for cmd in remote_cmds)
+    assert all("TopSecretPw!" not in cmd for cmd in remote_cmds)
+    assert all("DropMe" not in cmd for cmd in remote_cmds)
+    assert all(cmd.strip() != "secret_skip" for cmd in remote_cmds)
+    assert "exit" not in remote_cmds
+    st_entry = next(c for c in created_caches[0]._session_cmds if c["command"] == "show state")
+    assert st_entry["risk_tier"] == "L0_READONLY"
+    assert st_entry["score"] == 1500.0
+    assert any(
+        c["command"] == "commit" and c["cli_mode"] == "config"
+        for c in created_caches[0]._session_cmds
+    )
+
+    # Lock-ordering concurrency stress test: request_generator + response_consumer + _on_remote_os_change
+    mux_conc, _ = _make_mux(node_id="pe1", os_alias="6wind", protocol="ssh")
+    mux_conc.enter()
+    from connpy.services.completion_service import TerminalLineTracker as _TLT
+
+    lt_conc = _TLT(prompt_regex="6WIND-PE1>", os_family="6wind", protocol="ssh", child_fd=None)
+    lt_lock = threading.Lock()
+    stop_ev = threading.Event()
+    errors: list[BaseException] = []
+
+    def _w_input() -> None:
+        try:
+            for _ in range(150):
+                with mux_conc._lock:
+                    mux_conc.tracker.on_input(b"sh\r")
+                with lt_lock:
+                    lt_conc.on_input(b"show state\r")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _w_output() -> None:
+        try:
+            for _ in range(150):
+                with mux_conc._lock:
+                    mux_conc.tracker.on_output(b"6WIND-PE1> ")
+                with lt_lock:
+                    lt_conc.on_output(b"show state\r\n")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _w_os() -> None:
+        try:
+            for idx in range(150):
+                new_os = "iosxr" if idx % 2 == 0 else "6wind"
+                with mux_conc._lock:
+                    mux_conc.tracker.os_family = new_os
+                with lt_lock:
+                    lt_conc.configure(os_family=new_os)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            stop_ev.set()
+
+    threads = [threading.Thread(target=fn) for fn in (_w_input, _w_output, _w_os)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+        assert not t.is_alive(), "deadlock detected in lock hierarchy stress test"
+    assert stop_ev.is_set()
+    assert errors == []

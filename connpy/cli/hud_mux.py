@@ -65,7 +65,11 @@ _CTRL_AND_BIDI_RE = re.compile(
 # Lazy-safe copy fallback matches connpy.utils when run standalone.
 try:
     from ..exceptions import InvalidConfigurationError
-    from ..utils import KEEPALIVE_BLOCKED_TAIL_RE, VERTICAL_CURSOR_UP_RE
+    from ..utils import (
+        KEEPALIVE_BLOCKED_TAIL_RE,
+        VERTICAL_CURSOR_UP_RE,
+        resolve_os_family,
+    )
 except ImportError:  # pragma: no cover - standalone spec_from_file_location safety
     class InvalidConfigurationError(Exception):  # type: ignore[no-redef]
         pass
@@ -92,6 +96,120 @@ except ImportError:  # pragma: no cover - standalone spec_from_file_location saf
         r"|^[ \t]*(?:lines[ \t]+\d+-\d+(?:/\d+)?[ \t]*)?\(END\)[ \t]*$"
         r")"
     )
+
+    OS_FAMILIES: dict[str, frozenset[str]] = {
+        "nos_6wind": frozenset({"6wind", "vrouter", "6wind_vrouter", "nos_6wind"}),
+        "nos_cisco": frozenset({
+            "cisco",
+            "cisco_ios",
+            "cisco_xe",
+            "cisco_xr",
+            "ios",
+            "iosxe",
+            "iosxr",
+            "nxos",
+            "nos_cisco",
+        }),
+        "nos_junos": frozenset({"junos", "juniper", "nos_junos"}),
+        "nos_arista": frozenset({"arista", "arista_eos", "eos", "nos_arista"}),
+        "linux": frozenset({
+            "linux",
+            "ubuntu",
+            "debian",
+            "rhel",
+            "centos",
+            "rocky",
+            "alma",
+            "fedora",
+            "alpine",
+        }),
+    }
+
+    _OS_RAW_ALLOWED_RE = re.compile(r"\A[A-Za-z0-9 ._-]+\Z", re.ASCII)
+    _OS_ALIAS_TOKEN_RE = re.compile(r"\A[a-z0-9][a-z0-9 ._-]{0,63}\Z", re.ASCII)
+
+    OS_ALIAS_MAP: dict[str, str] = {
+        "cisco ios xr": "iosxr",
+        "cisco_xr": "iosxr",
+        "cisco-xr": "iosxr",
+        "cisco ios-xr": "iosxr",
+        "ios-xr": "iosxr",
+        "ios xr": "iosxr",
+        "iosxr": "iosxr",
+        "cisco ios xe": "iosxe",
+        "cisco_xe": "iosxe",
+        "cisco-xe": "iosxe",
+        "cisco ios-xe": "iosxe",
+        "ios-xe": "iosxe",
+        "ios xe": "iosxe",
+        "iosxe": "iosxe",
+        "cisco nx-os": "nxos",
+        "cisco nxos": "nxos",
+        "cisco_nxos": "nxos",
+        "nx-os": "nxos",
+        "nx os": "nxos",
+        "nxos": "nxos",
+        "cisco ios": "cisco",
+        "cisco_ios": "cisco",
+        "cisco-ios": "cisco",
+        "ios": "cisco",
+        "nos_cisco": "cisco",
+        "cisco": "cisco",
+        "junos router": "junos",
+        "juniper": "junos",
+        "juniper junos": "junos",
+        "nos_junos": "junos",
+        "junos": "junos",
+        "debian": "linux",
+        "ubuntu": "linux",
+        "openwrt": "linux",
+        "rhel": "linux",
+        "centos": "linux",
+        "rocky": "linux",
+        "alma": "linux",
+        "fedora": "linux",
+        "alpine": "linux",
+        "linux": "linux",
+        "6wind": "6wind",
+        "vrouter": "6wind",
+        "6wind_vrouter": "6wind",
+        "6wind vrouter": "6wind",
+        "nos_6wind": "6wind",
+        "arista": "arista",
+        "arista_eos": "arista",
+        "arista eos": "arista",
+        "eos": "arista",
+        "nos_arista": "arista",
+    }
+
+    def normalize_os_raw(raw_os: Any) -> str:
+        """Normalize a raw OS tag/string into lowercase collapsed form or 'unknown'."""
+        if not isinstance(raw_os, str) or len(raw_os) > 256:
+            return "unknown"
+        if not _OS_RAW_ALLOWED_RE.fullmatch(raw_os):
+            return "unknown"
+        stripped = raw_os.strip(" ").lower()
+        collapsed = re.sub(r" +", " ", stripped)
+        if not _OS_ALIAS_TOKEN_RE.fullmatch(collapsed):
+            return "unknown"
+        return collapsed
+
+    def normalize_os_alias(raw_os: Any) -> str:
+        """Normalize a raw OS string and map known vendor/platform aliases to canonical tokens."""
+        collapsed = normalize_os_raw(raw_os)
+        if collapsed == "unknown":
+            return "unknown"
+        return OS_ALIAS_MAP.get(collapsed, collapsed)
+
+    def resolve_os_family(raw_os: Any) -> str:
+        """Normalize an OS string into a known OS family or 'unknown'."""
+        norm = normalize_os_alias(raw_os)
+        if norm == "unknown":
+            return "unknown"
+        for family, aliases in OS_FAMILIES.items():
+            if norm in aliases:
+                return family
+        return "unknown"
 
 
 class HudWriteStalledError(OSError):
@@ -1687,10 +1805,17 @@ class BootstrapCache:
             return
         now_ms = int(time.time() * 1000)
         with self._pool_lock:
-            for item in self._session_cmds:
+            for idx, item in enumerate(self._session_cmds):
                 if item["command"] == cmd and item["cli_mode"] == cli_mode:
-                    item["use_count"] = int(item.get("use_count", 1)) + 1
-                    item["last_used_ms"] = now_ms
+                    updated = dict(item)
+                    updated["use_count"] = int(updated.get("use_count", 1)) + 1
+                    updated["last_used_ms"] = now_ms
+                    if (
+                        updated.get("risk_tier") in (None, "", "UNKNOWN_CMD")
+                        and risk_tier not in (None, "", "UNKNOWN_CMD")
+                    ):
+                        updated["risk_tier"] = risk_tier
+                    self._session_cmds[idx] = updated
                     self.generation += 1
                     return
             self._session_cmds.insert(
@@ -2399,6 +2524,156 @@ class HudHotkeyScanner:
         return events
 
 
+MAX_PASTE_SKIP_CHARS = 256 * 1024
+_CANONICAL_OS_FAMILIES: frozenset[str] = frozenset({
+    "nos_6wind",
+    "nos_cisco",
+    "nos_junos",
+    "nos_arista",
+    "linux",
+    "unknown",
+})
+_OSC_SEQ_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_TAIL_LINE_TOKEN_RE = re.compile(
+    r"(\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])|\r|\x08|\x7f|[\x00-\x1f]|[^\x1b\r\x08\x7f\x00-\x1f]+)"
+)
+_STANDALONE_PAGER_PROMPT_RE = re.compile(
+    r"^(?::|(?:lines[ \t]+\d+-\d+(?:/\d+)?[ \t]*)?\(END\)|(?i:--+[ \t]*more(?:\([0-9]+%\)|[ \t]+[^-\r\n]{1,24})?[ \t]*--+[ \t]*(?:\([0-9]+%\))?|<---+[ \t]*more[^>\r\n]{0,24}---+>|---\([ \t]*more[^)\r\n]{0,24}\)---))$"
+)
+_VERBOSE_PAGER_STATUS_RE = re.compile(
+    r"(?i)^(?:[^\r\n]{0,48}\blines[ \t]+\d+-\d+(?:/\d+)?(?:[ \t]+\d+%)?|more[ \t]*\([0-9]+%\))$"
+)
+_SGR_TOKEN_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b[()*+][0-9A-Za-z]"
+    r"|\x1b\[([0-9;:]*)m"
+    r"|\x1b\[[0-9;?]*[ -/]*[@-ln-~]"
+    r"|\x1b[=>]"
+    r"|\x1b[@-Z\\-_]"
+    r"|[\x00-\x1f\x7f]"
+    r"|([^\x1b\x00-\x1f\x7f]+)"
+)
+
+
+def _word_left_pos(s: str, pos: int) -> int:
+    p = max(0, min(pos, len(s)))
+    while p > 0 and not s[p - 1].isalnum():
+        p -= 1
+    while p > 0 and s[p - 1].isalnum():
+        p -= 1
+    return p
+
+
+def _word_right_pos(s: str, pos: int) -> int:
+    n = len(s)
+    p = max(0, min(pos, n))
+    while p < n and not s[p].isalnum():
+        p += 1
+    while p < n and s[p].isalnum():
+        p += 1
+    return p
+
+
+def _clean_active_tail_line(raw_last_lf: str) -> str:
+    """Resolve single-line cursor movement/erase sequences on the last LF segment."""
+    if not raw_last_lf:
+        return ""
+    no_osc = _OSC_SEQ_RE.sub("", raw_last_lf)
+    buf: list[str] = []
+    cursor = 0
+    for tok in _TAIL_LINE_TOKEN_RE.findall(no_osc):
+        if tok == "\r":
+            cursor = 0
+        elif tok == "\x1bc":
+            buf.clear()
+            cursor = 0
+        elif tok in ("\x08", "\x7f"):
+            if cursor > 0:
+                cursor -= 1
+        elif tok.startswith("\x1b[") and len(tok) >= 3:
+            final = tok[-1]
+            param_str = tok[2:-1]
+            n = int(param_str) if param_str.isdigit() else 1
+            if final == "D":
+                cursor = max(0, cursor - n)
+            elif final == "C":
+                cursor = min(len(buf), cursor + n)
+            elif final == "G":
+                cursor = max(0, n - 1)
+                if cursor > len(buf):
+                    buf.extend([" "] * (cursor - len(buf)))
+            elif final == "K":
+                if n == 0 or param_str == "":
+                    del buf[cursor:]
+                elif n == 1:
+                    buf[:cursor] = [" "] * cursor
+                elif n == 2:
+                    buf.clear()
+                    cursor = 0
+        elif tok.startswith("\x1b") or (len(tok) == 1 and ord(tok) < 32):
+            continue
+        else:
+            for ch in tok:
+                if cursor == len(buf):
+                    buf.append(ch)
+                else:
+                    buf[cursor] = ch
+                cursor += 1
+    return "".join(buf)
+
+
+def _is_wholly_reverse_video_sgr(last_cr: str) -> bool:
+    """Return True iff every visible non-whitespace character in last_cr has SGR reverse-video (7) active."""
+    rev_on = False
+    saw_visible = False
+    for m in _SGR_TOKEN_RE.finditer(last_cr):
+        sgr_params = m.group(1)
+        vis = m.group(2)
+        if sgr_params is not None:
+            toks = sgr_params.split(";")
+            k = 0
+            tlen = len(toks)
+            while k < tlen:
+                tok = toks[k]
+                if tok in ("38", "48", "58"):
+                    nxt = toks[k + 1] if k + 1 < tlen else ""
+                    if nxt == "5":
+                        k += 3
+                    elif nxt == "2":
+                        k += 5
+                    else:
+                        k += 1
+                    continue
+                norm = tok.lstrip("0")
+                if norm == "7":
+                    rev_on = True
+                elif norm in ("", "27"):
+                    rev_on = False
+                k += 1
+        elif vis is not None:
+            for ch in vis:
+                if not ch.isspace():
+                    if not rev_on:
+                        return False
+                    saw_visible = True
+    return saw_visible
+
+
+def _is_pager_footer_line(active_line: str, raw_last_lf: str) -> bool:
+    """Identify standalone ':', (END), --More--, or wholly reverse-video verbose pager footers."""
+    stripped = active_line.strip()
+    if not stripped:
+        return False
+    if _STANDALONE_PAGER_PROMPT_RE.match(stripped):
+        return True
+    if stripped.endswith(("#", ">", "$")):
+        return False
+    if not _VERBOSE_PAGER_STATUS_RE.match(stripped):
+        return False
+    last_cr = raw_last_lf.rstrip("\r").rsplit("\r", 1)[-1]
+    return _is_wholly_reverse_video_sgr(last_cr)
+
+
 class LiveShadowInputTracker:
     """Tracks live shadow command line, sensitive/echo-off suppression, cli_mode, and mosh guard."""
 
@@ -2410,7 +2685,7 @@ class LiveShadowInputTracker:
         child_fd: int | None = None,
     ) -> None:
         self.protocol = str(protocol or "ssh").lower()
-        self.os_family = str(os_family or "unknown").lower()
+        self.os_family = resolve_os_family(os_family) if os_family else "unknown"
         self.child_fd = child_fd
         self.shadow_line: str = ""
         self.cursor_pos: int = 0
@@ -2418,9 +2693,19 @@ class LiveShadowInputTracker:
         self.mosh_conservative_active: bool = False
         self.bracketed_paste_active: bool = False
         self.is_sensitive_or_echo_off: bool = False
+        self.line_invalidated: bool = False
+        self.pager_active: bool = False
         self.cli_mode: str = "exec"
         self._raw_tail: str = ""
         self._in_esc_tail: str = ""
+        self._paste_skipped_chars: int = 0
+        self._paste_saw_newline: bool = False
+
+    def _effective_os_family(self) -> str:
+        fam = str(self.os_family or "unknown")
+        if fam in _CANONICAL_OS_FAMILIES:
+            return fam
+        return resolve_os_family(fam)
 
     def clear_mosh_conservative(self) -> None:
         self.mosh_conservative_active = False
@@ -2430,6 +2715,13 @@ class LiveShadowInputTracker:
         self.cursor_pos = 0
         self.mid_line_edited = False
         self.mosh_conservative_active = False
+        self.line_invalidated = False
+
+    def _invalidate_line(self) -> None:
+        self.shadow_line = ""
+        self.cursor_pos = 0
+        self.mid_line_edited = False
+        self.line_invalidated = True
 
     def apply_accepted_command(self, command: str) -> None:
         clean = command.replace("\r", "").replace("\n", "")
@@ -2437,15 +2729,24 @@ class LiveShadowInputTracker:
         self.cursor_pos = len(clean)
         self.mid_line_edited = False
         self.mosh_conservative_active = False
+        self.line_invalidated = False
+        self.pager_active = False
+        self.bracketed_paste_active = False
+        self._in_esc_tail = ""
+        self._paste_skipped_chars = 0
+        self._paste_saw_newline = False
 
     def _detect_cli_mode(self, tail: str) -> str:
         low = tail.lower()
         if "(config" in low or "config-" in low:
             return "config"
-        if self.os_family == "nos_6wind" and ("running" in low or "candidate" in low):
+        eff_fam = self._effective_os_family()
+        if eff_fam == "nos_6wind" and (
+            "running" in low or "candidate" in low or "config" in low
+        ):
             return "config"
         stripped = tail.rstrip()
-        if self.os_family == "nos_junos":
+        if eff_fam == "nos_junos":
             if stripped.endswith("#"):
                 return "config"
             if stripped.endswith(">"):
@@ -2455,8 +2756,7 @@ class LiveShadowInputTracker:
     def refresh_echo_state(self) -> bool:
         """Re-evaluate sensitive/echo-off flag from last active tail + local termios."""
         prev = self.is_sensitive_or_echo_off
-        cleaned = _ANSI_STRIP_RE.sub("", self._raw_tail)
-        active_line = cleaned.rsplit("\n", 1)[-1].rsplit("\r", 1)[-1]
+        active_line = _clean_active_tail_line(self._raw_tail.rsplit("\n", 1)[-1])
         blocked_re = bool(KEEPALIVE_BLOCKED_TAIL_RE.search(active_line))
         canon_echo_off = (
             self.protocol == "local"
@@ -2477,11 +2777,13 @@ class LiveShadowInputTracker:
         saw_vertical_cursor_jump: bool = False,
         alt_screen_active: bool = False,
     ) -> bool:
-        """Update sensitive/echo-off, cli_mode, and mosh conservative state from PTY output."""
-        changed = False
+        """Update sensitive/echo-off, pager, cli_mode, and mosh conservative state from PTY output."""
         prev_sens = self.is_sensitive_or_echo_off
         prev_mode = self.cli_mode
         prev_mosh = self.mosh_conservative_active
+        prev_pager = self.pager_active
+        prev_inv = self.line_invalidated
+        prev_shadow = self.shadow_line
 
         if data:
             text = data.decode("utf-8", errors="replace")
@@ -2491,8 +2793,30 @@ class LiveShadowInputTracker:
                 self.mosh_conservative_active = True
             self._raw_tail = (self._raw_tail + text)[-1024:]
 
-        cleaned = _ANSI_STRIP_RE.sub("", self._raw_tail)
-        active_line = cleaned.rsplit("\n", 1)[-1].rsplit("\r", 1)[-1]
+        raw_last_lf = self._raw_tail.rsplit("\n", 1)[-1]
+        active_line = _clean_active_tail_line(raw_last_lf)
+
+        is_pager_footer = (not alt_screen_active) and _is_pager_footer_line(
+            active_line, raw_last_lf
+        )
+        if alt_screen_active:
+            self.pager_active = False
+        elif is_pager_footer:
+            self.pager_active = True
+            self.shadow_line = ""
+            self.cursor_pos = 0
+            self.mid_line_edited = False
+            self.line_invalidated = False
+        elif self.pager_active:
+            keep_pager = not active_line.strip() or (
+                b"\n" not in data
+                and active_line.lstrip().startswith(
+                    ("/", "?", "Pattern not found", "Examine:")
+                )
+                and not active_line.rstrip().endswith(("#", ">", "$", "%"))
+            )
+            if not keep_pager:
+                self.pager_active = False
 
         blocked_re = bool(KEEPALIVE_BLOCKED_TAIL_RE.search(active_line))
         canon_echo_off = (
@@ -2505,19 +2829,47 @@ class LiveShadowInputTracker:
             self.shadow_line = ""
             self.cursor_pos = 0
             self.mid_line_edited = False
-        elif not alt_screen_active and active_line.strip():
-            # Only update cli_mode when we see a non-empty prompt-like tail
+        elif not alt_screen_active and not self.pager_active and active_line.strip():
             stripped = active_line.rstrip()
+            has_lf = bool(data and b"\n" in data)
             if stripped.endswith(("#", ">", "$", "%")):
-                self.cli_mode = self._detect_cli_mode(active_line)
+                if (
+                    (not self.shadow_line and not self.line_invalidated)
+                    or (
+                        has_lf
+                        and not (
+                            bool(self.shadow_line)
+                            and stripped.endswith(self.shadow_line.rstrip())
+                        )
+                    )
+                ):
+                    self.cli_mode = self._detect_cli_mode(active_line)
+                if has_lf and (self.line_invalidated or self.bracketed_paste_active):
+                    prev_mosh_now = self.mosh_conservative_active
+                    self.reset_line()
+                    self.mosh_conservative_active = prev_mosh_now
+                    self.bracketed_paste_active = False
+                    self._paste_skipped_chars = 0
+                    self._paste_saw_newline = False
 
-        if (
+        return (
             self.is_sensitive_or_echo_off != prev_sens
             or self.cli_mode != prev_mode
             or self.mosh_conservative_active != prev_mosh
+            or self.pager_active != prev_pager
+            or self.line_invalidated != prev_inv
+            or self.shadow_line != prev_shadow
+        )
+
+    def _submit_current_line(self, observed: list[str]) -> None:
+        if (
+            not self.is_sensitive_or_echo_off
+            and not self.pager_active
+            and not self.line_invalidated
+            and self.shadow_line.strip()
         ):
-            changed = True
-        return changed
+            observed.append(self.shadow_line)
+        self.reset_line()
 
     def on_input(self, data: bytes) -> list[str]:
         """Update shadow_line from bytes forwarded to PTY; return submitted commands."""
@@ -2529,106 +2881,335 @@ class LiveShadowInputTracker:
         if self.protocol == "local" and self.child_fd is not None:
             self.refresh_echo_state()
 
-        if _BRACKETED_PASTE_START in data:
-            self.bracketed_paste_active = True
-        if self.bracketed_paste_active:
-            if _BRACKETED_PASTE_END in data:
-                self.bracketed_paste_active = False
-            # Do not parse pasted content as edits/hotkeys
-            return observed
-
         text = self._in_esc_tail + data.decode("utf-8", errors="replace")
         self._in_esc_tail = ""
         i = 0
         n = len(text)
         while i < n:
             ch = text[i]
+            if self.bracketed_paste_active:
+                if ch == "\x03":
+                    self.bracketed_paste_active = False
+                    self._paste_skipped_chars = 0
+                    self._paste_saw_newline = False
+                    self.reset_line()
+                    i += 1
+                    continue
+                if ch == "\x1b":
+                    if i + 1 >= n:
+                        self._in_esc_tail = text[i:]
+                        break
+                    if text[i + 1] != "[":
+                        i += 1
+                        self._paste_skipped_chars += 1
+                    else:
+                        j = i + 2
+                        while j < n and 0x20 <= ord(text[j]) <= 0x3F:
+                            j += 1
+                        if j >= n:
+                            if n - i < 32:
+                                self._in_esc_tail = text[i:]
+                                break
+                            self._paste_skipped_chars += n - i
+                            i = n
+                        elif 0x40 <= ord(text[j]) <= 0x7E:
+                            if text[i + 2 : j] == "201" and text[j] == "~":
+                                self.bracketed_paste_active = False
+                                self._paste_skipped_chars = 0
+                                if self._paste_saw_newline:
+                                    self.reset_line()
+                                self._paste_saw_newline = False
+                                i = j + 1
+                                continue
+                            self._paste_skipped_chars += j + 1 - i
+                            i = j + 1
+                        else:
+                            self._paste_skipped_chars += j - i
+                            i = j
+                else:
+                    if ch in ("\r", "\n"):
+                        self._paste_saw_newline = True
+                    i += 1
+                    self._paste_skipped_chars += 1
+                if (
+                    self.bracketed_paste_active
+                    and self._paste_skipped_chars >= MAX_PASTE_SKIP_CHARS
+                ):
+                    self.bracketed_paste_active = False
+                    self._paste_skipped_chars = 0
+                    self._paste_saw_newline = False
+                    self._invalidate_line()
+                continue
+
             if ch == "\x1b":
                 if i + 1 >= n:
                     self._in_esc_tail = text[i:]
                     break
                 nxt = text[i + 1]
-                if nxt in ("[", "O"):
+                if nxt == "[":
+                    j = i + 2
+                    while j < n and 0x20 <= ord(text[j]) <= 0x3F:
+                        j += 1
+                    if j >= n:
+                        if n - i < 32:
+                            self._in_esc_tail = text[i:]
+                            break
+                        i = n
+                        break
+                    if not (0x40 <= ord(text[j]) <= 0x7E):
+                        i = j
+                        continue
+                    params = text[i + 2 : j]
+                    final = text[j]
+                    seq = text[i : j + 1]
+                    i = j + 1
+                    if self.pager_active:
+                        continue
+                    if seq == "\x1b[200~":
+                        self.bracketed_paste_active = True
+                        self._paste_skipped_chars = 0
+                        self._paste_saw_newline = False
+                        self._invalidate_line()
+                        continue
+                    if seq in ("\x1b[13u", "\x1b[13;1u"):
+                        self._submit_current_line(observed)
+                        continue
+                    if seq in (
+                        "\x1b[9u",
+                        "\x1b[9;1u",
+                        "\x1b[A",
+                        "\x1b[B",
+                        "\x1b[1;5A",
+                        "\x1b[1;5B",
+                        "\x1b[5A",
+                        "\x1b[5B",
+                    ):
+                        self._invalidate_line()
+                        continue
+                    if self.line_invalidated or self.is_sensitive_or_echo_off:
+                        continue
+                    if seq in ("\x1b[H", "\x1b[1~", "\x1b[7~"):
+                        if self.cursor_pos > 0:
+                            self.mid_line_edited = True
+                        self.cursor_pos = 0
+                    elif seq in ("\x1b[F", "\x1b[4~", "\x1b[8~"):
+                        self.cursor_pos = len(self.shadow_line)
+                    elif seq in ("\x1b[1;5D", "\x1b[5D", "\x1b[1;3D", "\x1b[3D"):
+                        new_p = _word_left_pos(self.shadow_line, self.cursor_pos)
+                        if new_p < self.cursor_pos:
+                            self.cursor_pos = new_p
+                            self.mid_line_edited = True
+                    elif seq in ("\x1b[1;5C", "\x1b[5C", "\x1b[1;3C", "\x1b[3C"):
+                        self.cursor_pos = _word_right_pos(
+                            self.shadow_line, self.cursor_pos
+                        )
+                    elif final == "D" and (params == "" or params.isdigit()):
+                        cnt = int(params) if params else 1
+                        if self.cursor_pos > 0:
+                            self.cursor_pos = max(0, self.cursor_pos - cnt)
+                            self.mid_line_edited = True
+                    elif final == "C" and (params == "" or params.isdigit()):
+                        cnt = int(params) if params else 1
+                        self.cursor_pos = min(
+                            len(self.shadow_line), self.cursor_pos + cnt
+                        )
+                    elif seq in ("\x1b[127u", "\x1b[127;1u"):
+                        if self.cursor_pos > 0:
+                            was_mid = self.cursor_pos < len(self.shadow_line)
+                            self.shadow_line = (
+                                self.shadow_line[: self.cursor_pos - 1]
+                                + self.shadow_line[self.cursor_pos :]
+                            )
+                            self.cursor_pos -= 1
+                            if was_mid:
+                                self.mid_line_edited = True
+                    elif seq == "\x1b[3~":
+                        if self.cursor_pos < len(self.shadow_line):
+                            self.shadow_line = (
+                                self.shadow_line[: self.cursor_pos]
+                                + self.shadow_line[self.cursor_pos + 1 :]
+                            )
+                            self.mid_line_edited = True
+                    elif (
+                        seq in ("\x1b[3;5~", "\x1b[3;3~")
+                        and self.cursor_pos < len(self.shadow_line)
+                    ):
+                        end_p = _word_right_pos(
+                            self.shadow_line, self.cursor_pos
+                        )
+                        self.shadow_line = (
+                            self.shadow_line[: self.cursor_pos]
+                            + self.shadow_line[end_p:]
+                        )
+                        self.mid_line_edited = True
+                    continue
+                if nxt == "O":
                     if i + 2 >= n:
                         self._in_esc_tail = text[i:]
                         break
                     final = text[i + 2]
-                    if nxt == "[" and final not in "ABCDHF":
-                        j = i + 2
-                        while j < n and 0x20 <= ord(text[j]) <= 0x3F:
-                            j += 1
-                        if j >= n:
-                            self._in_esc_tail = text[i:]
-                            break
-                        i = j + 1
+                    i += 3
+                    if self.pager_active:
                         continue
                     if final in ("A", "B"):
-                        # Shell history navigation makes shadow buffer unknown
-                        self.shadow_line = ""
+                        self._invalidate_line()
+                        continue
+                    if self.line_invalidated or self.is_sensitive_or_echo_off:
+                        continue
+                    if final == "H":
+                        if self.cursor_pos > 0:
+                            self.mid_line_edited = True
                         self.cursor_pos = 0
-                        self.mid_line_edited = False
-                    elif final == "D":  # Left
+                    elif final == "F":
+                        self.cursor_pos = len(self.shadow_line)
+                    elif final == "D":
                         if self.cursor_pos > 0:
                             self.cursor_pos -= 1
                             self.mid_line_edited = True
-                    elif final == "C":  # Right
+                    elif final == "C":
                         if self.cursor_pos < len(self.shadow_line):
                             self.cursor_pos += 1
-                    elif final == "H":  # Home
-                        self.cursor_pos = 0
-                        self.mid_line_edited = bool(self.shadow_line)
-                    elif final == "F":  # End
-                        self.cursor_pos = len(self.shadow_line)
-                    i += 3
+                    elif final == "d":
+                        new_p = _word_left_pos(self.shadow_line, self.cursor_pos)
+                        if new_p < self.cursor_pos:
+                            self.cursor_pos = new_p
+                            self.mid_line_edited = True
+                    elif final == "c":
+                        self.cursor_pos = _word_right_pos(
+                            self.shadow_line, self.cursor_pos
+                        )
                     continue
                 i += 2
+                if self.pager_active or self.line_invalidated or self.is_sensitive_or_echo_off:
+                    continue
+                if nxt in ("b", "B"):
+                    new_p = _word_left_pos(self.shadow_line, self.cursor_pos)
+                    if new_p < self.cursor_pos:
+                        self.cursor_pos = new_p
+                        self.mid_line_edited = True
+                elif nxt in ("f", "F"):
+                    self.cursor_pos = _word_right_pos(
+                        self.shadow_line, self.cursor_pos
+                    )
+                elif nxt in ("\x7f", "\x08"):
+                    new_p = _word_left_pos(self.shadow_line, self.cursor_pos)
+                    if new_p < self.cursor_pos:
+                        was_mid = self.cursor_pos < len(self.shadow_line)
+                        self.shadow_line = (
+                            self.shadow_line[:new_p]
+                            + self.shadow_line[self.cursor_pos :]
+                        )
+                        self.cursor_pos = new_p
+                        if was_mid:
+                            self.mid_line_edited = True
+                elif nxt in ("d", "D") and self.cursor_pos < len(self.shadow_line):
+                    end_p = _word_right_pos(self.shadow_line, self.cursor_pos)
+                    self.shadow_line = (
+                        self.shadow_line[: self.cursor_pos]
+                        + self.shadow_line[end_p:]
+                    )
+                    self.mid_line_edited = True
+                continue
+
+            if ch == "\x03":  # Ctrl+C
+                self.reset_line()
+                i += 1
+                continue
+
+            if self.pager_active:
+                i += 1
                 continue
 
             if ch in ("\r", "\n"):
-                if not self.is_sensitive_or_echo_off and self.shadow_line.strip():
-                    observed.append(self.shadow_line)
+                self._submit_current_line(observed)
+                i += 1
+                continue
+
+            if ch == "\x15":  # Ctrl+U
                 self.reset_line()
                 i += 1
                 continue
 
-            if ch in ("\x03", "\x15"):  # Ctrl+C / Ctrl+U
-                self.reset_line()
+            if ch in ("\t", "\x10", "\x0e", "\x12"):  # Tab, ^P, ^N, ^R
+                self._invalidate_line()
                 i += 1
                 continue
 
-            if ch == "\x01":  # Ctrl+A
-                self.cursor_pos = 0
-                if self.shadow_line:
+            if self.line_invalidated or self.is_sensitive_or_echo_off:
+                i += 1
+                continue
+
+            if ch == "\x01":  # Ctrl+A (Home)
+                if self.cursor_pos > 0:
                     self.mid_line_edited = True
+                self.cursor_pos = 0
                 i += 1
                 continue
 
-            if ch == "\x05":  # Ctrl+E
+            if ch == "\x05":  # Ctrl+E (End)
                 self.cursor_pos = len(self.shadow_line)
                 i += 1
                 continue
 
+            if ch == "\x02":  # Ctrl+B (Left)
+                if self.cursor_pos > 0:
+                    self.cursor_pos -= 1
+                    self.mid_line_edited = True
+                i += 1
+                continue
+
+            if ch == "\x06":  # Ctrl+F (Right)
+                if self.cursor_pos < len(self.shadow_line):
+                    self.cursor_pos += 1
+                i += 1
+                continue
+
             if ch in ("\x7f", "\x08"):  # Backspace / Ctrl+H
-                if self.cursor_pos > 0 and self.shadow_line:
+                if self.cursor_pos > 0:
+                    was_mid = self.cursor_pos < len(self.shadow_line)
                     self.shadow_line = (
                         self.shadow_line[: self.cursor_pos - 1]
                         + self.shadow_line[self.cursor_pos :]
                     )
                     self.cursor_pos -= 1
+                    if was_mid:
+                        self.mid_line_edited = True
                 i += 1
                 continue
 
-            if ch == "\x17":  # Ctrl+W delete word backwards
+            if ch == "\x04":  # Ctrl+D (delete char under cursor; no-op at EOL/empty)
+                if self.shadow_line and self.cursor_pos < len(self.shadow_line):
+                    self.shadow_line = (
+                        self.shadow_line[: self.cursor_pos]
+                        + self.shadow_line[self.cursor_pos + 1 :]
+                    )
+                    self.mid_line_edited = True
+                i += 1
+                continue
+
+            if ch == "\x0b":  # Ctrl+K (kill to end of line)
+                if self.cursor_pos < len(self.shadow_line):
+                    self.shadow_line = self.shadow_line[: self.cursor_pos]
+                    self.mid_line_edited = True
+                i += 1
+                continue
+
+            if ch == "\x17":  # Ctrl+W delete whitespace-delimited word backwards
                 if self.cursor_pos > 0:
+                    was_mid = self.cursor_pos < len(self.shadow_line)
                     before = self.shadow_line[: self.cursor_pos].rstrip(" \t")
                     sp = max(before.rfind(" "), before.rfind("\t"))
                     cut = sp + 1 if sp != -1 else 0
-                    self.shadow_line = self.shadow_line[:cut] + self.shadow_line[self.cursor_pos :]
+                    self.shadow_line = (
+                        self.shadow_line[:cut] + self.shadow_line[self.cursor_pos :]
+                    )
                     self.cursor_pos = cut
+                    if was_mid:
+                        self.mid_line_edited = True
                 i += 1
                 continue
 
-            if ch == "?" and self.os_family.startswith("nos_"):
+            if ch == "?" and self._effective_os_family().startswith("nos_"):
                 # NOS contextual help '?' executes immediately without staying in buffer
                 i += 1
                 continue
@@ -2637,16 +3218,17 @@ class LiveShadowInputTracker:
                 i += 1
                 continue
 
-            if not self.is_sensitive_or_echo_off:
-                self.shadow_line = (
-                    self.shadow_line[: self.cursor_pos]
-                    + ch
-                    + self.shadow_line[self.cursor_pos :]
-                )
-                self.cursor_pos += 1
-                if len(self.shadow_line) > 1024:
-                    self.shadow_line = self.shadow_line[-1024:]
-                    self.cursor_pos = min(self.cursor_pos, len(self.shadow_line))
+            if self.cursor_pos < len(self.shadow_line):
+                self.mid_line_edited = True
+            self.shadow_line = (
+                self.shadow_line[: self.cursor_pos]
+                + ch
+                + self.shadow_line[self.cursor_pos :]
+            )
+            self.cursor_pos += 1
+            if len(self.shadow_line) > 1024:
+                self.shadow_line = self.shadow_line[-1024:]
+                self.cursor_pos = min(self.cursor_pos, len(self.shadow_line))
             i += 1
 
         return observed
@@ -2717,7 +3299,11 @@ class HudTerminalMux:
 
         self.hotkeys = hotkeys if hotkeys is not None else compile_hud_hotkeys(None)
         self.bootstrap_cache = bootstrap_cache if bootstrap_cache is not None else BootstrapCache()
-        self.tracker = tracker if tracker is not None else LiveShadowInputTracker(protocol=self.protocol)
+        self.tracker = (
+            tracker
+            if tracker is not None
+            else LiveShadowInputTracker(protocol=self.protocol, os_family=self.os_alias)
+        )
         self.sanitizer = HudStreamSanitizer(self.rows, self.cols)
         self._local_overlay_sanitizer = HudStreamSanitizer(self.rows, self.cols)
         self._row_overlay_renderer: Callable[[int], bytes] | None = None

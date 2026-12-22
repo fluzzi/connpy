@@ -1402,3 +1402,266 @@ def test_legacy_unimplemented_300s_ttl_reprobe():
             label="ns_stub.connect_dynamic",
         )
         assert ns_stub.last_session_meta is None
+
+
+# ---------------------------------------------------------------------------
+# 9. SPEC-37: clean_cisco_scrolling, log_cleaner, OS parity & TerminalLineTracker
+# ---------------------------------------------------------------------------
+
+
+def test_spec37_clean_cisco_scrolling_ansi_edits_vs_genuine_dollar_scroll():
+    import importlib.util
+    import sys
+
+    from connpy import utils as connpy_utils
+    from connpy.mcp_core import policy as mcp_policy
+
+    # Normal ANSI CUB/CHA/backspace/IRM/RIS edits without '$' scroll marker
+    assert clean_cisco_scrolling("show statx\x1b[1D\x1b[Ke") == "show state"
+    assert clean_cisco_scrolling("show statx\x1b[1D \x1b[1De") == "show state"
+    assert clean_cisco_scrolling("show xxxxx\x1b[5Dip route\x1b[K") == "show ip route"
+    assert clean_cisco_scrolling("show xxxxx\x08\x08\x08\x08\x08\x1b[Kstate") == "show state"
+    assert clean_cisco_scrolling("6WIND-PE1> sh\x1b[12Gshow state") == "6WIND-PE1> show state"
+    assert connpy_utils.log_cleaner("show route\x1b[5D\x1b[4hip \x1b[4l") == "show ip route"
+    assert connpy_utils.log_cleaner("abc\x1b[5G\x1b[4hx\x1b[4l") == "abc x"
+    assert connpy_utils.log_cleaner("garbage\x1b[4h\x1bc6WIND-PE1> show") == "6WIND-PE1> show"
+    assert clean_cisco_scrolling("show route\x1b[5D\x1b[4hip \x1b[4l") == "show ip route"
+
+    # Counterexamples: /bin/sh col-1 '$ ' prompt redraw (short & >40 chars) and short CUB before $VAR
+    assert clean_cisco_scrolling("$ echx\x1b[1G$ echo") == "$ echo"
+    long_sh = "$ echo very_long_argument_list_12345x\x1b[1G$ echo very_long_argument_list_12345\x1b[K"
+    assert clean_cisco_scrolling(long_sh) == "$ echo very_long_argument_list_12345"
+    assert clean_cisco_scrolling("user@host:~$ echo $FOO\x1b[4D$BAR") == "user@host:~$ echo $BAR"
+
+    # Genuine Cisco IOS ($\r, \x08{8}$) and IOS-XR (\x1b[1G$) horizontal scroll preserved
+    part1 = 'RP/0/RP0/CPU0:xrd#show interfaces * | inc "rate|up|descr$'
+    part2 = 'up|descr|extra"'
+    assert "show interfaces * | inc \"rate|up|descr|extra\"" in clean_cisco_scrolling(
+        part1 + "\r" + part2
+    )
+    assert "show interfaces * | inc \"rate|up|descr|extra\"" in clean_cisco_scrolling(
+        part1[:-1] + "\x1b[1G$" + part2
+    )
+    assert clean_cisco_scrolling("Router#show ip rout\x08\x08\x08\x08\x08\x08\x08\x08$ip route brief") == (
+        "Router#show ip route brief"
+    )
+
+    # Exhaustive resolve_os_family parity across utils, mcp_core.policy, and standalone hud_mux
+    assert connpy_utils.OS_FAMILIES == mcp_policy.OS_FAMILIES
+    assert connpy_utils.OS_ALIAS_MAP == mcp_policy.OS_ALIAS_MAP
+
+    hud_path = Path(__file__).resolve().parents[1] / "cli" / "hud_mux.py"
+    spec = importlib.util.spec_from_file_location("hud_mux_standalone_spec37", str(hud_path))
+    assert spec is not None and spec.loader is not None
+    standalone_mux = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = standalone_mux
+    try:
+        spec.loader.exec_module(standalone_mux)
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    samples: list[Any] = [
+        "",
+        None,
+        123,
+        "unknown",
+        "custom os!",
+        " 6WIND  ",
+        "Cisco IOS-XR",
+        "IOS_XE",
+        "ARISTA_EOS",
+        "Ubuntu",
+        "bad\x00os",
+        "x" * 260,
+    ]
+    for fam_aliases in mcp_policy.OS_FAMILIES.values():
+        samples.extend(sorted(fam_aliases))
+    samples.extend(mcp_policy.OS_ALIAS_MAP.keys())
+    samples.extend(mcp_policy.OS_ALIAS_MAP.values())
+    for sample in samples:
+        expected = mcp_policy.resolve_os_family(sample)
+        assert connpy_utils.resolve_os_family(sample) == expected, f"utils mismatch for {sample!r}"
+        assert standalone_mux.resolve_os_family(sample) == expected, (
+            f"standalone hud_mux mismatch for {sample!r}"
+        )
+
+
+def test_spec37_terminal_line_tracker_6wind_prompt_ignorespace_midline_symbols_and_wraps():
+    now = [200.0]
+
+    # 1. Custom 6WIND prompt_regex without trailing whitespace: resting, split, single-chunk & accept payload
+    sw = TerminalLineTracker(
+        prompt_regex="6WIND-PE1>", os_family="6wind", protocol="ssh", clock=lambda: now[0]
+    )
+    sw.on_output(b"6WIND-PE1> ")
+    sw.on_input(b"show state\r")
+    assert sw.on_output(b"show state\r\n") == [("show state", "exec")]
+
+    # Split-chunk resting prompt
+    sw.on_output(b"6WIND-PE1>")
+    sw.on_output(b" ")
+    sw.on_input(b"show config\r")
+    assert sw.on_output(b"show config\r\n") == [("show config", "exec")]
+
+    # Single-chunk prompt+command without prior resting prompt
+    sw_single = TerminalLineTracker(
+        prompt_regex="6WIND-PE1>", os_family="6wind", protocol="ssh", clock=lambda: now[0]
+    )
+    sw_single.on_input(b"show state\r")
+    assert sw_single.on_output(b"6WIND-PE1> show state\r\n") == [("show state", "exec")]
+
+    # Single-chunk ignorespace (2 spaces: 1 delimiter + 1 user leading space)
+    sw_sp = TerminalLineTracker(
+        prompt_regex="6WIND-PE1>", os_family="6wind", protocol="ssh", clock=lambda: now[0]
+    )
+    sw_sp.on_input(b" secret\r")
+    out_sp = sw_sp.on_output(b"6WIND-PE1>  secret\r\n")
+    assert out_sp == [(" secret", "exec")]
+    assert should_drop_command(out_sp[0][0]) is True
+
+    # Accept payload (\x05\x15cmd vs \x05\x15 secret)
+    sw.on_output(b"6WIND-PE1> ")
+    sw.on_input(b"\x05\x15show state\r")
+    assert sw.on_output(b"show state\r\n") == [("show state", "exec")]
+
+    sw.on_output(b"6WIND-PE1> ")
+    sw.on_input(b"\x05\x15 secret\r")
+    out_acc_sp = sw.on_output(b" secret\r\n")
+    assert out_acc_sp == [(" secret", "exec")]
+    assert should_drop_command(out_acc_sp[0][0]) is True
+
+    # Colored bash prompt preserves trailing space and ignorespace
+    lx = TerminalLineTracker(os_family="linux", protocol="ssh", clock=lambda: now[0])
+    lx.on_output(b"\x1b[32muser@host:~$ \x1b[0m")
+    lx.on_input(b" secret\r")
+    out_col = lx.on_output(b" secret\r\n")
+    assert out_col == [(" secret", "exec")]
+    assert should_drop_command(out_col[0][0]) is True
+
+    # Double-space bash resting prompt
+    lx.on_output(b"user@host:~$ ")
+    lx.on_input(b" secret2\r")
+    out_b2 = lx.on_output(b" secret2\r\n")
+    assert out_b2 == [(" secret2", "exec")]
+    assert should_drop_command(out_b2[0][0]) is True
+
+    # Zero-space resting sh-5.1$ ignorespace (single-line)
+    sh = TerminalLineTracker(os_family="linux", protocol="ssh", clock=lambda: now[0])
+    sh.on_output(b"sh-5.1$")
+    sh.on_input(b" secret\r")
+    out_sh = sh.on_output(b" secret\r\n")
+    assert out_sh == [(" secret", "exec")]
+    assert should_drop_command(out_sh[0][0]) is True
+
+    # Multiline backslash continuation with leading space on zero-space sh-5.1$ (and Ctrl+U on line 2)
+    sh.on_output(b"sh-5.1$")
+    sh.on_input(b" echo secret1 \\\r")
+    assert sh.on_output(b" echo secret1 \\\r\n> ") == []
+    sh.on_input(b"typo\x15secret2\r")
+    out_ml_sp = sh.on_output(b"secret2\r\n")
+    assert out_ml_sp == [(" echo secret1 secret2", "exec")]
+    assert should_drop_command(out_ml_sp[0][0]) is True
+
+    # 2. Phase-1 gRPC configure() re-evaluates buffered prompt without short-circuiting
+    cfg_tr = TerminalLineTracker(os_family="unknown", protocol="ssh", clock=lambda: now[0])
+    cfg_tr.on_output(b"admin>")
+    cfg_tr.on_output(b"6WIND-PE1> ")
+    cfg_tr.configure(prompt_regex="6WIND-PE1>", os_family="6wind")
+    assert cfg_tr._last_prompt_prefix == "admin>6WIND-PE1> "
+    cfg_tr.on_input(b"show state\r")
+    assert cfg_tr.on_output(b"show state\r\n") == [("show state", "exec")]
+
+    cfg_tr_cr = TerminalLineTracker(os_family="unknown", protocol="ssh", clock=lambda: now[0])
+    cfg_tr_cr.on_output(b"admin>\r6WIND-PE1> ")
+    cfg_tr_cr.configure(prompt_regex="6WIND-PE1>", os_family="6wind")
+    assert cfg_tr_cr._last_prompt_prefix == "6WIND-PE1> "
+    cfg_tr_cr.on_input(b"show state\r")
+    assert cfg_tr_cr.on_output(b"show state\r\n") == [("show state", "exec")]
+
+    # Ctrl+C clears cached prompt so in-place \r prompt redraw updates cli_mode
+    cfg_tr.on_output(b"6WIND-PE1> ")
+    cfg_tr.on_input(b"partial\x03")
+    cfg_tr.on_output(b"\r6WIND-PE1 running config# ")
+    assert cfg_tr._last_cli_mode == "config"
+    cfg_tr.on_input(b"show config\r")
+    assert cfg_tr.on_output(b"show config\r\n") == [("show config", "config")]
+
+    # 3. Mid-line >, #, password: never clobber prompt; \rPassword: overwrite blocks capture
+    lx.on_output(b"user@host:~$ ")
+    lx.on_input(b"echo hello > /tmp/out.txt\r")
+    lx.on_output(b"echo hello > ")
+    assert lx._last_prompt_prefix == "user@host:~$ "
+    assert lx.on_output(b"/tmp/out.txt\r\n") == [("echo hello > /tmp/out.txt", "exec")]
+
+    sw.on_output(b"6WIND-PE1> ")
+    sw.on_input(b"show state | match #1\r")
+    assert sw.on_output(b"show state | match #1\r\n") == [("show state | match #1", "exec")]
+
+    lx.on_output(b"user@host:~$ ")
+    lx.on_input(b"grep -i password: /var/log/messages\r")
+    lx.on_output(b"grep -i password: ")
+    assert lx._last_prompt_blocked is False
+    assert lx.on_output(b"/var/log/messages\r\n") == [
+        ("grep -i password: /var/log/messages", "exec")
+    ]
+
+    lx.on_output(b"user@host:~$ ")
+    lx.on_output(b"\rPassword: ")
+    assert lx._last_prompt_blocked is True
+    lx.on_input(b"s3cr3t\r")
+    assert lx.on_output(b"\r\n") == []
+
+    # 4. Soft wraps, 3-line Linux '\' continuation vs nos_6wind '\', show ?, reset_pending_line, cap
+    sw.on_output(b"6WIND-PE1> ")
+    sw.on_input(b"inter")
+    assert sw.on_output(b"inter\r\n") == []
+    sw.on_input(b"face\r")
+    assert sw.on_output(b"face\r\n") == [("interface", "exec")]
+
+    sw.on_output(b"6WIND-PE1> ")
+    sw.on_input(b"inter ")
+    assert sw.on_output(b"inter \x08\r\n") == []
+    sw.on_input(b"face\r")
+    assert sw.on_output(b"face\r\n") == [("inter face", "exec")]
+
+    # 3-line Linux backslash continuation (no duplication of line 1)
+    lx.on_output(b"user@host:~$ ")
+    lx.on_input(b"echo one \\\r")
+    assert lx.on_output(b"echo one \\\r\n> ") == []
+    lx.on_input(b"two \\\r")
+    assert lx.on_output(b"two \\\r\n> ") == []
+    lx.on_input(b"three\r")
+    assert lx.on_output(b"three\r\n") == [("echo one two three", "exec")]
+
+    # nos_6wind command ending in '\' executes immediately on first Enter
+    sw.on_output(b"6WIND-PE1> ")
+    sw.on_input(b"show state \\\r")
+    assert sw.on_output(b"show state \\\r\n") == [("show state \\", "exec")]
+
+    # show ? help dump + re-printed prompt
+    sw.on_output(b"6WIND-PE1> ")
+    sw.on_input(b"show ?")
+    assert sw.on_output(b"show ?\r\n  state  Show state\r\n  config Show config\r\n6WIND-PE1> show ") == []
+    sw.on_input(b"state\r")
+    assert sw.on_output(b"state\r\n") == [("show state", "exec")]
+
+    # reset_pending_line() before Copilot prompt-changing execution
+    sw.on_output(b"6WIND-PE1> ")
+    sw.on_input(b"@explain")
+    sw.reset_pending_line()
+    assert sw.on_output(b"edit running\r\n6WIND-PE1 running config# ") == []
+    assert sw._last_cli_mode == "config"
+    sw.on_input(b"commit\r")
+    assert sw.on_output(b"commit\r\n") == [("commit", "config")]
+
+    # Wrap cap: >20 soft-wrapped lines bounded to <= 16 segments and <= 4096 chars
+    sw.on_output(b"6WIND-PE1> ")
+    sw.on_input(b"longcmd")
+    for idx in range(25):
+        sw.on_output(f"seg{idx:02d}_".encode() + b"x" * 20 + b"\r\n")
+    assert len(sw._wrapped_segments) <= 16
+    assert sum(len(s) for s in sw._wrapped_segments) <= 4096
+    sw.on_input(b"\r")
+    sw.on_output(b"end\r\n")
+    assert sw._wrapped_segments == []
+    assert sw._wrap_depth == 0
