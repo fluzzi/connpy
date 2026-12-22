@@ -194,6 +194,93 @@ _ORIG_SDK_CONTEXT_ELICIT: Any = (
     getattr(Context, "elicit", None) if Context is not Any else None
 )
 
+_COMPAT_CALL_TOOL_RESULT_LOCK = threading.Lock()
+_COMPAT_CALL_TOOL_RESULT_CACHE: dict[type, type] = {}
+
+
+class _FallbackCallToolResult:
+    """Lightweight dual-SDK `CallToolResult`-compatible envelope for fallback paths."""
+
+    __slots__ = (
+        "content",
+        "isError",
+        "is_error",
+        "meta",
+        "structuredContent",
+        "structured_content",
+    )
+
+    def __init__(
+        self,
+        *,
+        content: list[Any],
+        is_error: bool = False,
+        structured_content: dict[str, Any] | None = None,
+        meta: Any = None,
+    ) -> None:
+        self.content = content
+        self.is_error = bool(is_error)
+        self.isError = bool(is_error)
+        self.structured_content = structured_content
+        self.structuredContent = structured_content
+        self.meta = meta
+
+    def __repr__(self) -> str:
+        return (
+            f"_FallbackCallToolResult(content={self.content!r}, "
+            f"is_error={self.is_error!r}, "
+            f"structured_content={self.structured_content!r})"
+        )
+
+
+def _get_compat_call_tool_result_cls(base_cls: type) -> type:
+    """Return a cached `base_cls` subclass exposing camelCase and snake_case result attrs."""
+    with _COMPAT_CALL_TOOL_RESULT_LOCK:
+        cached = _COMPAT_CALL_TOOL_RESULT_CACHE.get(base_cls)
+        if cached is not None:
+            return cached
+
+        fields = getattr(base_cls, "model_fields", None) or {}
+        ns: dict[str, Any] = {}
+
+        if "is_error" in fields and "isError" not in fields:
+            ns["isError"] = property(lambda self: bool(self.is_error))
+        elif "isError" in fields and "is_error" not in fields:
+            ns["is_error"] = property(lambda self: bool(self.isError))
+        elif "is_error" not in fields and "isError" not in fields:
+            def _read_extra_is_error(self: Any) -> bool:
+                d = getattr(self, "__dict__", None)
+                if isinstance(d, dict) and "_compat_is_error" in d:
+                    return bool(d["_compat_is_error"])
+                extra = getattr(self, "model_extra", None)
+                if isinstance(extra, Mapping):
+                    return bool(extra.get("is_error", extra.get("isError", False)))
+                return False
+
+            ns["is_error"] = property(_read_extra_is_error)
+            ns["isError"] = property(_read_extra_is_error)
+
+        if "structured_content" in fields and "structuredContent" not in fields:
+            ns["structuredContent"] = property(lambda self: self.structured_content)
+        elif "structuredContent" in fields and "structured_content" not in fields:
+            ns["structured_content"] = property(lambda self: self.structuredContent)
+        elif "structured_content" not in fields and "structuredContent" not in fields:
+            def _read_extra_structured(self: Any) -> Any:
+                d = getattr(self, "__dict__", None)
+                if isinstance(d, dict) and "_compat_structured_content" in d:
+                    return d["_compat_structured_content"]
+                extra = getattr(self, "model_extra", None)
+                if isinstance(extra, Mapping):
+                    return extra.get("structuredContent")
+                return None
+
+            ns["structured_content"] = property(_read_extra_structured)
+            ns["structuredContent"] = property(_read_extra_structured)
+
+        compat_cls = type("_CompatCallToolResult", (base_cls,), ns)
+        _COMPAT_CALL_TOOL_RESULT_CACHE[base_cls] = compat_cls
+        return compat_cls
+
 logger = logging.getLogger("connpy.mcp_server")
 
 _WILDCARD_META_CHARS = frozenset("*?[]()|+{}^$\\")
@@ -9059,6 +9146,86 @@ class ConnpyMCPServer:
             return SimpleNamespace(action="cancel", data=None)
         return SimpleNamespace(action=action, data=None)
 
+    @staticmethod
+    async def _invoke_session_elicit_compat(
+        elicit_compat_fn: Any,
+        *,
+        message: str,
+        json_schema: dict[str, Any],
+        related_request_id: str | int | None,
+    ) -> Any:
+        """Invoke `session.elicit_form` / `session.elicit` across mcp 1.x and 2.x.
+
+        Resolves the schema keyword (`requestedSchema` on mcp 1.x, `requested_schema` on
+        mcp 2.x) and `related_request_id` support before awaiting once, preventing duplicate
+        operator prompts if the call fails mid-flight.
+        """
+        try:
+            sig = inspect.signature(elicit_compat_fn)
+        except (TypeError, ValueError):
+            sig = None
+
+        if sig is None:
+            return await elicit_compat_fn(
+                message,
+                json_schema,
+                related_request_id=related_request_id,
+            )
+
+        params = sig.parameters
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        has_var_pos = any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()
+        )
+        positional_params = [
+            p
+            for p in params.values()
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        ]
+        accepts_related = "related_request_id" in params or has_var_kw
+        extra_kw: dict[str, Any] = (
+            {"related_request_id": related_request_id} if accepts_related else {}
+        )
+
+        if (
+            "requestedSchema" in params
+            and params["requestedSchema"].kind != inspect.Parameter.POSITIONAL_ONLY
+        ):
+            return await elicit_compat_fn(
+                message=message,
+                requestedSchema=json_schema,
+                **extra_kw,
+            )
+        if (
+            "requested_schema" in params
+            and params["requested_schema"].kind != inspect.Parameter.POSITIONAL_ONLY
+        ):
+            return await elicit_compat_fn(
+                message=message,
+                requested_schema=json_schema,
+                **extra_kw,
+            )
+        if has_var_pos or len(positional_params) >= 2:
+            return await elicit_compat_fn(message, json_schema, **extra_kw)
+
+        default_schema_kw = (
+            "requestedSchema"
+            if getattr(MCPServer, "__name__", "") == "FastMCP"
+            else "requested_schema"
+        )
+        call_kw: dict[str, Any] = {
+            "message": message,
+            default_schema_kw: json_schema,
+            **extra_kw,
+        }
+        return await elicit_compat_fn(**call_kw)
+
     async def _send_form_elicitation(
         self,
         *,
@@ -9101,9 +9268,10 @@ class ConnpyMCPServer:
         if progress_token is None:
             is_unmocked_sdk_ctx = (
                 Context is not Any
+                and _ORIG_SDK_CONTEXT_ELICIT is not None
                 and isinstance(ctx, Context)
                 and "elicit" not in getattr(ctx, "__dict__", ())
-                and type(ctx).elicit is _ORIG_SDK_CONTEXT_ELICIT
+                and getattr(type(ctx), "elicit", None) is _ORIG_SDK_CONTEXT_ELICIT
             )
             if is_unmocked_sdk_ctx and session is not None:
                 elicit_form_fn = getattr(session, "elicit_form", None)
@@ -9123,27 +9291,17 @@ class ConnpyMCPServer:
                             "Connected MCP client does not support Form Mode elicitation"
                         )
                     json_schema = self._render_and_validate_elicitation_schema(schema)
-                    try:
-                        sig = inspect.signature(elicit_compat_fn)
-                        accepts_related = "related_request_id" in sig.parameters or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD
-                            for p in sig.parameters.values()
-                        )
-                    except (TypeError, ValueError):
-                        accepts_related = True
-                    if accepts_related:
-                        raw_res = await elicit_compat_fn(
-                            message=message,
-                            requested_schema=json_schema,
-                            related_request_id=related_request_id,
-                        )
-                    else:
-                        raw_res = await elicit_compat_fn(
-                            message=message,
-                            requested_schema=json_schema,
-                        )
+                    raw_res = await self._invoke_session_elicit_compat(
+                        elicit_compat_fn,
+                        message=message,
+                        json_schema=json_schema,
+                        related_request_id=related_request_id,
+                    )
                     return self._normalize_elicit_result(raw_res, schema)
-            return await ctx.elicit(message=message, schema=schema)
+            ctx_elicit = getattr(ctx, "elicit", None)
+            if not callable(ctx_elicit):
+                raise RuntimeError("MCP SDK Context does not support Form Mode elicitation")
+            return await ctx_elicit(message=message, schema=schema)
 
         send_request = getattr(session, "send_request", None) if session is not None else None
         try:
@@ -9158,7 +9316,10 @@ class ConnpyMCPServer:
             and getattr(mcp_types, "ElicitResult", None) is not None
         )
         if not callable(send_request) or not has_elicit_types:
-            return await ctx.elicit(message=message, schema=schema)
+            ctx_elicit = getattr(ctx, "elicit", None)
+            if not callable(ctx_elicit):
+                raise RuntimeError("MCP SDK Context does not support Form Mode elicitation")
+            return await ctx_elicit(message=message, schema=schema)
 
         if getattr(session, "can_send_request", True) is False:
             raise RuntimeError("MCP session cannot send server-to-client requests")
@@ -11483,12 +11644,195 @@ class ConnpyMCPServer:
         _walk(arguments, sensitive=False)
         return out
 
+    @staticmethod
+    def _normalize_call_tool_result(raw: Any) -> Any:
+        """Normalize raw `FastMCP`/`MCPServer.call_tool` outputs into a dual-SDK `CallToolResult`."""
+        if all(
+            hasattr(raw, attr)
+            for attr in (
+                "content",
+                "is_error",
+                "isError",
+                "structured_content",
+                "structuredContent",
+            )
+        ):
+            return raw
+
+        try:
+            import mcp.types as mcp_types
+        except ImportError:
+            mcp_types = None  # type: ignore[assignment]
+
+        def _make_text_block(text: str) -> Any:
+            text_content_cls = (
+                getattr(mcp_types, "TextContent", None) if mcp_types is not None else None
+            )
+            if callable(text_content_cls):
+                try:
+                    return text_content_cls(type="text", text=text)
+                except (TypeError, ValueError):
+                    pass
+            return SimpleNamespace(type="text", text=text)
+
+        if hasattr(raw, "content"):
+            raw_content = getattr(raw, "content", ())
+            if isinstance(raw_content, Iterable) and not isinstance(
+                raw_content, (str, bytes, bytearray, Mapping)
+            ):
+                unstructured = list(raw_content)
+            elif raw_content is not None:
+                unstructured = [raw_content]
+            else:
+                unstructured = []
+            raw_is_err = getattr(raw, "is_error", None)
+            if raw_is_err is None:
+                raw_is_err = getattr(raw, "isError", False)
+            is_err = bool(raw_is_err)
+            maybe_structured_raw = getattr(raw, "structured_content", None)
+            if maybe_structured_raw is None:
+                maybe_structured_raw = getattr(raw, "structuredContent", None)
+            maybe_structured = (
+                dict(maybe_structured_raw)
+                if isinstance(maybe_structured_raw, Mapping)
+                else None
+            )
+            meta_val = getattr(raw, "meta", None)
+            if meta_val is None:
+                meta_val = getattr(raw, "_meta", None)
+        elif (
+            isinstance(raw, tuple)
+            and len(raw) == 2
+            and isinstance(raw[0], Sequence)
+            and not isinstance(raw[0], (str, bytes, bytearray))
+            and (raw[1] is None or isinstance(raw[1], Mapping))
+        ):
+            unstructured = list(raw[0])
+            maybe_structured = dict(raw[1]) if isinstance(raw[1], Mapping) else None
+            is_err = False
+            meta_val = None
+        elif isinstance(raw, Mapping):
+            maybe_structured = dict(raw)
+            unstructured = [_make_text_block(json.dumps(maybe_structured, indent=2))]
+            is_err = False
+            meta_val = None
+        elif isinstance(raw, Iterable) and not isinstance(raw, (str, bytes, bytearray)):
+            unstructured = list(raw)
+            maybe_structured = None
+            is_err = False
+            meta_val = None
+        else:
+            unstructured = [_make_text_block(str(raw))]
+            maybe_structured = None
+            is_err = False
+            meta_val = None
+
+        base_cls = (
+            getattr(mcp_types, "CallToolResult", None) if mcp_types is not None else None
+        )
+        if (
+            BaseModel is not object
+            and isinstance(base_cls, type)
+            and issubclass(base_cls, BaseModel)
+        ):
+            compat_cls = _get_compat_call_tool_result_cls(base_cls)
+            fields = getattr(base_cls, "model_fields", None) or {}
+            init_kw: dict[str, Any] = {"content": unstructured}
+            if "is_error" in fields:
+                init_kw["is_error"] = is_err
+            elif "isError" in fields:
+                init_kw["isError"] = is_err
+            else:
+                init_kw["isError"] = is_err
+
+            extra_is_error_pending = "is_error" not in fields and "isError" not in fields
+            extra_structured_pending = False
+            if maybe_structured is not None:
+                if "structured_content" in fields:
+                    init_kw["structured_content"] = maybe_structured
+                elif "structuredContent" in fields:
+                    init_kw["structuredContent"] = maybe_structured
+                else:
+                    init_kw["structuredContent"] = maybe_structured
+                    extra_structured_pending = True
+
+            if meta_val is not None:
+                if "_meta" in fields:
+                    init_kw["_meta"] = meta_val
+                elif "meta" in fields:
+                    meta_field = fields["meta"]
+                    meta_alias = getattr(meta_field, "alias", None)
+                    meta_key = (
+                        meta_alias
+                        if isinstance(meta_alias, str) and meta_alias
+                        else "meta"
+                    )
+                    init_kw[meta_key] = meta_val
+
+            try:
+                res = compat_cls(**init_kw)
+            except (TypeError, ValueError):
+                if extra_structured_pending or extra_is_error_pending:
+                    retry_kw = {
+                        k: v
+                        for k, v in init_kw.items()
+                        if not (extra_structured_pending and k == "structuredContent")
+                        and not (extra_is_error_pending and k == "isError")
+                    }
+                    try:
+                        res = compat_cls(**retry_kw)
+                    except (TypeError, ValueError):
+                        return _FallbackCallToolResult(
+                            content=unstructured,
+                            is_error=is_err,
+                            structured_content=maybe_structured,
+                            meta=meta_val,
+                        )
+                else:
+                    return _FallbackCallToolResult(
+                        content=unstructured,
+                        is_error=is_err,
+                        structured_content=maybe_structured,
+                        meta=meta_val,
+                    )
+
+            if extra_structured_pending and res.structuredContent is None:
+                try:
+                    object.__setattr__(
+                        res, "_compat_structured_content", maybe_structured
+                    )
+                except (AttributeError, TypeError):
+                    return _FallbackCallToolResult(
+                        content=unstructured,
+                        is_error=is_err,
+                        structured_content=maybe_structured,
+                        meta=meta_val,
+                    )
+            if extra_is_error_pending and res.isError != is_err:
+                try:
+                    object.__setattr__(res, "_compat_is_error", is_err)
+                except (AttributeError, TypeError):
+                    return _FallbackCallToolResult(
+                        content=unstructured,
+                        is_error=is_err,
+                        structured_content=maybe_structured,
+                        meta=meta_val,
+                    )
+            return res
+
+        return _FallbackCallToolResult(
+            content=unstructured,
+            is_error=is_err,
+            structured_content=maybe_structured,
+            meta=meta_val,
+        )
+
     async def call_tool(self, name: str, arguments: dict | None = None) -> Any:
         """Call an MCP tool asynchronously via the underlying MCP server."""
         if not self.server:
             raise RuntimeError("MCP SDK is not initialized.")
         try:
-            return await self.server.call_tool(name, arguments or {})
+            raw_res = await self.server.call_tool(name, arguments or {})
         except Exception as exc:
             if ToolError is not None and isinstance(exc, ToolError):
                 arg_secrets = self._collect_arg_secret_strings(arguments)
@@ -11501,6 +11845,7 @@ class ConnpyMCPServer:
                 if scrubbed != raw_msg:
                     raise ToolError(scrubbed) from None
             raise
+        return self._normalize_call_tool_result(raw_res)
 
     def run(self, transport: str = "stdio", host: str = "127.0.0.1", port: int = 8000, **kwargs):
         """Run the MCP server using stdio, sse, or streamable-http transport."""

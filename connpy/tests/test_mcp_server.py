@@ -1,17 +1,23 @@
 """Tests for ConnpyMCPServer (spec-03-mcp-server)."""
 
+import asyncio
+import json
 import os
 import sys
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, call, patch
 
+import mcp.types as mcp_types
 import pytest
 import yaml
 from Crypto.PublicKey import RSA
+from pydantic import BaseModel, ConfigDict
 
 from connpy.configfile import configfile
-from connpy.mcp_server import ConnpyMCPServer
+from connpy.mcp_server import ConnpyMCPServer, ToolError, _FallbackCallToolResult
 from connpy.services.provider import ServiceProvider
 from connpy.tests.conftest import SAMPLE_CONNECTIONS, SAMPLE_PROFILES
 
@@ -465,6 +471,168 @@ class TestMCPProtocolAsyncCall:
         text = res.content[0].text
         assert '"password": "***"' in text
         assert "pass1" not in text
+
+    def test_normalize_call_tool_result_multi_sdk_matrix(self):
+        tb_list = mcp_types.TextContent(type="text", text='["r1"]')
+        res_tuple = ConnpyMCPServer._normalize_call_tool_result(
+            ([tb_list], {"result": ["r1"]})
+        )
+        assert isinstance(res_tuple, mcp_types.CallToolResult)
+        assert res_tuple.is_error is False
+        assert res_tuple.isError is False
+        assert res_tuple.content[0].text == '["r1"]'
+        assert res_tuple.structured_content == {"result": ["r1"]}
+        assert res_tuple.structuredContent == {"result": ["r1"]}
+
+        tb_info = mcp_types.TextContent(type="text", text='{"ok": true}')
+        res_list = ConnpyMCPServer._normalize_call_tool_result([tb_info])
+        assert res_list.content[0].text == '{"ok": true}'
+        assert res_list.is_error is False
+        assert res_list.isError is False
+        assert res_list.structured_content is None
+        assert res_list.structuredContent is None
+
+        res_dict = ConnpyMCPServer._normalize_call_tool_result({"status": "denied"})
+        assert res_dict.is_error is False
+        assert res_dict.isError is False
+        assert res_dict.structured_content == {"status": "denied"}
+        assert res_dict.structuredContent == {"status": "denied"}
+        assert json.loads(res_dict.content[0].text) == {"status": "denied"}
+
+        tb_err = mcp_types.TextContent(type="text", text="boom")
+        res_v1_err = ConnpyMCPServer._normalize_call_tool_result(
+            mcp_types.CallToolResult(content=[tb_err], isError=True)
+        )
+        assert res_v1_err.is_error is True
+        assert res_v1_err.isError is True
+
+        res_v2_err = ConnpyMCPServer._normalize_call_tool_result(
+            SimpleNamespace(
+                content=[tb_err],
+                is_error=True,
+                structured_content={"err": 1},
+            )
+        )
+        assert res_v2_err.is_error is True
+        assert res_v2_err.isError is True
+        assert res_v2_err.structured_content == {"err": 1}
+        assert res_v2_err.structuredContent == {"err": 1}
+
+        res_scalar = ConnpyMCPServer._normalize_call_tool_result("plain-scalar")
+        assert res_scalar.content[0].text == "plain-scalar"
+        assert res_scalar.is_error is False
+        assert res_scalar.structured_content is None
+
+    @pytest.mark.asyncio
+    async def test_async_call_tool_empty_list_and_tuple_disambiguation(self, mcp_server):
+        res_empty = await mcp_server.call_tool(
+            "list_nodes", {"filter_pattern": "zzz_no_match_zzz"}
+        )
+        assert res_empty.is_error is False
+        assert res_empty.isError is False
+        assert res_empty.content == []
+        assert res_empty.structured_content == {"result": []}
+        assert res_empty.structuredContent == {"result": []}
+
+        pair = (
+            mcp_types.TextContent(type="text", text="n1"),
+            mcp_types.TextContent(type="text", text="n2"),
+        )
+        res_pair = ConnpyMCPServer._normalize_call_tool_result(pair)
+        assert len(res_pair.content) == 2
+        assert [block.text for block in res_pair.content] == ["n1", "n2"]
+        assert res_pair.structured_content is None
+        assert res_pair.structuredContent is None
+
+        res_empty_tuple = ConnpyMCPServer._normalize_call_tool_result(())
+        assert res_empty_tuple.content == []
+        assert res_empty_tuple.structured_content is None
+        assert res_empty_tuple.is_error is False
+
+    @pytest.mark.parametrize("extra_mode", ["allow", "ignore", "forbid"])
+    def test_normalize_call_tool_result_legacy_mcp12_and_mock_fallback(
+        self, monkeypatch, extra_mode: str
+    ):
+        class _LegacyCallToolResult(BaseModel):
+            model_config = ConfigDict(extra=extra_mode)
+            content: list[Any]
+            isError: bool = False
+
+        class _MinimalCallToolResult(BaseModel):
+            model_config = ConfigDict(extra=extra_mode)
+            content: list[Any]
+
+        tb = mcp_types.TextContent(type="text", text="legacy")
+        with monkeypatch.context() as mp:
+            mp.setattr(mcp_types, "CallToolResult", _LegacyCallToolResult)
+            res = ConnpyMCPServer._normalize_call_tool_result(
+                ([tb], {"result": ["legacy"]})
+            )
+            assert isinstance(res, _LegacyCallToolResult)
+            assert res.is_error is False
+            assert res.isError is False
+            assert res.structured_content == {"result": ["legacy"]}
+            assert res.structuredContent == {"result": ["legacy"]}
+
+            res_none = ConnpyMCPServer._normalize_call_tool_result([tb])
+            assert res_none.structured_content is None
+            assert res_none.structuredContent is None
+
+            res_empty_map = ConnpyMCPServer._normalize_call_tool_result(([tb], {}))
+            assert res_empty_map.structured_content == {}
+            assert res_empty_map.structuredContent == {}
+
+        with monkeypatch.context() as mp:
+            mp.setattr(mcp_types, "CallToolResult", _MinimalCallToolResult)
+            res_min = ConnpyMCPServer._normalize_call_tool_result(
+                SimpleNamespace(content=[tb], isError=True)
+            )
+            assert isinstance(res_min, _MinimalCallToolResult)
+            assert res_min.is_error is True
+            assert res_min.isError is True
+
+        mock_block = SimpleNamespace(type="text", text="mocked")
+        res_mock = ConnpyMCPServer._normalize_call_tool_result([mock_block])
+        assert isinstance(res_mock, _FallbackCallToolResult)
+        assert res_mock.content[0].text == "mocked"
+        assert res_mock.is_error is False
+        assert res_mock.isError is False
+        assert res_mock.structured_content is None
+        assert res_mock.structuredContent is None
+
+    @pytest.mark.asyncio
+    async def test_async_call_tool_concurrent_interleaving_and_tool_error_redaction(
+        self, mcp_server
+    ):
+        secret_val = "UltraSecretPwd!99"
+        res_list, res_info, err_pw = await asyncio.gather(
+            mcp_server.call_tool("list_nodes", {"filter_pattern": "router1"}),
+            mcp_server.call_tool("get_node_info", {"node_name": "router1"}),
+            mcp_server.call_tool(
+                "add_node",
+                {
+                    "unique_id": "bad_pw",
+                    "host": "10.0.0.3",
+                    "password": {"secret": secret_val},
+                },
+            ),
+            return_exceptions=True,
+        )
+        assert not isinstance(res_list, BaseException)
+        assert res_list.is_error is False
+        assert res_list.isError is False
+        assert "router1" in res_list.content[0].text
+        assert res_list.structured_content == {"result": ["router1"]}
+
+        assert not isinstance(res_info, BaseException)
+        assert res_info.is_error is False
+        assert res_info.isError is False
+        assert '"password": "***"' in res_info.content[0].text
+        assert "pass1" not in res_info.content[0].text
+        assert res_info.structured_content is None
+
+        assert isinstance(err_pw, ToolError)
+        assert secret_val not in str(err_pw)
 
 
 # =============================================================================

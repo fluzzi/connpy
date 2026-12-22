@@ -992,3 +992,411 @@ class TestDualSdkTransportAndErrorContainment:
             )
             assert res_mc["status"] == "approval_required"
             assert res_mc["committed"] is False
+
+    def test_invoke_session_elicit_compat_dual_sdk_signatures(
+        self, tmp_path: Path, shared_osk_pem: bytes
+    ) -> None:
+        srv, *_ = _make_server(tmp_path, shared_osk_pem, name="compat_sigs")
+        orig_ctx_cls = mcp_server_mod.Context
+        assert orig_ctx_cls is not Any
+        assert mcp_server_mod._ORIG_SDK_CONTEXT_ELICIT is not None
+
+        class _UnmockedCtx(orig_ctx_cls):  # type: ignore[misc, valid-type]
+            def __init__(self, sess: Any, rid: str | int | None = "rid-1") -> None:
+                self._sess = sess
+                self._rid = rid
+                self._req_ctx = SimpleNamespace(meta=None, session=sess, request_id=rid)
+
+            @property
+            def request_context(self) -> Any:
+                return self._req_ctx
+
+            @property
+            def session(self) -> Any:
+                return self._sess
+
+            @property
+            def request_id(self) -> Any:
+                return self._rid
+
+        def _mk_sess(**attrs: Any) -> Any:
+            base: dict[str, Any] = {
+                "can_send_request": True,
+                "client_params": SimpleNamespace(
+                    capabilities=SimpleNamespace(
+                        elicitation=SimpleNamespace(form=object(), url=None)
+                    )
+                ),
+            }
+            base.update(attrs)
+            return SimpleNamespace(**base)
+
+        # 1. mcp 1.30.0 camelCase elicit_form (accept & decline-with-reason)
+        calls_130: list[dict[str, Any]] = []
+
+        async def _elicit_form_130(
+            message: str,
+            requestedSchema: dict[str, Any],
+            related_request_id: str | int | None = None,
+        ) -> Any:
+            calls_130.append(
+                {
+                    "message": message,
+                    "requestedSchema": requestedSchema,
+                    "related_request_id": related_request_id,
+                }
+            )
+            if len(calls_130) == 1:
+                return SimpleNamespace(action="accept", content={"reason": "ok-130"})
+            return SimpleNamespace(action="decline", content={"reason": "nope-130"})
+
+        ctx_130 = _UnmockedCtx(_mk_sess(elicit_form=_elicit_form_130), rid="rid-130")
+        res_acc = asyncio.run(
+            srv._send_form_elicitation(
+                ctx=ctx_130, message="approve 130", schema=_ProposalElicitationForm
+            )
+        )
+        res_dec = asyncio.run(
+            srv._send_form_elicitation(
+                ctx=ctx_130, message="decline 130", schema=_ProposalElicitationForm
+            )
+        )
+        assert res_acc.action == "accept"
+        assert res_acc.data.reason == "ok-130"
+        assert res_dec.action == "decline"
+        assert res_dec.data == {"reason": "nope-130"}
+        assert len(calls_130) == 2
+        assert calls_130[0]["related_request_id"] == "rid-130"
+        assert set(calls_130[0]["requestedSchema"]["properties"]) == {"reason"}
+
+        # 2. mcp 1.12.x legacy session.elicit without elicit_form or related_request_id
+        calls_112: list[dict[str, Any]] = []
+
+        async def _elicit_112(
+            message: str,
+            requestedSchema: dict[str, Any],
+        ) -> Any:
+            calls_112.append({"message": message, "requestedSchema": requestedSchema})
+            return SimpleNamespace(action="accept", content={"reason": "ok-112"})
+
+        ctx_112 = _UnmockedCtx(_mk_sess(elicit=_elicit_112), rid="rid-112")
+        res_112 = asyncio.run(
+            srv._send_form_elicitation(
+                ctx=ctx_112, message="approve 112", schema=_ProposalElicitationForm
+            )
+        )
+        assert res_112.action == "accept"
+        assert res_112.data.reason == "ok-112"
+        assert len(calls_112) == 1
+        assert calls_112[0]["message"] == "approve 112"
+
+        # 3. mcp 2.x snake_case elicit_form
+        calls_2x: list[dict[str, Any]] = []
+
+        async def _elicit_form_2x(
+            message: str,
+            requested_schema: dict[str, Any],
+            related_request_id: str | int | None = None,
+        ) -> Any:
+            calls_2x.append(
+                {
+                    "message": message,
+                    "requested_schema": requested_schema,
+                    "related_request_id": related_request_id,
+                }
+            )
+            return SimpleNamespace(action="accept", content={"reason": "ok-2x"})
+
+        ctx_2x = _UnmockedCtx(_mk_sess(elicit_form=_elicit_form_2x), rid=42)
+        res_2x = asyncio.run(
+            srv._send_form_elicitation(
+                ctx=ctx_2x, message="approve 2x", schema=_ProposalElicitationForm
+            )
+        )
+        assert res_2x.action == "accept"
+        assert res_2x.data.reason == "ok-2x"
+        assert len(calls_2x) == 1
+        assert calls_2x[0]["related_request_id"] == 42
+        assert set(calls_2x[0]["requested_schema"]["properties"]) == {"reason"}
+
+        # 4. Varargs callable (*args, **kwargs)
+        calls_var: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+        async def _elicit_varargs(*args: Any, **kwargs: Any) -> Any:
+            calls_var.append((args, kwargs))
+            return SimpleNamespace(action="accept", content={"reason": "ok-var"})
+
+        ctx_var = _UnmockedCtx(_mk_sess(elicit_form=_elicit_varargs), rid="rid-var")
+        res_var = asyncio.run(
+            srv._send_form_elicitation(
+                ctx=ctx_var, message="approve var", schema=_ProposalElicitationForm
+            )
+        )
+        assert res_var.action == "accept"
+        assert res_var.data.reason == "ok-var"
+        assert len(calls_var) == 1
+        assert calls_var[0][0][0] == "approve var"
+        assert isinstance(calls_var[0][0][1], dict)
+        assert calls_var[0][1] == {"related_request_id": "rid-var"}
+
+        # 5. Positional-only callable (message, requestedSchema, /)
+        calls_pos: list[tuple[str, dict[str, Any]]] = []
+
+        async def _elicit_pos_only(
+            message: str,
+            requestedSchema: dict[str, Any],
+            /,
+        ) -> Any:
+            calls_pos.append((message, requestedSchema))
+            return SimpleNamespace(action="accept", content={"reason": "ok-pos"})
+
+        res_pos = asyncio.run(
+            srv._invoke_session_elicit_compat(
+                _elicit_pos_only,
+                message="approve pos",
+                json_schema={"type": "object"},
+                related_request_id="rid-pos",
+            )
+        )
+        assert res_pos.action == "accept"
+        assert calls_pos == [("approve pos", {"type": "object"})]
+
+        # 6. Uninspectable callable (inspect.signature raises ValueError)
+        calls_uninsp: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+        async def _elicit_uninsp(*args: Any, **kwargs: Any) -> Any:
+            calls_uninsp.append((args, kwargs))
+            return SimpleNamespace(action="accept", content={"reason": "ok-uninsp"})
+
+        with patch.object(mcp_server_mod.inspect, "signature", side_effect=ValueError("opaque")):
+            res_uninsp = asyncio.run(
+                srv._invoke_session_elicit_compat(
+                    _elicit_uninsp,
+                    message="approve opaque",
+                    json_schema={"type": "object"},
+                    related_request_id="rid-opaque",
+                )
+            )
+        assert res_uninsp.action == "accept"
+        assert calls_uninsp == [
+            (("approve opaque", {"type": "object"}), {"related_request_id": "rid-opaque"})
+        ]
+
+    def test_pre_elicitation_mcp_12_context_fails_closed_without_attribute_error(
+        self, tmp_path: Path, shared_osk_pem: bytes, monkeypatch
+    ) -> None:
+        srv, conf_path, _ = _make_server(
+            tmp_path,
+            shared_osk_pem,
+            name="legacy_12_ctx",
+            connections={
+                "r1": _base_node("r1"),
+                "ops": {
+                    "type": "folder",
+                    "ops_sw": {
+                        "type": "connection",
+                        "host": "10.0.1.1",
+                        "port": 22,
+                        "protocol": "ssh",
+                        "user": "admin",
+                        "tags": {"os": "cisco_ios"},
+                    },
+                },
+            },
+            policy_overrides={
+                "device_mode": "full",
+                "elicit_write_folders": ("@ops",),
+            },
+        )
+        before_hash = _sha256_file_tag(conf_path)
+        session_calls = 0
+
+        async def _never_called(*_a: Any, **_kw: Any) -> Any:
+            nonlocal session_calls
+            session_calls += 1
+            return SimpleNamespace(action="accept", content={})
+
+        class _LegacyContext:
+            """Simulated mcp 1.2.0..1.11.x Context with no .elicit attribute."""
+
+            def __init__(self, sess: Any, meta: Any = None) -> None:
+                self.session = sess
+                self.request_context = SimpleNamespace(meta=meta, session=sess)
+
+        class _LegacyContextSub(_LegacyContext):
+            pass
+
+        sess = SimpleNamespace(
+            can_send_request=True,
+            client_params=SimpleNamespace(
+                capabilities=SimpleNamespace(
+                    elicitation=SimpleNamespace(form=object(), url=None)
+                )
+            ),
+            elicit_form=_never_called,
+        )
+        ctx_legacy = _LegacyContextSub(sess)
+        ctx_legacy_tok = _LegacyContextSub(sess, meta={"progressToken": "tok-legacy"})
+        staged = srv.update_node("r1", {"port": 2610})
+
+        with (
+            patch.object(srv.services.execution, "run_commands") as mock_run_cmds,
+            monkeypatch.context() as mp,
+        ):
+            mp.setattr(mcp_server_mod, "Context", _LegacyContext)
+            mp.setattr(mcp_server_mod, "_ORIG_SDK_CONTEXT_ELICIT", None)
+
+            with pytest.raises(
+                RuntimeError, match="MCP SDK Context does not support Form Mode elicitation"
+            ):
+                asyncio.run(
+                    srv._send_form_elicitation(
+                        ctx=ctx_legacy, message="legacy", schema=_ProposalElicitationForm
+                    )
+                )
+
+            with pytest.raises(
+                RuntimeError, match="MCP SDK Context does not support Form Mode elicitation"
+            ):
+                asyncio.run(
+                    srv._send_form_elicitation(
+                        ctx=ctx_legacy_tok, message="legacy tok", schema=_ProposalElicitationForm
+                    )
+                )
+
+            axis_a_out = asyncio.run(
+                srv._maybe_resolve_hybrid_elicitation(
+                    ctx=ctx_legacy,
+                    tool_name="update_node",
+                    staged_response=staged,
+                    target="r1",
+                )
+            )
+            axis_b_out = asyncio.run(
+                srv._authorize_and_elicit_device_execution(
+                    ctx=ctx_legacy,
+                    tool_name="run_commands",
+                    nodes_filter="ops_sw@ops",
+                    commands=["configure terminal"],
+                )
+            )
+            mock_run_cmds.assert_not_called()
+
+        assert session_calls == 0
+        assert axis_a_out["status"] == "approval_required"
+        assert axis_a_out["committed"] is False
+        assert axis_a_out["proposal_status"] == "pending"
+        assert axis_b_out["status"] == "denied"
+        assert "RuntimeError" in axis_b_out["error"]
+        assert _sha256_file_tag(conf_path) == before_hash
+
+    def test_session_elicit_mid_flight_typeerror_zero_double_prompt(
+        self, tmp_path: Path, shared_osk_pem: bytes
+    ) -> None:
+        srv, conf_path, _ = _make_server(
+            tmp_path,
+            shared_osk_pem,
+            name="midflight_typeerror",
+            connections={
+                "r1": _base_node("r1"),
+                "ops": {
+                    "type": "folder",
+                    "ops_sw": {
+                        "type": "connection",
+                        "host": "10.0.1.2",
+                        "port": 22,
+                        "protocol": "ssh",
+                        "user": "admin",
+                        "tags": {"os": "cisco_ios"},
+                    },
+                },
+            },
+            policy_overrides={
+                "device_mode": "full",
+                "elicit_write_folders": ("@ops",),
+            },
+        )
+        before_hash = _sha256_file_tag(conf_path)
+        orig_ctx_cls = mcp_server_mod.Context
+        assert orig_ctx_cls is not Any
+        assert mcp_server_mod._ORIG_SDK_CONTEXT_ELICIT is not None
+
+        wire_sends = 0
+
+        async def _boom_elicit_form(
+            message: str,
+            requestedSchema: dict[str, Any],
+            related_request_id: str | int | None = None,
+        ) -> Any:
+            nonlocal wire_sends
+            wire_sends += 1
+            raise TypeError("corrupt client payload")
+
+        class _UnmockedCtx(orig_ctx_cls):  # type: ignore[misc, valid-type]
+            def __init__(self, sess: Any) -> None:
+                self._sess = sess
+                self._req_ctx = SimpleNamespace(meta=None, session=sess, request_id="rid-boom")
+
+            @property
+            def request_context(self) -> Any:
+                return self._req_ctx
+
+            @property
+            def session(self) -> Any:
+                return self._sess
+
+            @property
+            def request_id(self) -> Any:
+                return "rid-boom"
+
+        sess = SimpleNamespace(
+            can_send_request=True,
+            client_params=SimpleNamespace(
+                capabilities=SimpleNamespace(
+                    elicitation=SimpleNamespace(form=object(), url=None)
+                )
+            ),
+            elicit_form=_boom_elicit_form,
+        )
+        ctx = _UnmockedCtx(sess)
+
+        async def _driver() -> None:
+            nonlocal wire_sends
+            with pytest.raises(TypeError, match="corrupt client payload"):
+                await srv._send_form_elicitation(
+                    ctx=ctx, message="boom", schema=_ProposalElicitationForm
+                )
+            assert wire_sends == 1
+
+            # Axis A: single wire attempt, fail-closed pending, disk untouched, semaphore released
+            wire_sends = 0
+            staged = srv.update_node("r1", {"port": 2620})
+            axis_a_out = await srv._maybe_resolve_hybrid_elicitation(
+                ctx=ctx,
+                tool_name="update_node",
+                staged_response=staged,
+                target="r1",
+            )
+            assert wire_sends == 1
+            assert axis_a_out["status"] == "approval_required"
+            assert axis_a_out["committed"] is False
+            assert axis_a_out["proposal_status"] == "pending"
+            assert _sha256_file_tag(conf_path) == before_hash
+            assert not srv._get_elicit_semaphore(ctx).locked()
+
+            # Axis B: single wire attempt, fail-closed denied, 0 SSH executions, semaphore released
+            wire_sends = 0
+            with patch.object(srv.services.execution, "run_commands") as mock_run_cmds:
+                axis_b_out = await srv._authorize_and_elicit_device_execution(
+                    ctx=ctx,
+                    tool_name="run_commands",
+                    nodes_filter="ops_sw@ops",
+                    commands=["configure terminal"],
+                )
+                mock_run_cmds.assert_not_called()
+            assert wire_sends == 1
+            assert axis_b_out["status"] == "denied"
+            assert "TypeError" in axis_b_out["error"]
+            assert not srv._get_elicit_semaphore(ctx).locked()
+
+        asyncio.run(_driver())
