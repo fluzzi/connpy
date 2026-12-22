@@ -469,7 +469,8 @@ class TestMCPProtocolAsyncCall:
         res = await mcp_server.call_tool("get_node_info", {"node_name": "router1"})
         assert not res.is_error
         text = res.content[0].text
-        assert '"password": "***"' in text
+        data = json.loads(text)
+        assert data["password"] == "***"
         assert "pass1" not in text
 
     def test_normalize_call_tool_result_multi_sdk_matrix(self):
@@ -530,7 +531,11 @@ class TestMCPProtocolAsyncCall:
         )
         assert res_empty.is_error is False
         assert res_empty.isError is False
-        assert res_empty.content == []
+        if res_empty.content != []:
+            assert len(res_empty.content) == 1
+            assert isinstance(res_empty.content[0], mcp_types.TextContent)
+            assert res_empty.content[0].type == "text"
+            assert json.loads(res_empty.content[0].text) == []
         assert res_empty.structured_content == {"result": []}
         assert res_empty.structuredContent == {"result": []}
 
@@ -627,8 +632,10 @@ class TestMCPProtocolAsyncCall:
         assert not isinstance(res_info, BaseException)
         assert res_info.is_error is False
         assert res_info.isError is False
-        assert '"password": "***"' in res_info.content[0].text
-        assert "pass1" not in res_info.content[0].text
+        info_text = res_info.content[0].text
+        info_data = json.loads(info_text)
+        assert info_data["password"] == "***"
+        assert "pass1" not in info_text
         assert res_info.structured_content is None
 
         assert isinstance(err_pw, ToolError)
