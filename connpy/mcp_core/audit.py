@@ -278,6 +278,8 @@ class AuditLogger:
         proposal_id: str | None = None,
         decided_by: str | None = None,
         known_secrets: Iterable[str] = (),
+        confirm_authorized: bool | None = None,
+        confirmations_sent: int | None = None,
     ) -> None:
         """Scrub, cap to 64 KiB valid JSON, and append one JSONL audit event."""
         secrets_list = [s for s in known_secrets if isinstance(s, str) and s]
@@ -307,6 +309,10 @@ class AuditLogger:
             else None,
             "record_truncated": False,
         }
+        if confirm_authorized is not None:
+            record["confirm_authorized"] = bool(confirm_authorized)
+        if confirmations_sent is not None:
+            record["confirmations_sent"] = max(0, int(confirmations_sent))
         line_bytes = _encode_capped_record(record, MAX_AUDIT_RECORD_BYTES)
 
         if self.is_stderr:

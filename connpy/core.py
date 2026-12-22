@@ -891,6 +891,8 @@ class node:
 
         self.last_fallback_used = False
         self.duration_ms: int = 0
+        self.confirmations_sent: int = 0
+        self.interactive_error: str = ""
         self.output = ""
         self.status = 1
         self.result = {}
@@ -4356,6 +4358,304 @@ class node:
 
         return handler
 
+    @staticmethod
+    def _coerce_real_bytes(val) -> bytes:
+        """Convert real bytes/bytearray/str values to bytes; return b'' for mocks or sentinels."""
+        if _is_mock_obj(val):
+            return b""
+        if isinstance(val, (bytes, bytearray)):
+            return bytes(val)
+        if isinstance(val, str):
+            return val.encode("utf-8", errors="replace")
+        return b""
+
+    def _send_ctrl_c_safe(self) -> None:
+        with suppress(OSError, pexpect.ExceptionPexpect):
+            self.child.send("\x03")
+
+    def _send_interactive_token(self, token: str) -> None:
+        with suppress(OSError, pexpect.ExceptionPexpect):
+            if token == "ctrl_c":
+                self._send_ctrl_c_safe()
+            elif token == "enter":
+                self.child.sendline("")
+            elif token in ("y", "yes", "n", "no"):
+                self.child.sendline(token)
+
+    def _drain_vty_after_abort(self, base_expects: list, *, max_wait: float = 2.0) -> None:
+        """Bounded <= 2.0s drain (+0.5s fallback after Ctrl-C) before closing aborted VTY."""
+        deadline = _time_mod.monotonic() + min(2.0, max_wait)
+        rem = max(0.05, deadline - _time_mod.monotonic())
+        try:
+            drain_res = self.child.expect(base_expects, timeout=rem)
+        except (OSError, EOFError, pexpect.ExceptionPexpect):
+            return
+        if drain_res == 2:
+            self._send_ctrl_c_safe()
+            with suppress(OSError, EOFError, pexpect.ExceptionPexpect):
+                self.child.expect(base_expects, timeout=0.5)
+
+    def _execute_interactive_plan(
+        self,
+        *,
+        commands,
+        vars,
+        prompt: str,
+        eff_cmd: int,
+        confirm: bool,
+        command_confirms,
+        interactive_rules,
+        context_label: str,
+    ) -> tuple[int, str | None]:
+        """Run normalized command plan with bounded multi-expect prompt handling.
+
+        Returns (exec_status, early_error) where exec_status is:
+          0 = completed normally / EOF
+          1 = pre-send variable formatting error (early_error set)
+          2 = timeout (TIMEOUT halted remaining commands)
+          3 = interactive prompt abort (self.interactive_error set)
+        """
+        from .mcp_core.models import (
+            COLLATERAL_MUTATION_BYTES_RE,
+            normalize_command_specs,
+        )
+        from .mcp_core.policy import (
+            CommandTier,
+            classify_command_sequence,
+            normalize_command_for_interactive_match,
+            resolve_interactive_rules_from_config,
+        )
+
+        try:
+            user_cmds_raw, user_confirms = normalize_command_specs(
+                commands,
+                default_confirm=confirm,
+                command_confirms=command_confirms,
+                allow_dict_items=True,
+            )
+        except (ValueError, TypeError) as exc:
+            return 1, f"Error: {exc}"
+
+        if vars is not None:
+            user_cmds: list[str] = []
+            for raw_c in user_cmds_raw:
+                try:
+                    user_cmds.append(raw_c.format(**vars))
+                except KeyError as e:
+                    return 1, f"Error: Variable {e} not defined in task or inventory"
+        else:
+            user_cmds = list(user_cmds_raw)
+
+        os_fam = _utils.resolve_os_family(
+            self.tags.get("os") if isinstance(self.tags, dict) else ""
+        )
+        seq_tiers = [t for t, _ in classify_command_sequence(user_cmds, os_family=os_fam)]
+
+        exec_plan: list[tuple[str, bool, CommandTier, bool]] = []
+        has_screen_len = isinstance(self.tags, dict) and "screen_length_command" in self.tags
+        if has_screen_len:
+            exec_plan.append(
+                (str(self.tags["screen_length_command"]), False, CommandTier.L0_READONLY, True)
+            )
+        for u_cmd, u_conf, u_tier in zip(user_cmds, user_confirms, seq_tiers, strict=True):
+            exec_plan.append((u_cmd, u_conf, u_tier, False))
+
+        if os_fam == "linux":
+            eff_rules: tuple = ()
+        elif interactive_rules is not None:
+            eff_rules = tuple(interactive_rules)
+        else:
+            eff_rules = resolve_interactive_rules_from_config(self.config)
+
+        prompt_pat = re.compile(prompt.encode("utf-8"), re.DOTALL)
+        base_expects = [prompt_pat, pexpect.EOF, pexpect.TIMEOUT]
+        self.mylog = io.BytesIO()
+        self.child.logfile_read = self.mylog
+
+        # Step A: Initial post-connect prompt sync
+        init_res = self.child.expect(base_expects, timeout=eff_cmd)
+        if init_res == 2:
+            self._send_ctrl_c_safe()
+            self.child.close()
+            return 2, None
+        if init_res == 1:
+            self.child.close()
+            return 0, None
+
+        if not has_screen_len:
+            try:
+                self.child.setwinsize(65535, 65535)
+            except Exception:  # noqa: BLE001
+                try:
+                    self.child.setwinsize(10000, 10000)
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("Fallback setwinsize failed in %s: %s", context_label, exc)
+            drain_res = self.child.expect(base_expects, timeout=1)
+            if drain_res == 1:
+                self.child.close()
+                return 0, None
+
+        # Step B: Per-command execution with bounded multi-expect state machine
+        exec_status = 0
+        is_real_spawn = isinstance(self.child, _PexpectSpawnBase) and not _is_mock_obj(self.child)
+        max_cmd_interactions = 3
+
+        for cmd_str, cmd_confirm, cmd_tier, is_screen_len in exec_plan:
+            watch_interactive = (
+                os_fam != "linux"
+                and not is_screen_len
+                and cmd_tier not in (CommandTier.L0_READONLY, CommandTier.BLOCKED_INJECTION)
+            )
+            if watch_interactive:
+                norm_cmd = normalize_command_for_interactive_match(cmd_str, os_family=os_fam)
+                active_rules = [
+                    r
+                    for r in eff_rules
+                    if os_fam in r.rule.os_families
+                    and (r.command_re is None or r.command_re.search(norm_cmd) is not None)
+                ]
+                cmd_expects = [
+                    prompt_pat,
+                    pexpect.EOF,
+                    pexpect.TIMEOUT,
+                    COLLATERAL_MUTATION_BYTES_RE,
+                    *(r.prompt_bytes_re for r in active_rules),
+                ]
+            else:
+                active_rules = []
+                cmd_expects = base_expects
+
+            self.child.sendline(cmd_str)
+            cmd_deadline = _time_mod.monotonic() + eff_cmd
+            rule_triggers: dict[str, int] = {}
+            loop_step = 0
+            outer_break = False
+
+            while True:
+                wait_timeout = (
+                    eff_cmd
+                    if loop_step == 0
+                    else max(0.05, cmd_deadline - _time_mod.monotonic())
+                )
+                loop_step += 1
+                result = self.child.expect(cmd_expects, timeout=wait_timeout)
+
+                if result == 0 or result >= len(cmd_expects):
+                    break
+                if result == 1:
+                    exec_status = 0
+                    outer_break = True
+                    break
+                if result == 2:
+                    self._send_ctrl_c_safe()
+                    exec_status = 2
+                    outer_break = True
+                    break
+
+                # Active-tail & child.buffer verification (never read_nonblocking())
+                before_b = self._coerce_real_bytes(getattr(self.child, "before", b""))
+                after_b = self._coerce_real_bytes(getattr(self.child, "after", b""))
+                buf_b = self._coerce_real_bytes(getattr(self.child, "buffer", b""))
+                matched_rule_obj = active_rules[result - 4] if result >= 4 else None
+
+                need_settle = (
+                    after_b.endswith((b"\r", b"\n"))
+                    or b"\n" in buf_b
+                    or b"\r" in buf_b
+                    or (
+                        is_real_spawn
+                        and (
+                            buf_b != b""
+                            or result == 3
+                            or (
+                                matched_rule_obj is not None
+                                and matched_rule_obj.command_re is None
+                            )
+                        )
+                    )
+                )
+                if need_settle:
+                    settle_res = self.child.expect(
+                        [prompt_pat, b"\n", pexpect.EOF, pexpect.TIMEOUT],
+                        timeout=0.05,
+                    )
+                    if settle_res == 0:
+                        break
+                    if settle_res == 1:
+                        continue
+                    if settle_res == 2:
+                        exec_status = 0
+                        outer_break = True
+                        break
+                    buf_b = self._coerce_real_bytes(getattr(self.child, "buffer", b""))
+
+                raw_tail_line = (before_b + after_b + buf_b).rsplit(b"\n", 1)[-1]
+                active_line = _utils.log_cleaner(raw_tail_line.decode("utf-8", errors="replace"))
+                active_line_bytes = active_line.encode("utf-8")
+                if prompt_pat.search(active_line_bytes) is not None:
+                    break
+                if after_b and not active_line.strip():
+                    continue
+
+                if result == 3:
+                    if active_line and COLLATERAL_MUTATION_BYTES_RE.search(active_line_bytes) is None:
+                        continue
+                    decline_tok = "no" if re.search(r"(?i)yes[,/]no", active_line) else "ctrl_c"
+                    self._send_interactive_token(decline_tok)
+                    self._drain_vty_after_abort(base_expects, max_wait=2.0)
+                    self.interactive_error = (
+                        f"[COLLATERAL_PROMPT_BLOCKED] Command {cmd_str!r} triggered collateral "
+                        f"prompt {active_line.strip()!r}; aborted safely"
+                    )
+                    exec_status = 3
+                    outer_break = True
+                    break
+
+                assert matched_rule_obj is not None
+                if (
+                    active_line
+                    and matched_rule_obj.prompt_bytes_re.search(active_line_bytes) is None
+                ):
+                    continue
+
+                if not cmd_confirm:
+                    self._send_interactive_token(matched_rule_obj.rule.decline)
+                    self._drain_vty_after_abort(base_expects, max_wait=2.0)
+                    self.interactive_error = (
+                        f"[CONFIRMATION_REQUIRED] Command {cmd_str!r} prompted "
+                        f"{active_line.strip()!r} (rule '{matched_rule_obj.rule.id}'); "
+                        "pass confirm=True to authorize confirmation"
+                    )
+                    exec_status = 3
+                    outer_break = True
+                    break
+
+                rule_id = matched_rule_obj.rule.id
+                cnt = rule_triggers.get(rule_id, 0) + 1
+                rule_triggers[rule_id] = cnt
+                if (
+                    cnt > matched_rule_obj.rule.max_triggers
+                    or sum(rule_triggers.values()) > max_cmd_interactions
+                ):
+                    self._send_interactive_token(matched_rule_obj.rule.decline)
+                    self._drain_vty_after_abort(base_expects, max_wait=2.0)
+                    self.interactive_error = (
+                        f"[CONFIRMATION_LOOP_ABORTED] Command {cmd_str!r} exceeded "
+                        f"max_triggers={matched_rule_obj.rule.max_triggers} for rule '{rule_id}'"
+                    )
+                    exec_status = 3
+                    outer_break = True
+                    break
+
+                self._send_interactive_token(matched_rule_obj.rule.accept)
+                self.confirmations_sent += 1
+
+            if outer_break:
+                break
+
+        self.child.close()
+        return exec_status, None
+
     @MethodHook
     def run(
         self,
@@ -4372,6 +4672,9 @@ class node:
         _default_cmd_timeout=10,
         unattended=True,
         attempt_tracker=None,
+        confirm: bool = False,
+        command_confirms=None,
+        interactive_rules=None,
     ):
         '''
         Run a command or list of commands on the node and return the output.
@@ -4414,6 +4717,8 @@ class node:
 
         '''
         t0 = _time_mod.monotonic()
+        self.confirmations_sent = 0
+        self.interactive_error = ""
         try:
             force_ssh = self.protocol == "mosh"
             effective_protocol = "ssh" if force_ssh else self.protocol
@@ -4453,45 +4758,20 @@ class node:
 
                 if isinstance(self.tags, dict) and "prompt" in self.tags:
                     prompt = self.tags["prompt"]
-                prompt_pat = re.compile(prompt.encode("utf-8"), re.DOTALL)
-                expects = [prompt_pat, pexpect.EOF, pexpect.TIMEOUT]
-                output = ''
-                result = 0
-                if not isinstance(commands, list):
-                    commands = [commands]
-                if isinstance(self.tags, dict) and "screen_length_command" in self.tags:
-                    commands.insert(0, self.tags["screen_length_command"])
-                self.mylog = io.BytesIO()
-                self.child.logfile_read = self.mylog
-                for c in commands:
-                    if vars is not None:
-                        try:
-                            c = c.format(**vars)
-                        except KeyError as e:
-                            self.output = f"Error: Variable {e} not defined in task or inventory"
-                            self.status = 1
-                            return self.output
-                    result = self.child.expect(expects, timeout=eff_cmd)
-                    # Only set terminal size on devices without a
-                    # screen_length_command (e.g. Linux/bash servers).
-                    # Routers already disable pagination via that command.
-                    # After setwinsize, consume any SIGWINCH re-render
-                    # prompt (~40ms on bash) with a short timeout.
-                    if c == commands[0] and (not isinstance(self.tags, dict) or "screen_length_command" not in self.tags):
-                        try:
-                            self.child.setwinsize(65535, 65535)
-                        except Exception:  # noqa: BLE001
-                            try:
-                                self.child.setwinsize(10000, 10000)
-                            except Exception as exc:  # noqa: BLE001
-                                _LOGGER.debug("Fallback setwinsize failed in run: %s", exc)
-                        self.child.expect(expects, timeout=1)
-                    self.child.sendline(c)
-                    if result == 2:
-                        break
-                if result != 2:
-                    result = self.child.expect(expects, timeout=eff_cmd)
-                self.child.close()
+                exec_status, early_err = self._execute_interactive_plan(
+                    commands=commands,
+                    vars=vars,
+                    prompt=prompt,
+                    eff_cmd=eff_cmd,
+                    confirm=confirm,
+                    command_confirms=command_confirms,
+                    interactive_rules=interactive_rules,
+                    context_label="run",
+                )
+                if early_err is not None:
+                    self.output = early_err
+                    self.status = 1
+                    return self.output
                 output = self._logclean(self.mylog.getvalue().decode("utf-8", errors="replace"), True)
                 if logger:
                     logger("output", output)
@@ -4499,10 +4779,7 @@ class node:
                     with open(folder + "/" + self.unique + "_" + now + ".txt", "w") as f:
                         f.write(output)
                 self.output = output
-                if result == 2:
-                    self.status = 2
-                else:
-                    self.status = 0
+                self.status = exec_status
                 return output
             else:
                 self.output = connect
@@ -4532,6 +4809,9 @@ class node:
         _default_cmd_timeout=10,
         unattended=True,
         attempt_tracker=None,
+        confirm: bool = False,
+        command_confirms=None,
+        interactive_rules=None,
     ):
         '''
         Run a command or list of commands on the node, then check if expected value appears on the output after the last command.
@@ -4576,6 +4856,8 @@ class node:
 
         '''
         t0 = _time_mod.monotonic()
+        self.confirmations_sent = 0
+        self.interactive_error = ""
         try:
             now = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             force_ssh = self.protocol == "mosh"
@@ -4616,42 +4898,23 @@ class node:
 
                 if isinstance(self.tags, dict) and "prompt" in self.tags:
                     prompt = self.tags["prompt"]
-                prompt_pat = re.compile(prompt.encode("utf-8"), re.DOTALL)
-                expects = [prompt_pat, pexpect.EOF, pexpect.TIMEOUT]
-                output = ''
-                result = 0
-                if not isinstance(commands, list):
-                    commands = [commands]
                 if not isinstance(expected, list):
                     expected = [expected]
-                if isinstance(self.tags, dict) and "screen_length_command" in self.tags:
-                    commands.insert(0, self.tags["screen_length_command"])
-                self.mylog = io.BytesIO()
-                self.child.logfile_read = self.mylog
-                for c in commands:
-                    if vars is not None:
-                        try:
-                            c = c.format(**vars)
-                        except KeyError as e:
-                            self.output = f"Error: Variable {e} not defined in task or inventory"
-                            self.status = 1
-                            return self.output
-                    result = self.child.expect(expects, timeout=eff_cmd)
-                    if c == commands[0] and (not isinstance(self.tags, dict) or "screen_length_command" not in self.tags):
-                        try:
-                            self.child.setwinsize(65535, 65535)
-                        except Exception:  # noqa: BLE001
-                            try:
-                                self.child.setwinsize(10000, 10000)
-                            except Exception as exc:  # noqa: BLE001
-                                _LOGGER.debug("Fallback setwinsize failed in test: %s", exc)
-                        self.child.expect(expects, timeout=1)
-                    self.child.sendline(c)
-                    if result == 2:
-                        break
-                if result != 2:
-                    result = self.child.expect(expects, timeout=eff_cmd)
-                self.child.close()
+                exec_status, early_err = self._execute_interactive_plan(
+                    commands=commands,
+                    vars=vars,
+                    prompt=prompt,
+                    eff_cmd=eff_cmd,
+                    confirm=confirm,
+                    command_confirms=command_confirms,
+                    interactive_rules=interactive_rules,
+                    context_label="test",
+                )
+                if early_err is not None:
+                    self.result = None
+                    self.output = early_err
+                    self.status = 1
+                    return self.output
                 output = self._logclean(self.mylog.getvalue().decode("utf-8", errors="replace"), True)
                 if logger:
                     logger("output", output)
@@ -4659,7 +4922,7 @@ class node:
                     with open(folder + "/" + self.unique + "_" + now + ".txt", "w") as f:
                         f.write(output)
                 self.output = output
-                if result in [0, 1]:
+                if exec_status == 0:
                     self.result = {}
                     for e in expected:
                         if vars is not None:
@@ -4689,10 +4952,9 @@ class node:
                                 self.result[e] = False
                     self.status = 0
                     return self.result
-                if result == 2:
-                    self.result = None
-                    self.status = 2
-                    return output
+                self.result = None
+                self.status = exec_status
+                return output
             else:
                 self.result = None
                 self.output = connect
@@ -6896,6 +7158,8 @@ class nodes:
         self.config = config
         self.fallback_used = {}
         self.durations_ms: dict[str, int] = {}
+        self.confirmations_sent: dict[str, int] = {}
+        self.interactive_errors: dict[str, str] = {}
         for n, node_cfg in nodes.items():
             this = node(n, **node_cfg, config=config)
             self.nodelist.append(this)
@@ -6925,6 +7189,9 @@ class nodes:
         _default_cmd_timeout=10,
         unattended=True,
         attempt_tracker=None,
+        confirm: bool = False,
+        command_confirms=None,
+        interactive_rules=None,
     ):
         '''
         Run a command or list of commands on all the nodes in nodelist.
@@ -6998,6 +7265,10 @@ class nodes:
             args["_default_cmd_timeout"] = _default_cmd_timeout
         if unattended is not True:
             args["unattended"] = unattended
+        if confirm:
+            args["confirm"] = bool(confirm)
+        if command_confirms is not None:
+            args["command_confirms"] = tuple(command_confirms)
         output = {}
         status = {}
         fallback_used = {}
@@ -7011,6 +7282,8 @@ class nodes:
 
         for n in self.nodelist:
             nodesargs[n.unique] = deepcopy(args)
+            if interactive_rules is not None:
+                nodesargs[n.unique]["interactive_rules"] = interactive_rules
             if attempt_tracker is not None:
                 nodesargs[n.unique]["attempt_tracker"] = attempt_tracker
             if vars is not None:
@@ -7043,6 +7316,8 @@ class nodes:
             for i in t:
                 i.join()
         durations_ms = {}
+        confirmations_sent = {}
+        interactive_errors = {}
         for i in self.nodelist:
             output[i.unique] = i.output
             status[i.unique] = i.status
@@ -7051,10 +7326,14 @@ class nodes:
             durations_ms[i.unique] = (
                 int(raw_dur) if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool else 0
             )
+            confirmations_sent[i.unique] = int(getattr(i, "confirmations_sent", 0) or 0)
+            interactive_errors[i.unique] = str(getattr(i, "interactive_error", "") or "")
         self.output = output
         self.status = status
         self.fallback_used = fallback_used
         self.durations_ms = durations_ms
+        self.confirmations_sent = confirmations_sent
+        self.interactive_errors = interactive_errors
         return output
 
     @MethodHook
@@ -7075,6 +7354,9 @@ class nodes:
         _default_cmd_timeout=10,
         unattended=True,
         attempt_tracker=None,
+        confirm: bool = False,
+        command_confirms=None,
+        interactive_rules=None,
     ):
         '''
         Run a command or list of commands on all the nodes in nodelist, then check if expected value appears on the output after the last command.
@@ -7145,6 +7427,10 @@ class nodes:
             args["_default_cmd_timeout"] = _default_cmd_timeout
         if unattended is not True:
             args["unattended"] = unattended
+        if confirm:
+            args["confirm"] = bool(confirm)
+        if command_confirms is not None:
+            args["command_confirms"] = tuple(command_confirms)
         output = {}
         result = {}
         status = {}
@@ -7159,6 +7445,8 @@ class nodes:
 
         for n in self.nodelist:
             nodesargs[n.unique] = deepcopy(args)
+            if interactive_rules is not None:
+                nodesargs[n.unique]["interactive_rules"] = interactive_rules
             if attempt_tracker is not None:
                 nodesargs[n.unique]["attempt_tracker"] = attempt_tracker
             if vars is not None:
@@ -7188,6 +7476,8 @@ class nodes:
             for i in t:
                 i.join()
         durations_ms = {}
+        confirmations_sent = {}
+        interactive_errors = {}
         for i in self.nodelist:
             result[i.unique] = i.result
             output[i.unique] = i.output
@@ -7197,11 +7487,15 @@ class nodes:
             durations_ms[i.unique] = (
                 int(raw_dur) if isinstance(raw_dur, (int, float)) and type(raw_dur) is not bool else 0
             )
+            confirmations_sent[i.unique] = int(getattr(i, "confirmations_sent", 0) or 0)
+            interactive_errors[i.unique] = str(getattr(i, "interactive_error", "") or "")
         self.output = output
         self.result = result
         self.status = status
         self.fallback_used = fallback_used
         self.durations_ms = durations_ms
+        self.confirmations_sent = confirmations_sent
+        self.interactive_errors = interactive_errors
         return result
 
 # script

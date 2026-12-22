@@ -337,3 +337,92 @@ def test_validators_accept_mosh(app):
 
     with pytest.raises(inquirer.errors.ValidationError):
         val.profile_protocol_validation({}, "invalid_proto")
+
+
+def test_run_interactive_confirm_flag_and_preflight_and_playbook_halt(app, tmp_path):
+    """SPEC-42: --confirm flag, 0 ms preflight rejection, --json/non-JSON status=3 playbook halt."""
+    # 1. --confirm cannot be combined with --generate
+    with pytest.raises(SystemExit) as exc_gen:
+        app.start(["run", "--generate", "--confirm", str(tmp_path / "out.yaml")])
+    assert exc_gen.value.code == 2
+
+    # 2. 0 ms preflight rejects copy running startup without --confirm before calling run_commands
+    with patch("connpy.services.node_service.NodeService.list_nodes", return_value=["vsr1"]), \
+         patch("connpy.services.execution_service.ExecutionService.run_commands") as mock_exec:
+        with pytest.raises(SystemExit) as exc_pf:
+            app.start(["run", "vsr1", "copy", "running", "startup"])
+        assert exc_pf.value.code == 2
+        mock_exec.assert_not_called()
+
+    # 3. With --confirm, run_commands receives confirm=True and command_confirms=(True,)
+    with patch("connpy.services.node_service.NodeService.list_nodes", return_value=["vsr1"]), \
+         patch("connpy.services.execution_service.ExecutionService.run_commands") as mock_exec:
+        mock_exec.return_value = {
+            "vsr1": {"output": "Saved", "status": 0, "confirmations_sent": 1, "interactive_error": ""}
+        }
+        app.start(["run", "--confirm", "vsr1", "copy", "running", "startup"])
+        mock_exec.assert_called_once()
+        kw = mock_exec.call_args[1]
+        assert kw["confirm"] is True
+        assert kw["command_confirms"] == (True,)
+
+    # 4. Playbook non-JSON halts Task 2 when Task 1 returns status == 3
+    pb_path = tmp_path / "pb_halt.yaml"
+    pb_path.write_text(
+        """
+tasks:
+  - name: task1
+    action: run
+    nodes: vsr1
+    output: stdout
+    options:
+      confirm: true
+    commands:
+      - command: copy running startup
+        confirm: true
+      - command: copy running-config startup-config
+        confirm: false
+  - name: task2
+    action: run
+    nodes: vsr1
+    output: stdout
+    commands:
+      - show version
+""".lstrip(),
+        encoding="utf-8",
+    )
+    calls = []
+
+    def _fake_run(**kw):
+        calls.append(kw)
+        return {
+            "vsr1": {
+                "output": "Overwrite?",
+                "status": 3,
+                "interactive_error": "[CONFIRMATION_REQUIRED] declined",
+                "confirmations_sent": 0,
+            }
+        }
+
+    with patch("connpy.services.node_service.NodeService.list_nodes", return_value=["vsr1"]), \
+         patch("connpy.services.execution_service.ExecutionService.run_commands", side_effect=_fake_run):
+        with pytest.raises(SystemExit) as exc_halt:
+            app.start(["run", str(pb_path)])
+        assert exc_halt.value.code == 1
+    assert len(calls) == 1
+    assert calls[0]["command_confirms"] == (True, False)
+
+    # 5. Playbook --json halts Task 2 on returncode == 125 and reports returncode 125
+    calls.clear()
+    captured = []
+    with patch("connpy.services.node_service.NodeService.list_nodes", return_value=["vsr1"]), \
+         patch("connpy.services.execution_service.ExecutionService.run_commands", side_effect=_fake_run), \
+         patch("connpy.printer.write_json_stdout", side_effect=captured.append):
+        with pytest.raises(SystemExit) as exc_json:
+            app.start(["run", "--json", str(pb_path)])
+        assert exc_json.value.code == 1
+    assert len(calls) == 1
+    assert len(captured) == 1
+    assert len(captured[0]["tasks"]) == 1
+    assert captured[0]["tasks"][0]["results"][0]["returncode"] == 125
+    assert "[CONFIRMATION_REQUIRED]" in captured[0]["tasks"][0]["results"][0]["stderr"]

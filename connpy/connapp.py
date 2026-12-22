@@ -648,6 +648,13 @@ class connapp:
             default=False,
             help="Skip interactive confirmation when --confirm-over threshold is exceeded",
         )
+        runparser.add_argument(
+            "--confirm",
+            dest="confirm",
+            action="store_true",
+            default=False,
+            help="Authorize automatic confirmation of known interactive device prompts ([y/N], [confirm])",
+        )
         runparser.set_defaults(func=self._run.dispatch)
         #APIPARSER
         apiparser = subparsers.add_parser("api", help="Start and stop connpy API", description="Start and stop connpy API", formatter_class=RichHelpFormatter) 

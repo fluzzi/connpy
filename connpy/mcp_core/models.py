@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
@@ -243,6 +243,7 @@ class NodeExecutionResult:
     cached_total_lines: int | None = None
     assertions: dict[str, bool] | None = None
     test_passed: bool | None = None
+    confirmations_sent: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize execution result to JSON-safe dictionary omitting absent optional fields."""
@@ -272,6 +273,8 @@ class NodeExecutionResult:
             payload["assertions"] = dict(self.assertions)
         if self.test_passed is not None:
             payload["test_passed"] = self.test_passed
+        if self.confirmations_sent > 0:
+            payload["confirmations_sent"] = self.confirmations_sent
         return payload
 
 
@@ -949,6 +952,511 @@ def validate_safe_regex(pattern: str, *, max_len: int = 256, flags: int = 0) -> 
 
 
 # ---------------------------------------------------------------------------
+# Closed-Grammar Interactive Confirmation Prompts & Command Spec Normalizer
+# ---------------------------------------------------------------------------
+
+ALLOWED_INTERACTIVE_OS_FAMILIES: frozenset[str] = frozenset({
+    "nos_6wind",
+    "nos_cisco",
+    "nos_junos",
+    "nos_arista",
+    "unknown",
+})
+INTERACTIVE_ACCEPT_TOKENS: frozenset[str] = frozenset({"y", "yes", "enter"})
+INTERACTIVE_DECLINE_TOKENS: frozenset[str] = frozenset({"n", "no", "ctrl_c"})
+MAX_CUSTOM_INTERACTIVE_PROMPTS: int = 64
+MAX_INTERACTIVE_TRIGGERS_CAP: int = 3
+RULE_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z", re.ASCII)
+_DISALLOWED_INLINE_MS_FLAGS_RE = re.compile(r"\(\?[aiLmsux-]*[ms][aiLmsux-]*[):]")
+_ALLOWED_INTERACTIVE_RULE_KEYS: frozenset[str] = frozenset({
+    "id",
+    "os_families",
+    "command_regex",
+    "prompt_regex",
+    "accept",
+    "decline",
+    "always_prompts",
+    "max_triggers",
+})
+_NEWLINE_ESCAPE_RE = re.compile(r"(?<!\\)(?:\\\\)*\\[rn]")
+
+COLLATERAL_MUTATION_PROMPT_RE = re.compile(
+    r"(?i)(?:configuration[ \t]+has[ \t]+been[ \t]+modified\.[ \t]*save\?"
+    r"|save[ \t]+modified[ \t]+configuration\?"
+    r"|unsaved[ \t]+configuration[^\r\n]{0,64}save\?)[^\r\n]{0,32}[ \t]*\Z"
+)
+COLLATERAL_MUTATION_BYTES_RE = re.compile(
+    COLLATERAL_MUTATION_PROMPT_RE.pattern.encode("ascii")
+)
+
+_FORBIDDEN_CUSTOM_PROMPT_CANARIES: tuple[str, ...] = (
+    "",
+    "   ",
+    "\n",
+    "\r\n",
+    "router>",
+    "router> ",
+    "router#",
+    "router# ",
+    "router(config)#",
+    "router(config)# ",
+    "vsr>",
+    "vsr> ",
+    "vsr running config#",
+    "vsr running config# ",
+    "user@host:~$ ",
+    "--More--",
+    " --More-- ",
+    "---(more)---",
+    "(END)",
+    ":",
+    "Password:",
+    "Password: ",
+    "password:",
+    "Username: ",
+    "login: ",
+    "System configuration has been modified. Save? [yes/no]: ",
+    "Overwrite startup configuration? [y/N]\n",
+    "Overwrite startup configuration? [y/N]\r\n",
+    "Do you want to continue? (y/n)\n",
+    "[confirm]\n",
+)
+
+
+@dataclass(frozen=True)
+class InteractivePromptRule:
+    """Immutable closed-grammar rule for interactive device confirmation prompts."""
+
+    id: str
+    os_families: frozenset[str]
+    command_regex: str | None
+    prompt_regex: str
+    accept: str
+    decline: str
+    always_prompts: bool = False
+    max_triggers: int = 1
+
+    def to_policy_dict(self) -> dict[str, Any]:
+        """Return canonical JSON-safe dictionary representation for PolicyEngine hashing."""
+        return {
+            "id": self.id,
+            "os_families": sorted(self.os_families),
+            "command_regex": self.command_regex,
+            "prompt_regex": self.prompt_regex,
+            "accept": self.accept,
+            "decline": self.decline,
+            "always_prompts": self.always_prompts,
+            "max_triggers": self.max_triggers,
+        }
+
+
+@dataclass(frozen=True)
+class CompiledInteractivePromptRule:
+    """Pre-compiled str and bytes matchers for an InteractivePromptRule."""
+
+    rule: InteractivePromptRule
+    command_re: re.Pattern[str] | None
+    prompt_re: re.Pattern[str]
+    prompt_bytes_re: re.Pattern[bytes]
+    is_custom: bool = False
+
+
+BUILTIN_INTERACTIVE_PROMPTS: tuple[InteractivePromptRule, ...] = (
+    InteractivePromptRule(
+        id="6wind_copy_running_startup",
+        os_families=frozenset({"nos_6wind", "unknown"}),
+        command_regex=r"\Acopy[ \t]+running[ \t]+startup\Z",
+        prompt_regex=r"Overwrite[ \t]+startup[ \t]+configuration\?[ \t]*\[y/N\][ \t]*\Z",
+        accept="y",
+        decline="n",
+        always_prompts=True,
+        max_triggers=1,
+    ),
+    InteractivePromptRule(
+        id="cisco_copy_run_start_dest_filename",
+        os_families=frozenset({"nos_cisco", "nos_arista", "unknown"}),
+        command_regex=r"\Acopy[ \t]+running-config[ \t]+startup-config\Z",
+        prompt_regex=r"Destination[ \t]+filename[ \t]+\[startup-config\]\?[ \t]*\Z",
+        accept="enter",
+        decline="ctrl_c",
+        always_prompts=False,
+        max_triggers=1,
+    ),
+    InteractivePromptRule(
+        id="iosxr_commit_replace_proceed",
+        os_families=frozenset({"nos_cisco", "unknown"}),
+        command_regex=r"\Acommit[ \t]+replace(?:[ \t]+[A-Za-z0-9._:/-]+)*\Z",
+        prompt_regex=r"Do[ \t]+you[ \t]+wish[ \t]+to[ \t]+proceed\?[ \t]*\[no\]:?[ \t]*\Z",
+        accept="yes",
+        decline="no",
+        always_prompts=False,
+        max_triggers=1,
+    ),
+    InteractivePromptRule(
+        id="junos_yes_no_parenthesized",
+        os_families=frozenset({"nos_junos", "unknown"}),
+        command_regex=None,
+        prompt_regex=r"\?[ \t]*\[yes,no\][ \t]*\((?:yes|no)\)[ \t]*\Z",
+        accept="yes",
+        decline="no",
+        always_prompts=False,
+        max_triggers=1,
+    ),
+    InteractivePromptRule(
+        id="nos_bracket_confirm",
+        os_families=frozenset({"nos_cisco", "nos_arista", "unknown"}),
+        command_regex=None,
+        prompt_regex=r"\[confirm\][ \t]*\Z",
+        accept="enter",
+        decline="ctrl_c",
+        always_prompts=False,
+        max_triggers=1,
+    ),
+    InteractivePromptRule(
+        id="nos_full_yes_no_prompt",
+        os_families=frozenset({"nos_6wind", "nos_cisco", "nos_arista", "nos_junos", "unknown"}),
+        command_regex=None,
+        prompt_regex=r"(?:\[yes/no\]|\(yes/no\))(?:[ \t]*\[(?:yes|no)\])?:?[ \t]*\Z",
+        accept="yes",
+        decline="no",
+        always_prompts=False,
+        max_triggers=1,
+    ),
+    InteractivePromptRule(
+        id="nos_short_yn_prompt",
+        os_families=frozenset({"nos_6wind", "nos_cisco", "nos_arista", "unknown"}),
+        command_regex=None,
+        prompt_regex=r"(?:\[y/n\]|\(y/n\))(?:[ \t]*\[[yn]\])?:?[ \t]*\Z",
+        accept="y",
+        decline="n",
+        always_prompts=False,
+        max_triggers=1,
+    ),
+)
+
+_BUILTIN_INTERACTIVE_IDS: frozenset[str] = frozenset(r.id for r in BUILTIN_INTERACTIVE_PROMPTS)
+
+
+def _has_unescaped_dollar(pattern: str) -> bool:
+    """Return True if pattern contains an unescaped '$' anchor outside character classes."""
+    idx = 0
+    n = len(pattern)
+    in_class = False
+    class_start = -1
+    while idx < n:
+        ch = pattern[idx]
+        if ch == "\\":
+            idx += 2
+            continue
+        if in_class:
+            if ch == "]" and idx > class_start:
+                in_class = False
+            idx += 1
+            continue
+        if ch == "[":
+            in_class = True
+            class_start = idx + 1
+            if class_start < n and pattern[class_start] == "^":
+                class_start += 1
+            idx += 1
+            continue
+        if ch == "$":
+            return True
+        idx += 1
+    return False
+
+
+def _validate_no_ms_or_newline(pattern: str, label: str) -> None:
+    """Reject non-ASCII, newline literals/escapes, and inline MULTILINE/DOTALL flags."""
+    if not isinstance(pattern, str) or pattern == "":
+        raise ValueError(f"Invalid {label}: expected non-empty ASCII regex string")
+    if not pattern.isascii():
+        raise ValueError(f"Invalid {label}: non-ASCII regex patterns are disallowed")
+    if "\r" in pattern or "\n" in pattern or _NEWLINE_ESCAPE_RE.search(pattern) is not None:
+        raise ValueError(f"Invalid {label}: newline characters or escapes are disallowed")
+    if _DISALLOWED_INLINE_MS_FLAGS_RE.search(pattern) is not None:
+        raise ValueError(
+            f"Invalid {label}: inline (?m)/(?s) flags are disallowed in interactive prompt rules"
+        )
+
+
+def _compile_interactive_rule(
+    rule: InteractivePromptRule,
+    *,
+    is_custom: bool,
+) -> CompiledInteractivePromptRule:
+    cmd_re: re.Pattern[str] | None = None
+    if rule.command_regex is not None:
+        cmd_re = re.compile(rule.command_regex, re.IGNORECASE)
+        if cmd_re.flags & (re.MULTILINE | re.DOTALL):
+            raise ValueError(
+                f"Invalid command_regex for rule '{rule.id}': MULTILINE/DOTALL flags are disallowed"
+            )
+    eff_prompt_pattern = (
+        rf"(?:{rule.prompt_regex})"
+        if rule.prompt_regex.endswith(r"\Z")
+        else rf"(?:{rule.prompt_regex})\Z"
+    )
+    prompt_re = re.compile(eff_prompt_pattern, re.IGNORECASE)
+    if prompt_re.flags & (re.MULTILINE | re.DOTALL):
+        raise ValueError(
+            f"Invalid prompt_regex for rule '{rule.id}': MULTILINE/DOTALL flags are disallowed"
+        )
+    prompt_bytes_re = re.compile(eff_prompt_pattern.encode("ascii"), re.IGNORECASE)
+    return CompiledInteractivePromptRule(
+        rule=rule,
+        command_re=cmd_re,
+        prompt_re=prompt_re,
+        prompt_bytes_re=prompt_bytes_re,
+        is_custom=is_custom,
+    )
+
+
+_BUILTIN_COMPILED_INTERACTIVE_PROMPTS: tuple[CompiledInteractivePromptRule, ...] = tuple(
+    _compile_interactive_rule(r, is_custom=False) for r in BUILTIN_INTERACTIVE_PROMPTS
+)
+
+
+def validate_and_compile_interactive_prompts(
+    raw_rules: Any,
+) -> tuple[CompiledInteractivePromptRule, ...]:
+    """Validate and compile operator-configured interactive prompt rules fail-closed."""
+    if raw_rules is None:
+        return ()
+    if not isinstance(raw_rules, (list, tuple)):
+        raise TypeError("interactive_prompts must be a list or tuple of rule objects")
+    if len(raw_rules) > MAX_CUSTOM_INTERACTIVE_PROMPTS:
+        raise ValueError(
+            f"interactive_prompts exceeds maximum of {MAX_CUSTOM_INTERACTIVE_PROMPTS} custom rules"
+        )
+
+    compiled: list[CompiledInteractivePromptRule] = []
+    seen_ids: set[str] = set()
+
+    for idx, entry in enumerate(raw_rules):
+        if isinstance(entry, InteractivePromptRule):
+            raw_map: dict[str, Any] = entry.to_policy_dict()
+        elif isinstance(entry, Mapping):
+            raw_map = dict(entry)
+        else:
+            raise TypeError(f"interactive_prompts[{idx}] must be a mapping")
+
+        unknown_keys = sorted(str(k) for k in raw_map if k not in _ALLOWED_INTERACTIVE_RULE_KEYS)
+        if unknown_keys:
+            raise ValueError(
+                f"interactive_prompts[{idx}] contains unsupported key(s): {unknown_keys}"
+            )
+
+        rule_id = raw_map.get("id")
+        if not isinstance(rule_id, str) or RULE_ID_RE.fullmatch(rule_id) is None:
+            raise ValueError(
+                f"interactive_prompts[{idx}].id must match {RULE_ID_RE.pattern!r}"
+            )
+        if rule_id in _BUILTIN_INTERACTIVE_IDS:
+            raise ValueError(
+                f"interactive_prompts[{idx}].id '{rule_id}' collides with a built-in rule id"
+            )
+        if rule_id in seen_ids:
+            raise ValueError(f"Duplicate interactive_prompts rule id '{rule_id}'")
+        seen_ids.add(rule_id)
+
+        raw_os_fams = raw_map.get("os_families")
+        if not isinstance(raw_os_fams, (list, tuple, set, frozenset)) or not raw_os_fams:
+            raise ValueError(
+                f"interactive_prompts['{rule_id}'].os_families must be a non-empty sequence"
+            )
+        os_fams: set[str] = set()
+        for fam_item in raw_os_fams:
+            if not isinstance(fam_item, str):
+                raise TypeError(
+                    f"interactive_prompts['{rule_id}'].os_families entries must be strings"
+                )
+            fam = fam_item.strip().lower()
+            if fam == "linux":
+                raise ValueError(
+                    "os_family 'linux' is disallowed for interactive auto-confirmation"
+                )
+            if fam not in ALLOWED_INTERACTIVE_OS_FAMILIES:
+                raise ValueError(
+                    f"interactive_prompts['{rule_id}'].os_families contains invalid value {fam_item!r}"
+                )
+            os_fams.add(fam)
+
+        always_prompts = raw_map.get("always_prompts", False)
+        if type(always_prompts) is not bool:
+            raise ValueError(
+                f"interactive_prompts['{rule_id}'].always_prompts must be a strict bool"
+            )
+
+        max_triggers = raw_map.get("max_triggers", 1)
+        if type(max_triggers) is not int or not (1 <= max_triggers <= MAX_INTERACTIVE_TRIGGERS_CAP):
+            raise ValueError(
+                f"interactive_prompts['{rule_id}'].max_triggers must be an int in [1, {MAX_INTERACTIVE_TRIGGERS_CAP}]"
+            )
+
+        accept = raw_map.get("accept")
+        if not isinstance(accept, str) or accept not in INTERACTIVE_ACCEPT_TOKENS:
+            raise ValueError(
+                f"interactive_prompts['{rule_id}'].accept must be one of {sorted(INTERACTIVE_ACCEPT_TOKENS)}"
+            )
+        decline = raw_map.get("decline")
+        if not isinstance(decline, str) or decline not in INTERACTIVE_DECLINE_TOKENS:
+            raise ValueError(
+                f"interactive_prompts['{rule_id}'].decline must be one of {sorted(INTERACTIVE_DECLINE_TOKENS)}"
+            )
+
+        raw_cmd_regex = raw_map.get("command_regex")
+        if raw_cmd_regex in (None, ""):
+            cmd_regex: str | None = None
+        else:
+            if not isinstance(raw_cmd_regex, str):
+                raise ValueError(
+                    f"interactive_prompts['{rule_id}'].command_regex must be a string or null"
+                )
+            _validate_no_ms_or_newline(raw_cmd_regex, f"interactive_prompts['{rule_id}'].command_regex")
+            cmd_pat = validate_safe_regex(raw_cmd_regex, max_len=256, flags=re.IGNORECASE)
+            if cmd_pat.flags & (re.MULTILINE | re.DOTALL):
+                raise ValueError(
+                    f"interactive_prompts['{rule_id}'].command_regex must not enable MULTILINE or DOTALL"
+                )
+            if cmd_pat.search("") is not None:
+                raise ValueError(
+                    f"interactive_prompts['{rule_id}'].command_regex must not match an empty command"
+                )
+            cmd_regex = raw_cmd_regex
+
+        if always_prompts and cmd_regex is None:
+            raise ValueError(
+                f"interactive_prompts['{rule_id}'].command_regex is required when always_prompts=True"
+            )
+
+        raw_prompt_regex = raw_map.get("prompt_regex")
+        if not isinstance(raw_prompt_regex, str) or not raw_prompt_regex:
+            raise ValueError(
+                f"interactive_prompts['{rule_id}'].prompt_regex must be a non-empty ASCII string"
+            )
+        _validate_no_ms_or_newline(
+            raw_prompt_regex,
+            f"interactive_prompts['{rule_id}'].prompt_regex",
+        )
+        if _has_unescaped_dollar(raw_prompt_regex):
+            raise ValueError(
+                f"interactive_prompts['{rule_id}'].prompt_regex must not use unescaped '$'; "
+                "use '\\Z' or omit the trailing anchor"
+            )
+        validated_prompt = validate_safe_regex(
+            raw_prompt_regex,
+            max_len=256,
+            flags=re.IGNORECASE,
+        )
+        if validated_prompt.flags & (re.MULTILINE | re.DOTALL):
+            raise ValueError(
+                f"interactive_prompts['{rule_id}'].prompt_regex must not enable MULTILINE or DOTALL"
+            )
+
+        rule_obj = InteractivePromptRule(
+            id=rule_id,
+            os_families=frozenset(os_fams),
+            command_regex=cmd_regex,
+            prompt_regex=raw_prompt_regex,
+            accept=accept,
+            decline=decline,
+            always_prompts=always_prompts,
+            max_triggers=max_triggers,
+        )
+        compiled_rule = _compile_interactive_rule(rule_obj, is_custom=True)
+        for canary in _FORBIDDEN_CUSTOM_PROMPT_CANARIES:
+            if compiled_rule.prompt_re.search(canary) is not None:
+                raise ValueError(
+                    f"interactive_prompts['{rule_id}'].prompt_regex is overbroad and matches forbidden canary {canary!r}"
+                )
+        compiled.append(compiled_rule)
+
+    return tuple(compiled)
+
+
+def build_merged_interactive_rules(
+    raw_custom_rules: Any = None,
+) -> tuple[CompiledInteractivePromptRule, ...]:
+    """Return compiled rules ordered: custom cmd > builtin cmd > custom generic > builtin generic."""
+    custom_compiled = validate_and_compile_interactive_prompts(raw_custom_rules)
+    custom_cmd = [r for r in custom_compiled if r.command_re is not None]
+    builtin_cmd = [r for r in _BUILTIN_COMPILED_INTERACTIVE_PROMPTS if r.command_re is not None]
+    custom_generic = [r for r in custom_compiled if r.command_re is None]
+    builtin_generic = [r for r in _BUILTIN_COMPILED_INTERACTIVE_PROMPTS if r.command_re is None]
+    return (*custom_cmd, *builtin_cmd, *custom_generic, *builtin_generic)
+
+
+def normalize_command_specs(
+    raw_commands: Any,
+    *,
+    default_confirm: bool = False,
+    command_confirms: Sequence[bool] | None = None,
+    allow_dict_items: bool = True,
+) -> tuple[list[str], tuple[bool, ...]]:
+    """Normalize command entries into (cmd_strings, authoritative_confirms).
+
+    Precedence: explicit item['confirm'] > command_confirms[idx] (when provided) > default_confirm.
+    """
+    if type(default_confirm) is not bool:
+        raise ValueError(f"default_confirm must be a strict bool, got {default_confirm!r}")
+
+    if isinstance(raw_commands, str):
+        items: list[Any] = [raw_commands]
+    elif isinstance(raw_commands, (list, tuple)):
+        items = list(raw_commands)
+    else:
+        raise TypeError("commands must be a string, list, or tuple")
+
+    if command_confirms is not None:
+        if not isinstance(command_confirms, (list, tuple)):
+            raise ValueError("command_confirms must be a list or tuple of booleans")
+        if len(command_confirms) != len(items):
+            raise ValueError(
+                f"command_confirms length ({len(command_confirms)}) must match commands length ({len(items)})"
+            )
+        if not all(type(x) is bool for x in command_confirms):
+            raise ValueError("command_confirms entries must be strict booleans")
+
+    cmd_strings: list[str] = []
+    cmd_confirms: list[bool] = []
+    for idx, item in enumerate(items):
+        base_confirm = (
+            command_confirms[idx] if command_confirms is not None else default_confirm
+        )
+        if isinstance(item, str):
+            if item.strip() == "":
+                raise ValueError("Command entries must be non-empty strings")
+            cmd_strings.append(item)
+            cmd_confirms.append(base_confirm)
+        elif allow_dict_items and isinstance(item, Mapping):
+            unknown_keys = sorted(str(k) for k in item if k not in {"command", "confirm"})
+            if unknown_keys:
+                raise ValueError(
+                    f"Unsupported key(s) in command entry: {unknown_keys}"
+                )
+            cmd_val = item.get("command")
+            if not isinstance(cmd_val, str) or cmd_val.strip() == "":
+                raise ValueError("Command entry 'command' must be a non-empty string")
+            if "confirm" in item:
+                if type(item["confirm"]) is not bool:
+                    raise ValueError("Command entry 'confirm' must be a strict bool")
+                eff_confirm = item["confirm"]
+            else:
+                eff_confirm = base_confirm
+            cmd_strings.append(cmd_val)
+            cmd_confirms.append(eff_confirm)
+        elif isinstance(item, Mapping):
+            raise ValueError(
+                "Structured command dicts are not allowed in this tool; pass strings and confirm=True/False"
+            )
+        else:
+            raise ValueError("Command entries must be non-empty strings")
+
+    return cmd_strings, tuple(cmd_confirms)
+
+
+# ---------------------------------------------------------------------------
 # Shared Node Execution Result Builder
 # ---------------------------------------------------------------------------
 
@@ -993,6 +1501,8 @@ def build_node_execution_result(
     principal_id: str | None = None,
     context_name: str | None = None,
     assertions: dict[str, bool] | None = None,
+    interactive_error: str | None = None,
+    confirmations_sent: int = 0,
 ) -> NodeExecutionResult:
     """Build a unified, redacted, and optionally cached NodeExecutionResult."""
     from .redactor import redact_output
@@ -1009,8 +1519,13 @@ def build_node_execution_result(
     single_cmd = cmds_list[0] if len(cmds_list) == 1 else None
     dur_ms = max(0, int(duration_ms))
     fb_used = bool(fallback_used)
+    conf_sent = (
+        max(0, int(confirmations_sent))
+        if isinstance(confirmations_sent, int) and not isinstance(confirmations_sent, bool)
+        else 0
+    )
 
-    if node_status in (0, 2):
+    if node_status in (0, 2, 3):
         raw_str = raw_output if isinstance(raw_output, str) else str(raw_output or "")
         orig_total_chars = len(raw_str)
         orig_total_lines = len(raw_str.splitlines())
@@ -1063,8 +1578,25 @@ def build_node_execution_result(
             cached_truncated = False
             cached_total_lines = None
 
-        returncode = 0 if node_status == 0 else 124
-        stderr = "" if node_status == 0 else "[COMMAND_TIMEOUT] Timed out waiting for device prompt"
+        if node_status == 0:
+            returncode = 0
+            stderr = ""
+        elif node_status == 2:
+            returncode = 124
+            stderr = "[COMMAND_TIMEOUT] Timed out waiting for device prompt"
+        else:
+            returncode = 125
+            err_msg = sanitize_log_message(
+                interactive_error
+                or "[CONFIRMATION_REQUIRED] Interactive confirmation prompt aborted",
+                secrets=known_secrets,
+            )
+            stderr, err_redacted_count = redact_output(
+                err_msg,
+                known_secrets=known_secrets,
+                enabled=True,
+            )
+            redacted_count += err_redacted_count
     else:
         returncode = 1
         err_raw = (raw_output if isinstance(raw_output, str) else str(raw_output or ""))[:8192]
@@ -1112,4 +1644,5 @@ def build_node_execution_result(
         cached_total_lines=cached_total_lines,
         assertions=assertions_copy,
         test_passed=test_passed,
+        confirmations_sent=conf_sent,
     )

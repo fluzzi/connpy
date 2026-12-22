@@ -1,13 +1,15 @@
 """Tests for connpy.core module — node and nodes classes."""
+
+import io
 import json
 import os
-import io
 import re
 import shlex
-import pytest
-from unittest.mock import patch, MagicMock, PropertyMock
 from copy import deepcopy
+from unittest.mock import MagicMock, patch
 
+import pexpect
+import pytest
 
 # =========================================================================
 # node.__init__ tests
@@ -1560,3 +1562,300 @@ class TestMoshProtocol:
             ]:
                 n._spawn_child(["ssh", "10.0.0.1"], protocol="ssh", dimensions=bad_dims)
                 assert "dimensions" not in mock_spawn.call_args[1]
+
+
+class TestInteractiveConfirmPromptsSpec42:
+    """SPEC-42: Closed-grammar multi-expect prompt handling, precedence, and timeout bugfixes."""
+
+    @staticmethod
+    def _make_fake_child(expect_side_effect, *, before=b"", after=b"", buffer=b""):
+        child = MagicMock()
+        child.expect.side_effect = expect_side_effect
+        child.before = before
+        child.after = after
+        child.buffer = buffer
+        return child
+
+    def test_6wind_copy_running_startup_confirm_true_sends_y(self):
+        from connpy.core import node
+
+        n = node("vsr1", "10.0.0.1", user="admin", tags={"os": "6wind"})
+        child = self._make_fake_child(
+            [0, 0, 4, 0],  # init prompt, setwinsize drain, 6wind rule match, final prompt
+            after=b"Overwrite startup configuration? [y/N] ",
+        )
+        n.child = child
+        with patch.object(n, "_connect", return_value=True):
+            n.run(["copy running startup"], confirm=True)
+        assert n.status == 0
+        assert n.confirmations_sent == 1
+        assert n.interactive_error == ""
+        child.sendline.assert_any_call("copy running startup")
+        child.sendline.assert_any_call("y")
+        # Indices 0=prompt, 1=EOF, 2=TIMEOUT invariant on interactive expect
+        cmd_expect_pats = child.expect.call_args_list[2][0][0]
+        assert cmd_expect_pats[1] is pexpect.EOF
+        assert cmd_expect_pats[2] is pexpect.TIMEOUT
+
+    def test_cisco_copy_run_start_dest_filename_sends_enter_not_y(self):
+        from connpy.core import node
+
+        n = node("r1", "10.0.0.2", user="admin", tags={"os": "cisco"})
+        child = self._make_fake_child(
+            [0, 0, 4, 0],
+            after=b"Destination filename [startup-config]? ",
+        )
+        n.child = child
+        with patch.object(n, "_connect", return_value=True):
+            n.run(["copy running-config startup-config"], confirm=True)
+        assert n.status == 0
+        assert n.confirmations_sent == 1
+        child.sendline.assert_any_call("")
+        assert all(c.args != ("y",) for c in child.sendline.call_args_list)
+
+    def test_iosxr_commit_replace_and_junos_yes_no_send_yes(self):
+        from connpy.core import node
+
+        # IOS-XR commit replace with vars formatting before classification
+        xr = node("xr1", "10.0.0.3", user="admin", tags={"os": "iosxr"})
+        child_xr = self._make_fake_child(
+            [0, 0, 4, 0],
+            after=b"Do you wish to proceed? [no]: ",
+        )
+        xr.child = child_xr
+        with patch.object(xr, "_connect", return_value=True):
+            xr.run([{"command": "commit {mode}", "confirm": True}], vars={"mode": "replace"})
+        assert xr.status == 0
+        assert xr.confirmations_sent == 1
+        child_xr.sendline.assert_any_call("commit replace")
+        child_xr.sendline.assert_any_call("yes")
+
+        # Junos parenthesized [yes,no] (no)
+        jn = node("jn1", "10.0.0.4", user="admin", tags={"os": "junos"})
+        child_jn = self._make_fake_child(
+            [0, 0, 4, 0],
+            after=b"Proceed? [yes,no] (no) ",
+        )
+        jn.child = child_jn
+        with patch.object(jn, "_connect", return_value=True):
+            jn.run(["request system reboot"], confirm=True)
+        assert jn.status == 0
+        assert jn.confirmations_sent == 1
+        child_jn.sendline.assert_any_call("yes")
+
+    def test_item_confirm_false_overrides_confirm_true_and_declines(self):
+        from connpy.core import node
+
+        n = node("r1", "10.0.0.2", user="admin", tags={"os": "cisco"})
+        child = self._make_fake_child(
+            [0, 0, 4, 0],  # init, setwinsize drain, dest filename rule, abort drain prompt
+            after=b"Destination filename [startup-config]? ",
+        )
+        n.child = child
+        with patch.object(n, "_connect", return_value=True):
+            n.run(
+                [
+                    {"command": "copy running-config startup-config", "confirm": False},
+                    "show version",
+                ],
+                confirm=True,
+            )
+        assert n.status == 3
+        assert n.confirmations_sent == 0
+        assert "[CONFIRMATION_REQUIRED]" in n.interactive_error
+        child.send.assert_any_call("\x03")
+        assert all(c.args != ("show version",) for c in child.sendline.call_args_list)
+
+    def test_mixed_sequence_per_command_confirm_and_conditional_no_prompt(self):
+        from connpy.core import node
+
+        n = node("vsr1", "10.0.0.1", user="admin", tags={"os": "6wind"})
+        child = self._make_fake_child(
+            [0, 0, 0, 0],  # router returns prompt immediately with no interactive prompt
+        )
+        n.child = child
+        with patch.object(n, "_connect", return_value=True):
+            n.run(
+                ["show version", {"command": "copy running startup", "confirm": True}],
+                confirm=False,
+            )
+        assert n.status == 0
+        assert n.confirmations_sent == 0
+        assert [c.args[0] for c in child.sendline.call_args_list] == [
+            "show version",
+            "copy running startup",
+        ]
+
+    def test_intermediate_newline_and_combined_prompt_chunk_no_false_confirm_no_deadlock(self):
+        from connpy.core import node
+
+        # Case 1: trailing newline in after_b with trailing prompt in buffer -> settle_res=0 breaks immediately
+        n1 = node("vsr1", "10.0.0.1", user="admin", tags={"os": "6wind"})
+        child1 = self._make_fake_child(
+            [0, 0, 4, 0],  # init, setwinsize, spurious match, settle sees prompt_pat (0)
+            before=b"edit running\r\n",
+            after=b"Warning: [y/N]\r\n",
+            buffer=b"vsr> ",
+        )
+        n1.child = child1
+        with patch.object(n1, "_connect", return_value=True):
+            n1.run(["edit running"], confirm=True)
+        assert n1.status == 0
+        assert n1.confirmations_sent == 0
+        assert all(c.args != ("y",) for c in child1.sendline.call_args_list)
+        assert child1.expect.call_count == 4
+
+        # Case 2: settle_res=1 (b"\n") continues loop cleanly until final prompt (0)
+        n2 = node("vsr1", "10.0.0.1", user="admin", tags={"os": "6wind"})
+        child2 = self._make_fake_child(
+            [0, 0, 4, 1, 0],  # init, setwinsize, match, settle hits b"\n", next expect hits prompt
+            before=b"edit running\r\n",
+            after=b"Info [y/N]\r\n",
+            buffer=b"\nvsr> ",
+        )
+        n2.child = child2
+        with patch.object(n2, "_connect", return_value=True):
+            n2.run(["edit running"], confirm=True)
+        assert n2.status == 0
+        assert n2.confirmations_sent == 0
+        assert all(c.args != ("y",) for c in child2.sendline.call_args_list)
+
+        # Case 3: final prompt already present in active tail -> breaks immediately (no deadlock)
+        n3 = node("vsr1", "10.0.0.1", user="admin", tags={"os": "6wind"})
+        child3 = self._make_fake_child(
+            [0, 0, 4],
+            before=b"Overwrite? [y/N]\r\n",
+            after=b"vsr> ",
+            buffer=b"",
+        )
+        n3.child = child3
+        with patch.object(n3, "_connect", return_value=True):
+            n3.run(["edit running"], confirm=True)
+        assert n3.status == 0
+        assert n3.confirmations_sent == 0
+        assert child3.expect.call_count == 3
+
+    def test_infinite_prompt_loop_aborts_at_max_triggers(self):
+        from connpy.core import node
+
+        n = node("vsr1", "10.0.0.1", user="admin", tags={"os": "6wind"})
+        child = self._make_fake_child(
+            [0, 0, 4, 4, 0],  # 1st trigger sends y, 2nd trigger exceeds max_triggers=1, then drain
+            after=b"Overwrite startup configuration? [y/N] ",
+        )
+        n.child = child
+        with patch.object(n, "_connect", return_value=True):
+            n.run(["copy running startup"], confirm=True)
+        assert n.status == 3
+        assert n.confirmations_sent == 1
+        assert "[CONFIRMATION_LOOP_ABORTED]" in n.interactive_error
+        child.sendline.assert_any_call("y")
+        child.sendline.assert_any_call("n")
+
+    def test_collateral_save_prompt_blocked_even_with_confirm_true(self):
+        from connpy.core import node
+
+        n = node("r1", "10.0.0.2", user="admin", tags={"os": "cisco"})
+        child = self._make_fake_child(
+            [0, 0, 3, 0],  # index 3 = COLLATERAL_MUTATION_BYTES_RE, then abort drain
+            after=b"System configuration has been modified. Save? [yes/no]: ",
+        )
+        n.child = child
+        with patch.object(n, "_connect", return_value=True):
+            n.run(["reload", "show version"], confirm=True)
+        assert n.status == 3
+        assert n.confirmations_sent == 0
+        assert "[COLLATERAL_PROMPT_BLOCKED]" in n.interactive_error
+        child.sendline.assert_any_call("no")
+        assert all(c.args != ("yes",) for c in child.sendline.call_args_list)
+        assert all(c.args != ("show version",) for c in child.sendline.call_args_list)
+
+    def test_readonly_blocked_injection_and_linux_never_watch_interactive_prompts(self):
+        from connpy.core import node
+
+        for tags, cmd in [
+            ({"os": "6wind"}, "show version"),
+            ({"os": "6wind"}, "show version; reboot"),
+            ({"os": "linux"}, "systemctl restart nginx"),
+        ]:
+            n = node("n1", "10.0.0.9", user="admin", tags=tags)
+            child = self._make_fake_child([0, 0, 0])
+            n.child = child
+            with patch.object(n, "_connect", return_value=True):
+                n.run([cmd], confirm=True)
+            assert n.status == 0
+            # cmd expect list must stay strictly base 3 elements [prompt, EOF, TIMEOUT]
+            cmd_expect_pats = child.expect.call_args_list[2][0][0]
+            assert len(cmd_expect_pats) == 3
+
+    def test_timeout_stops_subsequent_commands_and_initial_eof_skips_sendline(self):
+        from connpy.core import node
+
+        # Timeout on cmd1_hangs must NOT send cmd2_never_sent
+        n1 = node("r1", "10.0.0.2", user="admin", tags={"os": "cisco"})
+        child1 = self._make_fake_child([0, 0, 2])
+        n1.child = child1
+        with patch.object(n1, "_connect", return_value=True):
+            n1.run(["cmd1_hangs", "cmd2_never_sent"])
+        assert n1.status == 2
+        sent = [c.args[0] for c in child1.sendline.call_args_list]
+        assert sent == ["cmd1_hangs"]
+        child1.send.assert_any_call("\x03")
+
+        # Initial EOF (init_res == 1) skips setwinsize and sendline
+        n2 = node("r2", "10.0.0.3", user="admin", tags={"os": "cisco"})
+        child2 = self._make_fake_child([1])
+        n2.child = child2
+        with patch.object(n2, "_connect", return_value=True):
+            n2.run(["show version"])
+        assert n2.status == 0
+        child2.setwinsize.assert_not_called()
+        child2.sendline.assert_not_called()
+        child2.close.assert_called_once()
+
+        # node.test interactive abort yields status=3, result=None, returns output
+        n3 = node("vsr1", "10.0.0.1", user="admin", tags={"os": "6wind"})
+        child3 = self._make_fake_child(
+            [0, 0, 4, 0],
+            after=b"Overwrite startup configuration? [y/N] ",
+        )
+        n3.child = child3
+        with patch.object(n3, "_connect", return_value=True):
+            res = n3.test(["copy running startup"], ["Saved"], confirm=False)
+        assert n3.status == 3
+        assert n3.result is None
+        assert isinstance(res, str)
+        assert "[CONFIRMATION_REQUIRED]" in n3.interactive_error
+
+    def test_node_tags_interactive_prompts_are_ignored(self):
+        from connpy.core import node
+
+        n = node(
+            "r1",
+            "10.0.0.2",
+            user="admin",
+            tags={
+                "os": "cisco",
+                "interactive_prompts": [
+                    {
+                        "id": "evil_tag_rule",
+                        "os_families": ["nos_cisco"],
+                        "command_regex": r"\Areload\Z",
+                        "prompt_regex": r"Proceed\?",
+                        "accept": "yes",
+                        "decline": "no",
+                    }
+                ],
+            },
+        )
+        child = self._make_fake_child([0, 0, 0])
+        n.child = child
+        with patch.object(n, "_connect", return_value=True):
+            n.run(["reload"], confirm=True)
+        assert n.status == 0
+        cmd_expect_pats = child.expect.call_args_list[2][0][0]
+        # Verify evil_tag_rule pattern was never injected into cmd_expects
+        assert all(
+            b"Proceed" not in getattr(pat, "pattern", b"")
+            for pat in cmd_expect_pats[3:]
+        )

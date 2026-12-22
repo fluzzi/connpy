@@ -1828,6 +1828,36 @@ class ExecutionServicer(connpy_pb2_grpc.ExecutionServiceServicer):
     def service(self):
         return self._get_provider().execution
 
+    @staticmethod
+    def _lookup_node_confirm_meta(exec_svc: Any, unique_id: str) -> tuple[int, str]:
+        last_exec = getattr(exec_svc, "last_executor", None)
+        if last_exec is not None:
+            for nobj in getattr(last_exec, "nodelist", ()):
+                if getattr(nobj, "unique", None) == unique_id:
+                    raw_cs = getattr(nobj, "confirmations_sent", 0)
+                    conf_sent = (
+                        int(raw_cs)
+                        if isinstance(raw_cs, int) and type(raw_cs) is not bool and raw_cs > 0
+                        else 0
+                    )
+                    return (conf_sent, str(getattr(nobj, "interactive_error", "") or ""))
+            cs_map = getattr(last_exec, "confirmations_sent", None)
+            ie_map = getattr(last_exec, "interactive_errors", None)
+            if isinstance(cs_map, dict) or isinstance(ie_map, dict):
+                raw_cs = (cs_map or {}).get(unique_id, 0)
+                conf_sent = (
+                    int(raw_cs)
+                    if isinstance(raw_cs, int) and type(raw_cs) is not bool and raw_cs > 0
+                    else 0
+                )
+                return (conf_sent, str((ie_map or {}).get(unique_id, "") or ""))
+        return (0, "")
+
+    @handle_errors
+    def get_execution_capabilities(self, request, context):
+        del request, context
+        return connpy_pb2.ExecutionCapabilitiesResponse(interactive_confirm=True)
+
     @handle_errors
     def run_commands(self, request, context):
         import queue
@@ -1839,11 +1869,20 @@ class ExecutionServicer(connpy_pb2_grpc.ExecutionServiceServicer):
         # threading.Thread does NOT inherit ContextVars, so self.service inside
         # _worker() would fall back to the admin provider.
         execution_service = self.service
+        raw_cc = list(request.command_confirms)
+        cmd_confirms = raw_cc if raw_cc else None
         
         q = queue.Queue()
         
         def _on_complete(unique, output, status):
-            q.put({"unique_id": unique, "output": output, "status": status})
+            conf_sent, ierr = self._lookup_node_confirm_meta(execution_service, unique)
+            q.put({
+                "unique_id": unique,
+                "output": output,
+                "status": status,
+                "confirmations_sent": conf_sent,
+                "interactive_error": ierr,
+            })
             
         def _worker():
             try:
@@ -1858,6 +1897,8 @@ class ExecutionServicer(connpy_pb2_grpc.ExecutionServiceServicer):
                     on_node_complete=_on_complete,
                     name=request.name if request.name else None,
                     capture_history=(not bool(getattr(request, "skip_history_capture", False))),
+                    confirm=bool(getattr(request, "confirm", False)),
+                    command_confirms=cmd_confirms,
                 )
             except Exception as e:
                 # Optionally pass error to stream, but handle_errors decorator covers top-level.
@@ -1880,7 +1921,9 @@ class ExecutionServicer(connpy_pb2_grpc.ExecutionServiceServicer):
             yield connpy_pb2.NodeRunResult(
                 unique_id=item["unique_id"],
                 output=item["output"],
-                status=item["status"]
+                status=item["status"],
+                confirmations_sent=item["confirmations_sent"],
+                interactive_error=item["interactive_error"],
             )
 
     @handle_errors
@@ -1892,11 +1935,21 @@ class ExecutionServicer(connpy_pb2_grpc.ExecutionServiceServicer):
 
         # Resolve provider in the main gRPC thread where _current_user ContextVar is set.
         execution_service = self.service
+        raw_cc = list(request.command_confirms)
+        cmd_confirms = raw_cc if raw_cc else None
         
         q = queue.Queue()
         
         def _on_complete(unique, node_output, node_status, node_result):
-            q.put({"unique_id": unique, "output": node_output, "status": node_status, "result": node_result})
+            conf_sent, ierr = self._lookup_node_confirm_meta(execution_service, unique)
+            q.put({
+                "unique_id": unique,
+                "output": node_output,
+                "status": node_status,
+                "result": node_result,
+                "confirmations_sent": conf_sent,
+                "interactive_error": ierr,
+            })
             
         def _worker():
             try:
@@ -1910,7 +1963,10 @@ class ExecutionServicer(connpy_pb2_grpc.ExecutionServiceServicer):
                     timeout=request.timeout if request.timeout > 0 else 10,
                     variables=from_struct(request.vars) if request.HasField("vars") else None,
                     on_node_complete=_on_complete,
-                    name=request.name if request.name else None
+                    name=request.name if request.name else None,
+                    include_details=True,
+                    confirm=bool(getattr(request, "confirm", False)),
+                    command_confirms=cmd_confirms,
                 )
             except Exception as e:
                 q.put(e)
@@ -1931,7 +1987,9 @@ class ExecutionServicer(connpy_pb2_grpc.ExecutionServiceServicer):
             res = connpy_pb2.NodeRunResult(
                 unique_id=item["unique_id"],
                 output=item["output"],
-                status=item["status"]
+                status=item["status"],
+                confirmations_sent=item["confirmations_sent"],
+                interactive_error=item["interactive_error"],
             )
             if item["result"] is not None:
                 res.test_result.CopyFrom(to_struct(item["result"]))

@@ -338,6 +338,7 @@ _OS_CATALOG: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("show log", "Display system log entries", "exec"),
         ("edit running", "Edit running configuration", "exec"),
         ("commit", "Commit candidate configuration", "config"),
+        ("copy running startup", "Save running configuration to startup", "exec"),
     ),
     "nos_junos": (
         ("show version", "Display Junos version and model", "exec"),

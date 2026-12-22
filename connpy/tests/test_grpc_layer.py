@@ -334,3 +334,113 @@ def test_grpc_interact_node_mosh_sftp_preserves_orig_protocol(grpc_servicer):
         assert "-i /tmp/key.pem" in cmd
         assert "--predict=always" not in cmd
 
+
+def test_grpc_interactive_confirm_roundtrip_and_legacy_unimplemented_guard(populated_config):
+    """Mixed command_confirms survives gRPC wire roundtrip; UNIMPLEMENTED capability fails closed only when confirming."""
+    from connpy.services.execution_service import ExecutionService
+
+    srv = grpc.server(futures.ThreadPoolExecutor(max_workers=5))
+    exec_servicer = server.ExecutionServicer(populated_config)
+    connpy_pb2_grpc.add_ExecutionServiceServicer_to_server(exec_servicer, srv)
+    port = srv.add_insecure_port("127.0.0.1:0")
+    srv.start()
+    try:
+        with grpc.insecure_channel(f"127.0.0.1:{port}") as ch:
+            stub = stubs.ExecutionStub(ch, "localhost")
+            with patch("connpy.services.execution_service.Nodes") as MockNodes:
+                mock_ex = MockNodes.return_value
+
+                def _fake_run(**kw):
+                    cb = kw.get("on_complete")
+                    mock_ex.nodelist = [
+                        MagicMock(unique="router1", confirmations_sent=1, interactive_error="")
+                    ]
+                    mock_ex.status = {"router1": 0}
+                    mock_ex.fallback_used = {"router1": False}
+                    mock_ex.durations_ms = {"router1": 5}
+                    mock_ex.confirmations_sent = {"router1": 1}
+                    mock_ex.interactive_errors = {"router1": ""}
+                    if cb:
+                        cb("router1", "saved", 0)
+                    return {"router1": "saved"}
+
+                mock_ex.run.side_effect = _fake_run
+                svc = ExecutionService(populated_config, remote_stub=stub)
+                res = svc.run_commands(
+                    "router1",
+                    [
+                        {"command": "copy running startup", "confirm": True},
+                        {"command": "copy running-config startup-config", "confirm": False},
+                    ],
+                    confirm=True,
+                )
+                assert res["router1"]["status"] == 0
+                assert res["router1"]["confirmations_sent"] == 1
+                run_kw = mock_ex.run.call_args[1]
+                assert run_kw["confirm"] is True
+                assert run_kw["command_confirms"] == (True, False)
+
+            # Test remote test_commands preserves status == 3 and interactive_error via last_test_details
+            with patch("connpy.services.execution_service.Nodes") as MockNodes:
+                mock_ex = MockNodes.return_value
+
+                def _fake_test(**kw):
+                    cb = kw.get("on_complete")
+                    mock_ex.nodelist = [
+                        MagicMock(
+                            unique="router1",
+                            confirmations_sent=0,
+                            interactive_error="[CONFIRMATION_REQUIRED] declined",
+                        )
+                    ]
+                    mock_ex.status = {"router1": 3}
+                    mock_ex.output = {"router1": "Overwrite? [y/N]"}
+                    mock_ex.fallback_used = {"router1": False}
+                    mock_ex.durations_ms = {"router1": 7}
+                    mock_ex.confirmations_sent = {"router1": 0}
+                    mock_ex.interactive_errors = {"router1": "[CONFIRMATION_REQUIRED] declined"}
+                    if cb:
+                        cb("router1", "Overwrite? [y/N]", 3, None)
+                    return {"router1": None}
+
+                mock_ex.test.side_effect = _fake_test
+                svc = ExecutionService(populated_config, remote_stub=stub)
+                det = svc.test_commands(
+                    "router1",
+                    ["copy running startup"],
+                    ["Saved"],
+                    confirm=True,
+                    include_details=True,
+                )
+                assert det["router1"]["status"] == 3
+                assert "[CONFIRMATION_REQUIRED]" in det["router1"]["interactive_error"]
+                assert det["router1"]["output"] == "Overwrite? [y/N]"
+    finally:
+        srv.stop(0)
+
+    # Legacy server returning UNIMPLEMENTED on get_execution_capabilities
+    class _FakeRpcError(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.UNIMPLEMENTED
+
+        def details(self):
+            return "Method not found"
+
+    legacy_stub = stubs.ExecutionStub(MagicMock(), "legacy-host")
+    cap_err = _FakeRpcError()
+    legacy_stub.stub.get_execution_capabilities = MagicMock(side_effect=cap_err)
+    legacy_stub.stub.run_commands = MagicMock(
+        return_value=iter([connpy_pb2.NodeRunResult(unique_id="r1", output="ok", status=0)])
+    )
+    # Default confirm=False makes 0 capability RPCs
+    res_no_confirm = legacy_stub.run_commands("r1", ["show version"])
+    assert res_no_confirm["r1"]["status"] == 0
+    legacy_stub.stub.get_execution_capabilities.assert_not_called()
+
+    # confirm=True fails closed with ConnpyError before calling run_commands
+    legacy_stub.stub.run_commands.reset_mock()
+    with pytest.raises(ConnpyError, match="upgrade remote connpy server"):
+        legacy_stub.run_commands("r1", ["copy running startup"], confirm=True)
+    legacy_stub.stub.get_execution_capabilities.assert_called_once()
+    legacy_stub.stub.run_commands.assert_not_called()
+

@@ -1778,3 +1778,150 @@ class TestPhase2PostFlightFixes:
                 expected_fingerprint=(1, 1, 1, "abc"),
             )
         assert len(closed_fds) == 1
+
+
+class TestInteractivePromptsPolicySpec42:
+    """SPEC-42: 6WIND classification, custom interactive_prompts validation, anti-ReDoS & policy_hash."""
+
+    def test_6wind_and_unknown_command_taxonomy_and_completion_catalog(self):
+        from connpy.mcp_core.policy import classify_command_sequence
+        from connpy.services.completion_service import _OS_CATALOG
+
+        for fam in ("nos_6wind", "unknown"):
+            assert classify_command("copy running startup", os_family=fam)[0] == CommandTier.L1_CONFIGURE
+            seq = classify_command_sequence(
+                ["edit running", "commit", "exit", "copy running startup"],
+                os_family=fam,
+            )
+            assert [t for t, _ in seq] == [CommandTier.L1_CONFIGURE] * 4
+            seq_excl = classify_command_sequence(
+                ["edit running exclusive", "commit", "exit", "copy running startup"],
+                os_family=fam,
+            )
+            assert [t for t, _ in seq_excl] == [CommandTier.L1_CONFIGURE] * 4
+
+            # Non-3-token / file variants must stay UNKNOWN_CMD
+            for non_l1 in (
+                "copy running startup extra",
+                "copy running file a.xml",
+                "copy startup file a.xml",
+                "copy file a.xml b.xml",
+            ):
+                assert classify_command(non_l1, os_family=fam)[0] == CommandTier.UNKNOWN_CMD, (fam, non_l1)
+
+            # Destructive 6WIND config operations
+            for l2_cmd in (
+                "remove startup",
+                "remove file a.xml",
+                "load startup",
+                "load file a.xml",
+                "load commit 1",
+            ):
+                assert classify_command(l2_cmd, os_family=fam)[0] == CommandTier.L2_DESTRUCTIVE, (fam, l2_cmd)
+
+        # Config-mode copy allowlist permits copy running startup on 6wind/unknown without desync
+        assert (
+            classify_command_sequence(
+                ["edit running", "copy running startup", "exit"], os_family="nos_6wind"
+            )[1][0]
+            == CommandTier.L1_CONFIGURE
+        )
+        assert (
+            classify_command_sequence(
+                ["configure terminal", "copy running startup", "end"], os_family="nos_cisco"
+            )[1][0]
+            == CommandTier.UNKNOWN_CMD
+        )
+
+        # Junos load merge stays L1_CONFIGURE
+        assert classify_command("load merge /tmp/a", os_family="nos_junos")[0] == CommandTier.L1_CONFIGURE
+
+        # Completion catalog includes copy running startup for nos_6wind
+        cmds_6wind = {item[0] for item in _OS_CATALOG["nos_6wind"]}
+        assert "copy running startup" in cmds_6wind
+
+    def test_custom_interactive_prompts_prefix_match_and_policy_hash(self):
+        base_eng = PolicyEngine.from_sources(
+            config={"mcp": {"policy": {"device_mode": "full", "allow_destructive": True}}}
+        )
+        custom_rule = {
+            "id": "custom_reload_confirm",
+            "os_families": ["nos_cisco"],
+            "command_regex": r"^reload\b",
+            "prompt_regex": r"Proceed with reload\?[ \t]*\[confirm\][ \t]*\Z",
+            "accept": "enter",
+            "decline": "ctrl_c",
+            "always_prompts": True,
+            "max_triggers": 1,
+        }
+        custom_eng = PolicyEngine.from_sources(
+            config={
+                "mcp": {
+                    "policy": {
+                        "device_mode": "full",
+                        "allow_destructive": True,
+                        "interactive_prompts": [custom_rule],
+                    }
+                }
+            }
+        )
+        assert custom_eng.policy_hash != base_eng.policy_hash
+        matched = custom_eng.find_command_interactive_rule(
+            "reload in 5",
+            os_family="nos_cisco",
+            tier=CommandTier.L2_DESTRUCTIVE,
+            only_always_prompts=True,
+        )
+        assert matched is not None
+        assert matched.rule.id == "custom_reload_confirm"
+
+        # 6WIND VRF prefix stripping matches built-in copy running startup
+        vrf_match = base_eng.find_command_interactive_rule(
+            "vrf mgmt copy running startup",
+            os_family="nos_6wind",
+            tier=CommandTier.L1_CONFIGURE,
+            only_always_prompts=True,
+        )
+        assert vrf_match is not None
+        assert vrf_match.rule.id == "6wind_copy_running_startup"
+
+    @pytest.mark.parametrize(
+        "bad_rule",
+        [
+            {"id": "bad_linux", "os_families": ["linux"], "command_regex": r"^rm\b", "prompt_regex": r"Confirm\?", "accept": "y", "decline": "n"},
+            {"id": "bad_inline_m", "os_families": ["nos_cisco"], "command_regex": None, "prompt_regex": r"(?m)Confirm\?", "accept": "y", "decline": "n"},
+            {"id": "bad_inline_s", "os_families": ["nos_cisco"], "command_regex": None, "prompt_regex": r"(?s)Confirm\?", "accept": "y", "decline": "n"},
+            {"id": "bad_scoped_m", "os_families": ["nos_cisco"], "command_regex": None, "prompt_regex": r"(?m:Confirm\?)", "accept": "y", "decline": "n"},
+            {"id": "bad_dollar", "os_families": ["nos_cisco"], "command_regex": None, "prompt_regex": r"Confirm\?$", "accept": "y", "decline": "n"},
+            {"id": "bad_nl", "os_families": ["nos_cisco"], "command_regex": None, "prompt_regex": "Confirm?\n", "accept": "y", "decline": "n"},
+            {"id": "bad_nl_esc", "os_families": ["nos_cisco"], "command_regex": None, "prompt_regex": r"Confirm\?\n", "accept": "y", "decline": "n"},
+            {"id": "bad_redos", "os_families": ["nos_cisco"], "command_regex": None, "prompt_regex": r"(a+)+", "accept": "y", "decline": "n"},
+            {"id": "bad_canary_prompt", "os_families": ["nos_cisco"], "command_regex": None, "prompt_regex": r"router\(config\)#[ \t]*", "accept": "y", "decline": "n"},
+            {"id": "bad_canary_pager", "os_families": ["nos_cisco"], "command_regex": None, "prompt_regex": r"--More--", "accept": "y", "decline": "n"},
+            {"id": "bad_canary_pw", "os_families": ["nos_cisco"], "command_regex": None, "prompt_regex": r"Password:[ \t]*", "accept": "y", "decline": "n"},
+            {"id": "bad_accept", "os_families": ["nos_cisco"], "command_regex": None, "prompt_regex": r"Confirm\?", "accept": "reboot", "decline": "n"},
+            {"id": "bad_always_no_cmd", "os_families": ["nos_cisco"], "command_regex": None, "prompt_regex": r"Confirm\?", "accept": "y", "decline": "n", "always_prompts": True},
+            {"id": "bad_max_trig", "os_families": ["nos_cisco"], "command_regex": None, "prompt_regex": r"Confirm\?", "accept": "y", "decline": "n", "max_triggers": 4},
+            {"id": "6wind_copy_running_startup", "os_families": ["nos_6wind"], "command_regex": None, "prompt_regex": r"Confirm\?", "accept": "y", "decline": "n"},
+        ],
+    )
+    def test_invalid_custom_interactive_prompts_rejected_fail_closed(self, bad_rule):
+        with pytest.raises(InvalidConfigurationError):
+            PolicyConfig.from_sources(
+                config={"mcp": {"policy": {"interactive_prompts": [bad_rule]}}}
+            )
+
+    def test_duplicate_custom_rule_id_rejected_and_tags_ignored(self):
+        from connpy.mcp_core.policy import resolve_interactive_rules_from_config
+
+        r1 = {"id": "dup_id", "os_families": ["nos_cisco"], "command_regex": None, "prompt_regex": r"Sure\?", "accept": "y", "decline": "n"}
+        with pytest.raises(InvalidConfigurationError, match="Duplicate"):
+            PolicyConfig.from_sources(
+                config={"mcp": {"policy": {"interactive_prompts": [r1, dict(r1)]}}}
+            )
+
+        # resolve_interactive_rules_from_config never reads node tags/profiles
+        rules = resolve_interactive_rules_from_config(
+            {"tags": {"interactive_prompts": [r1]}, "profiles": {"p": {"interactive_prompts": [r1]}}}
+        )
+        assert all(r.rule.id != "dup_id" for r in rules)

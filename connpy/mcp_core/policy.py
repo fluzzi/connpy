@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Any
 
+from connpy.auth_token_store import _is_mock_obj
 from connpy.auth_utils import (
     MAX_FALLBACK_ENTRIES,
     MAX_JSON_INPUT_BYTES,
@@ -34,7 +35,13 @@ from connpy.secret_store import is_enc_v2_blob
 from connpy.services.exceptions import InvalidConfigurationError
 from connpy.services.sftp_service import SUPPORTED_SFTP_PROTOCOLS
 
-from .models import is_sensitive_key, validate_safe_regex
+from .models import (
+    CompiledInteractivePromptRule,
+    build_merged_interactive_rules,
+    is_sensitive_key,
+    validate_and_compile_interactive_prompts,
+    validate_safe_regex,
+)
 from .sftp_staging import normalize_sftp_staging_dir_config
 
 _UTC = datetime.timezone.utc  # noqa: UP017
@@ -324,6 +331,11 @@ _NOS_ESCAPE_DIRECT_VERBS: frozenset[str] = frozenset({
     "boot",
 })
 
+_SAFE_NOS_COPY_SAVE_TUPLES: frozenset[tuple[str, ...]] = frozenset({
+    ("copy", "running-config", "startup-config"),
+    ("copy", "running", "startup"),
+})
+
 _NOS_CONFIG_ENTRY_SEQUENCES: dict[str, frozenset[tuple[str, ...]]] = {
     "nos_cisco": frozenset({
         ("conf",),
@@ -363,6 +375,7 @@ _NOS_CONFIG_ENTRY_SEQUENCES: dict[str, frozenset[tuple[str, ...]]] = {
     }),
     "nos_6wind": frozenset({
         ("edit", "running"),
+        ("edit", "running", "exclusive"),
         ("configure",),
     }),
     "nos_junos": frozenset({
@@ -809,6 +822,11 @@ def _check_nos_l2(toks_low: list[str], *, fam: str = "unknown") -> bool:
         for t in toks_low[1:]
     ):
         return True
+    if fam in ("nos_6wind", "unknown"):
+        if t0 == "remove" and len(toks_low) >= 2 and toks_low[1] in {"startup", "file"}:
+            return True
+        if t0 == "load" and len(toks_low) >= 2 and toks_low[1] in {"startup", "file", "commit"}:
+            return True
     if t0 in {"del", "dele", "delet", "delete"} and (
         fam in ("nos_cisco", "nos_arista") or len(toks_low) == 1
     ):
@@ -899,6 +917,12 @@ def _check_linux_l2(toks_low: list[str]) -> bool:
 def _check_nos_unknown_l1(tokens: list[str], toks_low: list[str]) -> bool:
     low_head = " ".join(toks_low)
     t0 = toks_low[0]
+    tok_tuple = tuple(toks_low)
+    if tok_tuple in _SAFE_NOS_COPY_SAVE_TUPLES or tok_tuple in {
+        ("edit", "running"),
+        ("edit", "running", "exclusive"),
+    }:
+        return True
     if low_head in {
         "configure",
         "configure terminal",
@@ -906,7 +930,6 @@ def _check_nos_unknown_l1(tokens: list[str], toks_low: list[str]) -> bool:
         "configure private",
         "conf",
         "conf t",
-        "copy running-config startup-config",
         "write memory",
         "wr mem",
         "wr",
@@ -1549,12 +1572,8 @@ def classify_command(
         if (
             t0.startswith("conf")
             or t0 in _NOS_FULL_L1_VERBS
-            or (
-                t0 == "copy"
-                and len(toks_low) >= 3
-                and toks_low[1] == "running-config"
-                and toks_low[2] == "startup-config"
-            )
+            or tuple(toks_low) == ("copy", "running-config", "startup-config")
+            or (fam == "nos_6wind" and tuple(toks_low) == ("copy", "running", "startup"))
         ):
             return (CommandTier.L1_CONFIGURE, f"NOS configuration command for os_family={fam}")
     elif fam == "linux":
@@ -1594,7 +1613,10 @@ def _is_nested_config_entry(fam: str, toks_low: list[str]) -> bool:
     if fam in ("nos_cisco", "nos_arista"):
         return t0.startswith("conf")
     if fam == "nos_6wind":
-        return t0 == "configure" or tuple(toks_low) == ("edit", "running")
+        return t0 == "configure" or tuple(toks_low) in {
+            ("edit", "running"),
+            ("edit", "running", "exclusive"),
+        }
     if fam == "nos_junos":
         return tuple(toks_low) == ("configure",)
     return False
@@ -1609,7 +1631,16 @@ def _is_config_exec_denylist_cmd(fam: str, toks_low: list[str]) -> bool:
     if t0 == "archive":
         return any(arg.startswith(("tar", "download", "upload")) for arg in toks_low[1:])
     if t0 == "copy":
-        return tuple(toks_low) != ("copy", "running-config", "startup-config")
+        if fam in ("nos_cisco", "nos_arista", "unknown") and tuple(toks_low) == (
+            "copy",
+            "running-config",
+            "startup-config",
+        ):
+            return False
+        return not (
+            fam in ("nos_6wind", "unknown")
+            and tuple(toks_low) == ("copy", "running", "startup")
+        )
     if t0 in {"write", "wr"}:
         return tuple(toks_low) not in {("wr",), ("wr", "mem"), ("write", "memory")}
     return _is_nested_config_entry(fam, toks_low)
@@ -2695,6 +2726,55 @@ def _validate_regex_tuple(raw: Any, name: str) -> tuple[str, ...]:
     return items
 
 
+def normalize_command_for_interactive_match(cmd: str, *, os_family: str) -> str:
+    """Normalize whitespace and strip bounded leading 6WIND VRF prefixes for interactive matching."""
+    cur = " ".join(str(cmd or "").strip().split())
+    if os_family in ("nos_6wind", "unknown"):
+        for _ in range(4):
+            match = _VRF_PREFIX_RE.match(cur)
+            if not match:
+                break
+            rest = (match.group(2) or "").strip()
+            if not rest:
+                break
+            cur = rest
+    return cur
+
+
+def _extract_mcp_section(config_obj: Any) -> dict[str, Any]:
+    raw_mcp: Any = {}
+    if isinstance(config_obj, dict):
+        raw_mcp = config_obj.get("mcp", {})
+    elif config_obj is not None and not _is_mock_obj(config_obj):
+        if callable(getattr(config_obj, "get_effective_setting", None)):
+            raw_mcp = config_obj.get_effective_setting("mcp", {})
+        else:
+            cfg_dict = getattr(config_obj, "config", {})
+            raw_mcp = cfg_dict.get("mcp", {}) if isinstance(cfg_dict, dict) else {}
+    if raw_mcp is None or _is_mock_obj(raw_mcp):
+        return {}
+    if not isinstance(raw_mcp, dict):
+        raise InvalidConfigurationError("Invalid config.mcp: expected dict")
+    return raw_mcp
+
+
+def resolve_interactive_rules_from_config(
+    config_obj: Any,
+) -> tuple[CompiledInteractivePromptRule, ...]:
+    """Load merged interactive prompt rules strictly from operator config (never tags/profiles)."""
+    mcp_cfg = _extract_mcp_section(config_obj)
+    pol_cfg = mcp_cfg.get("policy", {})
+    if pol_cfg is None:
+        pol_cfg = {}
+    if not isinstance(pol_cfg, dict):
+        raise InvalidConfigurationError("Invalid config.mcp.policy: expected dict")
+    raw_custom = pol_cfg.get("interactive_prompts")
+    try:
+        return build_merged_interactive_rules(raw_custom)
+    except (ValueError, TypeError) as exc:
+        raise InvalidConfigurationError(f"Invalid interactive_prompts: {exc}") from None
+
+
 @dataclass(frozen=True)
 class PolicyConfig:
     """Startup-frozen 2-axis MCP policy configuration."""
@@ -2731,6 +2811,7 @@ class PolicyConfig:
     elicit_timeout_seconds: int = 3600
     sftp_staging_dir: str | None = None
     sftp_staging_per_user: bool = False
+    interactive_prompts: tuple[dict[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         norm_dir = normalize_sftp_staging_dir_config(self.sftp_staging_dir)
@@ -3110,6 +3191,22 @@ class PolicyConfig:
                             f"Overbroad ai.trusted_commands pattern {pat!r} matches canary command {canary!r}"
                         )
 
+        raw_interactive = (
+            tier1["interactive_prompts"]
+            if ("interactive_prompts" in tier1 and tier1["interactive_prompts"] is not None)
+            else yaml_norm.get("interactive_prompts")
+        )
+        if raw_interactive is None:
+            interactive_prompts: tuple[dict[str, Any], ...] = ()
+        else:
+            try:
+                compiled_interactive = validate_and_compile_interactive_prompts(raw_interactive)
+            except (ValueError, TypeError) as exc:
+                raise InvalidConfigurationError(
+                    f"Invalid interactive_prompts: {exc}"
+                ) from None
+            interactive_prompts = tuple(r.rule.to_policy_dict() for r in compiled_interactive)
+
         legacy_trust_effective = bool(
             trust_requested and device_mode == "full" and allow_destructive
         )
@@ -3147,6 +3244,7 @@ class PolicyConfig:
             elicit_timeout_seconds=elicit_timeout_seconds,
             sftp_staging_dir=sftp_staging_dir,
             sftp_staging_per_user=sftp_staging_per_user,
+            interactive_prompts=interactive_prompts,
         )
 
 
@@ -3202,10 +3300,44 @@ class PolicyEngine:
                     )
             compiled_trusted.append(cpat)
         self._compiled_trusted: tuple[re.Pattern[str], ...] = tuple(compiled_trusted)
+        try:
+            self._interactive_rules: tuple[CompiledInteractivePromptRule, ...] = (
+                build_merged_interactive_rules(config.interactive_prompts)
+            )
+        except (ValueError, TypeError) as exc:
+            raise InvalidConfigurationError(
+                f"Invalid interactive_prompts: {exc}"
+            ) from None
         canonical = json.dumps(asdict(config), sort_keys=True, separators=(",", ":")).encode(
             "utf-8"
         )
         self.policy_hash = f"sha256:{hashlib.sha256(canonical).hexdigest()}"
+
+    def find_command_interactive_rule(
+        self,
+        cmd: str,
+        *,
+        os_family: str,
+        tier: CommandTier | None = None,
+        only_always_prompts: bool = False,
+    ) -> CompiledInteractivePromptRule | None:
+        """Return highest-priority command-specific interactive prompt rule matching cmd."""
+        if os_family == "linux" or tier in (
+            CommandTier.L0_READONLY,
+            CommandTier.BLOCKED_INJECTION,
+        ):
+            return None
+        norm_cmd = normalize_command_for_interactive_match(cmd, os_family=os_family)
+        for compiled_rule in self._interactive_rules:
+            if compiled_rule.command_re is None:
+                continue
+            if os_family not in compiled_rule.rule.os_families:
+                continue
+            if only_always_prompts and not compiled_rule.rule.always_prompts:
+                continue
+            if compiled_rule.command_re.search(norm_cmd) is not None:
+                return compiled_rule
+        return None
 
     @classmethod
     def from_sources(

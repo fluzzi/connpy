@@ -1471,3 +1471,374 @@ class TestAntiToctouHmacAuditConcurrencyAndCancellation:
                     assert not srv._background_tasks
 
         asyncio.run(_shield_cancel())
+
+
+class TestInteractiveConfirmMcpSpec42:
+    """SPEC-42: 0 ms Pre-Flight, WYSIWYS Auto-confirm section, playbook halt, allow_dict_items & SEP-2322 Round-2 anti-TOCTOU."""
+
+    def test_preflight_zero_ms_wysiwys_round1_audit_and_explain_policy(
+        self, tmp_path: Path, shared_osk_pem: bytes, monkeypatch
+    ) -> None:
+        conns = {
+            "dish": {
+                "type": "folder",
+                "int": {
+                    "type": "subfolder",
+                    "vsr1": _node_entry(
+                        "vsr1",
+                        host="10.2.0.10",
+                        os_name="6wind",
+                        password=_encrypt_with_pem(shared_osk_pem, "VsrSecret_42"),
+                    ),
+                },
+            }
+        }
+        srv, _, audit_path, _ = _make_axis_b_server(
+            tmp_path,
+            shared_osk_pem,
+            connections=conns,
+            policy_overrides={"device_mode": "configure", "allow_destructive": False},
+            name="spec42_r1",
+        )
+        recorded: list[dict[str, Any]] = []
+        _patch_leaf_ssh_connect(monkeypatch, recorded_nodes=recorded)
+        prompts_seen: list[str] = []
+
+        # explain_policy surfaces interactive_rule & requires_confirm
+        exp_no = srv.explain_policy("vsr1@int@dish", ["copy running startup"], confirm=False)
+        assert exp_no["decision"] == "error"
+        assert exp_no["evaluations"][0]["requires_confirm"] is True
+        assert exp_no["evaluations"][0]["interactive_rule"] == "6wind_copy_running_startup"
+        assert exp_no["evaluations"][0]["confirm"] is False
+
+        exp_yes = srv.explain_policy("vsr1@int@dish", ["copy running startup"], confirm=True)
+        assert exp_yes["decision"] == "elicit_required"
+        assert exp_yes["evaluations"][0]["confirm"] is True
+        assert exp_yes["evaluations"][0]["requires_confirm"] is True
+
+        async def _elicit_cb(_ctx, params):
+            prompts_seen.append(str(getattr(params, "message", "")))
+            return mcp_types.ElicitResult(action="accept", content={"reason": "ok"})
+
+        async def _run_calls(session: ClientSession):
+            # 0 ms Pre-Flight rejects confirm=False BEFORE Elicitation or SSH
+            r_pre = _parse_tool_json(
+                await session.call_tool(
+                    "run_commands",
+                    {"nodes_filter": "vsr1@int@dish", "commands": ["copy running startup"], "confirm": False},
+                )
+            )
+            assert r_pre["status"] == "error"
+            assert "[CONFIRMATION_REQUIRED]" in r_pre["error"]
+            assert prompts_seen == []
+            assert recorded == []
+
+            # confirm=True elicits with verbatim command fence + Auto-confirm section below fence
+            r_ok = _parse_tool_json(
+                await session.call_tool(
+                    "run_commands",
+                    {"nodes_filter": "vsr1@int@dish", "commands": ["copy running startup"], "confirm": True},
+                )
+            )
+            return r_ok
+
+        res_ok = asyncio.run(_with_wire_session(srv, _run_calls, elicitation_callback=_elicit_cb))
+        assert res_ok["status"] == "success"
+        assert len(prompts_seen) == 1
+        prompt_msg = prompts_seen[0]
+        assert "```\ncopy running startup\n```" in prompt_msg
+        assert "**Auto-confirm habilitado (1):**" in prompt_msg
+        assert "`#1`: `copy running startup` (`[AUTO-CONFIRM]` -> `6wind_copy_running_startup`)" in prompt_msg
+        assert len(recorded) == 1
+
+        records = _read_audit_records(audit_path)
+        exec_recs = [r for r in records if r.get("event_type") == "exec" and r.get("status") == "success"]
+        assert exec_recs and exec_recs[-1].get("confirm_authorized") is True
+
+    def test_allow_dict_items_false_playbook_schema_and_halt_on_status_3(
+        self, tmp_path: Path, shared_osk_pem: bytes, monkeypatch
+    ) -> None:
+        conns = {
+            "dish": {
+                "type": "folder",
+                "sandbox": {
+                    "type": "subfolder",
+                    "vsr1": _node_entry(
+                        "vsr1",
+                        host="10.3.0.10",
+                        os_name="6wind",
+                        password=_encrypt_with_pem(shared_osk_pem, "SbSecret_42"),
+                    ),
+                },
+            }
+        }
+        srv, _, _, _ = _make_axis_b_server(
+            tmp_path,
+            shared_osk_pem,
+            connections=conns,
+            policy_overrides={"device_mode": "configure", "allow_destructive": False},
+            name="spec42_pb",
+        )
+
+        # allow_dict_items=False on run_commands / test_commands / explain_policy
+        dict_cmd = [{"command": "copy running startup", "confirm": True}]
+        assert srv.run_commands("vsr1@sandbox@dish", dict_cmd)["status"] == "error"  # type: ignore[arg-type]
+        assert srv.test_commands("vsr1@sandbox@dish", dict_cmd, expected=["ok"])["status"] == "error"  # type: ignore[arg-type]
+        assert srv.explain_policy("vsr1@sandbox@dish", dict_cmd)["decision"] == "error"  # type: ignore[arg-type]
+
+        # Playbook accepts YAML dict items and JSON-encoded dict arrays
+        pb_yaml_ok = """
+tasks:
+  - name: save_yaml
+    action: run
+    nodes: vsr1@sandbox@dish
+    output: stdout
+    options:
+      confirm: true
+    commands:
+      - command: copy running startup
+        confirm: true
+      - show version
+"""
+        ok1, tasks1, err1 = srv._validate_playbook_schema(pb_yaml_ok)
+        assert ok1 is True, err1
+        assert tasks1[0]["command_confirms"] == [True, True]
+
+        pb_json_ok = """
+tasks:
+  - name: save_json
+    action: run
+    nodes: vsr1@sandbox@dish
+    output: stdout
+    commands: '[{"command": "copy running startup", "confirm": true}]'
+"""
+        ok2, tasks2, err2 = srv._validate_playbook_schema(pb_json_ok)
+        assert ok2 is True, err2
+        assert tasks2[0]["commands"] == ["copy running startup"]
+        assert tasks2[0]["command_confirms"] == [True]
+
+        # Playbook rejects {answer: "y"} and options.prompt
+        pb_bad_key = """
+tasks:
+  - name: bad_key
+    action: run
+    nodes: vsr1@sandbox@dish
+    output: stdout
+    commands:
+      - command: copy running startup
+        answer: y
+"""
+        assert srv._validate_playbook_schema(pb_bad_key)[0] is False
+
+        pb_bad_opt = """
+tasks:
+  - name: bad_opt
+    action: run
+    nodes: vsr1@sandbox@dish
+    output: stdout
+    options:
+      prompt: "custom>"
+    commands:
+      - show version
+"""
+        assert srv._validate_playbook_schema(pb_bad_opt)[0] is False
+
+        # Multi-task run_playbook halts before task2 when task1 hits status==3 (returncode==125)
+        pb_halt = """
+tasks:
+  - name: task1
+    action: run
+    nodes: vsr1@sandbox@dish
+    output: stdout
+    options:
+      confirm: true
+    commands:
+      - command: copy running startup
+        confirm: true
+  - name: task2
+    action: run
+    nodes: vsr1@sandbox@dish
+    output: stdout
+    commands:
+      - show version
+"""
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(self_exec, **kw):
+            seen_cmds.append(list(kw["commands"]))
+            return {
+                "vsr1@sandbox@dish": {
+                    "output": "Overwrite? [y/N]",
+                    "status": 3,
+                    "fallback_used": False,
+                    "duration_ms": 5,
+                    "confirmations_sent": 0,
+                    "interactive_error": "[CONFIRMATION_REQUIRED] declined",
+                }
+            }
+
+        with patch.object(ExecutionService, "run_commands", _fake_run):
+            res_halt = srv.run_playbook(pb_halt)
+        assert res_halt["status"] == "error"
+        assert "Playbook halted at task 'task1'" in res_halt["error"]
+        assert seen_cmds == [["copy running startup"]]
+        assert "task1" in res_halt["results"]
+        assert "task2" not in res_halt["results"]
+
+    def test_sep2322_round2_confirm_and_playbook_tamper_rejected(
+        self, tmp_path: Path, shared_osk_pem: bytes, monkeypatch
+    ) -> None:
+        conns = {
+            "dish": {
+                "type": "folder",
+                "int": {
+                    "type": "subfolder",
+                    "vsr1": _node_entry(
+                        "vsr1",
+                        host="10.2.0.20",
+                        os_name="6wind",
+                        password=_encrypt_with_pem(shared_osk_pem, "VsrSecret_R2"),
+                    ),
+                },
+            }
+        }
+        srv, _, audit_path, _ = _make_axis_b_server(
+            tmp_path,
+            shared_osk_pem,
+            connections=conns,
+            policy_overrides={"device_mode": "configure", "allow_destructive": False},
+            name="spec42_r2",
+        )
+        recorded: list[dict[str, Any]] = []
+        _patch_leaf_ssh_connect(monkeypatch, recorded_nodes=recorded)
+
+        form_caps = SimpleNamespace(elicitation=SimpleNamespace(form=object(), url=None))
+        modern_sess = SimpleNamespace(
+            can_send_request=True,
+            protocol_version="2026-07-28",
+            client_capabilities=form_caps,
+            client_params=SimpleNamespace(
+                protocolVersion="2026-07-28",
+                capabilities=form_caps,
+            ),
+        )
+
+        def _make_ctx(*, request_state=None, input_responses=None):
+            return SimpleNamespace(
+                session=modern_sess,
+                protocol_version="2026-07-28",
+                client_capabilities=form_caps,
+                request_state=request_state,
+                input_responses=input_responses,
+                request_context=SimpleNamespace(
+                    session=modern_sess,
+                    protocol_version="2026-07-28",
+                    params=None,
+                    meta=None,
+                ),
+            )
+
+        ctx_r1 = _make_ctx()
+
+        # Round 1 playbook with confirm: false on edit running -> Round 2 tamper to confirm: true rejected
+        pb_r1 = """
+tasks:
+  - name: t_save
+    action: run
+    nodes: vsr1@int@dish
+    output: stdout
+    commands:
+      - command: copy running startup
+        confirm: true
+      - command: edit running
+        confirm: false
+"""
+        pb_r2_tampered = pb_r1.replace("confirm: false", "confirm: true")
+
+        r1 = asyncio.run(
+            srv._authorize_and_elicit_device_execution(
+                ctx=ctx_r1,
+                tool_name="run_playbook",
+                playbook_yaml=pb_r1,
+                timeout=30,
+            )
+        )
+        req_state = r1.request_state
+        req_key = next(iter(r1.input_requests.keys()))
+        ctx_r2_tamper = _make_ctx(
+            request_state=req_state,
+            input_responses={
+                req_key: mcp_types.ElicitResult(action="accept", content={"reason": "tampered"})
+            },
+        )
+        r2 = asyncio.run(
+            srv._authorize_and_elicit_device_execution(
+                ctx=ctx_r2_tamper,
+                tool_name="run_playbook",
+                playbook_yaml=pb_r2_tampered,
+                timeout=30,
+            )
+        )
+        assert r2["status"] == "denied"
+        assert recorded == []
+        assert any(r.get("event_type") == "elicitation_tamper" for r in _read_audit_records(audit_path))
+
+        # Round 1 run_commands confirm=False -> Round 2 tamper to confirm=True rejected
+        r1_cmd_t = asyncio.run(
+            srv._authorize_and_elicit_device_execution(
+                ctx=ctx_r1,
+                tool_name="run_commands",
+                nodes_filter="vsr1@int@dish",
+                commands=["edit running"],
+                confirm=False,
+            )
+        )
+        ctx_r2_cmd_t = _make_ctx(
+            request_state=r1_cmd_t.request_state,
+            input_responses={
+                next(iter(r1_cmd_t.input_requests.keys())): mcp_types.ElicitResult(
+                    action="accept", content={"reason": "tamper_confirm"}
+                )
+            },
+        )
+        r2_cmd_t = asyncio.run(
+            srv._authorize_and_elicit_device_execution(
+                ctx=ctx_r2_cmd_t,
+                tool_name="run_commands",
+                nodes_filter="vsr1@int@dish",
+                commands=["edit running"],
+                confirm=True,
+            )
+        )
+        assert r2_cmd_t["status"] == "denied"
+        assert recorded == []
+
+        # Legitimate Round 1 -> Round 2 roundtrip succeeds with canonical list binding_hmac
+        r1_ok = asyncio.run(
+            srv._authorize_and_elicit_device_execution(
+                ctx=ctx_r1,
+                tool_name="run_commands",
+                nodes_filter="vsr1@int@dish",
+                commands=["copy running startup"],
+                confirm=True,
+            )
+        )
+        ctx_r2_ok = _make_ctx(
+            request_state=r1_ok.request_state,
+            input_responses={
+                next(iter(r1_ok.input_requests.keys())): mcp_types.ElicitResult(
+                    action="accept", content={"reason": "approved"}
+                )
+            },
+        )
+        r2_ok = asyncio.run(
+            srv._authorize_and_elicit_device_execution(
+                ctx=ctx_r2_ok,
+                tool_name="run_commands",
+                nodes_filter="vsr1@int@dish",
+                commands=["copy running startup"],
+                confirm=True,
+            )
+        )
+        assert r2_ok["status"] == "success"
+        assert len(recorded) == 1
