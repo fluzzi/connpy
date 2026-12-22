@@ -434,6 +434,7 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
         "arista",
         "cisco",
         "eos",
+        "ios",
         "iosxe",
         "iosxr",
         "junos",

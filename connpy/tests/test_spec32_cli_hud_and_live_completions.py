@@ -1134,3 +1134,393 @@ def test_hud_mux_pure_stdlib_and_lazy_import_guardrail():
     assert importlib.import_module("connpy.configfile")._UTC is datetime.timezone.utc  # noqa: UP017
     assert completion_popup._UTC is datetime.timezone.utc  # noqa: UP017
     assert completion_cli_handler._UTC is datetime.timezone.utc  # noqa: UP017
+
+
+# =========================================================================
+# 11. SPEC-40: E2E TLS gRPC, InteractSessionMeta, Local /os Capture & CLI
+# =========================================================================
+
+
+def test_spec40_e2e_tls_grpc_cisco_sub_os_isolation(tmp_path: Path, monkeypatch):
+    import hashlib
+    import sqlite3
+
+    from connpy.cli.terminal_ui import CopilotInterface
+    from connpy.core import node
+    from connpy.services.ai_service import AIService
+    from connpy.services.completion_service import TerminalLineTracker
+
+    srv_dir = tmp_path / "srv40"
+    _make_config(srv_dir, config_section={"require_auth": True})
+    (srv_dir / "server.yaml").write_text(yaml.safe_dump({"require_auth": True}), encoding="utf-8")
+    os.chmod(srv_dir / "server.yaml", 0o600)
+    _k, _c, ca_bytes = tls.ensure_local_server_pki(str(srv_dir / "certs"))
+
+    registry = UserRegistry(str(srv_dir))
+    registry.user_service.create_user("alice", "AlicePass123!")
+    alice_dir = srv_dir / "users" / "alice"
+    _make_config(
+        alice_dir,
+        connections={
+            "n_ios": {"type": "connection", "host": "10.0.1.1", "protocol": "ssh", "unique_id": "uid-ios", "tags": {"os": "ios"}},
+            "n_xe": {"type": "connection", "host": "10.0.1.2", "protocol": "ssh", "unique_id": "uid-xe", "tags": {"os": "iosxe"}},
+            "n_xr": {"type": "connection", "host": "10.0.1.3", "protocol": "ssh", "unique_id": "uid-xr", "tags": {"os": "iosxr"}},
+            "n_nx": {"type": "connection", "host": "10.0.1.4", "protocol": "ssh", "unique_id": "uid-nx", "tags": {"os": "nxos"}},
+            "n_wc": {"type": "connection", "host": "10.0.1.5", "protocol": "ssh", "unique_id": "uid-wc", "tags": {"os": "nos_cisco"}},
+            "n_xr_ext": {"type": "connection", "host": "10.0.1.6", "protocol": "ssh", "unique_id": "uid-xre", "tags": {"os": "cisco_ios_xr"}},
+            "n_xe_ext": {"type": "connection", "host": "10.0.1.7", "protocol": "ssh", "unique_id": "uid-xee", "tags": {"os": "cisco_ios_xe"}},
+            "n_nx_ext": {"type": "connection", "host": "10.0.1.8", "protocol": "ssh", "unique_id": "uid-nxe", "tags": {"os": "cisco-nxos"}},
+            "n_bad": {"type": "connection", "host": "10.0.1.9", "protocol": "ssh", "unique_id": "uid-bad", "tags": {"os": "cisco!bad"}},
+        },
+    )
+
+    ports: list[int] = []
+    orig_srv = grpc.server
+
+    def _cap_srv(*a, **kw):
+        s = orig_srv(*a, **kw)
+        orig_add = s.add_secure_port
+        s.add_secure_port = lambda addr, creds: (ports.append(p := orig_add(addr, creds)), p)[1]
+        return s
+
+    srv_cfg = configfile(conf=str(srv_dir / "config.yaml"))
+    with patch("connpy.grpc_layer.server.grpc.server", side_effect=_cap_srv):
+        server = _build_and_start_grpc_server(srv_cfg, port=0, bind_host="127.0.0.1")
+
+    raw_ch = None
+    try:
+        creds = grpc.ssl_channel_credentials(root_certificates=ca_bytes)
+        raw_ch = grpc.secure_channel(
+            f"127.0.0.1:{ports[0]}",
+            creds,
+            options=[("grpc.enable_http_proxy", 0)],
+        )
+        tok = connpy_pb2_grpc.AuthServiceStub(raw_ch).login(
+            connpy_pb2.LoginRequest(username="alice", password="AlicePass123!"),
+            timeout=10.0,
+        ).token
+
+        class _Auth(grpc.UnaryUnaryClientInterceptor):
+            def intercept_unary_unary(self, cont, details, req):
+                md = list(details.metadata or ())
+                md.append(("authorization", f"Bearer {tok}"))
+                return cont(details._replace(metadata=md), req)
+
+        comp = CompletionStub(grpc.intercept_channel(raw_ch, _Auth()), "localhost")
+
+        # Counterexample (d): bootstrap metadata for extra Cisco token & wildcard
+        b_xre = comp.get_bootstrap(node_id="n_xr_ext", timeout=10.0)
+        assert b_xre["meta"]["os_family"] == "nos_cisco"
+        assert b_xre["meta"]["os_alias"] == "iosxr"
+        b_wc = comp.get_bootstrap(node_id="n_wc", timeout=10.0)
+        assert b_wc["meta"]["os_family"] == "nos_cisco"
+        assert b_wc["meta"]["os_alias"] == "nos_cisco"
+        b_ios = comp.get_bootstrap(node_id="n_ios", timeout=10.0)
+        assert b_ios["meta"]["os_family"] == "nos_cisco"
+        assert b_ios["meta"]["os_alias"] == "ios"
+
+        # Record across sub-OS platforms + legacy empty-alias row
+        comp.record_commands(node_id="n_ios", commands=("show e2e ios",), timeout=10.0)
+        comp.record_commands(node_id="n_xe", commands=("show e2e xe",), timeout=10.0)
+        comp.record_commands(node_id="n_xr", commands=("show e2e xr",), timeout=10.0)
+        comp.record_commands(node_id="n_nx", commands=("show e2e nx",), timeout=10.0)
+
+        alice_db = alice_dir / "command_history.db"
+        now_ms = int(time.time() * 1000)
+        conn = sqlite3.connect(str(alice_db))
+        try:
+            conn.execute(
+                "INSERT INTO command_history (node_scope, last_node_id, os_family, os_alias, protocol, cli_mode, "
+                "command, cmd_hash, use_count, first_seen_ms, last_used_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "node:uid-leg-e2e",
+                    "leg",
+                    "nos_cisco",
+                    "",
+                    "ssh",
+                    "exec",
+                    "show e2e legacy",
+                    hashlib.sha256(b"show e2e legacy").hexdigest(),
+                    1,
+                    now_ms,
+                    now_ms,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        xr_suggest = comp.suggest_commands(query="show e2e", node_id="n_xr_ext", timeout=10.0)
+        xr_cmds = {c["command"] for c in xr_suggest}
+        assert xr_cmds == {"show e2e xr", "show e2e legacy"}
+        assert "show e2e ios" not in xr_cmds and "show e2e xe" not in xr_cmds and "show e2e nx" not in xr_cmds
+
+        wc_cmds = {c["command"] for c in comp.suggest_commands(query="show e2e", node_id="n_wc", timeout=10.0)}
+        assert wc_cmds == {"show e2e ios", "show e2e xe", "show e2e xr", "show e2e nx", "show e2e legacy"}
+
+        # Snippets via TLS gRPC: extra token risk_tier & isolation
+        sn_xr = comp.upsert_snippet(
+            snippet_id="s-xr",
+            title="XR Commit",
+            command_template="commit",
+            os_family="cisco_ios_xr",
+            timeout=10.0,
+        )
+        assert sn_xr["risk_tier"] == "L1_CONFIGURE"
+        comp.upsert_snippet(snippet_id="s-nx", title="NX VPC", command_template="show vpc", os_family="nxos", timeout=10.0)
+        assert {s["snippet_id"] for s in comp.list_snippets(os_family="iosxr", timeout=10.0)} == {"s-xr"}
+        assert {s["snippet_id"] for s in comp.list_snippets(os_family="nos_cisco", timeout=10.0)} == {"s-xr", "s-nx"}
+
+        # list_history & clear_history isolation
+        assert {e["command"] for e in comp.list_history(os_family="iosxr", timeout=10.0)} == {"show e2e xr"}
+        assert comp.clear_history(os_family="iosxr", timeout=10.0) == 1
+        assert {e["command"] for e in comp.list_history(os_family="nos_cisco", timeout=10.0)} == {
+            "show e2e ios",
+            "show e2e xe",
+            "show e2e nx",
+            "show e2e legacy",
+        }
+        assert comp.clear_history(os_family="nos_cisco", timeout=10.0) == 4
+        assert comp.list_history(timeout=10.0) == []
+    finally:
+        if raw_ch is not None:
+            raw_ch.close()
+        stop_evt = server.stop(0)
+        if hasattr(stop_evt, "wait"):
+            stop_evt.wait(timeout=5.0)
+
+    # NodeServicer.interact_node session_meta.os_alias emission (Counterexample d)
+    alice_cfg = configfile(conf=str(alice_dir / "config.yaml"))
+    ns = NodeServicer(ServiceProvider(alice_cfg, mode="local", enforce_context=False))
+    node_cls = getattr(node, "cls", node)
+    expected_aliases = [
+        ("n_xr_ext", "iosxr"),
+        ("n_wc", "nos_cisco"),
+        ("n_ios", "ios"),
+        ("n_xe_ext", "iosxe"),
+        ("n_nx_ext", "nxos"),
+        ("n_bad", ""),
+    ]
+    ctx = MagicMock()
+    with (
+        patch.object(node_cls, "_connect", return_value=True),
+        patch.object(node_cls, "_setup_interact_environment"),
+        patch.object(node_cls, "_teardown_interact_environment"),
+        patch.object(node_cls, "_async_interact_loop", new=lambda *a, **k: asyncio.sleep(0)),
+        patch("asyncio.run", side_effect=lambda coro: coro.close()),
+    ):
+        for nid, exp_alias in expected_aliases:
+            frames = list(ns.interact_node(iter([connpy_pb2.InteractRequest(id=nid)]), ctx))
+            ok_frame = next(f for f in frames if f.success)
+            assert ok_frame.session_meta.os_alias == exp_alias, (nid, ok_frame.session_meta.os_alias)
+
+    # NodeStub remote session resolves extra Cisco token 'cisco_ios_xr' to 'nos_cisco'
+    monkeypatch.setenv("TERM", "xterm-256color")
+    stub_cfg = _make_config(tmp_path / "stub40", config_section={"hud_enabled": True})
+    stub_trackers: list[LiveShadowInputTracker] = []
+    stub_line_trackers: list[TerminalLineTracker] = []
+    real_live_cls = LiveShadowInputTracker
+    real_line_cls = TerminalLineTracker
+
+    def _spy_live(*a, **kw):
+        t = real_live_cls(*a, **kw)
+        stub_trackers.append(t)
+        return t
+
+    def _spy_line(*a, **kw):
+        t = real_line_cls(*a, **kw)
+        stub_line_trackers.append(t)
+        return t
+
+    stub_ns = NodeStub(MagicMock(), "host:8048", config=stub_cfg)
+    stub_ns._channel = None
+    stub_ns.stub = SimpleNamespace(
+        interact_node=lambda _it: iter([
+            connpy_pb2.InteractResponse(
+                success=True,
+                session_meta=connpy_pb2.InteractSessionMeta(
+                    os_alias="cisco_ios_xr",
+                    protocol="ssh",
+                    history_enabled=True,
+                ),
+            )
+        ]),
+        get_node_details=lambda _r: connpy_pb2.StructResponse(),
+    )
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    try:
+        fake_in = SimpleNamespace(fileno=lambda: in_r, isatty=lambda: True, encoding="utf-8")
+        fake_out = SimpleNamespace(
+            fileno=lambda: out_w,
+            write=lambda _s: len(_s),
+            flush=lambda: None,
+            isatty=lambda: True,
+            encoding="utf-8",
+            closed=False,
+        )
+        with (
+            patch.object(sys, "stdin", fake_in),
+            patch.object(sys, "stdout", fake_out),
+            patch("connpy.printer.success"),
+            patch("os.isatty", side_effect=lambda fd: fd in (in_r, out_w)),
+            patch("fcntl.ioctl", side_effect=lambda _f, _c, _a: struct.pack("HHHH", 24, 80, 0, 0)),
+            patch("termios.tcgetattr", return_value=[0] * 7),
+            patch("termios.tcsetattr"),
+            patch("tty.setraw"),
+            patch("connpy.cli.hud_mux.LiveShadowInputTracker", side_effect=_spy_live),
+            patch("connpy.services.completion_service.TerminalLineTracker", side_effect=_spy_line),
+        ):
+            stub_ns.connect_node("n_xr_ext")
+    finally:
+        for fd in (in_r, in_w, out_r, out_w):
+            with suppress(OSError):
+                os.close(fd)
+    assert stub_trackers and stub_trackers[0].os_family == "nos_cisco"
+    assert stub_line_trackers and stub_line_trackers[0].os_family == "nos_cisco"
+
+    # Local core.py _on_local_os_change("cisco_ios_xr") updates tracker & _active_os_hint for capture
+    local_dir = tmp_path / "local40"
+    local_cfg = _make_config(
+        local_dir,
+        connections={
+            "loc1": {"type": "connection", "host": "10.0.2.1", "protocol": "ssh", "unique_id": "uid-loc1", "tags": {"os": "iosxe"}},
+        },
+    )
+    n_loc = node("loc1", "10.0.2.1", protocol="ssh", unique_id="uid-loc1", tags={"os": "iosxe"}, config=local_cfg)
+    n_loc.mylog = io.BytesIO(b"RP/0# ")
+    n_loc.cmd_byte_positions = [(0, None)]
+    n_loc._completion_line_tracker = TerminalLineTracker(os_family="iosxe", protocol="ssh")
+    n_loc.child = MagicMock()
+    n_loc.child.child_fd = 1
+    n_loc._active_os_hint = "iosxe"
+    mux_loc = HudTerminalMux(
+        stdout_fd=1,
+        rows=24,
+        cols=80,
+        node_id="loc1",
+        os_alias="iosxe",
+        protocol="ssh",
+        write_fn=lambda _f, mv: len(mv),
+    )
+    mux_loc.enter()
+    try:
+        async def _run_switch(**kw):
+            kw["on_os_change"]("cisco_ios_xr")
+            return "silent_cancel", None, None
+
+        stream_loc = SimpleNamespace(
+            stdin_fd=0,
+            copilot_state={"os": "cisco_ios_xr"},
+            stop_reading=lambda: None,
+            start_reading=lambda: None,
+            reinstall_sigwinch_and_catchup=lambda: None,
+        )
+        h_loc = n_loc._build_local_copilot_handler(ai_service=AIService(None))
+        with (
+            patch.object(CopilotInterface, "run_session", side_effect=_run_switch),
+            patch("tty.setraw"),
+        ):
+            asyncio.run(
+                asyncio.wait_for(
+                    h_loc(b"RP/0# ", {"name": "loc1"}, stream_loc, 1, [(0, None)], hud_mux=mux_loc),
+                    timeout=5.0,
+                )
+            )
+        assert n_loc._completion_line_tracker.os_family == "nos_cisco"
+        assert mux_loc.tracker.os_family == "nos_cisco"
+        assert n_loc._active_os_hint == "cisco_ios_xr"
+
+        async def _noop_sleep(*_a, **_kw):
+            return None
+
+        with patch("os.write"), patch("asyncio.sleep", _noop_sleep):
+            asyncio.run(n_loc.inject_commands(["show ipv4 interface brief"], 1))
+        CompletionStoreHub.get_store(local_cfg).close(drain=True, drain_timeout=2.0)
+        captured = CompletionService(local_cfg).list_history(node_id="loc1")
+        assert len(captured) == 1
+        assert (captured[0]["os_family"], captured[0]["os_alias"]) == ("nos_cisco", "iosxr")
+        assert captured[0]["command"] == "show ipv4 interface brief"
+    finally:
+        mux_loc.leave()
+        CompletionStoreHub.evict_all(drain=True)
+
+
+def test_spec40_cli_history_snippet_cisco_os_and_tab_choices(tmp_path: Path):
+    from connpy import completion as cli_completion
+
+    cfg = _make_config(tmp_path / "cli40")
+    try:
+        svc = CompletionService(cfg)
+        svc.record_commands(os_hint="ios", commands=("show cli ios",))
+        svc.record_commands(os_hint="iosxe", commands=("show cli xe",))
+        svc.record_commands(os_hint="iosxr", commands=("show cli xr",))
+        svc.record_commands(os_hint="nxos", commands=("show cli nx",))
+        svc.upsert_snippet(snippet_id="sn-ios", title="IOS", command_template="show ip int br", os_family="ios")
+        svc.upsert_snippet(snippet_id="sn-xr", title="XR", command_template="show ipv4 int br", os_family="iosxr")
+        svc.upsert_snippet(snippet_id="sn-wc", title="WC", command_template="show version", os_family="nos_cisco")
+
+        app = SimpleNamespace(config=cfg, services=ServiceProvider(cfg, mode="local"), nodes_list=[])
+
+        def _run_json(handler_cls, ns_args):
+            buf = io.BytesIO()
+            fake_stream = SimpleNamespace(buffer=buf, flush=lambda: None, write=lambda s: buf.write(s.encode()))
+            with patch("connpy.printer.get_original_stdout", return_value=fake_stream):
+                handler_cls(app).dispatch(ns_args)
+            return json.loads(buf.getvalue().decode("utf-8").strip())
+
+        hist_xr = _run_json(
+            completion_cli_handler.HistoryHandler,
+            SimpleNamespace(history_action="list", json_output=True, query="", node="", os_family="iosxr", cli_mode="", limit=50),
+        )
+        assert [e["command"] for e in hist_xr["items"]] == ["show cli xr"]
+
+        hist_wc = _run_json(
+            completion_cli_handler.HistoryHandler,
+            SimpleNamespace(history_action="list", json_output=True, query="", node="", os_family="nos_cisco", cli_mode="", limit=50),
+        )
+        assert {e["command"] for e in hist_wc["items"]} == {"show cli ios", "show cli xe", "show cli xr", "show cli nx"}
+
+        clear_xr = _run_json(
+            completion_cli_handler.HistoryHandler,
+            SimpleNamespace(history_action="clear", json_output=True, node="", os_family="iosxr", clear_all=False, yes=True),
+        )
+        assert clear_xr["deleted_count"] == 1
+        hist_after = _run_json(
+            completion_cli_handler.HistoryHandler,
+            SimpleNamespace(history_action="list", json_output=True, query="", node="", os_family="nos_cisco", cli_mode="", limit=50),
+        )
+        assert {e["command"] for e in hist_after["items"]} == {"show cli ios", "show cli xe", "show cli nx"}
+
+        snip_xr = _run_json(
+            completion_cli_handler.SnippetHandler,
+            SimpleNamespace(snippet_action="list", json_output=True, os_family="iosxr", protocol="", folder_scope="", query=""),
+        )
+        assert {s["snippet_id"] for s in snip_xr["items"]} == {"sn-xr"}
+
+        snip_ios = _run_json(
+            completion_cli_handler.SnippetHandler,
+            SimpleNamespace(snippet_action="list", json_output=True, os_family="ios", protocol="", folder_scope="", query=""),
+        )
+        assert {s["snippet_id"] for s in snip_ios["items"]} == {"sn-ios"}
+
+        snip_wc = _run_json(
+            completion_cli_handler.SnippetHandler,
+            SimpleNamespace(snippet_action="list", json_output=True, os_family="nos_cisco", protocol="", folder_scope="", query=""),
+        )
+        assert {s["snippet_id"] for s in snip_wc["items"]} == {"sn-ios", "sn-xr", "sn-wc"}
+
+        # Shell tab-completion _os_choices includes 'ios' alongside all Cisco tokens
+        tree = cli_completion._build_tree([], [], [], {}, str(tmp_path))
+        expected_cisco_choices = {"cisco", "ios", "iosxe", "iosxr", "nos_cisco", "nxos"}
+        for words in (
+            ["history", "list", "--os", ""],
+            ["history", "search", "--os", ""],
+            ["history", "clear", "--os", ""],
+            ["snippet", "list", "--os", ""],
+            ["snippet", "add", "--os", ""],
+        ):
+            choices = set(cli_completion.resolve_completion(words, tree))
+            assert expected_cisco_choices <= choices, (words, choices)
+    finally:
+        CompletionStoreHub.evict_all(drain=True)

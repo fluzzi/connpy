@@ -566,14 +566,14 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
             return
 
         # Signal successful connection to the client with session metadata
-        from ..mcp_core.policy import normalize_os_alias
-        from ..services.completion_service import is_node_history_enabled
+        from ..services.completion_service import (
+            is_node_history_enabled,
+            normalize_completion_os_alias,
+        )
 
         n_tags = getattr(n, "tags", None)
         raw_os = n_tags.get("os", "") if isinstance(n_tags, dict) else ""
-        os_alias = normalize_os_alias(raw_os) if raw_os else ""
-        if os_alias == "unknown":
-            os_alias = ""
+        os_alias = normalize_completion_os_alias(raw_os) if raw_os else ""
         prompt_regex = (
             str(n_tags.get("prompt") or "")
             if isinstance(n_tags, dict)

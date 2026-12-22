@@ -52,7 +52,11 @@ from connpy.secret_store import (
     generate_node_unique_id,
 )
 from connpy.services.completion_service import (
+    _OS_CATALOG,
+    ALL_CISCO_COMPLETION_SCOPES,
+    CISCO_SUB_PLATFORMS,
     COMPLETION_SYNC_FILENAME,
+    COMPLETION_SYNC_SCHEMA_VERSION,
     MAX_COMPLETION_SYNC_BYTES,
     MAX_INGEST_EVENTS,
     MAX_NODE_SCOPE_HISTORY,
@@ -63,16 +67,21 @@ from connpy.services.completion_service import (
     MAX_TIMESTAMP_PAST_SKEW_MS,
     MAX_USE_COUNT,
     MAX_USER_HISTORY,
+    SYNC_CAP_PER_OS_FAMILY,
     CompletionService,
     CompletionStore,
     CompletionStoreHub,
     TerminalLineTracker,
     _hub_key,
+    _row_completion_scope,
     _StoreClosedError,
     classify_completion_risk_tier,
     enqueue_captured_commands_nowait,
     is_node_history_enabled,
+    normalize_completion_os_alias,
     parse_and_validate_sync_snapshot,
+    resolve_completion_os_family,
+    resolve_completion_os_scope,
     should_drop_command,
 )
 from connpy.services.config_service import ConfigService
@@ -1694,3 +1703,597 @@ def test_spec37_terminal_line_tracker_6wind_prompt_ignorespace_midline_symbols_a
     assert sw._last_prompt_blocked is False
     sw.on_output(b"\rPassword:\x1b(B\x1b[m ")
     assert sw._last_prompt_blocked is True
+
+
+# ---------------------------------------------------------------------------
+# 10. SPEC-40: Cisco Sub-OS Separation (ios/iosxe, iosxr, nxos) & Counterexamples
+# ---------------------------------------------------------------------------
+
+
+def test_spec40_cisco_catalog_separation_and_risk_tiers(tmp_path: Path):
+    from connpy.mcp_core import policy as mcp_policy
+
+    # Read-only policy contract preserved untouched
+    assert mcp_policy.OS_ALIAS_MAP["nos_cisco"] == "cisco"
+    assert mcp_policy.OS_ALIAS_MAP["ios"] == "cisco"
+    assert mcp_policy.resolve_os_family("cisco_ios_xr") == "unknown"
+
+    assert CISCO_SUB_PLATFORMS == frozenset({"ios", "iosxr", "nxos"})
+    assert ALL_CISCO_COMPLETION_SCOPES == frozenset({"ios", "iosxr", "nxos", "nos_cisco"})
+
+    truth_rows = [
+        ("ios", "nos_cisco", "ios", "ios"),
+        ("cisco_ios", "nos_cisco", "ios", "ios"),
+        ("cisco-ios", "nos_cisco", "ios", "ios"),
+        ("Cisco IOS", "nos_cisco", "ios", "ios"),
+        ("iosxe", "nos_cisco", "iosxe", "ios"),
+        ("ios-xe", "nos_cisco", "iosxe", "ios"),
+        ("cisco_xe", "nos_cisco", "iosxe", "ios"),
+        ("Cisco IOS-XE", "nos_cisco", "iosxe", "ios"),
+        ("cisco_ios_xe", "nos_cisco", "iosxe", "ios"),
+        ("cisco-ios-xe", "nos_cisco", "iosxe", "ios"),
+        ("cisco", "nos_cisco", "cisco", "ios"),
+        ("iosxr", "nos_cisco", "iosxr", "iosxr"),
+        ("ios-xr", "nos_cisco", "iosxr", "iosxr"),
+        ("cisco_xr", "nos_cisco", "iosxr", "iosxr"),
+        ("Cisco IOS XR", "nos_cisco", "iosxr", "iosxr"),
+        ("cisco_ios_xr", "nos_cisco", "iosxr", "iosxr"),
+        ("cisco-ios-xr", "nos_cisco", "iosxr", "iosxr"),
+        ("nxos", "nos_cisco", "nxos", "nxos"),
+        ("nx-os", "nos_cisco", "nxos", "nxos"),
+        ("cisco_nxos", "nos_cisco", "nxos", "nxos"),
+        ("Cisco NX-OS", "nos_cisco", "nxos", "nxos"),
+        ("cisco-nxos", "nos_cisco", "nxos", "nxos"),
+        ("cisco-nx-os", "nos_cisco", "nxos", "nxos"),
+        ("cisco_nx_os", "nos_cisco", "nxos", "nxos"),
+        ("nos_cisco", "nos_cisco", "nos_cisco", "nos_cisco"),
+        ("ubuntu", "linux", "linux", "linux"),
+        ("6wind", "nos_6wind", "6wind", "nos_6wind"),
+        ("junos", "nos_junos", "junos", "nos_junos"),
+        ("arista", "nos_arista", "arista", "nos_arista"),
+        ("huawei", "unknown", "huawei", "huawei"),
+        ("", "unknown", "", ""),
+        ("   ", "unknown", "", ""),
+        ("unknown", "unknown", "", "unknown"),
+        ("cisco!bad", "unknown", "", "cisco!bad"),
+    ]
+    for raw_os, exp_fam, exp_wire_alias, exp_scope in truth_rows:
+        assert resolve_completion_os_family(raw_os) == exp_fam, raw_os
+        assert normalize_completion_os_alias(raw_os) == exp_wire_alias, raw_os
+        assert resolve_completion_os_scope(raw_os) == exp_scope, raw_os
+
+    assert set(_OS_CATALOG.keys()) == {
+        "linux",
+        "nos_6wind",
+        "nos_junos",
+        "nos_arista",
+        "ios",
+        "iosxr",
+        "nxos",
+    }
+    for sub in ("ios", "iosxr", "nxos"):
+        for cmd, _desc, _mode in _OS_CATALOG[sub]:
+            assert should_drop_command(cmd) is False, (sub, cmd)
+            tier = classify_completion_risk_tier(cmd, os_family="nos_cisco")
+            assert tier in ("L0_READONLY", "L1_CONFIGURE"), (sub, cmd, tier)
+
+    cfg = _make_config(tmp_path / "cat")
+    svc = CompletionService(cfg)
+
+    for tok in ("ios", "iosxe", "cisco"):
+        exec_cmds = {
+            c["command"]
+            for c in svc.get_bootstrap(os_hint=tok, cli_mode="exec")["candidates"]
+        }
+        cfg_cmds = {
+            c["command"]
+            for c in svc.get_bootstrap(os_hint=tok, cli_mode="config")["candidates"]
+        }
+        assert {"show ip interface brief", "write memory"} <= exec_cmds
+        assert {"show ipv4 interface brief", "show isis neighbors", "show vpc", "configure"}.isdisjoint(exec_cmds)
+        assert cfg_cmds == {"end"}
+
+    xr_exec = {c["command"] for c in svc.get_bootstrap(os_hint="iosxr", cli_mode="exec")["candidates"]}
+    xr_cfg = {c["command"] for c in svc.get_bootstrap(os_hint="iosxr", cli_mode="config")["candidates"]}
+    assert {"show ipv4 interface brief", "show isis neighbors", "show platform", "configure"} <= xr_exec
+    assert {"show vlan brief", "write memory", "show vpc", "show cdp neighbors"}.isdisjoint(xr_exec)
+    assert {"commit", "commit check", "commit confirmed 60", "abort", "show configuration", "show configuration failed"} == xr_cfg
+
+    nx_exec = {c["command"] for c in svc.get_bootstrap(os_hint="nxos", cli_mode="exec")["candidates"]}
+    nx_cfg = {c["command"] for c in svc.get_bootstrap(os_hint="nxos", cli_mode="config")["candidates"]}
+    assert {"show vpc", "show port-channel summary", "show environment", "show logging last 50", "copy running-config startup-config"} <= nx_exec
+    assert {"show ipv4 interface brief", "show isis neighbors", "write memory", "show platform"}.isdisjoint(nx_exec)
+    assert nx_cfg == {"show running-config diff", "end"}
+
+    # Explicit nos_cisco returns deduplicated union
+    wc_exec_list = [c["command"] for c in svc.get_bootstrap(os_hint="nos_cisco", cli_mode="exec")["candidates"]]
+    wc_cfg_list = [c["command"] for c in svc.get_bootstrap(os_hint="nos_cisco", cli_mode="config")["candidates"]]
+    assert len(wc_exec_list) == len(set(wc_exec_list))
+    assert len(wc_cfg_list) == len(set(wc_cfg_list))
+    assert {"write memory", "show ipv4 interface brief", "show vpc"} <= set(wc_exec_list)
+    assert {"commit", "show running-config diff", "end"} <= set(wc_cfg_list)
+
+    # Non-Cisco catalogs untouched
+    assert any(c["command"] == "ip addr show" for c in svc.get_bootstrap(os_hint="linux")["candidates"])
+    assert any(c["command"] == "show state" for c in svc.get_bootstrap(os_hint="6wind")["candidates"])
+    assert any(c["command"] == "show interfaces terse" for c in svc.get_bootstrap(os_hint="junos")["candidates"])
+    assert any(c["command"] == "show mlag" for c in svc.get_bootstrap(os_hint="arista")["candidates"])
+
+    # Counterexample (b): extra Cisco tokens risk-tier & TerminalLineTracker
+    sn = svc.upsert_snippet(
+        title="XR Commit",
+        command_template="commit",
+        os_family="cisco_ios_xr",
+    )
+    assert sn["os_family"] == "cisco_ios_xr"
+    assert sn["risk_tier"] == "L1_CONFIGURE"
+    assert classify_completion_risk_tier("configure", os_family="cisco-nxos") == "L1_CONFIGURE"
+    assert classify_completion_risk_tier("commit", os_family="cisco_ios_xr") == "L1_CONFIGURE"
+    assert classify_completion_risk_tier("configure terminal", os_family="cisco_ios_xe") == "L1_CONFIGURE"
+
+    tr_xr = TerminalLineTracker(os_family="cisco_ios_xr")
+    assert tr_xr.os_family == "nos_cisco"
+    assert tr_xr._effective_os_family() == "nos_cisco"
+    tr_nx = TerminalLineTracker(os_family="cisco-nx-os")
+    assert tr_nx.os_family == "nos_cisco"
+    tr_cfg = TerminalLineTracker(os_family="unknown")
+    tr_cfg.configure(os_family="cisco_nx_os")
+    assert tr_cfg.os_family == "nos_cisco"
+
+    # Store record_commands upgrades ('unknown', 'cisco_ios_xr') -> ('nos_cisco', 'iosxr') and creates index
+    store = CompletionStoreHub.get_store(cfg)
+    store.record_commands(
+        meta={
+            "node_scope": "node:uid-direct",
+            "os_family": "unknown",
+            "os_alias": "cisco_ios_xr",
+            "protocol": "ssh",
+            "history_enabled": True,
+        },
+        node_id="xr-direct",
+        items=[("commit", "config", int(time.time() * 1000))],
+    )
+    conn = sqlite3.connect(str(tmp_path / "cat" / COMMAND_HISTORY_DB_FILENAME))
+    try:
+        idx_names = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='command_history'"
+            ).fetchall()
+        }
+        assert "idx_cmd_hist_os_alias_mode" in idx_names
+        row = conn.execute("SELECT os_family, os_alias FROM command_history").fetchone()
+        assert row == ("nos_cisco", "iosxr")
+        conn.execute("UPDATE command_history SET os_family='unknown', os_alias='cisco_ios_xr'")
+        conn.commit()
+    finally:
+        conn.close()
+    hist_risk = svc.list_history(os_family="iosxr")
+    assert len(hist_risk) == 1
+    assert hist_risk[0]["risk_tier"] == "L1_CONFIGURE"
+
+
+def test_spec40_os_history_and_snippet_isolation_with_legacy_rows(tmp_path: Path):
+    cfg = _make_config(
+        tmp_path / "iso",
+        connections={
+            "ios_n": {"type": "connection", "host": "10.0.0.1", "unique_id": "uid-ios", "tags": {"os": "ios"}},
+            "xe_n": {"type": "connection", "host": "10.0.0.2", "unique_id": "uid-xe", "tags": {"os": "iosxe"}},
+            "c_n": {"type": "connection", "host": "10.0.0.3", "unique_id": "uid-c", "tags": {"os": "cisco"}},
+            "xr_n": {"type": "connection", "host": "10.0.0.4", "unique_id": "uid-xr", "tags": {"os": "iosxr"}},
+            "xr_n2": {"type": "connection", "host": "10.0.0.5", "unique_id": "uid-xr2", "tags": {"os": "cisco_ios_xr"}},
+            "nx_n": {"type": "connection", "host": "10.0.0.6", "unique_id": "uid-nx", "tags": {"os": "nxos"}},
+            "wc_n": {"type": "connection", "host": "10.0.0.7", "unique_id": "uid-wc", "tags": {"os": "nos_cisco"}},
+            "lx_n": {"type": "connection", "host": "10.0.0.8", "unique_id": "uid-lx", "tags": {"os": "linux"}},
+            "hw_n1": {"type": "connection", "host": "10.0.0.9", "unique_id": "uid-hw1", "tags": {"os": "huawei"}},
+            "hw_n2": {"type": "connection", "host": "10.0.0.10", "unique_id": "uid-hw2", "tags": {"os": "huawei"}},
+        },
+    )
+    svc = CompletionService(cfg)
+    svc.record_commands(node_id="ios_n", commands=["show ios-only cmd"])
+    svc.record_commands(node_id="xe_n", commands=["show xe-only cmd"])
+    svc.record_commands(node_id="xr_n", commands=["show xr-only cmd"])
+    svc.record_commands(node_id="xr_n2", commands=["show shared xr legacy"])
+    svc.record_commands(node_id="nx_n", commands=["show nx-only cmd"])
+    svc.record_commands(node_id="lx_n", commands=["show lx-only cmd"])
+    svc.record_commands(node_id="hw_n1", commands=["show huawei-only cmd"])
+
+    # Insert high-use legacy (os_family='nos_cisco', os_alias='') rows directly in SQLite
+    now_ms = int(time.time() * 1000)
+    db_path = tmp_path / "iso" / COMMAND_HISTORY_DB_FILENAME
+    conn = sqlite3.connect(str(db_path))
+    try:
+        for cmd in ("show legacy-only cisco", "show shared xr legacy"):
+            conn.execute(
+                "INSERT INTO command_history (node_scope, last_node_id, os_family, os_alias, protocol, cli_mode, "
+                "command, cmd_hash, use_count, first_seen_ms, last_used_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "node:uid-legacy",
+                    "leg1",
+                    "nos_cisco",
+                    "",
+                    "ssh",
+                    "exec",
+                    cmd,
+                    hashlib.sha256(cmd.encode("utf-8")).hexdigest(),
+                    500_000,
+                    now_ms,
+                    now_ms,
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    def _os_hist_map(node_id: str) -> dict[str, dict[str, Any]]:
+        cands = svc.get_bootstrap(node_id=node_id, max_candidates=500)["candidates"]
+        return {c["command"]: c for c in cands if c["source"] == "os_history"}
+
+    c_hist = _os_hist_map("c_n")
+    assert {"show ios-only cmd", "show xe-only cmd"} <= set(c_hist)
+    assert {"show xr-only cmd", "show nx-only cmd", "show lx-only cmd", "show huawei-only cmd"}.isdisjoint(c_hist)
+
+    ios_hist = _os_hist_map("ios_n")
+    assert "show xe-only cmd" in ios_hist
+    assert {"show xr-only cmd", "show nx-only cmd", "show lx-only cmd", "show huawei-only cmd"}.isdisjoint(ios_hist)
+
+    xr_hist = _os_hist_map("xr_n")
+    assert {"show ios-only cmd", "show xe-only cmd", "show nx-only cmd", "show lx-only cmd", "show huawei-only cmd"}.isdisjoint(xr_hist)
+    # Colliding command retains exact iosxr use_count=1 and score >= 300.0 (never legacy 500_000)
+    assert xr_hist["show shared xr legacy"]["use_count"] == 1
+    assert xr_hist["show shared xr legacy"]["score"] >= 300.0
+    # Legacy-only command strictly bounded in [200.0, 299.0]
+    leg_score = xr_hist["show legacy-only cisco"]["score"]
+    assert 200.0 <= leg_score <= 299.0
+    leg_exact = svc.suggest_commands(query="show legacy-only cisco", node_id="xr_n")
+    assert leg_exact[0]["command"] == "show legacy-only cisco"
+    assert 200.0 <= leg_exact[0]["score"] <= 299.0
+
+    nx_hist = _os_hist_map("nx_n")
+    assert 200.0 <= nx_hist["show legacy-only cisco"]["score"] <= 299.0
+    assert {"show ios-only cmd", "show xe-only cmd", "show xr-only cmd", "show lx-only cmd", "show huawei-only cmd"}.isdisjoint(nx_hist)
+
+    wc_hist = _os_hist_map("wc_n")
+    assert {
+        "show ios-only cmd",
+        "show xe-only cmd",
+        "show xr-only cmd",
+        "show nx-only cmd",
+        "show legacy-only cisco",
+    } <= set(wc_hist)
+    assert all(wc_hist[k]["score"] >= 300.0 for k in ("show ios-only cmd", "show xr-only cmd", "show nx-only cmd", "show legacy-only cisco"))
+    assert {"show lx-only cmd", "show huawei-only cmd"}.isdisjoint(wc_hist)
+
+    hw_hist = _os_hist_map("hw_n2")
+    assert "show huawei-only cmd" in hw_hist
+    assert {"show ios-only cmd", "show xr-only cmd", "show nx-only cmd", "show lx-only cmd"}.isdisjoint(hw_hist)
+
+    # Snippet Tier-2 and list_snippets() isolation
+    for sid, sos in (
+        ("sn-global", ""),
+        ("sn-ios", "ios"),
+        ("sn-xe", "iosxe"),
+        ("sn-xr", "iosxr"),
+        ("sn-nx", "nxos"),
+        ("sn-wc", "nos_cisco"),
+        ("sn-lx", "linux"),
+    ):
+        svc.upsert_snippet(snippet_id=sid, title=sid, command_template=f"show {sid}", os_family=sos)
+
+    def _snip_ids_in_boot(node_id: str) -> set[str]:
+        return {
+            c["snippet_id"]
+            for c in svc.get_bootstrap(node_id=node_id, max_candidates=500)["candidates"]
+            if c["source"] == "snippet"
+        }
+
+    assert _snip_ids_in_boot("ios_n") == {"sn-global", "sn-ios", "sn-xe", "sn-wc"}
+    assert _snip_ids_in_boot("xr_n") == {"sn-global", "sn-xr", "sn-wc"}
+    assert _snip_ids_in_boot("nx_n") == {"sn-global", "sn-nx", "sn-wc"}
+    assert _snip_ids_in_boot("wc_n") == {"sn-global", "sn-ios", "sn-xe", "sn-xr", "sn-nx", "sn-wc"}
+
+    assert {s["snippet_id"] for s in svc.list_snippets()} == {
+        "sn-global", "sn-ios", "sn-xe", "sn-xr", "sn-nx", "sn-wc", "sn-lx"
+    }
+    assert {s["snippet_id"] for s in svc.list_snippets(os_family="iosxr")} == {"sn-xr"}
+    assert {s["snippet_id"] for s in svc.list_snippets(os_family="ios")} == {"sn-ios", "sn-xe"}
+    assert {s["snippet_id"] for s in svc.list_snippets(os_family="nxos")} == {"sn-nx"}
+    assert {s["snippet_id"] for s in svc.list_snippets(os_family="nos_cisco")} == {
+        "sn-ios", "sn-xe", "sn-xr", "sn-nx", "sn-wc"
+    }
+    assert svc.list_snippets(os_family="cisco!bad") == []
+
+
+def test_spec40_history_list_clear_pagination_rollback_and_sync_fairness(tmp_path: Path):
+    # 1. Pagination counterexample: 60 newer iosxe + 5 older iosxr
+    cfg_pag = _make_config(tmp_path / "pag")
+    svc_pag = CompletionService(cfg_pag)
+    now_ms = int(time.time() * 1000)
+    svc_pag.record_commands(
+        os_hint="iosxr",
+        entries=[(f"show xr-old-{i}", "exec", now_ms - 10_000 - i) for i in range(5)],
+    )
+    svc_pag.record_commands(
+        os_hint="iosxe",
+        entries=[(f"show xe-new-{i}", "exec", now_ms - i) for i in range(60)],
+    )
+    xr_list = svc_pag.list_history(os_family="iosxr", limit=10)
+    assert len(xr_list) == 5
+    assert {e["command"] for e in xr_list} == {f"show xr-old-{i}" for i in range(5)}
+
+    # 2. Destructive clear_history, invalid syntax guard & 0-match COMMIT closure
+    with pytest.raises(InvalidConfigurationError):
+        svc_pag.clear_history(os_family="   ")
+    svc_pag.record_commands(os_hint="ios", commands=["show ios-keep"])
+    svc_pag.record_commands(os_hint="nxos", commands=["show nx-keep"])
+    svc_pag.record_commands(os_hint="linux", commands=["ip addr show"])
+    svc_pag.record_commands(os_hint="unknown", commands=["show unk-keep"])
+    svc_pag.record_commands(os_hint="huawei", commands=["display version"])
+    db_pag = tmp_path / "pag" / COMMAND_HISTORY_DB_FILENAME
+    conn_p = sqlite3.connect(str(db_pag))
+    try:
+        conn_p.execute(
+            "INSERT INTO command_history (node_scope, last_node_id, os_family, os_alias, protocol, cli_mode, "
+            "command, cmd_hash, use_count, first_seen_ms, last_used_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "node:uid-leg-p",
+                "legp",
+                "nos_cisco",
+                "",
+                "ssh",
+                "exec",
+                "show legacy-keep",
+                hashlib.sha256(b"show legacy-keep").hexdigest(),
+                1,
+                now_ms,
+                now_ms,
+            ),
+        )
+        conn_p.commit()
+    finally:
+        conn_p.close()
+
+    assert svc_pag.list_history(os_family="cisco!bad") == []
+    assert svc_pag.clear_history(os_family="cisco!bad") == 0
+    store_pag = CompletionStoreHub.get_store(cfg_pag)
+    assert store_pag._conn is not None
+    assert store_pag._conn.in_transaction is False
+    assert any(e["command"] == "show unk-keep" for e in svc_pag.list_history(limit=200))
+
+    assert svc_pag.clear_history(os_family="iosxr") == 5
+    after_xr = {e["command"] for e in svc_pag.list_history(limit=200)}
+    assert {"show ios-keep", "show nx-keep", "ip addr show", "show unk-keep", "display version", "show legacy-keep"} <= after_xr
+    assert all(not c.startswith("show xr-old-") for c in after_xr)
+
+    cleared_wc = svc_pag.clear_history(os_family="nos_cisco")
+    assert cleared_wc == 63  # 60 iosxe + 1 ios + 1 nxos + 1 legacy ('nos_cisco', '')
+    after_wc = {e["command"] for e in svc_pag.list_history(limit=200)}
+    assert after_wc == {"ip addr show", "show unk-keep", "display version"}
+
+    # 3. Multi-chunk rollback counterexample (>550 iosxr rows, fault on 2nd delete chunk)
+    cfg_rb = _make_config(tmp_path / "rb")
+    store_rb = CompletionStoreHub.get_store(cfg_rb)
+    with store_rb._db_lock:
+        rc = store_rb._ensure_conn_locked(create=True)
+        assert rc is not None
+        bulk = []
+        for i in range(560):
+            cmd = f"show xr-chunk-{i}"
+            sc = f"node:xr-rb-{i // 200}"
+            bulk.append((sc, "xr", "nos_cisco", "iosxr", "ssh", "exec", cmd, hashlib.sha256(cmd.encode()).hexdigest(), 1, now_ms, now_ms))
+        for i in range(2):
+            cmd = f"show nx-rb-{i}"
+            bulk.append(("node:nx-rb", "nx", "nos_cisco", "nxos", "ssh", "exec", cmd, hashlib.sha256(cmd.encode()).hexdigest(), 1, now_ms, now_ms))
+        rc.execute("BEGIN IMMEDIATE")
+        rc.executemany(
+            "INSERT INTO command_history (node_scope, last_node_id, os_family, os_alias, protocol, cli_mode, "
+            "command, cmd_hash, use_count, first_seen_ms, last_used_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            bulk,
+        )
+        rc.execute("COMMIT")
+
+    delete_calls = [0]
+
+    class _FaultyConnProxy:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, params=()):
+            if sql.startswith("DELETE FROM command_history WHERE id IN ("):
+                delete_calls[0] += 1
+                if delete_calls[0] == 2:
+                    raise sqlite3.OperationalError("injected chunk fault")
+            return self._inner.execute(sql, params)
+
+    real_rb_conn = store_rb._conn
+    assert real_rb_conn is not None
+    with (
+        patch.object(store_rb, "_conn", _FaultyConnProxy(real_rb_conn)),
+        pytest.raises(sqlite3.OperationalError, match="injected chunk fault"),
+    ):
+        store_rb.clear_history(os_family="iosxr")
+    assert delete_calls[0] == 2
+    assert real_rb_conn.in_transaction is False
+    assert real_rb_conn.execute("SELECT COUNT(*) FROM command_history").fetchone()[0] == 562
+
+    # 4. Coupled (os_family, os_alias) cross-family retag & stale merge counterexample (c)
+    cfg_retag = _make_config(
+        tmp_path / "retag",
+        connections={"x1": {"type": "connection", "host": "10.0.0.50", "unique_id": "uid-x", "tags": {"os": "iosxe"}}},
+    )
+    svc_rt = CompletionService(cfg_retag)
+    t1 = now_ms - 60_000
+    t2 = now_ms - 10_000
+    svc_rt.record_commands(node_id="x1", entries=[("show retag test", "exec", t1)])
+    # Retag node:uid-x to huawei at t2 > t1
+    svc_rt.record_commands(node_id="x1", os_hint="huawei", entries=[("show retag test", "exec", t2)])
+    rt_row = svc_rt.list_history(node_id="x1")[0]
+    assert (rt_row["os_family"], rt_row["os_alias"]) == ("unknown", "huawei")
+
+    # Merge stale iosxe snapshot (t1 < t2): MUST NOT produce hybrid ('nos_cisco', 'huawei')
+    stale_snap = parse_and_validate_sync_snapshot(
+        json.dumps({
+            "schema_version": 1,
+            "top_history": [{
+                "node_scope": "node:uid-x",
+                "last_node_id": "x1",
+                "os_family": "nos_cisco",
+                "os_alias": "iosxe",
+                "protocol": "ssh",
+                "cli_mode": "exec",
+                "command": "show retag test",
+                "cmd_hash": hashlib.sha256(b"show retag test").hexdigest(),
+                "use_count": 5,
+                "first_seen_ms": t1,
+                "last_used_ms": t1,
+            }],
+            "snippets": [],
+        })
+    )
+    CompletionStoreHub.merge_sync_snapshot(cfg_retag, stale_snap)
+    rt_after = svc_rt.list_history(node_id="x1")[0]
+    assert (rt_after["os_family"], rt_after["os_alias"]) == ("unknown", "huawei")
+
+    # Legacy ('nos_cisco', '') heals cleanly on older same-family snapshot backfill; populated alias resists empty-alias downgrade
+    store_rt = CompletionStoreHub.get_store(cfg_retag)
+    with store_rt._db_lock:
+        c_rt = store_rt._ensure_conn_locked(create=True)
+        assert c_rt is not None
+        c_rt.execute("BEGIN IMMEDIATE")
+        c_rt.execute(
+            "INSERT INTO command_history (node_scope, last_node_id, os_family, os_alias, protocol, cli_mode, "
+            "command, cmd_hash, use_count, first_seen_ms, last_used_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("node:uid-leg", "l1", "nos_cisco", "", "ssh", "exec", "show heal me", hashlib.sha256(b"show heal me").hexdigest(), 1, t2, t2),
+        )
+        c_rt.execute(
+            "INSERT INTO command_history (node_scope, last_node_id, os_family, os_alias, protocol, cli_mode, "
+            "command, cmd_hash, use_count, first_seen_ms, last_used_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("node:uid-nodown", "n1", "nos_cisco", "iosxr", "ssh", "exec", "show keep alias", hashlib.sha256(b"show keep alias").hexdigest(), 1, t1, t1),
+        )
+        c_rt.execute("COMMIT")
+    heal_snap = parse_and_validate_sync_snapshot(
+        json.dumps({
+            "schema_version": 1,
+            "top_history": [
+                {
+                    "node_scope": "node:uid-leg",
+                    "last_node_id": "l1",
+                    "os_family": "nos_cisco",
+                    "os_alias": "iosxr",
+                    "protocol": "ssh",
+                    "cli_mode": "exec",
+                    "command": "show heal me",
+                    "cmd_hash": hashlib.sha256(b"show heal me").hexdigest(),
+                    "use_count": 1,
+                    "first_seen_ms": t1,
+                    "last_used_ms": t1,
+                },
+                {
+                    "node_scope": "node:uid-nodown",
+                    "last_node_id": "n1",
+                    "os_family": "nos_cisco",
+                    "os_alias": "",
+                    "protocol": "ssh",
+                    "cli_mode": "exec",
+                    "command": "show keep alias",
+                    "cmd_hash": hashlib.sha256(b"show keep alias").hexdigest(),
+                    "use_count": 1,
+                    "first_seen_ms": t2,
+                    "last_used_ms": t2,
+                },
+            ],
+            "snippets": [],
+        })
+    )
+    CompletionStoreHub.merge_sync_snapshot(cfg_retag, heal_snap)
+    by_cmd_rt = {e["command"]: (e["os_family"], e["os_alias"]) for e in svc_rt.list_history(limit=20)}
+    assert by_cmd_rt["show heal me"] == ("nos_cisco", "iosxr")
+    assert by_cmd_rt["show keep alias"] == ("nos_cisco", "iosxr")
+
+    # 5. 2-Scope SYNC_CAP_PER_OS_FAMILY=40 fairness & verbatim round-trip counterexample (a)
+    cfg_sync = _make_config(
+        tmp_path / "sync_fair",
+        connections={
+            "xe1": {"type": "connection", "host": "10.1.0.1", "unique_id": "uid-xe1", "tags": {"os": "iosxe"}},
+            "xe2": {"type": "connection", "host": "10.1.0.2", "unique_id": "uid-xe2", "tags": {"os": "iosxe"}},
+            "xr1": {"type": "connection", "host": "10.1.0.3", "unique_id": "uid-xr1", "tags": {"os": "iosxr"}},
+            "nx1": {"type": "connection", "host": "10.1.0.4", "unique_id": "uid-nx1", "tags": {"os": "nxos"}},
+            "wc1": {"type": "connection", "host": "10.1.0.5", "unique_id": "uid-wc1", "tags": {"os": "nos_cisco"}},
+            "ios1": {"type": "connection", "host": "10.1.0.6", "unique_id": "uid-ios1", "tags": {"os": "ios"}},
+        },
+    )
+    svc_sync = CompletionService(cfg_sync)
+    svc_sync.record_commands(node_id="xe1", commands=[f"show xe1 cmd {i}" for i in range(25)])
+    svc_sync.record_commands(node_id="xe2", commands=[f"show xe2 cmd {i}" for i in range(20)])
+    svc_sync.record_commands(node_id="xr1", commands=[f"show xr1 cmd {i}" for i in range(15)])
+    svc_sync.record_commands(node_id="nx1", commands=[f"show nx1 cmd {i}" for i in range(15)])
+    svc_sync.record_commands(node_id="wc1", commands=["show wc cmd"], os_hint="nos_cisco")
+    # Record twice so ios1 outranks iosxe entries inside the shared 'ios' cap of 40
+    svc_sync.record_commands(node_id="ios1", commands=["show ios cmd", "show ios cmd"], os_hint="ios")
+    svc_sync.upsert_snippet(snippet_id="sn-wc-sync", title="WC", command_template="show version", os_family="nos_cisco")
+
+    raw_snap = CompletionStoreHub.export_sync_snapshot_bytes(cfg_sync)
+    assert raw_snap is not None
+    parsed_snap = parse_and_validate_sync_snapshot(raw_snap)
+    assert parsed_snap["schema_version"] == COMPLETION_SYNC_SCHEMA_VERSION == 1
+
+    scope_counts: dict[str, int] = {}
+    for entry in parsed_snap["top_history"]:
+        sk = _row_completion_scope(entry["os_family"], entry["os_alias"])
+        scope_counts[sk] = scope_counts.get(sk, 0) + 1
+    assert scope_counts["ios"] == SYNC_CAP_PER_OS_FAMILY
+    assert scope_counts["iosxr"] == 15
+    assert scope_counts["nxos"] == 15
+    assert scope_counts["nos_cisco"] == 1
+
+    aliases_by_cmd = {e["command"]: e["os_alias"] for e in parsed_snap["top_history"]}
+    assert aliases_by_cmd["show wc cmd"] == "nos_cisco"
+    assert aliases_by_cmd["show ios cmd"] == "ios"
+    assert parsed_snap["snippets"][0]["os_family"] == "nos_cisco"
+
+    cfg_dst = _make_config(tmp_path / "sync_dst")
+    CompletionStoreHub.merge_sync_snapshot(cfg_dst, parsed_snap)
+    svc_dst = CompletionService(cfg_dst)
+    dst_aliases = {e["command"]: e["os_alias"] for e in svc_dst.list_history(limit=200)}
+    assert dst_aliases["show wc cmd"] == "nos_cisco"
+    assert dst_aliases["show ios cmd"] == "ios"
+    assert svc_dst.list_snippets()[0]["os_family"] == "nos_cisco"
+
+    # parse_and_validate_sync_snapshot upgrades unknown+cisco_ios_xr family while preserving unknown+huawei
+    mixed_snap = parse_and_validate_sync_snapshot(
+        json.dumps({
+            "schema_version": 1,
+            "top_history": [
+                {
+                    "node_scope": "node:u1",
+                    "last_node_id": "u1",
+                    "os_family": "unknown",
+                    "os_alias": "cisco_ios_xr",
+                    "protocol": "ssh",
+                    "cli_mode": "exec",
+                    "command": "show platform",
+                    "cmd_hash": hashlib.sha256(b"show platform").hexdigest(),
+                    "use_count": 1,
+                    "first_seen_ms": now_ms,
+                    "last_used_ms": now_ms,
+                },
+                {
+                    "node_scope": "node:u2",
+                    "last_node_id": "u2",
+                    "os_family": "unknown",
+                    "os_alias": "huawei",
+                    "protocol": "ssh",
+                    "cli_mode": "exec",
+                    "command": "display version",
+                    "cmd_hash": hashlib.sha256(b"display version").hexdigest(),
+                    "use_count": 1,
+                    "first_seen_ms": now_ms,
+                    "last_used_ms": now_ms,
+                },
+            ],
+            "snippets": [],
+        })
+    )
+    by_cmd_mixed = {e["command"]: (e["os_family"], e["os_alias"]) for e in mixed_snap["top_history"]}
+    assert by_cmd_mixed["show platform"] == ("nos_cisco", "cisco_ios_xr")
+    assert by_cmd_mixed["display version"] == ("unknown", "huawei")

@@ -2894,9 +2894,9 @@ class node:
                 TerminalLineTracker,
                 classify_completion_risk_tier,
                 enqueue_captured_commands_nowait,
+                resolve_completion_os_family,
                 should_drop_command,
             )
-            from .utils import resolve_os_family
 
             _node_tags = getattr(self, "tags", None)
             _prompt_re_str = (
@@ -2909,6 +2909,7 @@ class node:
                 if isinstance(_node_tags, dict)
                 else ""
             )
+            self._active_os_hint = _os_hint
             _eff_proto = str(getattr(self, "_orig_protocol", None) or getattr(self, "protocol", "ssh") or "ssh")
             _session_known_secrets = collect_node_known_secrets(
                 str(getattr(self, "unique", "") or ""),
@@ -2926,7 +2927,7 @@ class node:
             if not use_hud:
                 _non_hud_tracker = LiveShadowInputTracker(
                     protocol=_eff_proto,
-                    os_family=resolve_os_family(_os_hint),
+                    os_family=resolve_completion_os_family(_os_hint),
                     child_fd=child_fd,
                 )
 
@@ -3407,7 +3408,7 @@ class node:
                                     node_id=str(getattr(self, "unique", "") or ""),
                                     node_unique_id=str(getattr(self, "unique_id", "") or ""),
                                     entries=captured_cmds,
-                                    os_hint=_os_hint,
+                                    os_hint=str(getattr(self, "_active_os_hint", "") or _os_hint),
                                     protocol=_eff_proto,
                                     incognito=bool(getattr(self, "incognito", False)),
                                     tags=getattr(self, "tags", None),
@@ -3590,7 +3591,11 @@ class node:
             # Hook 2: Enqueue injected Copilot command (zero disk I/O, catch-all)
             if cmd != slc:
                 _inj_tags = getattr(self, "tags", None)
-                _inj_os = str(_inj_tags.get("os") or "") if isinstance(_inj_tags, dict) else ""
+                _inj_os = str(
+                    getattr(self, "_active_os_hint", "")
+                    or (_inj_tags.get("os") if isinstance(_inj_tags, dict) else "")
+                    or ""
+                )
                 _inj_proto = str(getattr(self, "_orig_protocol", None) or getattr(self, "protocol", "ssh") or "ssh")
                 if not getattr(self, "incognito", False):
                     from .services.completion_service import (
@@ -3636,9 +3641,11 @@ class node:
                             ):
                                 _eff_inj_fam = _lt_inj._effective_os_family()
                             else:
-                                from .utils import resolve_os_family
+                                from .services.completion_service import (
+                                    resolve_completion_os_family,
+                                )
 
-                                _eff_inj_fam = resolve_os_family(_inj_os)
+                                _eff_inj_fam = resolve_completion_os_family(_inj_os)
                             _inj_rtier = classify_completion_risk_tier(
                                 _clean_inj, os_family=_eff_inj_fam
                             )
@@ -3727,14 +3734,16 @@ class node:
             hud_mux = None
             try:
                 if hud_ok and stdout_fd is not None and compiled_hk is not None:
-                    from .utils import resolve_os_family
+                    from .services.completion_service import (
+                        resolve_completion_os_family,
+                    )
 
                     tags_dict = self.tags if isinstance(self.tags, dict) else {}
                     raw_os = str(tags_dict.get("os") or "")
                     eff_proto = str(getattr(self, "_orig_protocol", None) or getattr(self, "protocol", "ssh") or "ssh")
                     cache = BootstrapCache()
                     tracker = LiveShadowInputTracker(
-                        protocol=eff_proto, os_family=resolve_os_family(raw_os)
+                        protocol=eff_proto, os_family=resolve_completion_os_family(raw_os)
                     )
                     self._hud_os_refresh_lock = threading.Lock()
                     self._hud_os_refresh_seq = [0]
@@ -3790,7 +3799,7 @@ class node:
                                     meta = res.get("meta") or {}
                                     if meta.get("os_family"):
                                         with hud_mux._lock:
-                                            tracker.os_family = resolve_os_family(
+                                            tracker.os_family = resolve_completion_os_family(
                                                 str(meta["os_family"])
                                             )
                                     if meta.get("os_alias"):
@@ -3960,7 +3969,9 @@ class node:
                             count_captured_command_blocks,
                             format_insert_without_enter,
                         )
-                        from .utils import resolve_os_family
+                        from .services.completion_service import (
+                            resolve_completion_os_family,
+                        )
 
                         os_refresh_lock = getattr(self, "_hud_os_refresh_lock", None)
                         if os_refresh_lock is None:
@@ -3975,7 +3986,8 @@ class node:
                             clean_os = sanitize_hud_text(new_os).strip()
                             if not clean_os:
                                 return
-                            resolved_fam = resolve_os_family(clean_os)
+                            resolved_fam = resolve_completion_os_family(clean_os)
+                            self._active_os_hint = clean_os
                             node_info["os"] = clean_os
                             lt = getattr(self, "_completion_line_tracker", None)
                             if lt is not None:
@@ -4025,7 +4037,7 @@ class node:
                                             )
                                             meta = res.get("meta") or {}
                                             with hud_mux._lock:
-                                                hud_mux.tracker.os_family = resolve_os_family(
+                                                hud_mux.tracker.os_family = resolve_completion_os_family(
                                                     str(meta.get("os_family") or os_hint)
                                                 )
                                             hud_mux.set_session_meta(
@@ -4161,7 +4173,8 @@ class node:
                                     str(interface.session_state["os"])
                                 ).strip()
                                 if os_val:
-                                    resolved_os_val = resolve_os_family(os_val)
+                                    resolved_os_val = resolve_completion_os_family(os_val)
+                                    self._active_os_hint = os_val
                                     lt_fin = getattr(self, "_completion_line_tracker", None)
                                     if lt_fin is not None:
                                         if callable(getattr(lt_fin, "configure", None)):
