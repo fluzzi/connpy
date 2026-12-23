@@ -689,6 +689,21 @@ class NodeStub:
                 tty.setraw(sys.stdin.fileno())
             if callable(reinstall_signals_cb):
                 reinstall_signals_cb()
+            elif (
+                use_hud_micro
+                and str(getattr(hud_mux, "protocol", "") or "").strip().lower() == "mosh"
+            ):
+                cur_pty_r = (
+                    hud_mux.rows
+                    if hud_mux.dormant_small_tty
+                    else max(1, hud_mux.rows - 1)
+                )
+                cur_pty_c = hud_mux.cols
+                if cur_pty_r >= 1 and cur_pty_c >= 1:
+                    request_queue.put(
+                        connpy_pb2.InteractRequest(cols=cur_pty_c, rows=cur_pty_r)
+                    )
+                    _pulse()
             resume_generator()
 
     def _run_interactive_session(
@@ -718,6 +733,8 @@ class NodeStub:
         from ..auth_token_store import _is_mock_obj
         from ..auth_utils import is_enc_v2_blob, is_rsa_blob
         from ..cli.hud_mux import (
+            MIN_HUD_COLS,
+            MIN_HUD_ROWS,
             WINCH_DEBOUNCE_SECONDS,
             BootstrapCache,
             HudHotkeyScanner,
@@ -839,6 +856,7 @@ class NodeStub:
         os_refresh_seq = [0]
         line_tracker_lock = threading.Lock()
         hud_mux = None
+        init_proto = ""
         hotkey_scanner = None
         bootstrap_cache = None
         live_tracker = None
@@ -952,6 +970,7 @@ class NodeStub:
         init_pty_rows = max(1, init_rows - 1) if hud_mux is not None else init_rows
         init_pty_cols = init_cols
         last_sent_pty_size = [(init_pty_rows, init_pty_cols)]
+        active_session_proto = [init_proto.lower() if hud_mux is not None else ""]
 
         def _drain_sig_wake() -> bool:
             if sig_wake_r < 0:
@@ -984,9 +1003,19 @@ class NodeStub:
                 pty_r, pty_c = hud_mux.on_terminal_resize(cur_r, cur_c)
             else:
                 pty_r, pty_c = cur_r, cur_c
+            queued = False
             if (pty_r, pty_c) != last_sent_pty_size[0]:
                 last_sent_pty_size[0] = (pty_r, pty_c)
                 request_queue.put(connpy_pb2.InteractRequest(cols=pty_c, rows=pty_r))
+                queued = True
+            if hud_mux is not None and not sftp and active_session_proto[0] == "mosh":
+                cur_pty_r, cur_pty_c = last_sent_pty_size[0]
+                if cur_pty_r >= 1 and cur_pty_c >= 1:
+                    request_queue.put(
+                        connpy_pb2.InteractRequest(cols=cur_pty_c, rows=cur_pty_r)
+                    )
+                    queued = True
+            if queued:
                 _pulse_wake()
 
         def _handle_remote_input_events(events):
@@ -1103,6 +1132,7 @@ class NodeStub:
                         rows=init_pty_rows,
                         connection_params_json=params_json,
                         incognito=bool(incognito),
+                        hud_active=bool(hud_mux is not None and not sftp),
                     )
                 else:
                     yield connpy_pb2.InteractRequest(
@@ -1112,6 +1142,7 @@ class NodeStub:
                         cols=init_pty_cols,
                         rows=init_pty_rows,
                         incognito=bool(incognito),
+                        hud_active=bool(hud_mux is not None and not sftp),
                     )
 
                 winch_deadline: float | None = None
@@ -1355,8 +1386,23 @@ class NodeStub:
                         printer.success(conn_msg)
                         pause_stdin[0] = False
                         tty.setraw(stdin_fd)
+                        sm_dict = self.last_session_meta or {}
+                        eff_session_proto = (
+                            "sftp"
+                            if sftp
+                            else str(
+                                sm_dict.get("protocol")
+                                or (hud_mux.protocol if hud_mux is not None else "")
+                                or (
+                                    connection_params.get("protocol")
+                                    if isinstance(connection_params, dict)
+                                    else ""
+                                )
+                                or init_proto
+                            ).strip().lower()
+                        )
+                        active_session_proto[0] = eff_session_proto
                         if hud_mux is not None:
-                            sm_dict = self.last_session_meta or {}
                             if sm_dict:
                                 hud_mux.set_session_meta(
                                     os_alias=str(sm_dict.get("os_alias") or ""),
@@ -1387,7 +1433,37 @@ class NodeStub:
                                             os_family=str(sm_dict.get("os_alias") or "") or None,
                                             protocol=str(sm_dict.get("protocol") or hud_mux.protocol),
                                         )
-                            hud_mux.enter()
+                            cur_r, cur_c = query_terminal_winsize(
+                                stdout_fd, (init_rows, init_cols)
+                            )
+                            with hud_mux._lock:
+                                if (cur_r, cur_c) != (hud_mux.rows, hud_mux.cols):
+                                    hud_mux.rows = max(1, int(cur_r))
+                                    hud_mux.cols = max(1, int(cur_c))
+                                    hud_mux._dormant_small_tty = (
+                                        hud_mux.rows < MIN_HUD_ROWS
+                                        or hud_mux.cols < MIN_HUD_COLS
+                                    )
+                                    hud_mux.sanitizer.update_dimensions(
+                                        hud_mux.rows, hud_mux.cols
+                                    )
+                                    hud_mux._local_overlay_sanitizer.update_dimensions(
+                                        hud_mux.rows, hud_mux.cols
+                                    )
+                            pty_r, pty_c = hud_mux.enter()
+                            if (pty_r, pty_c) != last_sent_pty_size[0]:
+                                last_sent_pty_size[0] = (pty_r, pty_c)
+                                request_queue.put(
+                                    connpy_pb2.InteractRequest(cols=pty_c, rows=pty_r)
+                                )
+                                _pulse_wake()
+                            if (
+                                eff_session_proto == "mosh"
+                                and not sftp
+                                and not debug
+                                and hud_mux.active
+                            ):
+                                hud_mux.write_remote_output(b"\x1b[H\x1b[2J")
                             if (
                                 self._channel is not None
                                 and not _is_mock_obj(self._channel)
@@ -1535,17 +1611,7 @@ class NodeStub:
                             with suppress(Exception):
                                 tty.setraw(stdin_fd)
                             _reinstall_signals_and_catchup_resize()
-                            if hud_mux.protocol.lower() == "mosh":
-                                cur_pty_r, cur_pty_c = last_sent_pty_size[0]
-                                if cur_pty_c > 2:
-                                    request_queue.put(
-                                        connpy_pb2.InteractRequest(cols=cur_pty_c - 1, rows=cur_pty_r)
-                                    )
-                                    request_queue.put(
-                                        connpy_pb2.InteractRequest(cols=cur_pty_c, rows=cur_pty_r)
-                                    )
-                                    _pulse_wake()
-                        # R1: Inject accepted command strictly AFTER teardown & mosh resize bounce.
+                        # R1: Inject accepted command strictly AFTER teardown & mosh repaint.
                         if popup_res is not None and popup_res.action == "accept" and popup_res.command:
                             payload = live_tracker.build_accept_payload(popup_res.command)
                             live_tracker.apply_accepted_command(popup_res.command)

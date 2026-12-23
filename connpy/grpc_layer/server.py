@@ -22,6 +22,7 @@ from google.protobuf.empty_pb2 import Empty
 # Suppress harmless but noisy gRPC fork() warnings from pexpect child processes
 os.environ["GRPC_VERBOSITY"] = "NONE"
 os.environ["GRPC_ENABLE_FORK_SUPPORT"] = "0"
+from .. import core as _core_mod
 from .. import printer
 from ..auth_token_store import (
     AUTH_ERR_INVALID_TOKEN,
@@ -546,14 +547,19 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
             else None
         )
 
+        hud_active = (getattr(first_req, "hud_active", False) is True) and not bool(sftp)
+
         try:
-            connect = n._connect(
-                debug=debug,
-                logger=remote_logger,
-                attempt_tracker=getattr(provider, "auth_tracker", None),
-                interactive=(not bool(sftp)),
-                dimensions=init_dims,
-            )
+            connect_kwargs: dict[str, Any] = {
+                "debug": debug,
+                "logger": remote_logger,
+                "attempt_tracker": getattr(provider, "auth_tracker", None),
+                "interactive": (not bool(sftp)),
+                "dimensions": init_dims,
+            }
+            if hud_active:
+                connect_kwargs["hud_active"] = True
+            connect = n._connect(**connect_kwargs)
         except Exception as exc:  # noqa: BLE001
             connect = str(sanitize_exception(exc, code="AUTH_FAILED"))
 
@@ -579,9 +585,16 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
             if isinstance(n_tags, dict)
             else ""
         )
+        active_transport_proto = str(getattr(n, "protocol", "") or "").strip().lower()
+        is_mosh_interactive = bool(not sftp and active_transport_proto == "mosh")
+        meta_protocol = (
+            str(getattr(n, "_orig_protocol", None) or getattr(n, "protocol", "") or "")
+            if sftp
+            else str(getattr(n, "protocol", "") or getattr(n, "_orig_protocol", None) or "")
+        )
         session_meta = connpy_pb2.InteractSessionMeta(
             os_alias=os_alias,
-            protocol=str(getattr(n, "_orig_protocol", None) or getattr(n, "protocol", "") or ""),
+            protocol=meta_protocol,
             fallback_used=bool(getattr(n, "last_fallback_used", False)),
             logging_active=bool(hasattr(n, "logfile") and getattr(n, "logfile", "")),
             history_enabled=bool(
@@ -603,10 +616,30 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
 
         def run_async_loop():
             try:
-                n._setup_interact_environment(debug=debug, logger=None, async_mode=True, hud_mux=None)
+                n._setup_interact_environment(
+                    debug=debug,
+                    logger=None,
+                    async_mode=True,
+                    hud_mux=None,
+                    dimensions=init_dims,
+                    use_local_tty_size=False,
+                )
+                last_applied_dims = [init_dims]
+
                 def resize_callback(rows, cols):
                     try:
+                        prev_dims = last_applied_dims[0]
                         n.child.setwinsize(rows, cols)
+                        last_applied_dims[0] = (rows, cols)
+                        if (
+                            is_mosh_interactive
+                            and not getattr(n, "missingtext", False)
+                            and prev_dims == (rows, cols)
+                        ):
+                            _core_mod._trigger_local_mosh_repaint(
+                                getattr(n.child, "child_fd", None),
+                                getattr(n.child, "pid", None),
+                            )
                     except Exception:
                         pass
 

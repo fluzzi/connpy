@@ -105,6 +105,7 @@ message InteractRequest {
     string copilot_context_buffer = 10;
     string copilot_node_info_json = 13;
     bool incognito = 14;
+    bool hud_active = 15;
 }
 
 message InteractSessionMeta {

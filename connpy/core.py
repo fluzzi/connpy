@@ -116,6 +116,7 @@ _MOSH_CUP_ROW_RE = re.compile(rb"\x1b\[([0-9]{1,5});[0-9]{0,5}[Hf]")
 _MOSH_NO_INIT_FRAME_RE = re.compile(
     rb"\x1b\[(?:[0-9]{0,4};?[0-9]{0,4}[Hf]|[02]?J|\?25[lh]|[0-9]{0,4};?[0-9]{0,4}r)"
 )
+_MOSH_SCREEN_CLEAR_RE = re.compile(rb"\x1b\[(?:H|1;1H)?\x1b\[0?2J|\x1b\[0?2J")
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SSM_TARGET_RE = re.compile(
@@ -533,6 +534,17 @@ def _build_sanitized_handoff_bytes(
                 )
                 payload = safe_prefix + ansi_init_prefix + tui_body
         return _redact_known_secrets_bytes(payload, secrets, min_len=4)
+
+    if protocol == "mosh":
+        m_clr = _MOSH_SCREEN_CLEAR_RE.search(combined)
+        if m_clr is not None:
+            init_prefix = _extract_adjacent_ansi_init_prefix(combined[: m_clr.start()])
+            payload = init_prefix + combined[m_clr.start() :]
+            return _redact_known_secrets_bytes(
+                payload,
+                secrets,
+                min_len=1 if auth_prompts_answered else 4,
+            )
 
     safe_lines = b"".join(
         ln
@@ -2754,15 +2766,31 @@ class node:
             sleep(1)
 
 
-    def _setup_interact_environment(self, debug=False, logger=None, async_mode=False, hud_mux=None):
+    def _setup_interact_environment(
+        self,
+        debug=False,
+        logger=None,
+        async_mode=False,
+        hud_mux=None,
+        *,
+        dimensions: tuple[int, int] | None = None,
+        use_local_tty_size: bool = True,
+    ):
         try:
+            norm_dims = _normalize_pty_dimensions(dimensions)
             if hud_mux is not None and not hud_mux.dormant_small_tty:
                 self.child.setwinsize(max(1, hud_mux.rows - 1), hud_mux.cols)
-            else:
+            elif norm_dims is not None:
+                self.child.setwinsize(norm_dims[0], norm_dims[1])
+            elif use_local_tty_size:
                 size = re.search('columns=([0-9]+).*lines=([0-9]+)',str(os.get_terminal_size()))
                 self.child.setwinsize(int(size.group(2)),int(size.group(1)))
         except OSError:
             pass
+        if async_mode:
+            self._interact_debug = bool(debug)
+        else:
+            self.__dict__.pop("_interact_debug", None)
         if logger and self.protocol != "local":
             port_str = f":{self.port}" if self.port and self.protocol not in ["ssm", "kubectl", "docker"] else ""
             logger("success", f"Connected to {self.unique} at {self.host}{port_str} via: {self.protocol}")
@@ -2788,12 +2816,32 @@ class node:
             if sync_handoff
             else b""
         )
+        sync_mosh_bytes = (
+            (self.__dict__.pop("_mosh_initial_frame_bytes", b"") or b"")
+            if not async_mode
+            else b""
+        )
+        if not async_mode:
+            self.__dict__.pop("_mosh_hud_active", None)
+            self.__dict__.pop("_mosh_explicit_init", None)
+            self.__dict__.pop("_mosh_no_init_active", None)
+            self.__dict__.pop("_mosh_post_cmds_ran", None)
         self._reset_keepalive_state()
         if sync_handoff and sync_handoff_bytes:
             if hasattr(self, "mylog"):
                 self.mylog.write(sync_handoff_bytes)
             if not debug:
                 print(sync_handoff_bytes.decode("utf-8", errors="replace"), end="")
+        elif not sync_handoff and sync_mosh_bytes:
+            if hasattr(self, "mylog"):
+                self.mylog.write(_strip_outer_alt_screen_enter(sync_mosh_bytes))
+            if not debug:
+                stdout_buf = getattr(sys.stdout, "buffer", None)
+                if stdout_buf is not None:
+                    stdout_buf.write(sync_mosh_bytes)
+                    stdout_buf.flush()
+                else:
+                    print(sync_mosh_bytes.decode("utf-8", errors="replace"), end="", flush=True)
         if self._is_keepalive_session_eligible() and not async_mode:
             x = threading.Thread(target=self._keepalive)
             x.daemon = True
@@ -2930,6 +2978,7 @@ class node:
             )
             self._active_os_hint = _os_hint
             _eff_proto = str(getattr(self, "_orig_protocol", None) or getattr(self, "protocol", "ssh") or "ssh")
+            _active_proto = str(getattr(self, "protocol", "") or "").strip().lower()
             _session_known_secrets = collect_node_known_secrets(
                 str(getattr(self, "unique", "") or ""),
                 getattr(self, "config", None),
@@ -2955,9 +3004,15 @@ class node:
                     prompt_regex=_prompt_re_str,
                 )
 
-            # 1. Flush initial TUI handoff or ghost buffer (Clean UX)
+            # 1. Flush initial TUI handoff, Mosh initial frame, or ghost buffer (Clean UX)
+            interact_debug = bool(self.__dict__.pop("_interact_debug", False))
             handoff_is_tui = bool(self.__dict__.pop("_handoff_is_tui", False))
             handoff_initial = self.__dict__.pop("_handoff_initial_bytes", b"") or b""
+            mosh_initial = self.__dict__.pop("_mosh_initial_frame_bytes", b"") or b""
+            mosh_hud_active = bool(self.__dict__.pop("_mosh_hud_active", False))
+            mosh_explicit_init = bool(self.__dict__.pop("_mosh_explicit_init", False))
+            mosh_no_init_active = bool(self.__dict__.pop("_mosh_no_init_active", False))
+            mosh_post_cmds_ran = bool(self.__dict__.pop("_mosh_post_cmds_ran", False))
             ghost_buffer = b""
             if handoff_is_tui:
                 replay_bytes = handoff_initial + (self.child.buffer or b"")
@@ -2991,6 +3046,50 @@ class node:
                     if hasattr(self, "mylog"):
                         self.mylog.write(replay_bytes)
                     _line_tracker.on_output(replay_bytes)
+            elif mosh_initial:
+                replay_mosh = mosh_initial + (self.child.buffer or b"")
+                ghost_buffer = replay_mosh
+                if (use_hud or mosh_hud_active) and not mosh_explicit_init:
+                    stream_mosh = _strip_outer_alt_screen_enter(replay_mosh)
+                else:
+                    stream_mosh = replay_mosh
+                if (
+                    not interact_debug
+                    and _MOSH_SCREEN_CLEAR_RE.search(stream_mosh) is None
+                ):
+                    m_lead_alt = _ALT_SCREEN_ENTER_RE.match(stream_mosh)
+                    if m_lead_alt is not None:
+                        stream_mosh = (
+                            stream_mosh[: m_lead_alt.end()]
+                            + b"\x1b[H\x1b[2J"
+                            + stream_mosh[m_lead_alt.end() :]
+                        )
+                    else:
+                        stream_mosh = b"\x1b[H\x1b[2J" + stream_mosh
+                await local_stream.write(stream_mosh)
+                if use_hud:
+                    saw_v = hud_mux.consume_vertical_jump()
+                    alt_now = hud_mux.alt_screen_active
+                    with hud_mux._lock:
+                        hud_mux.tracker.on_output(
+                            stream_mosh,
+                            saw_vertical_cursor_jump=saw_v,
+                            alt_screen_active=alt_now,
+                        )
+                    hud_mux.refresh_hud()
+                elif _non_hud_sanitizer is not None and _non_hud_tracker is not None:
+                    _nh_res = _non_hud_sanitizer.advance_state_only(
+                        stream_mosh, now=_time_mod.monotonic()
+                    )
+                    _non_hud_tracker.on_output(
+                        stream_mosh,
+                        saw_vertical_cursor_jump=_nh_res.saw_vertical_jump,
+                        alt_screen_active=_non_hud_sanitizer.alt_screen_active,
+                    )
+                mylog_mosh = _strip_outer_alt_screen_enter(replay_mosh)
+                if hasattr(self, "mylog"):
+                    self.mylog.write(mylog_mosh)
+                _line_tracker.on_output(mylog_mosh)
             else:
                 if getattr(self, "missingtext", False):
                     # If we are missing the password, we MUST show the password prompt
@@ -3087,6 +3186,21 @@ class node:
                     child_reader_queue.put_nowait(b'')
                     
             loop.add_reader(child_fd, _child_read_ready)
+            if (
+                _active_proto == "mosh"
+                and not getattr(self, "missingtext", False)
+                and not handoff_is_tui
+                and (mosh_post_cmds_ran or not mosh_initial)
+                and (
+                    mosh_no_init_active
+                    or (not use_hud and not mosh_hud_active)
+                    or mosh_explicit_init
+                )
+            ):
+                _trigger_local_mosh_repaint(
+                    child_fd,
+                    getattr(getattr(self, "child", None), "pid", None),
+                )
             self.lastinput = time()
             
             async def _run_completion_popup():
@@ -3140,7 +3254,7 @@ class node:
                             _tty.setraw(local_stream.stdin_fd)
                         if hasattr(local_stream, "reinstall_sigwinch_and_catchup"):
                             local_stream.reinstall_sigwinch_and_catchup()
-                        if _eff_proto.lower() == "mosh":
+                        if _active_proto == "mosh":
                             _trigger_local_mosh_repaint(
                                 child_fd,
                                 getattr(getattr(self, "child", None), "pid", None),
@@ -5735,6 +5849,12 @@ class node:
         self.__dict__.pop("missingtext", None)
         self.__dict__.pop("_handoff_initial_bytes", None)
         self.__dict__.pop("_handoff_is_tui", None)
+        self.__dict__.pop("_mosh_initial_frame_bytes", None)
+        self.__dict__.pop("_mosh_hud_active", None)
+        self.__dict__.pop("_mosh_explicit_init", None)
+        self.__dict__.pop("_mosh_no_init_active", None)
+        self.__dict__.pop("_mosh_post_cmds_ran", None)
+        self.__dict__.pop("_interact_debug", None)
         self.last_fallback_used = False
         effective_protocol = "ssh" if force_ssh else self.protocol
         if effective_protocol == "mosh" and shutil.which("mosh") is None:
@@ -6411,6 +6531,14 @@ class node:
             mosh_no_init_active = effective_protocol == "mosh" and any(
                 tok in ("--no-init", "--noinit") for tok in pre_dd
             )
+            mosh_explicit_init = effective_protocol == "mosh" and bool(
+                any(tok == "--init" for tok in pre_dd)
+                or (
+                    not any(tok in ("--no-init", "--noinit") for tok in pre_dd)
+                    and isinstance(self.tags, dict)
+                    and self.tags.get("mosh_no_init") is False
+                )
+            )
             if effective_protocol in ("ssh", "sftp") and args:
                 has_fwd = any(a == "-A" or "forwardagent=" in a.lower() for a in args)
                 injected: list[str] = []
@@ -6451,6 +6579,7 @@ class node:
             st["logged_fallback_this_cand"] = False
             transport_error_seen = False
             fast_handoff_triggered = False
+            mosh_initial_captured = False
             mosh_alt_seen = False
             mosh_no_init_frame_seen = False
             mosh_remote_polls = 0
@@ -6903,6 +7032,7 @@ class node:
                         )
 
                     elif results in eof_indices[effective_protocol]:
+                        pre_eof_mock_acc = bytes(mock_timeout_acc)
                         mock_timeout_acc.clear()
                         last_poll_snapshot = b""
                         last_poll_growth_at = clock()
@@ -7108,6 +7238,223 @@ class node:
                                 _LOGGER.debug("EOF fallback sendline ignored: %s", type(exc).__name__)
                             break
                         else:
+                            if eff_interactive and effective_protocol == "mosh":
+                                eff_before = before_bytes
+                                if (
+                                    not is_real_pexpect_child
+                                    and pre_eof_mock_acc
+                                    and not before_bytes.startswith(pre_eof_mock_acc)
+                                ):
+                                    eff_before = pre_eof_mock_acc + before_bytes
+                                buf_now = _to_bytes(getattr(child, "buffer", b""))
+                                base_len = (
+                                    len(mosh_post_alt_buf)
+                                    + len(eff_before)
+                                    + len(after_bytes)
+                                    + len(buf_now)
+                                )
+                                if base_len > stream_limit:
+                                    return _redact_known_secrets(
+                                        f"Connection failed code: 12\nPre-auth buffer exceeded maximum size ({stream_limit} bytes)",
+                                        raw_secrets,
+                                    )
+                                drained, _saw_eof = _drain_post_alt_burst(
+                                    child,
+                                    budget_bytes=max(0, stream_limit - base_len),
+                                    window_seconds=NON_MOSH_TUI_DRAIN_WINDOW_SECONDS,
+                                )
+                                raw_mosh_frame = (
+                                    bytes(mosh_post_alt_buf)
+                                    + eff_before
+                                    + after_bytes
+                                    + buf_now
+                                    + drained
+                                )
+                                if _saw_eof:
+                                    norm_mosh = (
+                                        raw_mosh_frame.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+                                        + b"\n"
+                                    )
+                                    mosh_eof_action = False
+                                    for err_idx in error_indices["mosh"]:
+                                        err_pat = proto_expects[err_idx]
+                                        if isinstance(err_pat, re.Pattern):
+                                            m_err = err_pat.search(norm_mosh)
+                                            if m_err:
+                                                is_pd = (
+                                                    err_idx == 2
+                                                    and b"permission denied"
+                                                    in m_err.group(0).lower()
+                                                )
+                                                if (
+                                                    use_auth_chain
+                                                    and is_pd
+                                                    and (int(st["cand_idx"]) + 1)
+                                                    < len(runtime_candidates)
+                                                    and remaining > 0
+                                                ):
+                                                    st["cand_idx"] = int(st["cand_idx"]) + 1
+                                                    next_action = "next_candidate"
+                                                    mosh_eof_action = True
+                                                    break
+                                                if (
+                                                    not is_pd
+                                                    and use_auth_chain
+                                                    and not st["handshake_progressed"]
+                                                    and (int(st["cand_idx"]) + 1)
+                                                    < len(runtime_candidates)
+                                                    and remaining > 0
+                                                    and (int(st["connect_retries"]) + 1)
+                                                    < max_attempts
+                                                ):
+                                                    st["connect_retries"] = (
+                                                        int(st["connect_retries"]) + 1
+                                                    )
+                                                    next_action = "retry_connect"
+                                                    mosh_eof_action = True
+                                                    break
+                                                transport_error_seen = not is_pd
+                                                if err_idx == 18:
+                                                    m_udp_str = self._logclean(
+                                                        _to_str(m_err.group(0)), True
+                                                    ).strip()
+                                                    b_udp_str = self._logclean(
+                                                        _to_str(norm_mosh[: m_err.start()]),
+                                                        True,
+                                                    ).strip()
+                                                    if (
+                                                        "Nothing received from server" in m_udp_str
+                                                        or "Nothing received from server"
+                                                        in b_udp_str
+                                                    ):
+                                                        err_msg = (
+                                                            m_udp_str
+                                                            if "Nothing received from server"
+                                                            in m_udp_str
+                                                            else b_udp_str
+                                                        )
+                                                        return _redact_known_secrets(
+                                                            f"Connection failed code: {err_idx}\n{err_msg} — UDP traffic is blocked or unreachable. Verify firewall rules for UDP ports (60000-61000 or mosh_udp_port).",
+                                                            raw_secrets,
+                                                        )
+                                                b_str = _to_str(norm_mosh[: m_err.start()])
+                                                a_str = _to_str(m_err.group(0))
+                                                combined_err = self._logclean(
+                                                    f"{b_str.lstrip()}{a_str}", True
+                                                )
+                                                return _redact_known_secrets(
+                                                    f"Connection failed code: {err_idx}\n{combined_err}".rstrip(),
+                                                    raw_secrets,
+                                                )
+                                    if mosh_eof_action:
+                                        break
+                                    has_mosh_init = bool(
+                                        mosh_alt_seen
+                                        or _ALT_SCREEN_ENTER_RE.search(raw_mosh_frame) is not None
+                                        or (
+                                            mosh_no_init_active
+                                            and _MOSH_NO_INIT_FRAME_RE.search(raw_mosh_frame)
+                                            is not None
+                                        )
+                                    )
+                                    if not has_mosh_init:
+                                        if use_auth_chain and not transport_error_seen:
+                                            if st["target_creds_sent"]:
+                                                if (int(st["cand_idx"]) + 1) < len(
+                                                    runtime_candidates
+                                                ):
+                                                    eof_adv = int(st["eof_fallback_advances"])
+                                                    if eof_adv < MAX_EOF_FALLBACK_ADVANCES:
+                                                        st["eof_fallback_advances"] = eof_adv + 1
+                                                        st["cand_idx"] = int(st["cand_idx"]) + 1
+                                                        next_action = "next_candidate"
+                                                        break
+                                                    return str(
+                                                        sanitize_exception(
+                                                            None,
+                                                            code="EOF_BUDGET_EXHAUSTED",
+                                                            secrets=raw_secrets,
+                                                        )
+                                                    )
+                                                return str(
+                                                    sanitize_exception(
+                                                        None,
+                                                        code="AUTH_FAILED",
+                                                        secrets=raw_secrets,
+                                                    )
+                                                )
+                                            return str(
+                                                sanitize_exception(
+                                                    None,
+                                                    code="TRANSPORT_ERROR",
+                                                    secrets=raw_secrets,
+                                                )
+                                            )
+                                        eof_code = (
+                                            proto_expects.index(pexpect.EOF)
+                                            if pexpect.EOF in proto_expects
+                                            else 11
+                                        )
+                                        before_str = self._logclean(_to_str(raw_mosh_frame), True)
+                                        cleaned_before = (
+                                            before_str.replace("\r\n", "\n")
+                                            .replace("\r", "\n")
+                                            .strip()
+                                        )
+                                        eof_msg = (
+                                            "Connection closed unexpectedly (EOF before prompt)"
+                                        )
+                                        body = (
+                                            f"{cleaned_before}\n{eof_msg}"
+                                            if cleaned_before
+                                            else eof_msg
+                                        )
+                                        return _redact_known_secrets(
+                                            f"Connection failed code: {eof_code}\n{body}",
+                                            raw_secrets,
+                                        )
+                                cur_cand_now = st["cur_cand"]
+                                if (
+                                    cur_cand_now is not None
+                                    and cur_cand_now.is_fallback
+                                    and not st["logged_fallback_this_cand"]
+                                ):
+                                    self._emit_aaa_fallback_log(
+                                        logger,
+                                        unique=str(self.unique),
+                                        host=str(self.host),
+                                        protocol=effective_protocol,
+                                        user=str(st["cur_user"]),
+                                        label=cur_cand_now.label,
+                                        secrets=raw_secrets,
+                                    )
+                                    self.last_fallback_used = True
+                                    st["logged_fallback_this_cand"] = True
+                                auth_answered = bool(
+                                    int(st["prompts_this_conn"]) > 0
+                                    or st["target_creds_sent"]
+                                    or any(c > 0 for c in hop_pw_idx)
+                                )
+                                preserve_alt = bool(
+                                    (not hud_active or mosh_explicit_init)
+                                    and not mosh_no_init_active
+                                )
+                                self._mosh_initial_frame_bytes = _build_sanitized_handoff_bytes(
+                                    b"",
+                                    raw_mosh_frame,
+                                    protocol="mosh",
+                                    secrets=raw_secrets,
+                                    auth_prompts_answered=auth_answered,
+                                    preserve_alt_screen=preserve_alt,
+                                )
+                                self._mosh_hud_active = bool(hud_active)
+                                self._mosh_explicit_init = mosh_explicit_init
+                                self._mosh_no_init_active = mosh_no_init_active
+                                mosh_initial_captured = True
+                                child.before = b""
+                                child.after = b""
+                                child.buffer = b""
+                                break
                             cur_cand_now = st["cur_cand"]
                             if (
                                 cur_cand_now is not None
@@ -7146,7 +7493,9 @@ class node:
                     for command in post_commands:
                         child.sendline(command)
                         sleep(1)
-                if not fast_handoff_triggered:
+                    if eff_interactive and effective_protocol == "mosh":
+                        self._mosh_post_cmds_ran = True
+                if not fast_handoff_triggered and not mosh_initial_captured:
                     child.readline(0)
                 if eff_interactive:
                     try:
@@ -7180,6 +7529,12 @@ class node:
                 if not connected_ok:
                     self.__dict__.pop("_handoff_initial_bytes", None)
                     self.__dict__.pop("_handoff_is_tui", None)
+                    self.__dict__.pop("_mosh_initial_frame_bytes", None)
+                    self.__dict__.pop("_mosh_hud_active", None)
+                    self.__dict__.pop("_mosh_explicit_init", None)
+                    self.__dict__.pop("_mosh_no_init_active", None)
+                    self.__dict__.pop("_mosh_post_cmds_ran", None)
+                    self.__dict__.pop("_interact_debug", None)
                     try:
                         child.logfile_read = None
                     except Exception as exc:  # noqa: BLE001
