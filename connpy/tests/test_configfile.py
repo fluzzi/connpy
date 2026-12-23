@@ -708,10 +708,19 @@ def test_spec45_configfile_init_on_st_rdonly_mount_zero_writes(tmp_path):
         patch("connpy.printer.warning", side_effect=lambda msg: warnings.append(str(msg))),
     ):
         cfg_custom = configfile(conf=str(ro_yaml))
+        assert cfg_custom._readonly_mount is True
         assert cfg_custom._privatekey_obj is None
         with pytest.raises(FileNotFoundError):
             _ = cfg_custom.privatekey
         assert "dish" in cfg_custom.connections
+        cfg_custom._generate_nodes_cache()
+        assert cfg_custom._cache_dirty is False
+
+        snap_cfg = configfile.load_validated_snapshot(str(ro_yaml))
+        assert snap_cfg._readonly_mount is True
+        snap_cfg._generate_nodes_cache()
+        assert snap_cfg._cache_dirty is False
+
         cfg_default = configfile()
         assert cfg_default._privatekey_obj is None
         with pytest.raises(FileNotFoundError):

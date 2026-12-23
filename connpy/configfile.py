@@ -724,6 +724,7 @@ class configfile:
         inst._profiles_dict = {}
         inst.file = abs_conf
         configdir = os.path.dirname(abs_conf)
+        inst._readonly_mount = bool(_is_readonly_mount(configdir))
         inst.defaultdir = configdir
         inst.anchor_path = os.path.abspath(anchor_path) if anchor_path else configdir
         inst.key = os.path.abspath(key_path) if key_path else os.path.join(configdir, ".osk")
@@ -1862,6 +1863,12 @@ class configfile:
         return ([i for i in items if match_active_context_patterns(i, patterns)], had_err)
 
     def _generate_nodes_cache_unlocked(self, nodes=None, folders=None, profiles=None, *, _raise_on_error=False):
+        if not _raise_on_error and (
+            getattr(self, "_readonly_mount", False)
+            or getattr(self, "_readonly_snapshot", False)
+            or _is_readonly_mount(self.fzf_cachefile)
+        ):
+            return
         try:
             raw_nodes = self._getallnodes_unlocked() if nodes is None else list(nodes)
             raw_folders = self._getallfolders_unlocked() if folders is None else list(folders)
