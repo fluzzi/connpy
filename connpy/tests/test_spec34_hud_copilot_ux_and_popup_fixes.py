@@ -1097,15 +1097,15 @@ def test_r1_remote_mosh_popup_teardown_bounce_before_accept_injection(tmp_path: 
             t_drv.join(timeout=3.0)
         assert popup_called.is_set()
         with req_lock:
-            bounce_down = req_events.index(("resize", 23, 79))
-            bounce_up = next(
-                i for i in range(bounce_down + 1, len(req_events)) if req_events[i] == ("resize", 23, 80)
+            assert ("resize", 23, 79) not in req_events
+            repaint_idx = next(
+                i for i in range(1, len(req_events)) if req_events[i] == ("resize", 23, 80)
             )
             accept_idx = next(
                 i for i, ev in enumerate(req_events) if ev[0] == "stdin" and b"show version" in ev[1]
             )
-        # R1 strict ordering: 1-col bounce down -> bounce back up -> accepted command stdin_data
-        assert bounce_down < bounce_up < accept_idx
+        # SPEC-44 strict ordering: single same-size Mosh repaint request -> accepted command stdin_data
+        assert repaint_idx < accept_idx
     finally:
         drain_stop.set()
         stop_stream.set()

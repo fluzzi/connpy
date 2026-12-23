@@ -6,6 +6,7 @@ import ast
 import asyncio
 import datetime
 import errno
+import fcntl
 import importlib
 import io
 import json
@@ -19,6 +20,7 @@ import sys
 import termios
 import threading
 import time
+import tty
 from contextlib import nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -2597,3 +2599,603 @@ def test_spec43_resume_from_modal_repin_and_trailing_orphan_decsc() -> None:
     emu_3.feed(out_3_to)
     assert emu_3.cur_row == 12
     assert "mod3" in emu_3.row_text(24)
+
+
+# =========================================================================
+# 11. SPEC-44: End-to-End gRPC Mosh Viewport Framebuffer Sync, Modal
+#     SIGCONT Repaint Protocol & Client/Server Version-Skew Compatibility
+# =========================================================================
+
+
+def _spec44_run_stub_with_grid(
+    *,
+    tmp_path: Path,
+    monkeypatch,
+    emu: _Spec43VT100Grid,
+    interact_fn,
+    node_id: str = "mosh1",
+    connection_params: dict | None = None,
+    input_bytes: list[bytes] | None = None,
+    banner_text: str = "[✓] Connected to mosh1 at 10.0.0.1 via: mosh",
+    winsize_ref: list[tuple[int, int]] | None = None,
+    on_hud_mux_created=None,
+    fake_channel=None,
+):
+    monkeypatch.setenv("TERM", "xterm-256color")
+    stub_cfg = _make_config(tmp_path, config_section={"hud_enabled": True})
+    stub_ns = NodeStub(MagicMock(), "host:8048", config=stub_cfg)
+    stub_ns._channel = fake_channel
+    stub_ns.stub = SimpleNamespace(
+        interact_node=interact_fn,
+        get_node_details=lambda _r: connpy_pb2.StructResponse(),
+    )
+
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    os.set_blocking(in_r, False)
+    for payload in input_bytes or ():
+        os.write(in_w, payload)
+
+    real_os_write = os.write
+    real_ioctl = fcntl.ioctl
+    real_tcgetattr = termios.tcgetattr
+    real_tcsetattr = termios.tcsetattr
+    real_setraw = tty.setraw
+    real_mux_cls = HudTerminalMux
+    created_muxes: list[HudTerminalMux] = []
+    cur_ws = winsize_ref if winsize_ref is not None else [(emu.rows, emu.cols)]
+
+    def _os_write_spy(fd: int, data):
+        if fd == out_w:
+            raw = bytes(data)
+            emu.feed(raw)
+            return len(raw)
+        return real_os_write(fd, data)
+
+    def _ioctl_spy(fd, cmd, arg):
+        if fd == out_w and cmd == termios.TIOCGWINSZ:
+            return struct.pack("HHHH", cur_ws[0][0], cur_ws[0][1], 0, 0)
+        return real_ioctl(fd, cmd, arg)
+
+    def _mux_spy(*a, **kw):
+        m = real_mux_cls(*a, **kw)
+        created_muxes.append(m)
+        if callable(on_hud_mux_created):
+            on_hud_mux_created(m)
+        return m
+
+    def _banner_spy(msg: str) -> None:
+        emu.feed(f"{banner_text if not msg else msg}\r\n".encode())
+
+    try:
+        fake_in = SimpleNamespace(fileno=lambda: in_r, isatty=lambda: True, encoding="utf-8")
+        fake_out = SimpleNamespace(
+            fileno=lambda: out_w,
+            write=lambda s: (emu.feed(s.encode("utf-8")), len(s))[1],
+            flush=lambda: None,
+            isatty=lambda: True,
+            encoding="utf-8",
+            closed=False,
+        )
+        with (
+            patch.object(sys, "stdin", fake_in),
+            patch.object(sys, "stdout", fake_out),
+            patch("connpy.printer.success", side_effect=_banner_spy),
+            patch("os.isatty", side_effect=lambda fd: fd in (in_r, out_w)),
+            patch("os.write", side_effect=_os_write_spy),
+            patch("fcntl.ioctl", side_effect=_ioctl_spy),
+            patch(
+                "termios.tcgetattr",
+                side_effect=lambda f: [0] * 7 if f in (fake_in, in_r) else real_tcgetattr(f),
+            ),
+            patch(
+                "termios.tcsetattr",
+                side_effect=lambda f, *a: None if f in (fake_in, in_r) else real_tcsetattr(f, *a),
+            ),
+            patch(
+                "tty.setraw",
+                side_effect=lambda f, *a: None if f in (fake_in, in_r) else real_setraw(f, *a),
+            ),
+            patch("connpy.cli.hud_mux.HudTerminalMux", side_effect=_mux_spy),
+        ):
+            if connection_params is not None:
+                stub_ns.connect_dynamic(connection_params)
+            else:
+                stub_ns.connect_node(node_id)
+    finally:
+        for fd in (in_r, in_w, out_r, out_w):
+            with suppress(OSError):
+                os.close(fd)
+    return created_muxes
+
+
+def test_spec44_grpc_mosh_dirty_tmux_viewport_sync_and_differential_updates_on_vt100_grid(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import pexpect as _pexpect
+
+    from connpy.grpc_layer.server import NodeServicer
+
+    emu = _Spec43VT100Grid(48, 76, linux_unclamped_cud=True)
+    for r in range(1, 46):
+        emu.write_row(r, f"TMUX_DIRTY_ROW_{r:02d} old-session-bleed")
+    emu.cur_row, emu.cur_col = 45, 1
+
+    srv_cfg = _make_config(
+        tmp_path / "srv44",
+        connections={
+            "mosh1": {
+                "type": "connection",
+                "host": "10.0.0.1",
+                "user": "fluzzi32",
+                "protocol": "mosh",
+                "unique_id": "uid-mosh1",
+            }
+        },
+    )
+    servicer = NodeServicer(ServiceProvider(srv_cfg, mode="local", enforce_context=False))
+    captured_reqs: list = []
+    captured_spawn_args: list[list[str]] = []
+    captured_mux_states: list[tuple[bool, bool]] = []
+    spawned: list = []
+    real_spawn = _pexpect.spawn
+
+    # Child script emits exact TKT-038 initial --no-init frame + differential updates
+    mosh_script = (
+        "import sys, time\n"
+        "init_f = ("
+        "b'\\x1b[?1h\\x1b[?5l\\x1b[r\\x1b[0m\\x1b[H\\x1b[2J\\x1b[?25l'"
+        " + b'\\x1b[K\\n' * 46"
+        " + b'\\x1b[1;1H\\r\\nfluzzi32@norman:~$ \\x1b[?25h'"
+        ")\n"
+        "sys.stdout.buffer.write(init_f)\n"
+        "sys.stdout.buffer.flush()\n"
+        "time.sleep(0.08)\n"
+        "diff_f = ("
+        "b'\\x1b[!p\\x1b[999B=== PISO LA BARRA ===\\r\\n\\n\\nfluzzi32@norman:~$ '"
+        "b'\\x1b[2;1H\\x1b[K'"
+        "b'\\x1b[44;1Hfluzzi32@norman:~$ \\x1b[K'"
+        "b'\\x1b[43;1Hline43\\x1b[K'"
+        ")\n"
+        "sys.stdout.buffer.write(diff_f)\n"
+        "sys.stdout.buffer.flush()\n"
+        "time.sleep(0.15)\n"
+    )
+
+    def _spawn_spy(_cmd, args, **kwargs):
+        captured_spawn_args.append(list(args))
+        ch = real_spawn(sys.executable, ["-u", "-c", mosh_script], **kwargs)
+        spawned.append(ch)
+        return ch
+
+    def _interact_fn(req_iter):
+        def _tap():
+            for req in req_iter:
+                captured_reqs.append(req)
+                yield req
+
+        yield from servicer.interact_node(_tap(), MagicMock())
+
+    created_mux: list[HudTerminalMux] = []
+    hud_rows_snapshot: list[str] = []
+    cursor_snapshot: list[tuple[int, int]] = []
+
+    def _on_mux(m: HudTerminalMux) -> None:
+        created_mux.append(m)
+        orig_leave = m.leave
+
+        def _leave_spy():
+            captured_mux_states.append((m.active, m.alt_screen_active))
+            hud_rows_snapshot.append(emu.row_text(48))
+            cursor_snapshot.append((emu.cur_row, emu.cur_col))
+            return orig_leave()
+
+        m.leave = _leave_spy
+
+    try:
+        with (
+            patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+            patch("connpy.core.pexpect.spawn", side_effect=_spawn_spy),
+            patch("connpy.core.os.get_terminal_size", return_value=os.terminal_size((80, 24))),
+        ):
+            _spec44_run_stub_with_grid(
+                tmp_path=tmp_path / "cli44",
+                monkeypatch=monkeypatch,
+                emu=emu,
+                interact_fn=_interact_fn,
+                node_id="mosh1",
+                on_hud_mux_created=_on_mux,
+            )
+    finally:
+        for ch in spawned:
+            with suppress(Exception):
+                ch.terminate(force=True)
+            with suppress(Exception):
+                ch.close(force=True)
+
+    assert captured_reqs and captured_reqs[0].hud_active is True
+    assert captured_spawn_args and "--no-init" in captured_spawn_args[0]
+    assert captured_mux_states and captured_mux_states[0] == (True, False)
+    assert hud_rows_snapshot
+    assert "^/ Completions" in hud_rows_snapshot[0]
+    assert "Alt-Screen" not in hud_rows_snapshot[0]
+    for r in range(1, 48):
+        txt = emu.row_text(r)
+        assert "TMUX_DIRTY_ROW_" not in txt, f"row {r}: {txt!r}"
+        assert "Connected to" not in txt, f"row {r}: {txt!r}"
+        assert "=== PISO LA BARRA ===rman@" not in txt, f"row {r}: {txt!r}"
+    assert emu.row_text(44).startswith("fluzzi32@norman:~$ ")
+    assert emu.row_text(43).startswith("line43")
+    assert cursor_snapshot == [(43, 7)]
+
+
+def test_spec44_grpc_mosh_popup_and_copilot_resume_trigger_sigcont_with_and_without_resize(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import pexpect as _pexpect
+
+    from connpy.grpc_layer.server import NodeServicer
+
+    def _run_modal_case(*, resize_during_modal: bool) -> tuple[list, list[tuple[int, int]], list[tuple]]:
+        emu = _Spec43VT100Grid(48, 76)
+        cur_ws = [(48, 76)]
+        srv_cfg = _make_config(
+            tmp_path / f"srv44_m_{resize_during_modal}",
+            connections={
+                "mosh1": {
+                    "type": "connection",
+                    "host": "10.0.0.1",
+                    "user": "fluzzi32",
+                    "protocol": "mosh",
+                    "unique_id": "uid-mosh1",
+                }
+            },
+        )
+        servicer = NodeServicer(ServiceProvider(srv_cfg, mode="local", enforce_context=False))
+        all_reqs: list = []
+        ws_calls: list[tuple[int, int]] = []
+        repaint_calls: list[tuple] = []
+        spawned: list = []
+        real_spawn = _pexpect.spawn
+        repaint_seen = threading.Event()
+
+        script = (
+            "import sys, time\n"
+            "sys.stdout.buffer.write(b'\\x1b[?1h\\x1b[H\\x1b[2Jfluzzi32@norman:~$ ')\n"
+            "sys.stdout.buffer.flush()\n"
+            "time.sleep(2.0)\n"
+        )
+
+        def _spawn_spy(_cmd, args, **kwargs):
+            ch = real_spawn(sys.executable, ["-u", "-c", script], **kwargs)
+            orig_sw = ch.setwinsize
+            ch.setwinsize = lambda r, c: (ws_calls.append((r, c)), orig_sw(r, c))[1]
+            spawned.append(ch)
+            return ch
+
+        async def _fake_popup(**_kw):
+            if resize_during_modal:
+                cur_ws[0] = (40, 100)
+
+        def _fake_repaint(fd, pid):
+            repaint_calls.append((fd, pid))
+            repaint_seen.set()
+
+        def _interact_fn(req_iter):
+            def _tap():
+                for req in req_iter:
+                    all_reqs.append(req)
+                    yield req
+
+            for resp in servicer.interact_node(_tap(), MagicMock()):
+                yield resp
+                if repaint_seen.is_set():
+                    break
+
+        try:
+            with (
+                patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+                patch("connpy.core.pexpect.spawn", side_effect=_spawn_spy),
+                patch("connpy.core._trigger_local_mosh_repaint", side_effect=_fake_repaint),
+                patch(
+                    "connpy.cli.completion_popup.run_completion_popup_async",
+                    new=_fake_popup,
+                ),
+            ):
+                # Send Ctrl+/ (default popup hotkey = b"\x1f") once Phase-2 prompt arrives
+                in_r, in_w = os.pipe()
+                out_r, out_w = os.pipe()
+                os.set_blocking(in_r, False)
+                real_os_write = os.write
+                real_ioctl = fcntl.ioctl
+                real_tcgetattr = termios.tcgetattr
+                real_tcsetattr = termios.tcsetattr
+                real_setraw = tty.setraw
+                out_seen = bytearray()
+                prompt_ready = threading.Event()
+                stub_cfg = _make_config(
+                    tmp_path / f"cli44_m_{resize_during_modal}",
+                    config_section={"hud_enabled": True},
+                )
+                stub_ns = NodeStub(MagicMock(), "host:8048", config=stub_cfg)
+                stub_ns._channel = None
+                stub_ns.stub = SimpleNamespace(
+                    interact_node=_interact_fn,
+                    get_node_details=lambda _r: connpy_pb2.StructResponse(),
+                )
+                monkeypatch.setenv("TERM", "xterm-256color")
+
+                def _os_write_modal(fd: int, data):
+                    if fd == out_w:
+                        raw = bytes(data)
+                        emu.feed(raw)
+                        out_seen.extend(raw)
+                        if b"norman:~$" in out_seen:
+                            prompt_ready.set()
+                        return len(raw)
+                    return real_os_write(fd, data)
+
+                def _ioctl_modal(fd, cmd, arg):
+                    if fd == out_w and cmd == termios.TIOCGWINSZ:
+                        return struct.pack("HHHH", cur_ws[0][0], cur_ws[0][1], 0, 0)
+                    return real_ioctl(fd, cmd, arg)
+
+                def _writer_thread():
+                    if prompt_ready.wait(timeout=3.0):
+                        with suppress(OSError):
+                            os.write(in_w, b"\x1f")
+
+                threading.Thread(target=_writer_thread, daemon=True).start()
+                try:
+                    fake_in = SimpleNamespace(fileno=lambda: in_r, isatty=lambda: True, encoding="utf-8")
+                    fake_out = SimpleNamespace(
+                        fileno=lambda: out_w,
+                        write=lambda s: len(s),
+                        flush=lambda: None,
+                        isatty=lambda: True,
+                        encoding="utf-8",
+                        closed=False,
+                    )
+                    with (
+                        patch.object(sys, "stdin", fake_in),
+                        patch.object(sys, "stdout", fake_out),
+                        patch("connpy.printer.success"),
+                        patch("os.isatty", side_effect=lambda fd: fd in (in_r, out_w)),
+                        patch("os.write", side_effect=_os_write_modal),
+                        patch("fcntl.ioctl", side_effect=_ioctl_modal),
+                        patch(
+                            "termios.tcgetattr",
+                            side_effect=lambda f: [0] * 7 if f in (fake_in, in_r) else real_tcgetattr(f),
+                        ),
+                        patch(
+                            "termios.tcsetattr",
+                            side_effect=lambda f, *a: None if f in (fake_in, in_r) else real_tcsetattr(f, *a),
+                        ),
+                        patch(
+                            "tty.setraw",
+                            side_effect=lambda f, *a: None if f in (fake_in, in_r) else real_setraw(f, *a),
+                        ),
+                    ):
+                        stub_ns.connect_node("mosh1")
+                finally:
+                    for fd in (in_r, in_w, out_r, out_w):
+                        with suppress(OSError):
+                            os.close(fd)
+        finally:
+            for ch in spawned:
+                with suppress(Exception):
+                    ch.terminate(force=True)
+                with suppress(Exception):
+                    ch.close(force=True)
+        return all_reqs, ws_calls, repaint_calls
+
+    # (a) Without terminal resize during modal: single (rows=47, cols=76), zero cols-1=75 bounce
+    reqs_no_res, _ws_no_res, repaints_no_res = _run_modal_case(resize_during_modal=False)
+    size_reqs_a = [(r.rows, r.cols) for r in reqs_no_res[1:] if r.rows > 0 or r.cols > 0]
+    assert size_reqs_a == [(47, 76)]
+    assert (47, 75) not in size_reqs_a
+    assert len(repaints_no_res) == 1
+
+    # (b) With terminal resize (48, 76) -> (40, 100): two (39, 100) packets update PTY & SIGCONT
+    reqs_res, ws_res, repaints_res = _run_modal_case(resize_during_modal=True)
+    size_reqs_b = [(r.rows, r.cols) for r in reqs_res[1:] if r.rows > 0 or r.cols > 0]
+    assert size_reqs_b == [(39, 100), (39, 100)]
+    assert (39, 100) in ws_res
+    assert len(repaints_res) == 1
+
+    # (c) Direct _handle_remote_copilot resume (reinstall_signals_cb=None) sends same-size repaint
+    req_q: queue.Queue = queue.Queue()
+    resp_q: queue.Queue = queue.Queue()
+    resp_q.put(None)
+    mux_cop = HudTerminalMux(
+        stdout_fd=1,
+        rows=48,
+        cols=76,
+        node_id="mosh1",
+        protocol="mosh",
+        write_fn=lambda _f, mv: len(mv),
+    )
+    mux_cop.enter()
+    cop_stub = NodeStub(MagicMock(), "host:8048", config=_make_config(tmp_path / "cop44"))
+
+    async def _noop_copilot_session(*_a, **_kw):
+        return "silent_cancel", None, None
+
+    with (
+        patch("termios.tcgetattr", return_value=[0] * 7),
+        patch("termios.tcsetattr"),
+        patch("tty.setraw"),
+        patch("connpy.cli.terminal_ui.CopilotInterface.run_session", new=_noop_copilot_session),
+    ):
+        cop_stub._handle_remote_copilot(
+            connpy_pb2.InteractResponse(copilot_prompt=True, copilot_node_info_json="{}"),
+            req_q,
+            resp_q,
+            bytearray(),
+            lambda: None,
+            lambda: None,
+            [0] * 7,
+            hud_mux=mux_cop,
+            reinstall_signals_cb=None,
+        )
+    cop_items = []
+    while not req_q.empty():
+        cop_items.append(req_q.get_nowait())
+    assert [(r.rows, r.cols) for r in cop_items if r.rows > 0 or r.cols > 0] == [(47, 76)]
+
+    # (d) Phase-1 resize into dormant small TTY (< 8x40) recalculates dormant_small_tty before enter()
+    cur_ws_dorm = [(24, 80)]
+    emu_dorm = _Spec43VT100Grid(24, 80)
+    dorm_reqs: list = []
+    dorm_muxes: list[HudTerminalMux] = []
+
+    def _dorm_interact(req_iter):
+        req_it = iter(req_iter)
+        dorm_reqs.append(next(req_it))
+        cur_ws_dorm[0] = (6, 30)
+        yield connpy_pb2.InteractResponse(
+            success=True,
+            session_meta=connpy_pb2.InteractSessionMeta(protocol="mosh", history_enabled=True),
+        )
+        for r in req_it:
+            dorm_reqs.append(r)
+            if (r.rows, r.cols) == (6, 30):
+                break
+
+    _spec44_run_stub_with_grid(
+        tmp_path=tmp_path / "dorm44",
+        monkeypatch=monkeypatch,
+        emu=emu_dorm,
+        interact_fn=_dorm_interact,
+        node_id="mosh1",
+        winsize_ref=cur_ws_dorm,
+        on_hud_mux_created=dorm_muxes.append,
+    )
+    assert dorm_muxes and dorm_muxes[0].dormant_small_tty is True
+    assert dorm_muxes[0].active is False
+    assert any((r.rows, r.cols) == (6, 30) for r in dorm_reqs[1:])
+
+
+def test_spec44_grpc_hud_active_wire_backwards_compatibility_skew_counterexamples(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from connpy.grpc_layer.server import NodeServicer
+
+    # (a1) New CLI (hud_active=True) -> Legacy 6.6.2b13 server returning differential-only Mosh output
+    emu_mosh = _Spec43VT100Grid(48, 76)
+    for r in range(1, 46):
+        emu_mosh.write_row(r, f"LEGACY_TMUX_{r:02d}")
+    emu_mosh.cur_row, emu_mosh.cur_col = 45, 1
+    seen_reqs: list = []
+
+    def _legacy_mosh_srv(req_iter):
+        seen_reqs.append(next(iter(req_iter)))
+        yield connpy_pb2.InteractResponse(
+            success=True,
+            session_meta=connpy_pb2.InteractSessionMeta(protocol="mosh", history_enabled=True),
+        )
+        yield connpy_pb2.InteractResponse(
+            stdout_data=b"\x1b[?25l\r\nfluzzi32@norman:~$ \x1b[?25h"
+        )
+
+    _spec44_run_stub_with_grid(
+        tmp_path=tmp_path / "skew_mosh",
+        monkeypatch=monkeypatch,
+        emu=emu_mosh,
+        interact_fn=_legacy_mosh_srv,
+        node_id="mosh1",
+    )
+    assert seen_reqs and seen_reqs[0].hud_active is True
+    assert emu_mosh.row_text(2).startswith("fluzzi32@norman:~$ ")
+    for r in range(1, 48):
+        txt = emu_mosh.row_text(r)
+        assert "LEGACY_TMUX_" not in txt
+        assert "Connected to" not in txt
+
+    # (a2) Non-Mosh protocol="ssh" preserves pre-connection lines and Connected banner
+    emu_ssh = _Spec43VT100Grid(48, 76)
+    emu_ssh.write_row(1, "KEEP_PRE_CONN_SSH_LINE")
+    emu_ssh.cur_row, emu_ssh.cur_col = 2, 1
+
+    def _legacy_ssh_srv(req_iter):
+        next(iter(req_iter))
+        yield connpy_pb2.InteractResponse(
+            success=True,
+            session_meta=connpy_pb2.InteractSessionMeta(protocol="ssh", history_enabled=True),
+        )
+        yield connpy_pb2.InteractResponse(stdout_data=b"user@ssh:~$ ")
+
+    _spec44_run_stub_with_grid(
+        tmp_path=tmp_path / "skew_ssh",
+        monkeypatch=monkeypatch,
+        emu=emu_ssh,
+        interact_fn=_legacy_ssh_srv,
+        node_id="ssh1",
+        banner_text="[✓] Connected to ssh1 at 10.0.0.2 via: ssh",
+    )
+    assert emu_ssh.row_text(1).startswith("KEEP_PRE_CONN_SSH_LINE")
+    assert any("Connected to ssh1" in emu_ssh.row_text(r) for r in range(1, 48))
+
+    # (b) Legacy client (hud_active omitted / raw protobuf bytes) -> New server omits --no-init
+    #     and preserves \x1b[?1049h...\x1b[H\x1b[2J... initial frame on wire
+    raw_old_bytes = connpy_pb2.InteractRequest(
+        id="mosh1", rows=47, cols=76
+    ).SerializeToString()
+    decoded_old = connpy_pb2.InteractRequest()
+    decoded_old.ParseFromString(raw_old_bytes)
+    assert decoded_old.hud_active is False
+
+    srv_cfg = _make_config(
+        tmp_path / "srv_skew_b",
+        connections={
+            "mosh1": {
+                "type": "connection",
+                "host": "10.0.0.1",
+                "user": "fluzzi32",
+                "protocol": "mosh",
+                "unique_id": "uid-mosh1",
+            }
+        },
+    )
+    servicer = NodeServicer(ServiceProvider(srv_cfg, mode="local", enforce_context=False))
+    spawn_args_b: list[list[str]] = []
+    spawned_b: list = []
+    import pexpect as _pexpect
+
+    real_spawn = _pexpect.spawn
+    init_alt_script = (
+        "import sys, time\n"
+        "sys.stdout.buffer.write("
+        "b'\\x1b[?1049h\\x1b[22;0;0t\\x1b[?1h\\x1b[H\\x1b[2Jfluzzi32@norman:~$ \\x1b[?25h')\n"
+        "sys.stdout.buffer.flush()\n"
+        "time.sleep(0.15)\n"
+    )
+
+    def _spawn_b(_cmd, args, **kwargs):
+        spawn_args_b.append(list(args))
+        ch = real_spawn(sys.executable, ["-u", "-c", init_alt_script], **kwargs)
+        spawned_b.append(ch)
+        return ch
+
+    try:
+        with (
+            patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+            patch("connpy.core.pexpect.spawn", side_effect=_spawn_b),
+        ):
+            frames_b = list(servicer.interact_node(iter([decoded_old]), MagicMock()))
+    finally:
+        for ch in spawned_b:
+            with suppress(Exception):
+                ch.terminate(force=True)
+            with suppress(Exception):
+                ch.close(force=True)
+
+    assert spawn_args_b and "--no-init" not in spawn_args_b[0]
+    assert any(f.success for f in frames_b)
+    wire_b = b"".join(f.stdout_data for f in frames_b if f.stdout_data)
+    assert b"\x1b[?1049h" in wire_b
+    assert b"\x1b[H\x1b[2J" in wire_b
+    assert b"fluzzi32@norman:~$ " in wire_b

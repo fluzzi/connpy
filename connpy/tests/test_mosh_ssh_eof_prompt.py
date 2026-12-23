@@ -2207,3 +2207,840 @@ def test_spec43_mosh_no_init_interactive_fast_handoff_and_negative_controls() ->
         )
     assert res_pw is not True
     assert "Connection failed code: 12" in str(res_pw)
+
+
+# ---------------------------------------------------------------------------
+# 6. SPEC-44: Mosh Initial Frame Preservation, Clear-Anchor Sanitization,
+#    gRPC hud_active Propagation, Winsize Isolation & Safe SIGCONT Ordering
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case_name,hud_active,raw_frame,expect_alt",
+    [
+        (
+            "hud_no_init",
+            True,
+            b"\x1b[?1h\x1b[?5l\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[?25l\x1b[K\n\x1b[1;1H\r\nfluzzi32@norman:~$ ",
+            False,
+        ),
+        (
+            "non_hud_default_init",
+            False,
+            b"\x1b[?1049h\x1b[22;0;0t\x1b[?1h\x1b[?5l\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[?25l\x1b[K\n\x1b[1;1H\r\nfluzzi32@norman:~$ ",
+            True,
+        ),
+        (
+            "hud_strips_unexpected_alt",
+            True,
+            b"\x1b[?1049h\x1b[22;0;0t\x1b[?1h\x1b[?5l\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[?25l\x1b[K\n\x1b[1;1H\r\nfluzzi32@norman:~$ ",
+            False,
+        ),
+    ],
+    ids=["hud_no_init", "non_hud_default_init", "hud_strips_unexpected_alt"],
+)
+def test_spec44_mosh_fast_prompt_match_preserves_initial_frame_no_duplicate_sendline(
+    case_name: str,
+    hud_active: bool,
+    raw_frame: bytes,
+    expect_alt: bool,
+) -> None:
+    import asyncio
+    import io
+    import os
+    from contextlib import suppress
+
+    prompt_b = b"fluzzi32@norman:~$ "
+    trailing_buf = b"\x1b[?25h"
+    n = node(f"m44_{case_name}", "10.0.0.1", user="fluzzi32", protocol="mosh")
+    n.idletime = 0.04
+
+    ch_r, ch_w = os.pipe()
+    os.set_blocking(ch_r, False)
+    os.set_blocking(ch_w, False)
+    r_fd = w_fd = -1
+    try:
+        child = _make_mock_child(child_fd=ch_r)
+        child.isalive.return_value = True
+        step = {"i": 0}
+
+        def _expect_two(pats, timeout=None):
+            cur = step["i"]
+            step["i"] += 1
+            if cur == 0 and len(pats) == 22:
+                m_alt = pats[21].search(raw_frame)
+                if m_alt is not None:
+                    child.before = raw_frame[: m_alt.start()]
+                    child.after = m_alt.group(0)
+                    child.buffer = raw_frame[m_alt.end() :] + trailing_buf
+                    return 21
+            rem = raw_frame
+            if cur > 0:
+                m_alt = re.search(rb"\x1b\[\?1049h", raw_frame)
+                rem = raw_frame[m_alt.end() :] if m_alt is not None else raw_frame
+            pos = rem.index(prompt_b)
+            child.before = rem[:pos]
+            child.after = prompt_b
+            child.buffer = trailing_buf
+            return 9
+
+        child.expect.side_effect = _expect_two
+        with (
+            patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+            patch("connpy.core.pexpect.spawn", return_value=child) as mock_sp,
+            patch("pexpect.fdpexpect.fdspawn", return_value=MagicMock()),
+        ):
+            res = n._connect(interactive=True, hud_active=hud_active, dimensions=(47, 76))
+
+        assert res is True
+        spawn_args = mock_sp.call_args[0][1]
+        assert ("--no-init" in spawn_args) is hud_active
+        child.sendline.assert_not_called()
+        assert getattr(n, "_handoff_is_tui", False) is False
+
+        init_bytes = getattr(n, "_mosh_initial_frame_bytes", b"")
+        assert b"\x1b[H\x1b[2J" in init_bytes
+        assert prompt_b in init_bytes
+        assert trailing_buf in init_bytes
+        assert (b"\x1b[?1049h" in init_bytes) is expect_alt
+
+        # Replay via _async_interact_loop with HUD active (including non_hud_default_init direct caller)
+        r_fd, w_fd = os.pipe()
+        os.set_blocking(r_fd, False)
+        os.set_blocking(w_fd, False)
+        sent_chunks: list[bytes] = []
+        hud_mux = _make_test_hud_mux(w_fd, protocol="mosh", rows=48, cols=76)
+        n._setup_interact_environment(debug=False, async_mode=True, hud_mux=hud_mux)
+        stream = _StubLocalStream.build(
+            lambda data: (sent_chunks.append(data), hud_mux.write_remote_output(data))
+        )
+
+        async def _run():
+            with patch("connpy.core._trigger_local_mosh_repaint") as mock_repaint:
+                task = asyncio.create_task(
+                    n._async_interact_loop(stream, lambda _r, _c: None, hud_mux=hud_mux)
+                )
+                await asyncio.sleep(0.05)
+                alt_val = hud_mux.alt_screen_active
+                ka_val = n._should_send_keepalive()
+                await stream._reader_queue.put(b"")
+                await asyncio.wait_for(task, timeout=2.0)
+                return alt_val, ka_val, mock_repaint.call_count
+
+        alt_val, ka_val, repaint_count = asyncio.run(_run())
+        assert alt_val is False
+        assert ka_val is True
+        assert repaint_count == 0
+        replayed = b"".join(sent_chunks)
+        assert b"\x1b[H\x1b[2J" in replayed
+        assert prompt_b in replayed
+        assert b"?1049h" not in replayed
+        assert b"?1049h" not in n.mylog.getvalue()
+    finally:
+        for fd in (ch_r, ch_w, r_fd, w_fd):
+            if fd >= 0:
+                with suppress(OSError):
+                    os.close(fd)
+
+    # Sync _setup_interact_environment pops all transient _mosh_* attrs cleanly
+    n_sync = node("m44_sync", "10.0.0.1", user="fluzzi32", protocol="mosh")
+    n_sync.child = _make_mock_child()
+    n_sync._mosh_initial_frame_bytes = b"\x1b[?1049h\x1b[H\x1b[2Jray@norman:~$ "
+    n_sync._mosh_hud_active = False
+    n_sync._mosh_explicit_init = False
+    n_sync._mosh_no_init_active = False
+    n_sync._mosh_post_cmds_ran = False
+    fake_stdout = type("_Out", (), {"buffer": io.BytesIO()})()
+    with (
+        patch("connpy.core.sys.stdout", fake_stdout),
+        patch.object(n_sync, "_is_keepalive_session_eligible", return_value=False),
+    ):
+        n_sync._setup_interact_environment(debug=False, async_mode=False)
+    for attr in (
+        "_mosh_initial_frame_bytes",
+        "_mosh_hud_active",
+        "_mosh_explicit_init",
+        "_mosh_no_init_active",
+        "_mosh_post_cmds_ran",
+    ):
+        assert attr not in n_sync.__dict__
+    assert fake_stdout.buffer.getvalue() == b"\x1b[?1049h\x1b[H\x1b[2Jray@norman:~$ "
+    assert b"?1049h" not in n_sync.mylog.getvalue()
+
+
+def test_spec44_mosh_no_init_same_line_password_prompt_and_secret_redaction_counterexample() -> None:
+    import asyncio
+    import os
+    from contextlib import suppress
+
+    secret = "S3cr3tPw!"
+    same_line_raw = (
+        b"Warning: Permanently added '10.0.0.1'\r\n"
+        b"ray@10.0.0.1's password: "
+        + secret.encode()
+        + b"\x1b[?1h\x1b[?5l\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[?25l\x1b[K\n"
+        + b"MOTD leaked="
+        + secret.encode()
+        + b"\r\nray@norman:~$ "
+    )
+    prompt_b = b"ray@norman:~$ "
+    idx = same_line_raw.index(prompt_b)
+    trailing_b = b"\x1b[?25h"
+
+    n = node("m44_sameline", "10.0.0.1", user="ray", password=secret, protocol="mosh")
+    ch_r, ch_w = os.pipe()
+    os.set_blocking(ch_r, False)
+    os.set_blocking(ch_w, False)
+    r_fd = w_fd = -1
+    captured: list[bytes] = []
+    try:
+        ch = _make_mock_child(child_fd=ch_r)
+        ch.isalive.return_value = True
+        ch.expect.side_effect = lambda _pats, timeout=None: (
+            setattr(ch, "before", same_line_raw[:idx]),
+            setattr(ch, "after", prompt_b),
+            setattr(ch, "buffer", trailing_b),
+            9,
+        )[-1]
+
+        with (
+            patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+            patch("connpy.core.pexpect.spawn", return_value=ch),
+            patch("pexpect.fdpexpect.fdspawn", return_value=MagicMock()),
+        ):
+            res = n._connect(interactive=True, hud_active=True, dimensions=(47, 76))
+
+        assert res is True
+        ch.sendline.assert_not_called()
+        init_b = getattr(n, "_mosh_initial_frame_bytes", b"")
+        assert b"\x1b[?1h\x1b[?5l\x1b[r\x1b[0m\x1b[H\x1b[2J" in init_b
+        assert prompt_b in init_b
+        assert b"Warning:" not in init_b
+        assert b"password:" not in init_b
+        assert secret.encode() not in init_b
+        assert b"MOTD leaked=***" in init_b
+
+        # Replay verifies zero leakage in local_stream and mylog
+        r_fd, w_fd = os.pipe()
+        os.set_blocking(r_fd, False)
+        os.set_blocking(w_fd, False)
+        hud_mux = _make_test_hud_mux(w_fd, protocol="mosh", rows=48, cols=76)
+        n._setup_interact_environment(debug=False, async_mode=True, hud_mux=hud_mux)
+        stream = _StubLocalStream.build(lambda d: captured.append(d))
+
+        async def _replay():
+            t = asyncio.create_task(
+                n._async_interact_loop(stream, lambda _r, _c: None, hud_mux=hud_mux)
+            )
+            await asyncio.sleep(0.05)
+            await stream._reader_queue.put(b"")
+            await asyncio.wait_for(t, timeout=2.0)
+
+        asyncio.run(_replay())
+        out_b = b"".join(captured)
+        for blob in (out_b, n.mylog.getvalue()):
+            assert b"Warning:" not in blob
+            assert b"password:" not in blob
+            assert secret.encode() not in blob
+            assert b"\x1b[H\x1b[2J" in blob
+            assert prompt_b in blob
+    finally:
+        for fd in (ch_r, ch_w, r_fd, w_fd):
+            if fd >= 0:
+                with suppress(OSError):
+                    os.close(fd)
+
+    # Multi-poll MagicMock timeout accumulation retains pre-prompt clear frame via pre_eof_mock_acc
+    n_multi = node(
+        "m44_multi",
+        "10.0.0.1",
+        user="ray",
+        protocol="mosh",
+        tags={"skip_prompt_wait": True},
+    )
+    ch_multi = _make_mock_child()
+    step = {"i": 0}
+    part1 = b"\x1b[?1h\x1b[?5l\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[?25l\x1b[K\n"
+
+    def _exp_multi(_pats, timeout=None):
+        i = step["i"]
+        step["i"] += 1
+        if i == 0:
+            ch_multi.before = part1
+            ch_multi.after = pexpect.TIMEOUT
+            return 12
+        ch_multi.before = b""
+        ch_multi.after = b"ray@norman:~$ "
+        ch_multi.buffer = b"\x1b[?25h"
+        return 9
+
+    ch_multi.expect.side_effect = _exp_multi
+    with (
+        patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+        patch("connpy.core.pexpect.spawn", return_value=ch_multi),
+        patch("pexpect.fdpexpect.fdspawn", return_value=MagicMock()),
+    ):
+        res_multi = n_multi._connect(interactive=True, hud_active=True)
+
+    assert res_multi is True
+    assert b"\x1b[H\x1b[2J" in getattr(n_multi, "_mosh_initial_frame_bytes", b"")
+
+
+def test_spec44_grpc_interact_node_hud_active_propagation_winsize_isolation_and_sigcont(
+    tmp_path: Path,
+) -> None:
+    import json
+    import os
+    import threading
+
+    import grpc
+
+    from connpy.auth_utils import validate_auth_budget_tags
+    from connpy.grpc_layer import connpy_pb2
+    from connpy.grpc_layer.server import NodeServicer
+
+    # 1. Strict boolean validation for tags.mosh_no_init
+    for ok_val in (True, False, None):
+        validate_auth_budget_tags({"mosh_no_init": ok_val})
+    for bad_val in ("true", 1, [], {}):
+        with pytest.raises(ValueError, match=r"tags\.mosh_no_init"):
+            validate_auth_budget_tags({"mosh_no_init": bad_val})
+
+    class _AbortError(Exception):
+        pass
+
+    provider = _make_servicer_provider(tmp_path)
+    servicer = NodeServicer(provider)
+    ctx_bad = MagicMock()
+    ctx_bad.abort.side_effect = _AbortError("aborted_invalid")
+    bad_req = connpy_pb2.InteractRequest(
+        id="dynamic",
+        rows=47,
+        cols=76,
+        hud_active=True,
+        connection_params_json=json.dumps(
+            {"host": "10.0.0.1", "protocol": "mosh", "tags": {"mosh_no_init": "true"}}
+        ),
+    )
+    with patch("connpy.core.pexpect.spawn") as mock_bad_spawn:
+        with pytest.raises(_AbortError, match="aborted_invalid"):
+            list(servicer.interact_node(iter([bad_req]), ctx_bad))
+        mock_bad_spawn.assert_not_called()
+    assert ctx_bad.abort.call_args[0][0] == grpc.StatusCode.INVALID_ARGUMENT
+
+    # 2. hud_active=True spawns mosh --no-init on (47, 76), ignores server tty (24, 80),
+    #    streams initial frame, and fires SIGCONT on same-size resize packet.
+    init_script = (
+        "import sys, time\n"
+        "sys.stdout.buffer.write("
+        "b'\\x1b[?1h\\x1b[?5l\\x1b[r\\x1b[0m\\x1b[H\\x1b[2J\\x1b[?25l\\x1b[K\\n"
+        "\\x1b[1;1H\\r\\nfluzzi32@norman:~$ \\x1b[?25h')\n"
+        "sys.stdout.buffer.flush()\n"
+        "time.sleep(1.0)\n"
+    )
+    captured_spawn_kwargs: list[dict] = []
+    captured_spawn_args: list[list[str]] = []
+    spawned: list = []
+    real_spawn = pexpect.spawn
+    winsize_calls: list[tuple[int, int]] = []
+    repaint_calls: list[tuple] = []
+    send_repaint_evt = threading.Event()
+    done_evt = threading.Event()
+
+    def _spawn_spy(_cmd, args, **kwargs):
+        import sys as _sys
+
+        captured_spawn_args.append(list(args))
+        captured_spawn_kwargs.append(dict(kwargs))
+        ch = real_spawn(_sys.executable, ["-u", "-c", init_script], **kwargs)
+        orig_setwinsize = ch.setwinsize
+
+        def _ws(rows, cols):
+            winsize_calls.append((rows, cols))
+            return orig_setwinsize(rows, cols)
+
+        ch.setwinsize = _ws
+        spawned.append(ch)
+        return ch
+
+    def _req_gen():
+        yield connpy_pb2.InteractRequest(
+            id="dynamic",
+            rows=47,
+            cols=76,
+            hud_active=True,
+            connection_params_json=json.dumps(
+                {"host": "10.0.0.1", "user": "fluzzi32", "protocol": "mosh"}
+            ),
+        )
+        send_repaint_evt.wait(timeout=2.0)
+        yield connpy_pb2.InteractRequest(rows=47, cols=76)
+        done_evt.wait(timeout=2.0)
+
+    def _fake_repaint(child_fd, child_pid):
+        repaint_calls.append((child_fd, child_pid))
+        done_evt.set()
+
+    try:
+        with (
+            patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+            patch("connpy.core.pexpect.spawn", side_effect=_spawn_spy),
+            patch("connpy.core.os.get_terminal_size", return_value=os.terminal_size((80, 24))),
+            patch("connpy.core._trigger_local_mosh_repaint", side_effect=_fake_repaint),
+        ):
+            frames: list = []
+            for resp in servicer.interact_node(_req_gen(), MagicMock()):
+                frames.append(resp)
+                if resp.success:
+                    send_repaint_evt.set()
+                if done_evt.is_set() and any(f.stdout_data for f in frames):
+                    break
+    finally:
+        send_repaint_evt.set()
+        done_evt.set()
+        _cleanup_spawned_children(spawned)
+
+    assert captured_spawn_args and "--no-init" in captured_spawn_args[0]
+    assert captured_spawn_kwargs[0]["dimensions"] == (47, 76)
+    assert (24, 80) not in winsize_calls
+    assert (47, 76) in winsize_calls
+    ok_resp = next(f for f in frames if f.success)
+    assert ok_resp.session_meta.protocol == "mosh"
+    out_stream = b"".join(f.stdout_data for f in frames if f.stdout_data)
+    assert b"\x1b[H\x1b[2J" in out_stream
+    assert b"fluzzi32@norman:~$ " in out_stream
+    assert len(repaint_calls) >= 1
+
+    # 3. sftp=True ignores hud_active=True and preserves _orig_protocol == "mosh"
+    connect_calls: list[dict] = []
+    node_cls = getattr(node, "cls", node)
+
+    def _fake_connect(self_n, **kw):
+        connect_calls.append(dict(kw))
+        return "stop_test"
+
+    sftp_req = connpy_pb2.InteractRequest(
+        id="dynamic",
+        sftp=True,
+        rows=47,
+        cols=76,
+        hud_active=True,
+        connection_params_json=json.dumps(
+            {"host": "10.0.0.1", "user": "fluzzi32", "protocol": "mosh"}
+        ),
+    )
+    with patch.object(node_cls, "_connect", new=_fake_connect):
+        sftp_frames = list(servicer.interact_node(iter([sftp_req]), MagicMock()))
+    assert sftp_frames and sftp_frames[-1].success is False
+    assert "hud_active" not in connect_calls[0]
+    assert connect_calls[0]["interactive"] is False
+
+
+def test_spec44_mosh_post_connect_commands_triggers_repaint_and_preserves_keepalive(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import os
+    from contextlib import suppress
+
+    marker = tmp_path / "m44_post_cmd_ran"
+    script = f"""
+import os, select, sys, time
+sys.stdout.buffer.write(b"\\x1b[?1h\\x1b[?5l\\x1b[r\\x1b[0m\\x1b[H\\x1b[2J\\x1b[?25l\\x1b[K\\n\\x1b[1;1H\\r\\nray@home:~$ \\x1b[?25h")
+sys.stdout.buffer.flush()
+deadline = time.monotonic() + 2.0
+buf = b""
+while time.monotonic() < deadline:
+    r, _, _ = select.select([0], [], [], 0.05)
+    if r:
+        chunk = os.read(0, 1024)
+        if not chunk:
+            break
+        buf += chunk
+        if b"export FOO=1" in buf:
+            with open({str(marker)!r}, "w", encoding="utf-8") as fh:
+                fh.write("ok")
+            time.sleep(0.05)
+            sys.stdout.buffer.write(b"ray@home:~$ ")
+            sys.stdout.buffer.flush()
+            break
+time.sleep(3.0)
+"""
+    spawned: list = []
+    n = node(
+        "m44_postcmd",
+        "10.0.0.1",
+        user="ray",
+        protocol="mosh",
+        tags={"post_connect_commands": "export FOO=1"},
+    )
+    n.idletime = 0.04
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(r_fd, False)
+    os.set_blocking(w_fd, False)
+    try:
+        hud_mux = _make_test_hud_mux(w_fd, protocol="mosh", rows=24, cols=80)
+        with (
+            patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+            patch(
+                "connpy.core.pexpect.spawn",
+                side_effect=_real_pty_spawn_factory(script, spawned=spawned),
+            ),
+        ):
+            res = n._connect(
+                interactive=True,
+                hud_active=True,
+                dimensions=(23, 80),
+                connect_timeout=5,
+                max_attempts=1,
+            )
+
+        assert res is True
+        assert getattr(n, "_handoff_is_tui", False) is False
+        assert getattr(n, "_mosh_post_cmds_ran", False) is True
+        assert marker.exists()
+
+        n._setup_interact_environment(debug=False, async_mode=True, hud_mux=hud_mux)
+        stream = _StubLocalStream.build(hud_mux.write_remote_output)
+
+        async def _run():
+            with patch("connpy.core._trigger_local_mosh_repaint") as mock_repaint:
+                task = asyncio.create_task(
+                    n._async_interact_loop(stream, lambda _r, _c: None, hud_mux=hud_mux)
+                )
+                await asyncio.sleep(0.15)
+                alt_val = hud_mux.alt_screen_active
+                ka_val = n._should_send_keepalive()
+                await stream._reader_queue.put(b"")
+                await asyncio.wait_for(task, timeout=2.0)
+                return alt_val, ka_val, mock_repaint.call_count
+
+        alt_val, ka_val, repaint_count = asyncio.run(_run())
+        assert repaint_count == 1
+        assert alt_val is False
+        assert ka_val is True
+    finally:
+        _cleanup_spawned_children(spawned)
+        with suppress(OSError):
+            os.close(r_fd)
+        with suppress(OSError):
+            os.close(w_fd)
+
+
+def test_spec44_mosh_spurious_prompt_eof_fallback_ordering_and_protocol_mutation_no_sigcont(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import json
+    import os
+    import threading
+    from contextlib import suppress
+
+    from connpy.grpc_layer import connpy_pb2
+    from connpy.grpc_layer.server import NodeServicer
+
+    # (a1) Fallback candidate exceeds stream_limit on prompt match -> no AAA log, last_fallback_used False
+    n_ovf = node(
+        "m44_ovf",
+        "10.0.0.1",
+        user="ray",
+        password="p1",
+        fallback=[{"user": "ray", "password": "p2"}],
+        protocol="mosh",
+    )
+    attempt_ovf = {"n": 0}
+
+    def _spawn_ovf(*_a, **_kw):
+        attempt_ovf["n"] += 1
+        cur = attempt_ovf["n"]
+        ch = _make_mock_child()
+        step = {"i": 0}
+
+        def _exp(_p, timeout=None):
+            i = step["i"]
+            step["i"] += 1
+            if cur == 1:
+                if i == 0:
+                    ch.before = b""
+                    ch.after = b"Password:"
+                    return 8
+                ch.before = b""
+                ch.after = b"Permission denied (publickey,password).\r\n"
+                return 2
+            # Fallback candidate enters prompt match before AAA log can fire
+            ch.before = b"X" * 65530
+            ch.after = b"ray@norman:~$ "
+            return 9
+
+        ch.expect.side_effect = _exp
+        return ch
+
+    with (
+        patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+        patch("connpy.core.pexpect.spawn", side_effect=_spawn_ovf),
+        patch.object(n_ovf, "_emit_aaa_fallback_log") as mock_aaa_ovf,
+    ):
+        res_ovf = n_ovf._connect(interactive=True, hud_active=True)
+
+    assert "Pre-auth buffer exceeded maximum size" in str(res_ovf)
+    mock_aaa_ovf.assert_not_called()
+    assert n_ovf.last_fallback_used is False
+
+    # (a2) Fallback candidate hits _saw_eof with UDP error after spurious prompt -> no AAA log
+    n_udp = node(
+        "m44_udp_fb",
+        "10.0.0.1",
+        user="ray",
+        password="p1",
+        fallback=[{"user": "ray", "password": "p2"}],
+        protocol="mosh",
+    )
+    attempt_udp = {"n": 0}
+
+    def _spawn_udp(*_a, **_kw):
+        attempt_udp["n"] += 1
+        cur = attempt_udp["n"]
+        ch = _make_mock_child()
+        step = {"i": 0}
+
+        def _exp(_p, timeout=None):
+            i = step["i"]
+            step["i"] += 1
+            if cur == 1:
+                if i == 0:
+                    ch.before = b""
+                    ch.after = b"Password:"
+                    return 8
+                ch.before = b""
+                ch.after = b"Permission denied (publickey,password).\r\n"
+                return 2
+            # Fallback candidate hits spurious prompt + _saw_eof UDP error before AAA log
+            ch.before = b""
+            ch.after = b"$"
+            return 9
+
+        ch.expect.side_effect = _exp
+        return ch
+
+    with (
+        patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+        patch("connpy.core.pexpect.spawn", side_effect=_spawn_udp),
+        patch(
+            "connpy.core._drain_post_alt_burst",
+            return_value=(b"\r\nmosh: Nothing received from server on UDP port 60001\r\n", True),
+        ),
+        patch.object(n_udp, "_emit_aaa_fallback_log") as mock_aaa_udp,
+    ):
+        res_udp = n_udp._connect(interactive=True, hud_active=True)
+
+    assert "Connection failed code: 18" in str(res_udp)
+    assert "UDP traffic is blocked" in str(res_udp)
+    mock_aaa_udp.assert_not_called()
+    assert n_udp.last_fallback_used is False
+
+    # (a3) Primary hits spurious prompt + _saw_eof Permission denied -> advances to backup candidate
+    n_pd_adv = node(
+        "m44_pd_adv",
+        "10.0.0.1",
+        user="ray",
+        password="p1",
+        fallback=[{"user": "ray", "password": "p2"}],
+        protocol="mosh",
+    )
+    attempt_pd = {"n": 0}
+
+    def _spawn_pd(*_a, **_kw):
+        attempt_pd["n"] += 1
+        cur = attempt_pd["n"]
+        ch = _make_mock_child()
+        step = {"i": 0}
+
+        def _exp(_p, timeout=None):
+            i = step["i"]
+            step["i"] += 1
+            if i == 0:
+                ch.before = b""
+                ch.after = b"Password:"
+                return 8
+            if cur == 1:
+                ch.before = b""
+                ch.after = b"$"
+                return 9
+            ch.before = b"\x1b[H\x1b[2J"
+            ch.after = b"ray@norman:~$ "
+            return 9
+
+        ch.expect.side_effect = _exp
+        return ch
+
+    drain_pd = {"n": 0}
+
+    def _drain_pd(*_a, **_kw):
+        drain_pd["n"] += 1
+        if drain_pd["n"] == 1:
+            return (b"\r\nPermission denied (publickey,password).\r\n", True)
+        return (b"\x1b[?25h", False)
+
+    with (
+        patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+        patch("connpy.core.pexpect.spawn", side_effect=_spawn_pd),
+        patch("connpy.core._drain_post_alt_burst", side_effect=_drain_pd),
+        patch("pexpect.fdpexpect.fdspawn", return_value=MagicMock()),
+        patch.object(n_pd_adv, "_emit_aaa_fallback_log") as mock_aaa_pd,
+    ):
+        res_pd = n_pd_adv._connect(interactive=True, hud_active=True)
+
+    assert res_pd is True
+    assert attempt_pd["n"] == 2
+    assert n_pd_adv.last_fallback_used is True
+    assert mock_aaa_pd.call_count == 1
+
+    # (a4) Primary hits spurious prompt + plain SSH EOF (no mosh init) -> advances via next_candidate
+    n_eof_adv = node(
+        "m44_eof_adv",
+        "10.0.0.1",
+        user="ray",
+        password="p1",
+        fallback=[{"user": "ray", "password": "p2"}],
+        protocol="mosh",
+    )
+    attempt_eof = {"n": 0}
+
+    def _spawn_eof(*_a, **_kw):
+        attempt_eof["n"] += 1
+        cur = attempt_eof["n"]
+        ch = _make_mock_child()
+        step = {"i": 0}
+
+        def _exp(_p, timeout=None):
+            i = step["i"]
+            step["i"] += 1
+            if i == 0:
+                ch.before = b""
+                ch.after = b"Password:"
+                return 8
+            if cur == 1:
+                ch.before = b""
+                ch.after = b"$"
+                return 9
+            ch.before = b"\x1b[H\x1b[2J"
+            ch.after = b"ray@norman:~$ "
+            return 9
+
+        ch.expect.side_effect = _exp
+        return ch
+
+    drain_eof = {"n": 0}
+
+    def _drain_eof(*_a, **_kw):
+        drain_eof["n"] += 1
+        if drain_eof["n"] == 1:
+            return (b"\r\nbye\r\n", True)
+        return (b"\x1b[?25h", False)
+
+    with (
+        patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+        patch("connpy.core.pexpect.spawn", side_effect=_spawn_eof),
+        patch("connpy.core._drain_post_alt_burst", side_effect=_drain_eof),
+        patch("pexpect.fdpexpect.fdspawn", return_value=MagicMock()),
+        patch.object(n_eof_adv, "_emit_aaa_fallback_log") as mock_aaa_eof,
+    ):
+        res_eof = n_eof_adv._connect(interactive=True, hud_active=True)
+
+    assert res_eof is True
+    assert attempt_eof["n"] == 2
+    assert n_eof_adv.last_fallback_used is True
+    assert mock_aaa_eof.call_count == 1
+
+    # (b1) gRPC interact_node: _orig_protocol="mosh" mutated to protocol="ssh" -> no SIGCONT & meta="ssh"
+    provider = _make_servicer_provider(tmp_path)
+    servicer = NodeServicer(provider)
+    node_cls = getattr(node, "cls", node)
+    r_fd, w_fd = os.pipe()
+    w_fd_box = [w_fd]
+    os.set_blocking(r_fd, False)
+    send_same_evt = threading.Event()
+    end_evt = threading.Event()
+
+    def _mut_connect(self_n, **_kw):
+        self_n._orig_protocol = "mosh"
+        self_n.protocol = "ssh"
+        ch = _make_mock_child()
+        ch.child_fd = r_fd
+        ch.pid = 424242
+        ch.buffer = b""
+        self_n.child = ch
+        return True
+
+    def _req_mut():
+        yield connpy_pb2.InteractRequest(
+            id="dynamic",
+            rows=47,
+            cols=76,
+            hud_active=True,
+            connection_params_json=json.dumps(
+                {"host": "10.0.0.1", "user": "ray", "protocol": "mosh"}
+            ),
+        )
+        send_same_evt.wait(timeout=2.0)
+        yield connpy_pb2.InteractRequest(rows=47, cols=76)
+        end_evt.wait(timeout=0.10)
+        if w_fd_box[0] >= 0:
+            fd_to_close = w_fd_box[0]
+            w_fd_box[0] = -1
+            with suppress(OSError):
+                os.close(fd_to_close)
+
+    try:
+        with (
+            patch.object(node_cls, "_connect", new=_mut_connect),
+            patch("connpy.core._trigger_local_mosh_repaint") as mock_srv_repaint,
+        ):
+            mut_frames: list = []
+            for resp in servicer.interact_node(_req_mut(), MagicMock()):
+                mut_frames.append(resp)
+                if resp.success:
+                    send_same_evt.set()
+        ok_mut = next(f for f in mut_frames if f.success)
+        assert ok_mut.session_meta.protocol == "ssh"
+        mock_srv_repaint.assert_not_called()
+    finally:
+        send_same_evt.set()
+        end_evt.set()
+        with suppress(OSError):
+            if w_fd_box[0] >= 0:
+                os.close(w_fd_box[0])
+        with suppress(OSError):
+            os.close(r_fd)
+
+    # (b2) Local _async_interact_loop: _orig_protocol="mosh", protocol="ssh" -> never SIGCONT
+    n_mut_loc = node("m44_mut_loc", "10.0.0.1", user="ray", protocol="ssh")
+    n_mut_loc._orig_protocol = "mosh"
+    n_mut_loc.protocol = "ssh"
+    r2, w2 = os.pipe()
+    os.set_blocking(r2, False)
+    try:
+        ch_loc = _make_mock_child()
+        ch_loc.child_fd = r2
+        ch_loc.pid = 424243
+        ch_loc.buffer = b""
+        n_mut_loc.child = ch_loc
+        n_mut_loc._setup_interact_environment(debug=False, async_mode=True)
+        stream_loc = _StubLocalStream.build(lambda _d: None)
+
+        async def _loc_run():
+            with patch("connpy.core._trigger_local_mosh_repaint") as mock_loc_repaint:
+                task = asyncio.create_task(
+                    n_mut_loc._async_interact_loop(stream_loc, lambda _r, _c: None)
+                )
+                await asyncio.sleep(0.05)
+                await stream_loc._reader_queue.put(b"")
+                await asyncio.wait_for(task, timeout=2.0)
+                return mock_loc_repaint.call_count
+
+        assert asyncio.run(_loc_run()) == 0
+    finally:
+        with suppress(OSError):
+            os.close(w2)
+        with suppress(OSError):
+            os.close(r2)
