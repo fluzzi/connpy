@@ -271,6 +271,25 @@ def compute_dir_hash16(config_dir: str) -> str:
     return hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
 
 
+def _is_readonly_mount(path: str) -> bool:
+    """Return True iff path (or its nearest existing ancestor dir) resides on an ST_RDONLY mount."""
+    if not isinstance(path, str) or not path.strip():
+        return False
+    cur = os.path.abspath(path)
+    while True:
+        if os.path.lexists(cur):
+            target = cur if os.path.isdir(cur) else (os.path.dirname(cur) or os.sep)
+            try:
+                st_vfs = os.statvfs(target)
+                return bool(st_vfs.f_flag & getattr(os, "ST_RDONLY", 1))
+            except OSError:
+                return False
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            return False
+        cur = parent
+
+
 def validate_profile_name(name: Any) -> str:
     """Validate a profile name against safe ASCII grammar."""
     if not isinstance(name, str) or name in (".", "..") or not _PROFILE_NAME_RE.fullmatch(name):
@@ -674,7 +693,9 @@ def parse_cli_bootstrap_args_ex(
             st = os.lstat(abs_dir)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
                 raise InvalidConfigurationError(f"--config-dir is not a directory: {config_dir!r}")
-            if st.st_uid != os.getuid():
+            if st.st_uid != os.getuid() and not (
+                st.st_uid == 0 and _is_readonly_mount(abs_dir)
+            ):
                 raise InvalidConfigurationError(f"--config-dir is not owned by current user: {config_dir!r}")
         conf_path = os.path.join(abs_dir, "config.yaml")
 
@@ -4273,6 +4294,8 @@ class SecretStore:
         allow_keyring: bool = True,
     ) -> bool:
         """Ensure DEK is unlocked via RAM -> libkeyutils -> s_k8s -> s_keyring -> optional TTY."""
+        if _is_readonly_mount(self.config_dir):
+            merge_sidecar = False
         unlocked_ok = False
         if self.revalidate_session_unlock():
             unlocked_ok = True

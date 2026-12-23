@@ -412,7 +412,7 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
 
     # State Machine Definitions
     def _populate_serve_flags(d):
-        _bl(d, "--sse", "--stdio", "--http", "--streamable-http", "--trust", "--no-trust", "--allow-inventory-delete", "--no-allow-inventory-delete", "--allow-destructive", "--no-allow-destructive", "--allow-folder-targets", "--no-allow-folder-targets", "--allow-wildcards", "--no-allow-wildcards", "--block-jumphosts", "--no-block-jumphosts", "--allow-jumphost-targets", "--audit-fail-closed", "--no-audit-fail-closed", "--allow-os-retag", "--no-allow-os-retag", "--sftp-staging-per-user", "--no-sftp-staging-per-user")
+        _bl(d, "--sse", "--stdio", "--http", "--streamable-http", "--trust", "--no-trust", "--allow-inventory-delete", "--no-allow-inventory-delete", "--allow-destructive", "--no-allow-destructive", "--allow-folder-targets", "--no-allow-folder-targets", "--allow-wildcards", "--no-allow-wildcards", "--block-jumphosts", "--no-block-jumphosts", "--allow-jumphost-targets", "--audit-fail-closed", "--no-audit-fail-closed", "--allow-os-retag", "--no-allow-os-retag", "--sftp-staging-per-user", "--no-sftp-staging-per-user", "--hide-write-tools", "--no-hide-write-tools")
         _vl(d, "--port", "-p", "--host", "-h", "--backup-keep", "--max-target-nodes", "--proposal-ttl", "--max-pending-proposals", "--elicit-timeout")
         _dl(d, "--backup-dir", "--proposal-dir", "--sftp-staging-dir", folderonly=True)
         _dl(d, "--proposal-key-file")
@@ -422,6 +422,8 @@ def _build_tree(nodes, folders, profiles, plugins, configdir):
             "--device-mode": C(["readonly", "configure", "full"], d),
             "--audit-log": _audit(d),
             "--elicit-write-folders": V(d, extra=_folders),
+            "--allowed-folders": V(d, extra=_folders),
+            "--deny-folders": V(d, extra=_folders),
         })
         return d
 

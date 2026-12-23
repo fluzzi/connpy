@@ -69,6 +69,7 @@ from .secret_store import (
     ScopedSecretStr,
     SecretStore,
     _assert_no_active_journals_locked,
+    _is_readonly_mount,
     is_enc_v2_blob,
     is_remote_sync_pending_lock_held,
     is_sync_pending_lock_held,
@@ -423,6 +424,7 @@ class configfile:
         self._mutation_lock = _TrackedRLock()
         self._cache_dirty = False
         self._enforce_context = True
+        self._readonly_mount = False
         self._shared_config = shared_config
         self._connections_dict = {}
         ''' 
@@ -443,13 +445,14 @@ class configfile:
             # Standard path: use ~/.config/conn and respect .folder redirection
             self.anchor_path = defaultdir
             self.defaultdir = defaultdir
-            if not recovery_mode:
+            defaultdir_ro = _is_readonly_mount(defaultdir)
+            if not recovery_mode and not defaultdir_ro:
                 Path(defaultdir).mkdir(mode=0o700, parents=True, exist_ok=True)
 
             pathfile = defaultdir + '/.folder'
             if os.path.lexists(pathfile):
                 configdir = read_safe_folder_pointer(defaultdir, fallback_to_default=True)
-            elif not recovery_mode:
+            elif not recovery_mode and not defaultdir_ro:
                 try:
                     configdir = write_safe_folder_pointer(defaultdir, defaultdir)
                 except ConnpyError as exc:
@@ -458,6 +461,8 @@ class configfile:
             else:
                 configdir = defaultdir
 
+            configdir_ro = _is_readonly_mount(configdir)
+            self._readonly_mount = bool(configdir_ro)
             self.defaultdir = configdir
             self.file = configdir + '/config.yaml'
             self.key = key or (configdir + '/.osk')
@@ -470,7 +475,7 @@ class configfile:
             self._init_security_state(recovery_mode=recovery_mode, read_only=read_only)
 
             # Ensure redirected directories exist
-            if not recovery_mode:
+            if not recovery_mode and not configdir_ro:
                 Path(configdir).mkdir(mode=0o700, parents=True, exist_ok=True)
                 Path(f"{configdir}/plugins").mkdir(mode=0o700, parents=True, exist_ok=True)
 
@@ -481,7 +486,13 @@ class configfile:
             if os.path.exists(legacy_json): legacy_file = legacy_json
             elif os.path.exists(legacy_noext): legacy_file = legacy_noext
 
-            if not os.path.exists(self.file) and legacy_file and not recovery_mode and not self._recovery_readonly:
+            if (
+                not os.path.exists(self.file)
+                and legacy_file
+                and not recovery_mode
+                and not self._recovery_readonly
+                and not configdir_ro
+            ):
                 try:
                     with open(legacy_file, 'r') as f:
                         old_data = json.load(f)
@@ -527,6 +538,8 @@ class configfile:
             # Custom path (common in tests): isolate everything to the conf parent directory
             self.file = os.path.abspath(conf)
             configdir = os.path.dirname(self.file)
+            configdir_ro = _is_readonly_mount(configdir)
+            self._readonly_mount = bool(configdir_ro)
             self.anchor_path = configdir
             self.defaultdir = configdir
             self.key = os.path.abspath(key) if key else (configdir + '/.osk')
@@ -537,7 +550,17 @@ class configfile:
             self._init_security_state(recovery_mode=recovery_mode, read_only=read_only)
 
         # Upgrade migration: tighten legacy 0o775/0o755 dirs to 0o700 and 0o644 files to 0o600 first
-        if not getattr(self, "_recovery_mode", False) and not getattr(self, "_readonly_snapshot", False):
+        if (
+            not getattr(self, "_recovery_mode", False)
+            and not getattr(self, "_readonly_snapshot", False)
+            and (
+                not configdir_ro
+                or (
+                    self.anchor_path != self.defaultdir
+                    and not _is_readonly_mount(self.anchor_path)
+                )
+            )
+        ):
             self._harden_existing_config_files_0600()
 
         if self._recovery_mode:
@@ -568,6 +591,10 @@ class configfile:
             }
         elif os.path.exists(self.file):
             config = self._loadconfig(self.file)
+        elif configdir_ro:
+            raise InvalidConfigurationError(
+                f"Configuration file does not exist on read-only filesystem: {self.file}"
+            )
         else:
             config = self._createconfig(self.file)
 
@@ -593,14 +620,15 @@ class configfile:
             v2_active = self._is_v2_security_active()
             if not v2_active and not has_keybag:
                 if not os.path.lexists(self.key):
-                    self._privatekey_obj = self._createkey(self.key)
+                    if not configdir_ro:
+                        self._privatekey_obj = self._createkey(self.key)
                 else:
                     self._privatekey_obj = self._load_and_validate_key(self.key)
             elif os.path.lexists(self.key):
                 self._privatekey_obj = self._load_and_validate_key(self.key)
 
-        # Self-heal text caches if they are missing (never in recovery read-only mode)
-        if not self._recovery_readonly and (
+        # Self-heal text caches if they are missing (never in recovery read-only mode or ST_RDONLY)
+        if not self._recovery_readonly and not configdir_ro and (
             not os.path.exists(self.fzf_cachefile)
             or not os.path.exists(self.folders_cachefile)
             or not os.path.exists(self.profiles_cachefile)
@@ -1025,6 +1053,8 @@ class configfile:
                 if (
                     getattr(self, '_readonly_snapshot', False)
                     or getattr(self, '_recovery_mode', False)
+                    or getattr(self, '_readonly_mount', False)
+                    or _is_readonly_mount(self.key)
                     or has_keybag
                     or self._is_v2_security_active()
                 ):
@@ -1407,7 +1437,13 @@ class configfile:
                 or os.path.lexists(os.path.join(self.defaultdir, RESTORE_JOURNAL_FILENAME))
             )
         )
-        no_wipe = bool(getattr(self, "_recovery_mode", False) or has_keybag or has_journal)
+        no_wipe = bool(
+            getattr(self, "_recovery_mode", False)
+            or getattr(self, "_readonly_mount", False)
+            or _is_readonly_mount(conf)
+            or has_keybag
+            or has_journal
+        )
         skip_cache_read = bool(getattr(self, "_recovery_mode", False) or has_journal)
 
         raw_yaml_bytes = _safe_read_regular_file_bytes(
@@ -1468,6 +1504,8 @@ class configfile:
         if (
             not getattr(self, "_recovery_readonly", False)
             and not getattr(self, "_readonly_snapshot", False)
+            and not getattr(self, "_readonly_mount", False)
+            and not _is_readonly_mount(self.cachefile)
             and _SHA256_HEX_RE.fullmatch(yaml_sha)
         ):
             cache_env = _build_cache_envelope(data, config_sha256=yaml_sha)
@@ -1488,7 +1526,13 @@ class configfile:
                 or os.path.lexists(os.path.join(self.defaultdir, RESTORE_JOURNAL_FILENAME))
             )
         )
-        if getattr(self, "_recovery_readonly", False) or has_keybag or has_journal:
+        if (
+            getattr(self, "_recovery_readonly", False)
+            or getattr(self, "_readonly_mount", False)
+            or _is_readonly_mount(conf)
+            or has_keybag
+            or has_journal
+        ):
             raise InvalidConfigurationError(
                 f"Refusing to recreate config.yaml in presence of v2 keybag or migration/restore journal: {conf}"
             )
@@ -1847,7 +1891,7 @@ class configfile:
 
 
     def _harden_single_dir_0700(self, path):
-        if not path:
+        if not path or _is_readonly_mount(path):
             return
         dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
@@ -1877,7 +1921,7 @@ class configfile:
                 os.close(fd)
 
     def _harden_single_file_0600(self, path):
-        if not path:
+        if not path or _is_readonly_mount(path):
             return
         open_flags = (
             os.O_RDONLY
@@ -2063,6 +2107,10 @@ class configfile:
 
     def _createkey(self, keyfile):
         # Create key file atomically with 0o600 mode without overwriting any concurrent winner
+        if getattr(self, "_readonly_mount", False) or _is_readonly_mount(keyfile):
+            raise FileNotFoundError(
+                f"RSA key file not found on read-only filesystem: {keyfile}"
+            )
         if getattr(self, "defaultdir", None):
             _assert_no_active_journals_locked(self.defaultdir)
         from Crypto.PublicKey import RSA

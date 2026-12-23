@@ -179,6 +179,34 @@ class _ServeArgumentParser(argparse.ArgumentParser):
                 "using the authenticated runtime user identity."
             ),
         )
+        self.add_argument(
+            "--allowed-folders",
+            default=None,
+            dest="allowed_folders",
+            help=(
+                "Comma-separated structural folder patterns ('@folder' or '@subfolder@folder') "
+                "restricting visible and executable MCP inventory targets."
+            ),
+        )
+        self.add_argument(
+            "--deny-folders",
+            default=None,
+            dest="deny_folders",
+            help=(
+                "Comma-separated structural folder patterns ('@folder' or '@subfolder@folder') "
+                "denied from MCP inventory visibility and execution (deny_folders > allowed_folders)."
+            ),
+        )
+        self.add_argument(
+            "--hide-write-tools",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            dest="hide_write_tools",
+            help=(
+                "Hide write, staging, playbook, and manual reload MCP tools "
+                "(requires device_mode='readonly', inventory_mode='readonly', and trust=False)."
+            ),
+        )
 
     def error(self, message: str) -> None:
         raise ValueError(message)
@@ -208,6 +236,8 @@ _SERVE_VALUE_FLAGS = frozenset({
     "--elicit-write-folders",
     "--elicit-timeout",
     "--sftp-staging-dir",
+    "--allowed-folders",
+    "--deny-folders",
 })
 
 
@@ -321,6 +351,9 @@ def _validate_and_extract_serve_options(
         "elicit_write_folders",
         "elicit_timeout_seconds",
         "sftp_staging_per_user",
+        "allowed_folders",
+        "deny_folders",
+        "hide_write_tools",
     ):
         val = getattr(ns, key)
         if val is not None:
@@ -421,6 +454,7 @@ _CANONICAL_BOOL_POLICY_FLAGS: tuple[tuple[str, str, str], ...] = (
     ("audit_fail_closed", "--audit-fail-closed", "--no-audit-fail-closed"),
     ("allow_os_retag", "--allow-os-retag", "--no-allow-os-retag"),
     ("sftp_staging_per_user", "--sftp-staging-per-user", "--no-sftp-staging-per-user"),
+    ("hide_write_tools", "--hide-write-tools", "--no-hide-write-tools"),
 )
 
 _CANONICAL_VALUE_POLICY_FLAGS: tuple[tuple[str, str], ...] = (
@@ -438,6 +472,8 @@ _CANONICAL_VALUE_POLICY_FLAGS: tuple[tuple[str, str], ...] = (
     ("elicit_write_folders", "--elicit-write-folders"),
     ("elicit_timeout_seconds", "--elicit-timeout"),
     ("sftp_staging_dir", "--sftp-staging-dir"),
+    ("allowed_folders", "--allowed-folders"),
+    ("deny_folders", "--deny-folders"),
 )
 
 
@@ -1437,6 +1473,9 @@ class AIHandler:
                 "trust_requested": bool(pol.trust_requested),
                 "sftp_staging_enabled": bool(pol.sftp_staging_dir is not None),
                 "sftp_staging_per_user": bool(pol.sftp_staging_per_user),
+                "allowed_folders": list(pol.allowed_folders),
+                "deny_folders": list(pol.deny_folders),
+                "hide_write_tools": bool(pol.hide_write_tools),
             }
             redact_on = bool(server.output_config.redact_secrets)
 

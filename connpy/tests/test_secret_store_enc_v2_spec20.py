@@ -772,3 +772,53 @@ def test_decrypt_ai_secret_jit_negative_matrix(tmp_path):
         _decrypt_ai_secret_jit(
             cfg, eng_ct, field_group="engineer", field_type="ai.engineer.api_key"
         )
+
+
+def test_spec45_secret_store_ensure_unlocked_st_rdonly_skips_sidecar_merge_and_vault_lock(
+    tmp_path,
+):
+    """SPEC-45: ensure_unlocked forces merge_sidecar=False on ST_RDONLY even with pending sidecar."""
+    import errno
+    from types import SimpleNamespace
+
+    from connpy.secret_store import PORTABLE_KEYBAG_PENDING_FILENAME
+
+    cfg, store, _bundle = _init_v2_vault(tmp_path / "rdonly_v2")
+    uid = generate_node_unique_id()
+    ct = store.encrypt("pw-rdonly-123", owner_scope=f"node:{uid}", field_type="node.password")
+
+    kek_dir = tmp_path / "rdonly_kek"
+    kek_dir.mkdir(mode=0o700)
+    (kek_dir / "kek.key").write_text("cc" * 32)
+    os.chmod(kek_dir / "kek.key", 0o600)
+    store.enroll_k8s(str(kek_dir), config_obj=cfg, interactive=False)
+
+    portable_doc = store.export_portable_keybag()
+    sidecar_path = tmp_path / "rdonly_v2" / PORTABLE_KEYBAG_PENDING_FILENAME
+    sidecar_path.write_text(json.dumps(portable_doc, indent=2))
+    os.chmod(sidecar_path, 0o600)
+    sidecar_before = sidecar_path.read_text()
+
+    store.lock()
+    real_statvfs = os.statvfs
+    ro_root = os.path.abspath(str(tmp_path / "rdonly_v2"))
+    st_rdonly = getattr(os, "ST_RDONLY", 1)
+
+    def _fake_statvfs(path):
+        abs_p = os.path.abspath(str(path))
+        if abs_p == ro_root or abs_p.startswith(ro_root + os.sep):
+            return SimpleNamespace(f_flag=st_rdonly)
+        return real_statvfs(path)
+
+    with (
+        patch("os.statvfs", side_effect=_fake_statvfs),
+        patch.object(
+            VaultFileLock,
+            "__enter__",
+            side_effect=OSError(errno.EROFS, "Read-only file system"),
+        ),
+    ):
+        assert store.ensure_unlocked(interactive=False, merge_sidecar=True) is True
+        assert store.decrypt(ct, owner_scope=f"node:{uid}", field_type="node.password") == "pw-rdonly-123"
+
+    assert sidecar_path.read_text() == sidecar_before

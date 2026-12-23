@@ -131,7 +131,13 @@ from .services.exceptions import (
     SecretKeyMismatchError,
 )
 from .services.execution_service import ExecutionService
-from .services.node_service import NodeService, _merge_cloned_tags
+from .services.node_service import (
+    _ALLOWED_FORMAT_LOWER,
+    NodeService,
+    _merge_cloned_tags,
+    _scrub_public_field,
+    validate_safe_format_str,
+)
 from .services.provider import ServiceProvider
 from .services.sftp_service import (
     DEFAULT_SEARCH_MAX_DEPTH,
@@ -614,12 +620,86 @@ class ConnpyMCPServer:
         self._dry_run = bool(dry_run)
         self.config = config
         self.services = services
-        if self.services is None and self.config is not None:
-            from .services.provider import ServiceProvider
-
-            self.services = ServiceProvider(self.config)
-        elif self.config is None and hasattr(self.services, "config"):
+        if self.config is None and hasattr(self.services, "config"):
             self.config = self.services.config
+
+        # Step 1: Build startup-frozen PolicyEngine BEFORE creating any dirs, caches, or threads
+        self.policy_engine = PolicyEngine.from_sources(
+            config=self.config,
+            trust=trust,
+            policy=policy,
+        )
+        self.trust = bool(self.policy_engine.config.legacy_trust_effective)
+        self.safe_commands = list(self.SAFE_COMMANDS) + list(
+            self.policy_engine.config.trusted_commands
+        )
+
+        # Isolate configfile clone and ServiceProvider with enforce_context=False when folder-scoped
+        if self.policy_engine.config.has_folder_scope:
+            if (
+                self.config is not None
+                and isinstance(_CONFIGFILE_CLS, type)
+                and type(self.config) is _CONFIGFILE_CLS
+            ):
+                orig_cfg = self.config
+                scoped_cfg = _clone_config_in_memory(orig_cfg)
+                for attr_name in (
+                    "file",
+                    "defaultdir",
+                    "anchor_path",
+                    "key",
+                    "cachefile",
+                    "fzf_cachefile",
+                    "folders_cachefile",
+                    "profiles_cachefile",
+                    "_privatekey_obj",
+                    "_publickey_obj",
+                    "_loaded_config_sha256",
+                    "_allow_insecure_legacy",
+                    "_readonly_snapshot",
+                    "_readonly_mount",
+                    "secret_store",
+                ):
+                    if hasattr(orig_cfg, attr_name):
+                        setattr(scoped_cfg, attr_name, getattr(orig_cfg, attr_name))
+                scoped_cfg._enforce_context = False
+                with contextlib.suppress(Exception):
+                    scoped_cfg._rebuild_uid_index_unlocked(allow_dup_diag=True)
+                self.config = scoped_cfg
+
+            if services is None:
+                if self.config is not None:
+                    self.services = ServiceProvider(self.config, enforce_context=False)
+            elif type(services) is ServiceProvider:
+                scoped_svcs = ServiceProvider(
+                    self.config,
+                    mode=getattr(services, "mode", "local"),
+                    remote_host=getattr(services, "remote_host", None),
+                    enforce_context=False,
+                    allow_insecure_legacy=bool(
+                        getattr(services, "allow_insecure_legacy", False)
+                    ),
+                    is_remote_user_workspace=bool(
+                        getattr(services, "is_remote_user_workspace", False)
+                    ),
+                )
+                if hasattr(services, "auth_tracker"):
+                    scoped_svcs.auth_tracker = services.auth_tracker
+                for attr_name in ("_sftp", "_execution"):
+                    if attr_name in services.__dict__:
+                        injected_val = services.__dict__[attr_name]
+                        if (
+                            attr_name == "_execution"
+                            and type(injected_val) is ExecutionService
+                            and "run_commands" not in injected_val.__dict__
+                            and "test_commands" not in injected_val.__dict__
+                            and getattr(injected_val, "remote_stub", None) is None
+                        ):
+                            continue
+                        setattr(scoped_svcs, attr_name, injected_val)
+                self.services = scoped_svcs
+        elif self.services is None and self.config is not None:
+            self.services = ServiceProvider(self.config)
 
         self._inv_hash_lock = threading.Lock()
         self._inv_hash_cache: tuple[tuple[int, int, int], str] | None = None
@@ -656,16 +736,6 @@ class ConnpyMCPServer:
                     printer.warning(f"OutputCache unavailable: {exc}")
                 self.output_cache = None
 
-        # Step 1: Build startup-frozen PolicyEngine (validates types, regexes, trusted_commands canaries)
-        self.policy_engine = PolicyEngine.from_sources(
-            config=self.config,
-            trust=trust,
-            policy=policy,
-        )
-        self.trust = bool(self.policy_engine.config.legacy_trust_effective)
-        self.safe_commands = list(self.SAFE_COMMANDS) + list(
-            self.policy_engine.config.trusted_commands
-        )
         self._sftp_staging = SftpStagingSandbox(
             self.policy_engine.config.sftp_staging_dir,
             per_user=self.policy_engine.config.sftp_staging_per_user,
@@ -1655,25 +1725,30 @@ class ConnpyMCPServer:
             """Validate, atomically pre-authorize, lock, and execute a YAML playbook without disk writes."""
             return await _exec_run_playbook(playbook_yaml, timeout=timeout, ctx=None)
 
+        pol = self.policy_engine.config
+
         # Level 1 Tools (Read-Only)
         self.server.tool()(self.list_nodes)
         self.server.tool()(self.list_folders)
         self.server.tool()(self.get_node_info)
-        self.server.tool()(self.list_profiles)
+        if not pol.has_folder_scope:
+            self.server.tool()(self.list_profiles)
         _register_ctx_tool(
             "get_active_context",
             _ctx_get_active_context,
             _noctx_get_active_context,
         )
         self.server.tool()(self.search_nodes)
-        self.server.tool()(self.reload_inventory)
+        if not pol.hide_write_tools:
+            self.server.tool()(self.reload_inventory)
         self.server.tool()(self.explain_policy)
 
         # Level 2 Tools (Execution, Testing, Playbooks, Output Cache)
         _register_ctx_tool("run_commands", _ctx_run_commands, _noctx_run_commands)
         _register_ctx_tool("test_commands", _ctx_test_commands, _noctx_test_commands)
-        self.server.tool()(self.validate_playbook)
-        _register_ctx_tool("run_playbook", _ctx_run_playbook, _noctx_run_playbook)
+        if not pol.hide_write_tools:
+            self.server.tool()(self.validate_playbook)
+            _register_ctx_tool("run_playbook", _ctx_run_playbook, _noctx_run_playbook)
         self.server.tool()(self.query_output)
         self.server.tool()(self.diff_outputs)
 
@@ -1876,21 +1951,22 @@ class ConnpyMCPServer:
         self.server.tool()(self.sftp_stat)
         self.server.tool()(self.sftp_search)
         self.server.tool()(self.sftp_read_file)
-        _register_ctx_tool("sftp_download", _ctx_sftp_download, _noctx_sftp_download)
-        _register_ctx_tool("sftp_write_file", _ctx_sftp_write_file, _noctx_sftp_write_file)
-        _register_ctx_tool("sftp_upload", _ctx_sftp_upload, _noctx_sftp_upload)
-        _register_ctx_tool("sftp_mkdir", _ctx_sftp_mkdir, _noctx_sftp_mkdir)
-        _register_ctx_tool("sftp_rename", _ctx_sftp_rename, _noctx_sftp_rename)
-        _register_ctx_tool("sftp_remove", _ctx_sftp_remove, _noctx_sftp_remove)
+        if not pol.hide_write_tools:
+            _register_ctx_tool("sftp_download", _ctx_sftp_download, _noctx_sftp_download)
+            _register_ctx_tool("sftp_write_file", _ctx_sftp_write_file, _noctx_sftp_write_file)
+            _register_ctx_tool("sftp_upload", _ctx_sftp_upload, _noctx_sftp_upload)
+            _register_ctx_tool("sftp_mkdir", _ctx_sftp_mkdir, _noctx_sftp_mkdir)
+            _register_ctx_tool("sftp_rename", _ctx_sftp_rename, _noctx_sftp_rename)
+            _register_ctx_tool("sftp_remove", _ctx_sftp_remove, _noctx_sftp_remove)
 
         # Level 3 Tools (CRUD - Conditionally registered per inventory_mode; NEVER register approve/reject)
-        if self.policy_engine.config.inventory_mode in ("readwrite", "approval"):
+        if not pol.hide_write_tools and pol.inventory_mode in ("readwrite", "approval"):
             _register_ctx_tool("add_node", _ctx_add_node, _noctx_add_node)
             _register_ctx_tool("update_node", _ctx_update_node, _noctx_update_node)
             _register_ctx_tool("clone_node", _ctx_clone_node, _noctx_clone_node)
-            if self.policy_engine.config.allow_inventory_delete:
+            if pol.allow_inventory_delete:
                 _register_ctx_tool("delete_node", _ctx_delete_node, _noctx_delete_node)
-        if self.policy_engine.config.inventory_mode == "approval":
+        if not pol.hide_write_tools and pol.inventory_mode == "approval":
             self.server.tool()(self.list_proposals)
             self.server.tool()(self.get_proposal)
 
@@ -2440,6 +2516,8 @@ class ConnpyMCPServer:
                 )
 
     def _safe_context_name(self, snap: InventorySnapshot | None = None) -> str:
+        if self.policy_engine.config.has_folder_scope:
+            return "folder_scoped"
         svcs = snap.services if snap is not None else self.services
         if svcs and hasattr(svcs, "context"):
             with contextlib.suppress(Exception):
@@ -2646,11 +2724,331 @@ class ConnpyMCPServer:
                         jh_set.update(short_to_full.get(t_clean, ()))
         return jh_set
 
+    @staticmethod
+    def _snapshot_case_sensitive(snap: InventorySnapshot | None) -> bool:
+        cfg_dict = getattr(getattr(snap, "config", None), "config", None)
+        return bool(cfg_dict.get("case", False)) if isinstance(cfg_dict, dict) else False
+
+    def _is_node_in_scope(
+        self, node_id: str, *, snap: InventorySnapshot | None = None
+    ) -> bool:
+        return self.policy_engine.is_in_folder_scope(
+            node_id,
+            is_folder=False,
+            case_sensitive=self._snapshot_case_sensitive(snap),
+        )
+
+    def _is_folder_in_scope(
+        self, folder_id: str, *, snap: InventorySnapshot | None = None
+    ) -> bool:
+        return self.policy_engine.is_in_folder_scope(
+            folder_id,
+            is_folder=True,
+            case_sensitive=self._snapshot_case_sensitive(snap),
+        )
+
+    @staticmethod
+    def _resolve_profile_jumphost_ref(raw_ref: str, profiles: dict[str, Any]) -> str:
+        """Resolve a @profile jumphost reference, preserving raw_ref on circular/unresolved chains."""
+        pname = raw_ref[1:]
+        prof = profiles.get(pname)
+        if not isinstance(prof, dict):
+            return raw_ref
+        resolved = _resolve_profile_field(pname, "jumphost", profiles)
+        if isinstance(resolved, str) and resolved.strip():
+            return resolved.strip()
+        raw_pjh = prof.get("jumphost", "")
+        if isinstance(raw_pjh, str) and raw_pjh.strip():
+            # Non-empty profile jumphost collapsed to empty -> cycle or depth exceeded; preserve for fail-closed handling
+            return raw_ref
+        return ""
+
+    def _extract_raw_node_jumphost_from_dict(
+        self, raw_entry: Any, profiles: dict[str, Any], fallback_jh: str = ""
+    ) -> str:
+        if isinstance(raw_entry, dict):
+            raw_jh = raw_entry.get("jumphost", "")
+            if isinstance(raw_jh, str) and raw_jh.strip():
+                if raw_jh.startswith("@") and raw_jh[1:] in profiles:
+                    raw_jh = self._resolve_profile_jumphost_ref(raw_jh, profiles)
+                if isinstance(raw_jh, str) and raw_jh.strip():
+                    return raw_jh.strip()
+            raw_user = raw_entry.get("user", "")
+            if (
+                isinstance(raw_user, str)
+                and raw_user.startswith("@")
+                and raw_user[1:] in profiles
+            ):
+                user_jh = self._resolve_profile_jumphost_ref(raw_user, profiles)
+                if user_jh:
+                    return user_jh
+        return str(fallback_jh or "").strip()
+
+    def _extract_raw_node_jumphost(
+        self, cfg: Any, nid: str, fallback_jh: str = ""
+    ) -> str:
+        if cfg is None or _is_mock_obj(cfg):
+            return str(fallback_jh or "").strip()
+        with _mutation_lock_for(cfg):
+            profiles_raw = getattr(cfg, "profiles", None)
+            profiles = profiles_raw if isinstance(profiles_raw, dict) else {}
+            raw_entry: Any = None
+            with contextlib.suppress(Exception):
+                if callable(getattr(cfg, "getitem_unlocked", None)):
+                    raw_entry = cfg.getitem_unlocked(nid, extract=False)
+                elif callable(getattr(cfg, "getitem", None)):
+                    raw_entry = cfg.getitem(nid, extract=False)
+            return self._extract_raw_node_jumphost_from_dict(
+                raw_entry, profiles, fallback_jh=fallback_jh
+            )
+
+    def _jumphost_chain_is_in_scope(self, cfg: Any, raw_jumphost: str) -> bool:
+        if not self.policy_engine.config.has_folder_scope or not str(
+            raw_jumphost or ""
+        ).strip():
+            return True
+        if cfg is None or _is_mock_obj(cfg):
+            return False
+        with _mutation_lock_for(cfg):
+            profiles_raw = getattr(cfg, "profiles", None)
+            profiles = profiles_raw if isinstance(profiles_raw, dict) else {}
+            all_nodes: list[str] = []
+            with contextlib.suppress(Exception):
+                if callable(getattr(cfg, "_getallnodes_unlocked", None)):
+                    all_nodes = list(cfg._getallnodes_unlocked())
+                elif callable(getattr(cfg, "_getallnodes", None)):
+                    all_nodes = list(cfg._getallnodes())
+            cfg_dict = getattr(cfg, "config", None)
+            case_sens = (
+                bool(cfg_dict.get("case", False)) if isinstance(cfg_dict, dict) else False
+            )
+
+            def _resolve_hop_id(hop_token: str) -> str | None:
+                ht = hop_token.strip()
+                if not ht:
+                    return None
+                if ht in all_nodes:
+                    return ht
+                if not case_sens:
+                    ci = [n for n in all_nodes if n.lower() == ht.lower()]
+                    if len(ci) == 1:
+                        return ci[0]
+                    if len(ci) > 1:
+                        return None
+                if "@" not in ht:
+                    short_matches = [
+                        n
+                        for n in all_nodes
+                        if (
+                            n.split("@", 1)[0] == ht
+                            if case_sens
+                            else n.split("@", 1)[0].lower() == ht.lower()
+                        )
+                    ]
+                    if len(short_matches) == 1:
+                        return short_matches[0]
+                return None
+
+            queue: list[tuple[str, int]] = [
+                (h.strip(), 0) for h in str(raw_jumphost).split(",") if h.strip()
+            ]
+            visited_nodes: set[str] = set()
+            visited_profiles: set[str] = set()
+            while queue:
+                hop_tok, depth = queue.pop(0)
+                if depth >= 5:
+                    return False
+                if hop_tok.startswith("@"):
+                    pname = hop_tok[1:]
+                    if not pname or pname not in profiles or pname in visited_profiles:
+                        return False
+                    visited_profiles.add(pname)
+                    resolved_p = _resolve_profile_field(pname, "jumphost", profiles)
+                    if not isinstance(resolved_p, str) or not resolved_p.strip():
+                        return False
+                    for sub in resolved_p.split(","):
+                        if sub.strip():
+                            queue.append((sub.strip(), depth + 1))
+                    continue
+                hop_id = _resolve_hop_id(hop_tok)
+                if hop_id is None:
+                    return False
+                if not self.policy_engine.is_in_folder_scope(
+                    hop_id, is_folder=False, case_sensitive=case_sens
+                ):
+                    return False
+                if hop_id in visited_nodes:
+                    continue
+                visited_nodes.add(hop_id)
+                try:
+                    hop_raw = (
+                        cfg.getitem_unlocked(hop_id, extract=False)
+                        if callable(getattr(cfg, "getitem_unlocked", None))
+                        else cfg.getitem(hop_id, extract=False)
+                    )
+                except Exception:  # noqa: BLE001
+                    return False
+                if not isinstance(hop_raw, dict):
+                    return False
+                nested_jh = self._extract_raw_node_jumphost_from_dict(hop_raw, profiles)
+                if nested_jh:
+                    for sub in str(nested_jh).split(","):
+                        if sub.strip():
+                            queue.append((sub.strip(), depth + 1))
+        return True
+
+    def _mask_out_of_scope_jumphost(
+        self, snap: InventorySnapshot, nid: str, jh_val: Any
+    ) -> str:
+        s = "" if jh_val is None else str(jh_val)
+        if not self.policy_engine.config.has_folder_scope:
+            return s
+        mode = getattr(snap.services, "mode", "local") if snap.services is not None else "local"
+        eff_jh = (
+            s.strip()
+            if mode == "remote"
+            else self._extract_raw_node_jumphost(snap.config, nid, fallback_jh=s)
+        )
+        if not eff_jh:
+            return s
+        if mode == "remote" or not self._jumphost_chain_is_in_scope(snap.config, eff_jh):
+            return "[OUT_OF_SCOPE]"
+        return s
+
+    def resolve_public_node_metadata(
+        self,
+        node_id: str,
+        *,
+        snap: InventorySnapshot | None = None,
+        mask_jumphost: bool = True,
+    ) -> dict[str, Any]:
+        """Resolve public node metadata with fail-closed folder scoping and jumphost masking."""
+        eff_snap = snap if snap is not None else self._ensure_fresh_inventory()
+        if not self._is_node_in_scope(node_id, snap=eff_snap):
+            raise NodeNotFoundError(f"Node '{node_id}' not found.")
+        svcs = getattr(eff_snap, "services", None)
+        nodes_svc = getattr(svcs, "nodes", None) if svcs is not None else None
+        if nodes_svc is None:
+            raise NodeNotFoundError(f"Node '{node_id}' not found.")
+        with _mutation_lock_for(eff_snap.config):
+            raw_meta = nodes_svc.resolve_public_node_metadata(node_id)
+        out = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+        if mask_jumphost and self.policy_engine.config.has_folder_scope:
+            out["jumphost"] = self._mask_out_of_scope_jumphost(
+                eff_snap, node_id, out.get("jumphost", "")
+            )
+        return out
+
+    def _list_scoped_node_ids(
+        self, snap: InventorySnapshot, filter_str: str | None = None
+    ) -> list[str]:
+        """Return node IDs filtered by folder scope BEFORE tag:/regex evaluation."""
+        nodes_svc = getattr(getattr(snap, "services", None), "nodes", None)
+        if nodes_svc is None:
+            return []
+        if not self.policy_engine.config.has_folder_scope:
+            return list(nodes_svc.list_nodes(filter_str=filter_str) or ())
+
+        base_ids = [
+            nid
+            for nid in (nodes_svc.list_nodes(filter_str=None, format_str=None) or ())
+            if self._is_node_in_scope(nid, snap=snap)
+        ]
+        if not filter_str:
+            return base_ids
+
+        f_str = str(filter_str)
+        f_strip = f_str.strip()
+        case_sens = self._snapshot_case_sensitive(snap)
+        if f_strip.lower().startswith("tag:"):
+            expr = f_strip[4:]
+            if not expr:
+                raise InvalidConfigurationError(
+                    "Invalid tag filter 'tag:': expected 'tag:<key>' or 'tag:<key>=<value>'"
+                )
+            raw_key, sep, raw_val = expr.partition("=")
+            tag_key = raw_key.strip()
+            if not tag_key or tag_key.startswith("_") or is_sensitive_key(tag_key):
+                raise InvalidConfigurationError(
+                    f"Tag key '{tag_key}' is invalid or restricted and cannot be queried."
+                )
+            if sep == "=" and raw_val.strip() == "":
+                raise InvalidConfigurationError(
+                    "Tag filter value after '=' cannot be empty."
+                )
+            tag_key_low = tag_key.lower()
+            raw_val_strip = raw_val.strip()
+            target_norm_os = (
+                normalize_os_alias(raw_val_strip)
+                if (sep == "=" and tag_key_low == "os")
+                else "unknown"
+            )
+            matched_nodes: list[str] = []
+            for n_id in base_ids:
+                try:
+                    public_meta = self.resolve_public_node_metadata(n_id, snap=snap)
+                except NodeNotFoundError:
+                    continue
+                public_tags = public_meta.get("tags")
+                if not isinstance(public_tags, dict):
+                    continue
+                key_found = False
+                found_val = None
+                if case_sens:
+                    if tag_key in public_tags:
+                        key_found = True
+                        found_val = public_tags[tag_key]
+                else:
+                    for tk, tv in public_tags.items():
+                        if str(tk).lower() == tag_key_low:
+                            key_found = True
+                            found_val = tv
+                            break
+                if not key_found:
+                    continue
+                if sep == "":
+                    matched_nodes.append(n_id)
+                    continue
+                val_str = "" if found_val is None else str(found_val)
+                if tag_key_low == "os":
+                    if val_str.strip().lower() == raw_val_strip.lower() or (
+                        target_norm_os != "unknown"
+                        and normalize_os_alias(val_str) == target_norm_os
+                    ):
+                        matched_nodes.append(n_id)
+                elif case_sens:
+                    if val_str == raw_val:
+                        matched_nodes.append(n_id)
+                elif val_str.lower() == raw_val.lower():
+                    matched_nodes.append(n_id)
+            return matched_nodes
+
+        flags = 0 if case_sens else re.IGNORECASE
+        try:
+            pat = re.compile(f_str, flags)
+        except re.error as exc:
+            raise InvalidConfigurationError(f"Invalid filter regex: {exc}") from None
+        return [n for n in base_ids if pat.search(n)]
+
     def _check_jumphost_chain_protocols(
-        self, cfg: Any, raw_jumphost: str
+        self, cfg: Any, raw_jumphost: str, *, target_nid: str = ""
     ) -> tuple[bool, str, str]:
-        """Verify all jumphost hops against allowed/denied protocols."""
-        if not raw_jumphost or cfg is None or hasattr(cfg, "assert_called"):
+        """Verify all jumphost hops against folder scope and allowed/denied protocols."""
+        if not raw_jumphost:
+            return True, "allowed", ""
+        has_scope = self.policy_engine.config.has_folder_scope
+        tgt_prefix = (
+            f"Permission denied for target '{target_nid}'"
+            if target_nid
+            else "Permission denied"
+        )
+        if cfg is None or hasattr(cfg, "assert_called"):
+            if has_scope:
+                return (
+                    False,
+                    "denied",
+                    f"{tgt_prefix}: jumphost chain references an out-of-scope or unresolvable hop",
+                )
             return True, "allowed", ""
         with _mutation_lock_for(cfg):
             profiles_raw = getattr(cfg, "profiles", None)
@@ -2690,16 +3088,69 @@ class ConnpyMCPServer:
                 (h.strip(), 0) for h in raw_jumphost.split(",") if h.strip()
             ]
             visited: set[str] = set()
+            visited_profiles: set[str] = set()
             while queue:
                 hop_tok, depth = queue.pop(0)
                 if depth >= 5:
+                    if has_scope:
+                        return (
+                            False,
+                            "denied",
+                            f"{tgt_prefix}: jumphost chain exceeds maximum verification depth",
+                        )
                     return False, "error", "Jumphost chain exceeds maximum verification depth"
+                if hop_tok.startswith("@"):
+                    pname = hop_tok[1:]
+                    if not pname or pname not in profiles or pname in visited_profiles:
+                        if has_scope:
+                            return (
+                                False,
+                                "denied",
+                                f"{tgt_prefix}: jumphost chain references an out-of-scope or unresolvable hop",
+                            )
+                        return (
+                            False,
+                            "error",
+                            f"Cannot resolve or ambiguous jumphost hop '{hop_tok}' for protocol verification",
+                        )
+                    visited_profiles.add(pname)
+                    resolved_p = _resolve_profile_field(pname, "jumphost", profiles)
+                    if not isinstance(resolved_p, str) or not resolved_p.strip():
+                        if has_scope:
+                            return (
+                                False,
+                                "denied",
+                                f"{tgt_prefix}: jumphost chain references an out-of-scope or unresolvable hop",
+                            )
+                        return (
+                            False,
+                            "error",
+                            f"Cannot resolve or ambiguous jumphost hop '{hop_tok}' for protocol verification",
+                        )
+                    for sub in resolved_p.split(","):
+                        if sub.strip():
+                            queue.append((sub.strip(), depth + 1))
+                    continue
                 hop_id = _resolve_hop_id(hop_tok)
                 if hop_id is None:
+                    if has_scope:
+                        return (
+                            False,
+                            "denied",
+                            f"{tgt_prefix}: jumphost chain references an out-of-scope or unresolvable hop",
+                        )
                     return (
                         False,
                         "error",
                         f"Cannot resolve or ambiguous jumphost hop '{hop_tok}' for protocol verification",
+                    )
+                if has_scope and not self.policy_engine.is_in_folder_scope(
+                    hop_id, is_folder=False, case_sensitive=case_sens
+                ):
+                    return (
+                        False,
+                        "denied",
+                        f"{tgt_prefix}: jumphost chain crosses outside allowed folder scope",
                     )
                 if hop_id in visited:
                     continue
@@ -2711,8 +3162,28 @@ class ConnpyMCPServer:
                         else cfg.getitem(hop_id, extract=False)
                     )
                 except Exception:  # noqa: BLE001
+                    if has_scope:
+                        return (
+                            False,
+                            "error",
+                            (
+                                f"Failed to inspect jumphost chain for target '{target_nid}'"
+                                if target_nid
+                                else "Failed to inspect jumphost chain"
+                            ),
+                        )
                     return False, "error", f"Failed to inspect jumphost '{hop_id}'"
                 if not isinstance(hop_raw, dict):
+                    if has_scope:
+                        return (
+                            False,
+                            "error",
+                            (
+                                f"Invalid jumphost chain metadata for target '{target_nid}'"
+                                if target_nid
+                                else "Invalid jumphost chain metadata"
+                            ),
+                        )
                     return False, "error", f"Invalid jumphost metadata for '{hop_id}'"
                 hop_proto = hop_raw.get("protocol", "")
                 if isinstance(hop_proto, str) and hop_proto.startswith("@"):
@@ -2733,9 +3204,7 @@ class ConnpyMCPServer:
                 ok_proto, proto_err = self.policy_engine.check_protocol_allowed(hop_proto_norm)
                 if not ok_proto:
                     return False, "denied", f"Jumphost '{hop_id}': {proto_err}"
-                nested_jh = hop_raw.get("jumphost", "")
-                if isinstance(nested_jh, str) and nested_jh.startswith("@"):
-                    nested_jh = _resolve_profile_field(nested_jh[1:], "jumphost", profiles)
+                nested_jh = self._extract_raw_node_jumphost_from_dict(hop_raw, profiles)
                 if nested_jh:
                     for sub in str(nested_jh).split(","):
                         if sub.strip():
@@ -2751,10 +3220,21 @@ class ConnpyMCPServer:
         mode: str,
         legacy_trust_effective: bool,
     ) -> tuple[bool, str, str]:
-        """Authorize a target's jumphost chain, always denying local protocol='sftp' hops."""
-        if not jh_val:
+        """Authorize a target's jumphost chain, always denying out-of-scope or local sftp hops."""
+        eff_jh = (
+            str(jh_val or "").strip()
+            if mode == "remote"
+            else self._extract_raw_node_jumphost(snap.config, nid, fallback_jh=jh_val)
+        )
+        if not eff_jh:
             return True, "allowed", ""
         if mode == "remote":
+            if self.policy_engine.config.has_folder_scope:
+                return (
+                    False,
+                    "denied",
+                    f"Permission denied for target '{nid}': jumphost folder scope cannot be verified in remote mode",
+                )
             if not legacy_trust_effective:
                 return (
                     False,
@@ -2762,7 +3242,9 @@ class ConnpyMCPServer:
                     f"Remote mode cannot verify jumphost chain protocols for target '{nid}'",
                 )
             return True, "allowed", ""
-        ok_jh, jh_status, jh_err = self._check_jumphost_chain_protocols(snap.config, jh_val)
+        ok_jh, jh_status, jh_err = self._check_jumphost_chain_protocols(
+            snap.config, eff_jh, target_nid=nid
+        )
         if not ok_jh and (not legacy_trust_effective or jh_status == "denied"):
             return False, ("denied" if jh_status == "denied" else "error"), jh_err
         return True, "allowed", ""
@@ -2773,6 +3255,8 @@ class ConnpyMCPServer:
         node_id: str,
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Fetch target metadata safely for both local and remote modes."""
+        if not self._is_node_in_scope(node_id, snap=snap):
+            return None, f"Node '{node_id}' not found."
         svcs = snap.services
         mode = getattr(svcs, "mode", "local") if svcs is not None else "local"
         nodes_svc = getattr(svcs, "nodes", None) if svcs is not None else None
@@ -2833,7 +3317,9 @@ class ConnpyMCPServer:
             resolver = getattr(nodes_svc, "resolve_public_node_metadata", None)
             if callable(resolver):
                 try:
-                    meta = resolver(node_id)
+                    meta = self.resolve_public_node_metadata(
+                        node_id, snap=snap, mask_jumphost=False
+                    )
                     if isinstance(meta, dict):
                         return meta, None
                 except Exception as exc:  # noqa: BLE001
@@ -2951,7 +3437,7 @@ class ConnpyMCPServer:
         seen: set[str] = set()
         try:
             if not pol.allow_wildcards:
-                all_candidates = list(nodes_svc.list_nodes())
+                all_candidates = self._list_scoped_node_ids(snap, filter_str=None)
                 for pat in raw_list:
                     p_clean = pat.strip()
                     for cand in all_candidates:
@@ -2962,7 +3448,7 @@ class ConnpyMCPServer:
             else:
                 for pat in raw_list:
                     f_arg = pat if pat else None
-                    for cand in nodes_svc.list_nodes(filter_str=f_arg):
+                    for cand in self._list_scoped_node_ids(snap, filter_str=f_arg):
                         if cand not in seen:
                             seen.add(cand)
                             resolved.append(cand)
@@ -3451,6 +3937,9 @@ class ConnpyMCPServer:
         *,
         snap: InventorySnapshot | None = None,
     ) -> tuple[dict[str, Any], set[str]]:
+        eff_snap = snap if snap is not None else self.reloader.current_snapshot
+        if not self._is_node_in_scope(node_name, snap=eff_snap):
+            return {}, set()
         svcs = snap.services if snap is not None else self.services
         cfg = snap.config if snap is not None else self.config
         public_meta: dict[str, Any] = {}
@@ -3459,7 +3948,9 @@ class ConnpyMCPServer:
         with _mutation_lock_for(cfg):
             if callable(resolver):
                 with contextlib.suppress(Exception):
-                    candidate = resolver(node_name)
+                    candidate = self.resolve_public_node_metadata(
+                        node_name, snap=eff_snap, mask_jumphost=True
+                    )
                     if isinstance(candidate, dict):
                         public_meta = candidate
             known_secrets = (
@@ -3732,16 +4223,66 @@ class ConnpyMCPServer:
 
     def list_nodes(self, filter_pattern: str = "", format_str: str = "") -> list[str]:
         """List inventory nodes, optionally filtered by regex pattern and formatted."""
-        if filter_pattern:
+        f = filter_pattern if filter_pattern else None
+        fmt = format_str if format_str else None
+        has_scope = self.policy_engine.config.has_folder_scope
+        if filter_pattern and (
+            not has_scope or not filter_pattern.strip().lower().startswith("tag:")
+        ):
             validate_safe_regex(filter_pattern)
         snap = self._ensure_fresh_inventory()
         if not snap.services or not hasattr(snap.services, "nodes"):
             return []
-        f = filter_pattern if filter_pattern else None
-        fmt = format_str if format_str else None
         try:
+            if not has_scope:
+                with _mutation_lock_for(snap.config):
+                    return snap.services.nodes.list_nodes(filter_str=f, format_str=fmt)
+            if fmt:
+                validate_safe_format_str(fmt)
             with _mutation_lock_for(snap.config):
-                return snap.services.nodes.list_nodes(filter_str=f, format_str=fmt)
+                matched_ids = self._list_scoped_node_ids(snap, filter_str=f)
+                if not fmt:
+                    return matched_ids
+                formatted_nodes: list[str] = []
+                explode_fn = getattr(snap.services.nodes, "explode_unique", None)
+                for n_id in matched_ids:
+                    try:
+                        public_meta = self.resolve_public_node_metadata(n_id, snap=snap)
+                    except NodeNotFoundError:
+                        continue
+                    name = n_id.split("@")[0]
+                    location = n_id.partition("@")[2] or "root"
+                    safe_context: dict[str, str] = {k: "" for k in _ALLOWED_FORMAT_LOWER}
+                    for key in ("host", "port", "protocol", "user", "jumphost"):
+                        safe_context[key] = _scrub_public_field(public_meta.get(key, ""))
+                    if not safe_context["protocol"]:
+                        safe_context["protocol"] = "ssh"
+                    safe_context["name"] = (
+                        name.replace("\t", " ").replace("\r", " ").replace("\n", " ")[:1024]
+                    )
+                    safe_context["location"] = (
+                        location.replace("\t", " ").replace("\r", " ").replace("\n", " ")[:1024]
+                    )
+                    safe_context["os"] = (
+                        _scrub_public_field(public_meta.get("os") or "unknown") or "unknown"
+                    )
+                    uniques = explode_fn(n_id) if callable(explode_fn) else {}
+                    if isinstance(uniques, dict):
+                        for key in ("id", "folder", "subfolder"):
+                            if key in uniques and uniques[key] is not None:
+                                safe_context[key] = (
+                                    str(uniques[key])
+                                    .replace("\t", " ")
+                                    .replace("\r", " ")
+                                    .replace("\n", " ")[:1024]
+                                )
+                    for key in _ALLOWED_FORMAT_LOWER:
+                        safe_context[key.upper()] = safe_context[key].upper()
+                    try:
+                        formatted_nodes.append(fmt.format_map(safe_context))
+                    except (KeyError, IndexError, ValueError):
+                        formatted_nodes.append(n_id)
+                return formatted_nodes
         except InvalidConfigurationError as exc:
             raise ValueError(str(exc)) from None
 
@@ -3754,7 +4295,10 @@ class ConnpyMCPServer:
             return []
         f = filter_pattern if filter_pattern else None
         with _mutation_lock_for(snap.config):
-            return snap.services.nodes.list_folders(filter_str=f)
+            folders = list(snap.services.nodes.list_folders(filter_str=f) or ())
+            if self.policy_engine.config.has_folder_scope:
+                return [fld for fld in folders if self._is_folder_in_scope(fld, snap=snap)]
+            return folders
 
     def get_node_info(self, node_name: str) -> dict:
         """Get full configuration metadata for a specific node with secrets masked."""
@@ -3763,16 +4307,48 @@ class ConnpyMCPServer:
             return {"error": "Node service unavailable."}
         try:
             with _mutation_lock_for(snap.config):
-                details = snap.services.nodes.get_node_details(node_name)
+                canonical_nid = node_name
+                if self.policy_engine.config.has_folder_scope:
+                    case_sens = self._snapshot_case_sensitive(snap)
+                    in_scope_ids = self._list_scoped_node_ids(snap)
+                    if case_sens:
+                        exact = [n for n in in_scope_ids if n == node_name]
+                    else:
+                        q_low = str(node_name).lower()
+                        exact = [n for n in in_scope_ids if n.lower() == q_low]
+                    if len(exact) != 1:
+                        return {
+                            "error": f"Node '{node_name}' not found: Node '{node_name}' not found."
+                        }
+                    canonical_nid = exact[0]
+                details = snap.services.nodes.get_node_details(canonical_nid)
                 if hasattr(snap.services, "profiles"):
                     with contextlib.suppress(Exception):
                         details = snap.services.profiles.resolve_node_data(details)
-                return self._mask_secrets(details)
+                masked = self._mask_secrets(details)
+                if isinstance(masked, dict) and self.policy_engine.config.has_folder_scope:
+                    jh_masked = self._mask_out_of_scope_jumphost(
+                        snap, canonical_nid, masked.get("jumphost", "")
+                    )
+                    if "jumphost" in masked or jh_masked:
+                        masked["jumphost"] = jh_masked
+                return masked
         except Exception as e:  # noqa: BLE001
             return {"error": f"Node '{node_name}' not found: {e}"}
 
     def list_profiles(self, filter_pattern: str = "") -> list[str]:
         """List all available node connection profiles."""
+        if self.policy_engine.config.has_folder_scope:
+            self._safe_audit_nonfatal(
+                event_type="read",
+                tool="list_profiles",
+                decision="denied",
+                reason="list_profiles is disabled when folder scoping is active",
+                status="denied",
+            )
+            raise PermissionError(
+                "Permission denied: list_profiles is disabled when folder scoping is active"
+            )
         if filter_pattern:
             validate_safe_regex(filter_pattern)
         snap = self._ensure_fresh_inventory()
@@ -3785,6 +4361,7 @@ class ConnpyMCPServer:
     def get_active_context(self) -> dict:
         """Get active context name, matching regex patterns, reload state, and policy info."""
         snap = self._ensure_fresh_inventory()
+        pol = self.policy_engine.config
         base_fields = {
             "inventory_hash": snap.inventory_hash,
             "inventory_hash_source": snap.inventory_hash_source,
@@ -3795,18 +4372,28 @@ class ConnpyMCPServer:
             "last_reload_error": snap.last_reload_error,
             "policy_mode": "native_2axis",
             "policy_hash": self.policy_engine.policy_hash,
-            "device_mode": self.policy_engine.config.device_mode,
-            "inventory_mode": self.policy_engine.config.inventory_mode,
-            "approval_mode": self.policy_engine.config.approval_mode,
+            "device_mode": pol.device_mode,
+            "inventory_mode": pol.inventory_mode,
+            "approval_mode": pol.approval_mode,
             "client_supports_elicitation": False,
             "proposal_store_available": self.proposal_store is not None,
-            "allow_inventory_delete": self.policy_engine.config.allow_inventory_delete,
-            "allow_destructive": self.policy_engine.config.allow_destructive,
-            "elicit_write_folders": list(self.policy_engine.config.elicit_write_folders),
-            "elicit_timeout_seconds": self.policy_engine.config.elicit_timeout_seconds,
-            "sftp_staging_enabled": bool(self.policy_engine.config.sftp_staging_dir is not None),
-            "sftp_staging_per_user": bool(self.policy_engine.config.sftp_staging_per_user),
+            "allow_inventory_delete": pol.allow_inventory_delete,
+            "allow_destructive": pol.allow_destructive,
+            "elicit_write_folders": list(pol.elicit_write_folders),
+            "elicit_timeout_seconds": pol.elicit_timeout_seconds,
+            "sftp_staging_enabled": bool(pol.sftp_staging_dir is not None),
+            "sftp_staging_per_user": bool(pol.sftp_staging_per_user),
+            "allowed_folders": list(pol.allowed_folders),
+            "deny_folders": list(pol.deny_folders),
+            "hide_write_tools": bool(pol.hide_write_tools),
+            "context_enforced": not pol.has_folder_scope,
         }
+        if pol.has_folder_scope:
+            return {
+                "context": "folder_scoped",
+                "patterns": [],
+                **base_fields,
+            }
         if not snap.services or not hasattr(snap.services, "context"):
             return {
                 "context": "all",
@@ -3912,10 +4499,12 @@ class ConnpyMCPServer:
 
         matched: list[dict[str, Any]] = []
         with _mutation_lock_for(snap.config):
-            candidate_nodes = snap.services.nodes.list_nodes(filter_str=filter_pattern or None)
+            candidate_nodes = self._list_scoped_node_ids(
+                snap, filter_str=filter_pattern or None
+            )
             for n_id in candidate_nodes:
                 try:
-                    public_meta = snap.services.nodes.resolve_public_node_metadata(n_id)
+                    public_meta = self.resolve_public_node_metadata(n_id, snap=snap)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Skipping node '%s' during search_nodes: %s", n_id, exc)
                     continue
@@ -7955,7 +8544,7 @@ class ConnpyMCPServer:
         case_sens = bool(cfg_dict.get("case", False)) if isinstance(cfg_dict, dict) else False
 
         try:
-            all_candidates = list(nodes_svc.list_nodes() or ())
+            all_candidates = self._list_scoped_node_ids(snap, filter_str=None)
         except Exception as exc:  # noqa: BLE001
             return "error", "", {}, sanitize_log_message(str(exc)), None
 
@@ -10263,11 +10852,32 @@ class ConnpyMCPServer:
                 },
             )
         sanitized_items: list[dict[str, Any]] = []
+        has_scope = self.policy_engine.config.has_folder_scope
+        case_sens = self._snapshot_case_sensitive(snap)
+        pending_in_scope = 0
         for item in res.get("proposals", []):
+            if has_scope:
+                item_mut = item.get("mutation") if isinstance(item.get("mutation"), dict) else {}
+                item_target = str(item.get("target") or "")
+                item_is_folder = bool(item_mut.get("is_folder", False))
+                if not item_target or not self.policy_engine.is_in_folder_scope(
+                    item_target, is_folder=item_is_folder, case_sensitive=case_sens
+                ):
+                    continue
+                src_node = item_mut.get("source_node")
+                if isinstance(src_node, str) and src_node and not self.policy_engine.is_in_folder_scope(
+                    src_node, is_folder=False, case_sensitive=case_sens
+                ):
+                    continue
             item_copy = deepcopy(item)
             item_copy.pop("nonce", None)
             if "extra_meta" in item_copy:
                 item_copy["extra_meta"] = mask_node_secrets(item_copy["extra_meta"])
+            if has_scope and str(item_copy.get("effective_status") or item_copy.get("status") or "") in (
+                ProposalStatus.PENDING.value,
+                ProposalStatus.PENDING_UNLOCK.value,
+            ):
+                pending_in_scope += 1
             sanitized_items.append(item_copy)
         return self._crud_envelope(
             status="success",
@@ -10277,7 +10887,9 @@ class ConnpyMCPServer:
                 "integrity_failures": list(res.get("integrity_failures", [])),
                 "integrity_failure_details": dict(res.get("integrity_failure_details", {})),
                 "store_initialized": bool(res.get("store_initialized", False)),
-                "pending_count": int(res.get("pending_count", 0)),
+                "pending_count": (
+                    pending_in_scope if has_scope else int(res.get("pending_count", 0))
+                ),
             },
         )
 
@@ -10309,6 +10921,28 @@ class ConnpyMCPServer:
                     "error_type": type(exc).__name__,
                 },
             )
+        if self.policy_engine.config.has_folder_scope:
+            case_sens = self._snapshot_case_sensitive(snap)
+            mut_map = rec.mutation if isinstance(rec.mutation, dict) else {}
+            rec_is_folder = bool(mut_map.get("is_folder", False))
+            src_node = mut_map.get("source_node")
+            target_ok = bool(rec.target) and self.policy_engine.is_in_folder_scope(
+                rec.target, is_folder=rec_is_folder, case_sensitive=case_sens
+            )
+            source_ok = not (isinstance(src_node, str) and src_node) or (
+                self.policy_engine.is_in_folder_scope(
+                    src_node, is_folder=False, case_sensitive=case_sens
+                )
+            )
+            if not target_ok or not source_ok:
+                return self._crud_envelope(
+                    status="error",
+                    snap=snap,
+                    extra={
+                        "error": f"Proposal '{proposal_id}' not found.",
+                        "error_type": "ProposalNotFoundError",
+                    },
+                )
         eff_status = rec.effective_status or rec.status
         view = rec.to_dict()
         view.pop("nonce", None)
@@ -11013,6 +11647,8 @@ class ConnpyMCPServer:
         self, snap: InventorySnapshot | None = None
     ) -> str:
         """Safely read active inventory context name under snapshot config lock."""
+        if self.policy_engine.config.has_folder_scope:
+            return "folder_scoped"
         eff_snap = snap if snap is not None else self.reloader.current_snapshot
         svcs = getattr(eff_snap, "services", None)
         ctx_svc = getattr(svcs, "context", None) if svcs is not None else None
@@ -13611,6 +14247,13 @@ class ConnpyMCPServer:
                 self._enforce_node_protocol_policy_raw(
                     node_data, profiles, targets=[unique_id]
                 )
+                if pol.has_folder_scope:
+                    eff_jh = self._extract_raw_node_jumphost_from_dict(node_data, profiles)
+                    if eff_jh and not self._jumphost_chain_is_in_scope(snap.config, eff_jh):
+                        raise _CrudPolicyDeniedError(
+                            f"Permission denied for target '{unique_id}': jumphost chain crosses outside allowed folder scope",
+                            targets=[unique_id],
+                        )
             except _CrudPolicyDeniedError as exc:
                 self._safe_audit_nonfatal(
                     event_type="inventory",
@@ -13696,6 +14339,17 @@ class ConnpyMCPServer:
                 self._enforce_node_protocol_policy_raw(
                     node_data, live_profiles, targets=[unique_id]
                 )
+                if pol.has_folder_scope:
+                    eff_jh_live = self._extract_raw_node_jumphost_from_dict(
+                        node_data, live_profiles
+                    )
+                    if eff_jh_live and not self._jumphost_chain_is_in_scope(
+                        cfg, eff_jh_live
+                    ):
+                        raise _CrudPolicyDeniedError(
+                            f"Permission denied for target '{unique_id}': jumphost chain crosses outside allowed folder scope",
+                            targets=[unique_id],
+                        )
                 ok_bind_live, bind_err_live = check_profile_endpoint_binding(
                     node_data, live_profiles
                 )
@@ -13887,6 +14541,15 @@ class ConnpyMCPServer:
                     pol=pol,
                 )
             )
+            if pol.has_folder_scope:
+                cand_jh_raw = deepcopy(existing_raw) if isinstance(existing_raw, dict) else {}
+                cand_jh_raw.update(deepcopy(node_updates))
+                eff_jh = self._extract_raw_node_jumphost_from_dict(cand_jh_raw, profiles)
+                if eff_jh and not self._jumphost_chain_is_in_scope(snap.config, eff_jh):
+                    raise _CrudPolicyDeniedError(
+                        f"Permission denied for target '{unique_id}': jumphost chain crosses outside allowed folder scope",
+                        targets=[unique_id],
+                    )
         except _CrudPolicyDeniedError as exc:
             self._safe_audit_nonfatal(
                 event_type="inventory",
@@ -13955,6 +14618,21 @@ class ConnpyMCPServer:
                 profiles=live_profiles,
                 pol=pol,
             )
+            if pol.has_folder_scope:
+                cand_jh_live = (
+                    deepcopy(live_existing) if isinstance(live_existing, dict) else {}
+                )
+                cand_jh_live.update(deepcopy(node_updates))
+                eff_jh_live = self._extract_raw_node_jumphost_from_dict(
+                    cand_jh_live, live_profiles
+                )
+                if eff_jh_live and not self._jumphost_chain_is_in_scope(
+                    cfg, eff_jh_live
+                ):
+                    raise _CrudPolicyDeniedError(
+                        f"Permission denied for target '{unique_id}': jumphost chain crosses outside allowed folder scope",
+                        targets=[unique_id],
+                    )
 
             live_uid = live_existing.get("unique_id") if isinstance(live_existing, dict) else None
             prepared = self._encrypt_payload_plaintext_secrets(
@@ -14105,6 +14783,14 @@ class ConnpyMCPServer:
                 )
 
         with _mutation_lock_for(snap.config):
+            if pol.has_folder_scope and not self._is_node_in_scope(
+                source_node, snap=snap
+            ):
+                return self._crud_envelope(
+                    status="error",
+                    snap=snap,
+                    extra={"error": f"Source node '{source_node}' not found."},
+                )
             all_nodes = (
                 snap.config._getallnodes_unlocked()
                 if callable(getattr(snap.config, "_getallnodes_unlocked", None))
@@ -14152,6 +14838,19 @@ class ConnpyMCPServer:
                 copy_secrets=bool(copy_secrets),
                 pol=pol,
             )
+            if pol.has_folder_scope:
+                cand_clone_raw = (
+                    deepcopy(source_raw) if isinstance(source_raw, dict) else {}
+                )
+                cand_clone_raw.update(deepcopy(overrides))
+                eff_jh = self._extract_raw_node_jumphost_from_dict(
+                    cand_clone_raw, profiles
+                )
+                if eff_jh and not self._jumphost_chain_is_in_scope(snap.config, eff_jh):
+                    raise _CrudPolicyDeniedError(
+                        f"Permission denied for target '{new_unique_id}': jumphost chain crosses outside allowed folder scope",
+                        targets=[source_node, new_unique_id],
+                    )
         except _CrudPolicyDeniedError as exc:
             self._safe_audit_nonfatal(
                 event_type="inventory",
@@ -14232,6 +14931,10 @@ class ConnpyMCPServer:
                 )
 
             svc = NodeService(cfg, enforce_context=enforce_ctx)
+            if pol.has_folder_scope and not self.policy_engine.is_in_folder_scope(
+                source_node, is_folder=False, case_sensitive=live_case
+            ):
+                raise NodeNotFoundError(f"Source node '{source_node}' not found.")
             svc._ensure_in_active_context(
                 source_node, is_folder=False, not_found_msg=f"Source node '{source_node}' not found."
             )
@@ -14257,6 +14960,23 @@ class ConnpyMCPServer:
                 copy_secrets=bool(copy_secrets),
                 pol=pol,
             )
+            if pol.has_folder_scope:
+                cand_clone_live = (
+                    deepcopy(live_source_raw)
+                    if isinstance(live_source_raw, dict)
+                    else {}
+                )
+                cand_clone_live.update(deepcopy(overrides))
+                eff_jh_live = self._extract_raw_node_jumphost_from_dict(
+                    cand_clone_live, live_profiles
+                )
+                if eff_jh_live and not self._jumphost_chain_is_in_scope(
+                    cfg, eff_jh_live
+                ):
+                    raise _CrudPolicyDeniedError(
+                        f"Permission denied for target '{new_unique_id}': jumphost chain crosses outside allowed folder scope",
+                        targets=[source_node, new_unique_id],
+                    )
 
             live_new_uniques = cfg._explode_unique_unlocked(new_unique_id)
             if not live_new_uniques or not live_new_uniques.get("id"):

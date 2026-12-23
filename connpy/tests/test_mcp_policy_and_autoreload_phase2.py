@@ -1925,3 +1925,723 @@ class TestInteractivePromptsPolicySpec42:
             {"tags": {"interactive_prompts": [r1]}, "profiles": {"p": {"interactive_prompts": [r1]}}}
         )
         assert all(r.rule.id != "dup_id" for r in rules)
+
+
+# =============================================================================
+# SPEC-45: Startup-Frozen Folder Scoping, hide_write_tools & Multi-Instance Isolation
+# =============================================================================
+
+
+def _build_spec45_connections() -> dict:
+    return {
+        "dish": {
+            "type": "folder",
+            "router1": _base_node("router1", host="10.10.0.1", os_name="6wind", tags={"env": "prod"}),
+            "aws": {
+                "type": "subfolder",
+                "edge_direct": _base_node(
+                    "edge_direct", host="10.10.1.1", jumphost="bastion_secret@home", os_name="6wind"
+                ),
+                "edge_prof": _base_node(
+                    "edge_prof", host="10.10.1.2", jumphost="@prof_home", os_name="6wind"
+                ),
+                "edge_prof_user": _base_node(
+                    "edge_prof_user", host="10.10.1.3", user="@prof_user_home", os_name="6wind"
+                ),
+                "edge_sshcfg": _base_node(
+                    "edge_sshcfg", host="10.10.1.4", jumphost="", os_name="6wind"
+                ),
+                "edge_inscope_jh": _base_node(
+                    "edge_inscope_jh", host="10.10.1.5", jumphost="jump_in@border@dish", os_name="6wind"
+                ),
+            },
+            "border": {
+                "type": "subfolder",
+                "jump_in": _base_node("jump_in", host="10.10.2.1", os_name="linux"),
+            },
+            "int": {
+                "type": "subfolder",
+                "edge_multi": _base_node(
+                    "edge_multi", host="10.10.3.1", jumphost="jump_multi@int@dish", os_name="6wind"
+                ),
+                "jump_multi": _base_node(
+                    "jump_multi", host="10.10.3.2", jumphost="bastion_secret@home", os_name="linux"
+                ),
+            },
+            "onprem": {
+                "type": "subfolder",
+                "onprem1": _base_node("onprem1", host="10.10.4.1", os_name="cisco"),
+            },
+            "opc": {
+                "type": "subfolder",
+                "opc1": _base_node("opc1", host="10.10.5.1", os_name="cisco"),
+            },
+            "sandbox": {
+                "type": "subfolder",
+                "sb1": _base_node("sb1", host="10.10.6.1", os_name="linux"),
+            },
+            "wwt": {
+                "type": "subfolder",
+                "wwt1": _base_node("wwt1", host="10.10.7.1", os_name="arista"),
+            },
+        },
+        "dish2": {
+            "type": "folder",
+            "other": _base_node("other", host="10.20.0.1", os_name="linux"),
+        },
+        "home": {
+            "type": "folder",
+            "secret_home": _base_node("secret_home", host="192.168.1.10", os_name="6wind", tags={"env": "prod"}),
+            "router1": _base_node("router1", host="192.168.1.11", os_name="linux"),
+            "bastion_secret": _base_node(
+                "bastion_secret", host="192.168.1.254", protocol="kubectl", os_name="linux"
+            ),
+            "dish": {
+                "type": "subfolder",
+                "trap": _base_node("trap", host="192.168.2.1", os_name="6wind", tags={"env": "prod"}),
+            },
+        },
+        "root_only": _base_node("root_only", host="10.99.0.1", os_name="6wind", tags={"env": "prod"}),
+    }
+
+
+def _build_spec45_profiles() -> dict:
+    return {
+        "default": {"host": "", "protocol": "ssh", "port": "", "user": "", "password": "", "options": "", "logs": "", "tags": "", "jumphost": "", "fallback": ""},
+        "prof_home": {"host": "", "protocol": "ssh", "port": "", "user": "admin", "password": "", "options": "", "logs": "", "tags": "", "jumphost": "bastion_secret@home", "fallback": ""},
+        "prof_user_home": {"host": "", "protocol": "ssh", "port": "", "user": "svc", "password": "", "options": "", "logs": "", "tags": "", "jumphost": "bastion_secret@home", "fallback": ""},
+    }
+
+
+class _FakeSftpBackend:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    def list_dir(self, node: str, path: str = "", include_hidden: bool = False) -> dict:
+        self.calls.append(("list_dir", node))
+        return {"canonical_path": path or "/", "entries": [{"name": "ok.txt", "path": "/ok.txt"}]}
+
+    def stat(self, node: str, path: str = "", follow_symlinks: bool = True) -> dict:
+        self.calls.append(("stat", node))
+        return {"canonical_path": path or "/", "entry": {"name": "ok.txt", "path": "/ok.txt"}}
+
+    def search(self, node: str, query: str, **kwargs) -> dict:
+        self.calls.append(("search", node))
+        return {"canonical_path": "/", "matches": [], "truncated": False}
+
+    def read_file(self, node: str, path: str, max_bytes: int = 262_144) -> dict:
+        self.calls.append(("read_file", node))
+        return {"canonical_path": path, "content": "hello", "truncated": False}
+
+
+class TestSpec45FolderScopeAndHideWriteTools:
+    def test_spec45_folder_scope_precedence_and_structural_matching(
+        self, tmp_path, monkeypatch
+    ):
+        from connpy.cli.ai_handler import _build_canonical_serve_args
+
+        # 3-tier precedence: policy/CLI > env > YAML > defaults
+        yaml_cfg = {
+            "mcp": {
+                "policy": {
+                    "allowed_folders": ["@home"],
+                    "deny_folders": ["@lab"],
+                    "hide_write_tools": False,
+                }
+            }
+        }
+        p_yaml = PolicyConfig.from_sources(config=yaml_cfg)
+        assert p_yaml.allowed_folders == ("@home",)
+        assert p_yaml.deny_folders == ("@lab",)
+        assert p_yaml.hide_write_tools is False
+
+        monkeypatch.setenv("CONNPY_MCP_ALLOWED_FOLDERS", "@dish,@opc@dish")
+        monkeypatch.setenv("CONNPY_MCP_DENY_FOLDERS", "@sandbox@dish")
+        monkeypatch.setenv("CONNPY_MCP_HIDE_WRITE_TOOLS", "true")
+        p_env = PolicyConfig.from_sources(config=yaml_cfg)
+        assert p_env.allowed_folders == ("@dish", "@opc@dish")
+        assert p_env.deny_folders == ("@sandbox@dish",)
+        assert p_env.hide_write_tools is True
+
+        _t, _h, _p, _tr, cli_ovr = _parse_serve_cli_args(
+            ["--allowed-folders", "dish", "--deny-folders", "@wwt@dish", "--no-hide-write-tools"]
+        )
+        p_cli = PolicyConfig.from_sources(config=yaml_cfg, policy=cli_ovr)
+        assert p_cli.allowed_folders == ("dish",)
+        assert p_cli.deny_folders == ("@wwt@dish",)
+        assert p_cli.hide_write_tools is False
+
+        serve_args, _ = _build_canonical_serve_args(
+            SimpleNamespace(config_dir=None),
+            transport="stdio",
+            host="127.0.0.1",
+            port=8051,
+            policy_overrides=cli_ovr,
+        )
+        assert "--allowed-folders" in serve_args
+        assert "--deny-folders" in serve_args
+        assert "--no-hide-write-tools" in serve_args
+
+        # Completion tree includes SPEC-45 flags under serve and explain
+        tree = _build_tree(["r1"], ["@dish"], [], {}, str(tmp_path))
+        for sub in ("serve", "explain"):
+            m = tree["ai"]["--mcp"][sub]
+            for flag in ("--allowed-folders", "--deny-folders", "--hide-write-tools", "--no-hide-write-tools"):
+                assert flag in m
+
+        # explain --json exposes allowed_folders, deny_folders, hide_write_tools
+        from contextlib import redirect_stdout
+
+        conf_path = _write_inventory(
+            str(tmp_path / "exp_inv"),
+            connections=_build_spec45_connections(),
+            profiles=_build_spec45_profiles(),
+        )
+        cfg = configfile(conf=conf_path)
+        handler = AIHandler(SimpleNamespace(config=cfg, services=ServiceProvider(cfg)))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            handler._handle_mcp_explain(
+                SimpleNamespace(ask=None, trust=False, config_dir=None),
+                [
+                    "router1@dish",
+                    "show version",
+                    "--allowed-folders",
+                    "@dish",
+                    "--deny-folders",
+                    "@sandbox@dish",
+                    "--hide-write-tools",
+                    "--json",
+                ],
+            )
+        out_json = json.loads(buf.getvalue())
+        assert out_json["policy"]["allowed_folders"] == ["@dish"]
+        assert out_json["policy"]["deny_folders"] == ["@sandbox@dish"]
+        assert out_json["policy"]["hide_write_tools"] is True
+
+        # Structural @ matching & deny_folders > allowed_folders
+        eng = PolicyEngine(PolicyConfig(allowed_folders=("@dish",)))
+        for fld in (
+            "@dish",
+            "@aws@dish",
+            "@border@dish",
+            "@int@dish",
+            "@onprem@dish",
+            "@opc@dish",
+            "@sandbox@dish",
+            "@wwt@dish",
+        ):
+            assert eng.is_in_folder_scope(fld, is_folder=True) is True
+            assert eng.is_in_folder_scope(f"n{fld}", is_folder=False) is True
+        for out_fld in ("@home", "@dish2", "@dish@home"):
+            assert eng.is_in_folder_scope(out_fld, is_folder=True) is False
+            assert eng.is_in_folder_scope(f"n{out_fld}", is_folder=False) is False
+        assert eng.is_in_folder_scope("root_router", is_folder=False) is False
+        assert eng.is_in_folder_scope("node@dish@home", is_folder=False) is False
+
+        # 2-segment pattern matches exact subfolder only
+        eng_sub = PolicyEngine(PolicyConfig(allowed_folders=("@aws@dish",)))
+        assert eng_sub.is_in_folder_scope("@aws@dish", is_folder=True) is True
+        assert eng_sub.is_in_folder_scope("edge@aws@dish", is_folder=False) is True
+        assert eng_sub.is_in_folder_scope("@dish", is_folder=True) is False
+        assert eng_sub.is_in_folder_scope("@border@dish", is_folder=True) is False
+
+        # deny_folders > allowed_folders
+        eng_deny = PolicyEngine(PolicyConfig(allowed_folders=("@dish",), deny_folders=("@sandbox@dish",)))
+        assert eng_deny.is_in_folder_scope("sb1@sandbox@dish", is_folder=False) is False
+        assert eng_deny.is_in_folder_scope("@sandbox@dish", is_folder=True) is False
+        assert eng_deny.is_in_folder_scope("edge@aws@dish", is_folder=False) is True
+
+        eng_all_denied = PolicyEngine(PolicyConfig(allowed_folders=("@dish",), deny_folders=("@dish",)))
+        assert eng_all_denied.is_in_folder_scope("router1@dish", is_folder=False) is False
+        assert eng_all_denied.is_in_folder_scope("@aws@dish", is_folder=True) is False
+
+        # policy_hash changes while semantic_proposal_policy_hash remains unchanged
+        base_eng = PolicyEngine(PolicyConfig())
+        scoped_eng = PolicyEngine(PolicyConfig(allowed_folders=("@dish",), hide_write_tools=True))
+        assert scoped_eng.policy_hash != base_eng.policy_hash
+        assert scoped_eng.config.semantic_proposal_policy_hash() == base_eng.config.semantic_proposal_policy_hash()
+
+        # Malformed patterns fail closed
+        for bad in ("*", "*@dish", "@", "@@dish", "dish@", "@a@b@c", "a b", "dish\n", [123]):
+            with pytest.raises(InvalidConfigurationError):
+                PolicyConfig.from_sources(policy={"allowed_folders": bad})
+        with pytest.raises(InvalidConfigurationError):
+            PolicyConfig(allowed_folders="@dish")  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize(
+        "bad_kwargs",
+        [
+            {"device_mode": "configure"},
+            {"device_mode": "full"},
+            {"inventory_mode": "approval"},
+            {"inventory_mode": "readwrite"},
+            {"trust": True},
+            {"trust": True, "device_mode": "readonly", "inventory_mode": "readonly"},
+        ],
+    )
+    def test_spec45_hide_write_tools_fail_closed_startup_matrix(self, tmp_path, bad_kwargs):
+        no_create = tmp_path / "no_create"
+        pol_dict = {"hide_write_tools": True, "audit_log_path": str(no_create / "audit.jsonl")}
+        pol_dict.update({k: v for k, v in bad_kwargs.items() if k != "trust"})
+        with pytest.raises(InvalidConfigurationError):
+            ConnpyMCPServer(
+                config={"config": {}, "connections": {}, "profiles": {}},
+                trust=bool(bad_kwargs.get("trust", False)),
+                policy=pol_dict,
+            )
+        assert not no_create.exists()
+
+        with pytest.raises(InvalidConfigurationError):
+            PolicyConfig(hide_write_tools=True, legacy_trust_effective=True)
+        with pytest.raises(InvalidConfigurationError):
+            PolicyConfig(hide_write_tools="yes")  # type: ignore[arg-type]
+
+    def test_spec45_all_mcp_surfaces_enforce_scope_without_name_leakage(
+        self, tmp_path, shared_osk_pem
+    ):
+        import asyncio
+
+        conf_path = _write_inventory(
+            str(tmp_path / "inv_scope"),
+            connections=_build_spec45_connections(),
+            profiles=_build_spec45_profiles(),
+            osk_pem=shared_osk_pem,
+        )
+        cfg = configfile(conf=conf_path)
+        svcs = ServiceProvider(cfg)
+        fake_sftp = _FakeSftpBackend()
+        svcs._sftp = fake_sftp
+        srv = ConnpyMCPServer(
+            config=cfg,
+            services=svcs,
+            policy={
+                "allowed_folders": ("@dish",),
+                "hide_write_tools": True,
+                "allow_folder_targets": True,
+                "allow_wildcards": True,
+                "audit_log_path": str(tmp_path / "audit_scope.jsonl"),
+            },
+        )
+        try:
+            # list_folders
+            folders = srv.list_folders()
+            assert set(folders) == {
+                "@dish",
+                "@aws@dish",
+                "@border@dish",
+                "@int@dish",
+                "@onprem@dish",
+                "@opc@dish",
+                "@sandbox@dish",
+                "@wwt@dish",
+            }
+            for leak in ("@home", "@dish2", "@dish@home"):
+                assert leak not in folders
+
+            # list_nodes (plain, regex, tag:, format_str)
+            nodes = srv.list_nodes()
+            assert "router1@dish" in nodes
+            assert "onprem1@onprem@dish" in nodes
+            assert "opc1@opc@dish" in nodes
+            assert "sb1@sandbox@dish" in nodes
+            assert "wwt1@wwt@dish" in nodes
+            for banned in ("secret_home@home", "router1@home", "bastion_secret@home", "trap@dish@home", "other@dish2", "root_only"):
+                assert banned not in nodes
+
+            assert "trap@dish@home" not in srv.list_nodes(filter_pattern="@dish")
+            tagged = srv.list_nodes(filter_pattern="tag:env=prod")
+            assert tagged == ["router1@dish"]
+            formatted = srv.list_nodes(format_str="{name} {host} {jumphost}")
+            assert any("edge_direct" in row and "[OUT_OF_SCOPE]" in row for row in formatted)
+            assert not any("bastion_secret" in row or "@home" in row or "secret_home" in row for row in formatted)
+
+            # search_nodes
+            s_home = srv.search_nodes(folder="home")
+            assert s_home["count"] == 0
+            assert s_home["nodes"] == []
+            s_jh = srv.search_nodes(jumphost="bastion_secret@home")
+            assert s_jh["count"] == 0
+            s_all = srv.search_nodes(filter_pattern=".*")
+            found_ids = {item["node"] for item in s_all["nodes"]}
+            assert "router1@dish" in found_ids
+            assert not (found_ids & {"secret_home@home", "router1@home", "trap@dish@home", "other@dish2", "root_only"})
+
+            # get_node_info & resolve_public_node_metadata
+            for target in ("secret_home@home", "@home", "root_only", "trap@dish@home"):
+                info = srv.get_node_info(target)
+                assert "error" in info
+                assert "192.168" not in json.dumps(info)
+                with pytest.raises(NodeNotFoundError):
+                    srv.resolve_public_node_metadata(target)
+            assert srv.get_node_info("router1@dish")["host"] == "10.10.0.1"
+
+            # run_commands, test_commands, explain_policy, validate_playbook, run_playbook
+            for fn in (
+                lambda: srv.run_commands("secret_home", ["show version"]),
+                lambda: srv.test_commands("secret_home", ["show version"], expected=["ok"]),
+                lambda: srv.explain_policy("secret_home", ["show version"]),
+                lambda: srv.run_playbook("tasks:\n  - name: t1\n    action: run\n    nodes: secret_home\n    commands: ['show version']\n    output: out\n"),
+            ):
+                res = fn()
+                txt = json.dumps(res)
+                assert "secret_home@home" not in txt
+                assert "@home" not in txt
+                assert "bastion_secret" not in txt
+            val_pb = srv.validate_playbook("tasks:\n  - name: t1\n    action: run\n    nodes: secret_home\n    commands: ['show version']\n    output: out\n")
+            assert "secret_home@home" not in json.dumps(val_pb)
+            assert "@home" not in json.dumps(val_pb)
+
+            # SFTP short-name collision resolves unambiguously to router1@dish
+            ls_col = asyncio.run(srv.sftp_list_dir("router1"))
+            assert ls_col["status"] == "success"
+            assert ls_col["node"] == "router1@dish"
+            assert "router1@home" not in json.dumps(ls_col)
+
+            # SFTP probing out-of-scope nodes never leaks names
+            for coro in (
+                srv.sftp_list_dir("secret_home"),
+                srv.sftp_stat("secret_home", "/etc/hosts"),
+                srv.sftp_search("secret_home", "conf"),
+                srv.sftp_read_file("secret_home", "/etc/hosts"),
+            ):
+                sres = asyncio.run(coro)
+                assert sres["status"] == "error"
+                stxt = json.dumps(sres)
+                assert "secret_home@home" not in stxt
+                assert "@home" not in stxt
+        finally:
+            srv.close()
+
+        # Defense-in-depth on Axis A CRUD & proposals when has_folder_scope=True and hide_write_tools=False
+        prop_dir = tmp_path / "props_scope"
+        srv_appr = ConnpyMCPServer(
+            config=cfg,
+            policy={
+                "allowed_folders": ("@dish",),
+                "inventory_mode": "approval",
+                "allow_inventory_delete": True,
+                "proposal_dir": str(prop_dir),
+                "audit_log_path": str(tmp_path / "audit_appr.jsonl"),
+            },
+        )
+        try:
+            assert srv_appr.add_node("x@home", host="10.0.0.9")["status"] == "denied"
+            assert srv_appr.add_node("bad_jh@aws@dish", host="10.0.0.9", jumphost="bastion_secret@home")["status"] == "denied"
+            assert srv_appr.update_node("secret_home@home", host="10.0.0.9")["status"] == "denied"
+            upd_jh = srv_appr.update_node("router1@dish", jumphost="bastion_secret@home")
+            assert upd_jh["status"] == "denied"
+            assert "bastion_secret" not in json.dumps(upd_jh)
+            assert srv_appr.clone_node("secret_home@home", "cloned@aws@dish")["status"] == "error"
+            assert srv_appr.delete_node("secret_home@home")["status"] == "denied"
+            # Out-of-scope proposal created directly in store is hidden by list_proposals / get_proposal
+            out_rec = srv_appr.proposal_store.create_proposal(
+                action="add_node",
+                target="hidden@home",
+                before_inventory_hash=srv_appr.reloader.current_snapshot.inventory_hash,
+                before_osk_hash=None,
+                policy_hash=srv_appr.policy_engine.policy_hash,
+                mutation_fingerprint="fp-out",
+                mutation={"unique_id": "hidden@home", "is_folder": False, "data": {"host": "1.1.1.1"}},
+                diff="diff",
+            )
+            listed = srv_appr.list_proposals()
+            assert listed["status"] == "success"
+            assert listed["pending_count"] == 0
+            assert all(p["target"] != "hidden@home" for p in listed["proposals"])
+            got = srv_appr.get_proposal(out_rec.proposal_id)
+            assert got["status"] == "error"
+            assert "hidden@home" not in json.dumps(got)
+        finally:
+            srv_appr.close()
+
+    def test_spec45_jumphost_out_of_scope_blocked_direct_profile_and_multihop(
+        self, tmp_path, shared_osk_pem
+    ):
+        import asyncio
+
+        from connpy.services.execution_service import ExecutionService
+
+        conf_path = _write_inventory(
+            str(tmp_path / "inv_jh"),
+            connections=_build_spec45_connections(),
+            profiles=_build_spec45_profiles(),
+            osk_pem=shared_osk_pem,
+        )
+        cfg = configfile(conf=conf_path)
+        svcs = ServiceProvider(cfg)
+        svcs._sftp = _FakeSftpBackend()
+        srv = ConnpyMCPServer(
+            config=cfg,
+            services=svcs,
+            policy={
+                "allowed_folders": ("@dish",),
+                "hide_write_tools": True,
+                "block_jumphosts": False,
+                "audit_log_path": str(tmp_path / "audit_jh.jsonl"),
+            },
+        )
+        try:
+            # (a) direct, (b) @profile & user:@profile, (c) multi-hop (kubectl target)
+            for nid in (
+                "edge_direct@aws@dish",
+                "edge_prof@aws@dish",
+                "edge_prof_user@aws@dish",
+                "edge_multi@int@dish",
+            ):
+                for res in (
+                    srv.run_commands(nid, ["show version"]),
+                    srv.test_commands(nid, ["show version"], expected=["ok"]),
+                    srv.explain_policy(nid, ["show version"]),
+                    asyncio.run(srv.sftp_list_dir(nid)),
+                    asyncio.run(srv.sftp_read_file(nid, "/etc/hostname")),
+                ):
+                    assert res["status"] == "denied" or res.get("decision") == "denied", (nid, res)
+                    blob = json.dumps(res)
+                    assert "bastion_secret" not in blob, (nid, blob)
+                    assert "@home" not in blob, (nid, blob)
+                    assert "kubectl" not in blob, (nid, blob)
+                assert srv.get_node_info(nid)["jumphost"] == "[OUT_OF_SCOPE]"
+                assert srv.resolve_public_node_metadata(nid)["jumphost"] == "[OUT_OF_SCOPE]"
+                s_item = srv.search_nodes(filter_pattern=f"^{nid.split('@')[0]}@")["nodes"][0]
+                assert s_item["jumphost"] == "[OUT_OF_SCOPE]"
+                fmt_row = srv.list_nodes(
+                    filter_pattern=f"^{nid.split('@')[0]}@",
+                    format_str="{name}:{jumphost}",
+                )
+                assert fmt_row == [f"{nid.split('@')[0]}:[OUT_OF_SCOPE]"]
+
+            # Remote mode fails closed on non-empty jumphost under folder scope
+            ok_rem, st_rem, msg_rem = srv._authorize_jumphost_chain(
+                srv.reloader.current_snapshot,
+                "edge_direct@aws@dish",
+                "bastion_secret@home",
+                mode="remote",
+                legacy_trust_effective=False,
+            )
+            assert ok_rem is False
+            assert st_rem == "denied"
+            assert "bastion_secret" not in msg_rem
+            assert "@home" not in msg_rem
+
+            # (d) Empty inventory jumphost and in-scope jumphost succeed
+            assert srv.explain_policy("edge_sshcfg@aws@dish", ["show version"])["decision"] == "allowed"
+            assert srv.explain_policy("edge_inscope_jh@aws@dish", ["show version"])["decision"] == "allowed"
+            with patch.object(
+                ExecutionService,
+                "run_commands",
+                side_effect=lambda nodes_filter, commands, **kw: {
+                    nodes_filter.replace(r"\A", "").replace(r"\Z", "").replace("\\", ""): {
+                        "output": "ok",
+                        "status": 0,
+                    }
+                },
+            ):
+                r_ok = srv.run_commands("edge_sshcfg@aws@dish", ["show version"])
+                assert r_ok["status"] == "success"
+                r_jh = srv.run_commands("edge_inscope_jh@aws@dish", ["show version"])
+                assert r_jh["status"] == "success"
+        finally:
+            srv.close()
+
+    def test_spec45_list_profiles_hidden_and_current_context_hot_reload_immunity(
+        self, tmp_path, shared_osk_pem
+    ):
+        import asyncio
+
+        inv_dir = tmp_path / "inv_ctx"
+        conf_path = _write_inventory(
+            str(inv_dir),
+            connections=_build_spec45_connections(),
+            profiles=_build_spec45_profiles(),
+            config_sec={"default_context": "all", "current_context": "all", "contexts": {}},
+            osk_pem=shared_osk_pem,
+        )
+        cfg = configfile(conf=conf_path)
+        srv = ConnpyMCPServer(
+            config=cfg,
+            policy={
+                "allowed_folders": ("@dish",),
+                "hide_write_tools": True,
+                "audit_log_path": str(tmp_path / "audit_ctx.jsonl"),
+            },
+        )
+        try:
+            from connpy.mcp_server import ToolError
+
+            tool_err_types = (
+                (ToolError, ValueError, KeyError, LookupError, PermissionError)
+                if ToolError is not None
+                else (ValueError, KeyError, LookupError, PermissionError)
+            )
+            assert "list_profiles" not in srv.server._tool_manager._tools
+            with pytest.raises(PermissionError):
+                srv.list_profiles()
+            with pytest.raises(tool_err_types, match="list_profiles"):
+                asyncio.run(srv.call_tool("list_profiles", {}))
+
+            assert srv._safe_context_name() == "folder_scoped"
+            assert srv._extract_active_context_name() == "folder_scoped"
+
+            # Simulate sibling listener updating current_context to "home_only" and adding new_vsr@opc@dish
+            conns_v2 = _build_spec45_connections()
+            conns_v2["dish"]["opc"]["new_vsr"] = _base_node("new_vsr", host="10.10.5.99", os_name="6wind")
+            _write_inventory(
+                str(inv_dir),
+                connections=conns_v2,
+                profiles=_build_spec45_profiles(),
+                config_sec={
+                    "default_context": "home_only",
+                    "current_context": "home_only",
+                    "contexts": {"home_only": ["^.*@home$"]},
+                },
+                osk_pem=shared_osk_pem,
+            )
+            st = os.stat(conf_path)
+            os.utime(conf_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+            with open(conf_path, "rb") as fp:
+                raw_before = fp.read()
+
+            nodes_after = srv.list_nodes()
+            assert srv.reloader.current_snapshot.revision == 1
+            assert "new_vsr@opc@dish" in nodes_after
+            assert "router1@dish" in nodes_after
+            assert "secret_home@home" not in nodes_after
+            with open(conf_path, "rb") as fp:
+                assert fp.read() == raw_before
+
+            ctx_info = srv.get_active_context()
+            assert ctx_info["context"] == "folder_scoped"
+            assert ctx_info["patterns"] == []
+            assert ctx_info["allowed_folders"] == ["@dish"]
+            assert ctx_info["deny_folders"] == []
+            assert ctx_info["hide_write_tools"] is True
+            assert ctx_info["context_enforced"] is False
+            ctx_txt = json.dumps(ctx_info)
+            assert "home_only" not in ctx_txt
+            assert "^.*@home$" not in ctx_txt
+
+            # Counterexample: reload to inventory with zero @dish nodes yields [] cleanly
+            _write_inventory(
+                str(inv_dir),
+                connections={"home": {"type": "folder", "only_home": _base_node("only_home", host="192.168.1.1")}},
+                profiles=_build_spec45_profiles(),
+                config_sec={"default_context": "all", "current_context": "all", "contexts": {}},
+                osk_pem=shared_osk_pem,
+            )
+            st2 = os.stat(conf_path)
+            os.utime(conf_path, ns=(st2.st_atime_ns, st2.st_mtime_ns + 2_000_000_000))
+            assert srv.list_nodes() == []
+            assert srv.list_folders() == []
+        finally:
+            srv.close()
+
+    def test_spec45_exact_14_tools_and_multi_instance_template_cache_coexistence(
+        self, tmp_path, shared_osk_pem
+    ):
+        import asyncio
+
+        from connpy import mcp_server as _mcp_mod
+
+        expected_14 = {
+            "list_folders",
+            "list_nodes",
+            "search_nodes",
+            "get_node_info",
+            "get_active_context",
+            "explain_policy",
+            "run_commands",
+            "test_commands",
+            "query_output",
+            "diff_outputs",
+            "sftp_list_dir",
+            "sftp_stat",
+            "sftp_search",
+            "sftp_read_file",
+        }
+        expected_24 = expected_14 | {
+            "list_profiles",
+            "reload_inventory",
+            "validate_playbook",
+            "run_playbook",
+            "sftp_download",
+            "sftp_write_file",
+            "sftp_upload",
+            "sftp_mkdir",
+            "sftp_rename",
+            "sftp_remove",
+        }
+
+        conf_path = _write_inventory(
+            str(tmp_path / "inv_multi"),
+            connections=_build_spec45_connections(),
+            profiles=_build_spec45_profiles(),
+            config_sec={
+                "default_context": "home_only",
+                "current_context": "home_only",
+                "contexts": {"home_only": ["^.*@home$"]},
+            },
+            osk_pem=shared_osk_pem,
+        )
+
+        for order in ("scoped_first", "default_first"):
+            with _mcp_mod._MCP_TOOL_TEMPLATE_LOCK:
+                _mcp_mod._MCP_TOOL_TEMPLATE_CACHE.clear()
+            shared_cfg = configfile(conf=conf_path)
+            if order == "scoped_first":
+                scoped = ConnpyMCPServer(
+                    config=shared_cfg,
+                    policy={
+                        "allowed_folders": ("@dish",),
+                        "hide_write_tools": True,
+                        "audit_log_path": str(tmp_path / f"a_s_{order}.jsonl"),
+                    },
+                )
+                default = ConnpyMCPServer(
+                    config=shared_cfg,
+                    policy={"audit_log_path": str(tmp_path / f"a_d_{order}.jsonl")},
+                )
+            else:
+                default = ConnpyMCPServer(
+                    config=shared_cfg,
+                    policy={"audit_log_path": str(tmp_path / f"a_d_{order}.jsonl")},
+                )
+                scoped = ConnpyMCPServer(
+                    config=shared_cfg,
+                    policy={
+                        "allowed_folders": ("@dish",),
+                        "hide_write_tools": True,
+                        "audit_log_path": str(tmp_path / f"a_s_{order}.jsonl"),
+                    },
+                )
+            try:
+                assert scoped.config is not shared_cfg
+                assert scoped.config._enforce_context is False
+                assert shared_cfg._enforce_context is True
+                assert default.config is shared_cfg
+                assert default.services.enforce_context is True
+
+                scoped_tools = {t.name for t in asyncio.run(scoped.server.list_tools())}
+                default_tools = {t.name for t in asyncio.run(default.server.list_tools())}
+                assert scoped_tools == expected_14
+                assert default_tools == expected_24
+
+                assert "router1@dish" in scoped.list_nodes()
+                assert "secret_home@home" not in scoped.list_nodes()
+                assert "secret_home@home" in default.list_nodes()
+                assert "router1@dish" not in default.list_nodes()
+                assert default.list_profiles() == ["default", "prof_home", "prof_user_home"]
+                with pytest.raises(PermissionError):
+                    scoped.list_profiles()
+                res_def_prof = asyncio.run(default.call_tool("list_profiles", {}))
+                assert res_def_prof.is_error is False
+                tool_err_types = (
+                    (_mcp_mod.ToolError, ValueError, KeyError, LookupError, PermissionError)
+                    if _mcp_mod.ToolError is not None
+                    else (ValueError, KeyError, LookupError, PermissionError)
+                )
+                with pytest.raises(tool_err_types, match="list_profiles"):
+                    asyncio.run(scoped.call_tool("list_profiles", {}))
+            finally:
+                scoped.close()
+                default.close()

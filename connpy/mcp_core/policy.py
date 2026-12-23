@@ -2775,6 +2775,76 @@ def resolve_interactive_rules_from_config(
         raise InvalidConfigurationError(f"Invalid interactive_prompts: {exc}") from None
 
 
+_FOLDER_SCOPE_FORBIDDEN_CHARS: frozenset[str] = frozenset("*?[]()|+{}^$\\")
+
+
+def _validate_folder_scope_pattern(raw: Any, field_name: str) -> str:
+    """Validate a structural '@folder' or '@subfolder@folder' scope pattern."""
+    if not isinstance(raw, str):
+        raise InvalidConfigurationError(
+            f"Invalid folder pattern {raw!r} in {field_name}: expected '@folder' or '@subfolder@folder'"
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise InvalidConfigurationError(
+            f"Invalid folder pattern {raw!r} in {field_name}: expected '@folder' or '@subfolder@folder'"
+        )
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or any(ch.isspace() for ch in cleaned)
+        or any(ch in _FOLDER_SCOPE_FORBIDDEN_CHARS for ch in cleaned)
+    ):
+        raise InvalidConfigurationError(
+            f"Invalid folder pattern {raw!r} in {field_name}: expected '@folder' or '@subfolder@folder'"
+        )
+    body = cleaned.removeprefix("@")
+    parts = body.split("@")
+    if len(parts) not in (1, 2) or not all(bool(p) for p in parts):
+        raise InvalidConfigurationError(
+            f"Invalid folder pattern {raw!r} in {field_name}: expected '@folder' or '@subfolder@folder'"
+        )
+    return cleaned
+
+
+def _validate_folder_scope_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
+    """Parse and validate a CSV string or sequence of structural folder-scope patterns."""
+    if isinstance(raw, str) and any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise InvalidConfigurationError(
+            f"Invalid folder pattern {raw!r} in {field_name}: expected '@folder' or '@subfolder@folder'"
+        )
+    items = _parse_str_tuple_strict(raw, field_name)
+    return tuple(_validate_folder_scope_pattern(item, field_name) for item in items)
+
+
+def _extract_structural_folder_coords(
+    unique_id: str, *, is_folder: bool
+) -> tuple[str, str] | None:
+    """Extract (folder, subfolder) aligned with configfile._explode_unique_unlocked."""
+    if not isinstance(unique_id, str) or not unique_id:
+        return None
+    if is_folder:
+        if not unique_id.startswith("@"):
+            return None
+        parts = unique_id.split("@")
+        if len(parts) == 2 and parts[1]:
+            return (parts[1], "")
+        if len(parts) == 3 and parts[1] and parts[2]:
+            return (parts[2], parts[1])
+        return None
+    if unique_id.startswith("@"):
+        return None
+    parts = unique_id.split("@")
+    if not parts[0]:
+        return None
+    if len(parts) == 1:
+        return ("", "")
+    if len(parts) == 2 and parts[1]:
+        return (parts[1], "")
+    if len(parts) == 3 and parts[1] and parts[2]:
+        return (parts[2], parts[1])
+    return None
+
+
 @dataclass(frozen=True)
 class PolicyConfig:
     """Startup-frozen 2-axis MCP policy configuration."""
@@ -2812,6 +2882,14 @@ class PolicyConfig:
     sftp_staging_dir: str | None = None
     sftp_staging_per_user: bool = False
     interactive_prompts: tuple[dict[str, Any], ...] = ()
+    allowed_folders: tuple[str, ...] = ()
+    deny_folders: tuple[str, ...] = ()
+    hide_write_tools: bool = False
+
+    @property
+    def has_folder_scope(self) -> bool:
+        """Return True when folder-level visibility/execution scoping is active."""
+        return bool(self.allowed_folders or self.deny_folders)
 
     def __post_init__(self) -> None:
         norm_dir = normalize_sftp_staging_dir_config(self.sftp_staging_dir)
@@ -2819,6 +2897,44 @@ class PolicyConfig:
         if type(self.sftp_staging_per_user) is not bool:
             raise InvalidConfigurationError(
                 f"Invalid sftp_staging_per_user: expected bool, got {type(self.sftp_staging_per_user).__name__}"
+            )
+        if not isinstance(self.allowed_folders, (tuple, list)):
+            raise InvalidConfigurationError(
+                f"Invalid allowed_folders: expected tuple or list of folder patterns, got {type(self.allowed_folders).__name__}"
+            )
+        if not isinstance(self.deny_folders, (tuple, list)):
+            raise InvalidConfigurationError(
+                f"Invalid deny_folders: expected tuple or list of folder patterns, got {type(self.deny_folders).__name__}"
+            )
+        object.__setattr__(
+            self,
+            "allowed_folders",
+            tuple(
+                _validate_folder_scope_pattern(p, "allowed_folders")
+                for p in self.allowed_folders
+            ),
+        )
+        object.__setattr__(
+            self,
+            "deny_folders",
+            tuple(
+                _validate_folder_scope_pattern(p, "deny_folders")
+                for p in self.deny_folders
+            ),
+        )
+        if type(self.hide_write_tools) is not bool:
+            raise InvalidConfigurationError(
+                f"Invalid hide_write_tools: expected bool, got {type(self.hide_write_tools).__name__}"
+            )
+        if self.hide_write_tools and (
+            self.device_mode != "readonly"
+            or self.inventory_mode != "readonly"
+            or self.legacy_trust_effective
+            or self.trust_requested
+        ):
+            raise InvalidConfigurationError(
+                "Invalid policy configuration: hide_write_tools=True requires "
+                "device_mode='readonly', inventory_mode='readonly', and trust=False"
             )
 
     def semantic_policy_dict(self) -> dict[str, Any]:
@@ -2962,6 +3078,9 @@ class PolicyConfig:
                 "allow_os_retag": False,
                 "sftp_staging_dir": None,
                 "sftp_staging_per_user": False,
+                "allowed_folders": (),
+                "deny_folders": (),
+                "hide_write_tools": False,
             }
         else:
             defaults = {
@@ -2994,6 +3113,9 @@ class PolicyConfig:
                 "allow_os_retag": False,
                 "sftp_staging_dir": None,
                 "sftp_staging_per_user": False,
+                "allowed_folders": (),
+                "deny_folders": (),
+                "hide_write_tools": False,
             }
 
         env_map: dict[str, str] = {
@@ -3026,6 +3148,9 @@ class PolicyConfig:
             "allow_os_retag": "CONNPY_MCP_ALLOW_OS_RETAG",
             "sftp_staging_dir": "CONNPY_MCP_SFTP_STAGING_DIR",
             "sftp_staging_per_user": "CONNPY_MCP_SFTP_STAGING_PER_USER",
+            "allowed_folders": "CONNPY_MCP_ALLOWED_FOLDERS",
+            "deny_folders": "CONNPY_MCP_DENY_FOLDERS",
+            "hide_write_tools": "CONNPY_MCP_HIDE_WRITE_TOOLS",
         }
 
         def _pick(field: str) -> Any:
@@ -3167,6 +3292,15 @@ class PolicyConfig:
         sftp_staging_per_user = _parse_bool_strict(
             _pick("sftp_staging_per_user"), "sftp_staging_per_user"
         )
+        allowed_folders = _validate_folder_scope_tuple(
+            _pick("allowed_folders"), "allowed_folders"
+        )
+        deny_folders = _validate_folder_scope_tuple(
+            _pick("deny_folders"), "deny_folders"
+        )
+        hide_write_tools = _parse_bool_strict(
+            _pick("hide_write_tools"), "hide_write_tools"
+        )
 
         # Trusted commands from tier1 or ai.trusted_commands
         raw_trusted = (
@@ -3245,6 +3379,9 @@ class PolicyConfig:
             sftp_staging_dir=sftp_staging_dir,
             sftp_staging_per_user=sftp_staging_per_user,
             interactive_prompts=interactive_prompts,
+            allowed_folders=allowed_folders,
+            deny_folders=deny_folders,
+            hide_write_tools=hide_write_tools,
         )
 
 
@@ -3285,6 +3422,32 @@ class PolicyEngine:
         ):
             raise InvalidConfigurationError(
                 f"Invalid elicit_timeout_seconds {config.elicit_timeout_seconds!r}: expected integer in [0, 86400]"
+            )
+        if not isinstance(config.allowed_folders, (tuple, list)):
+            raise InvalidConfigurationError(
+                f"Invalid allowed_folders: expected tuple or list of folder patterns, got {type(config.allowed_folders).__name__}"
+            )
+        for p in config.allowed_folders:
+            _validate_folder_scope_pattern(p, "allowed_folders")
+        if not isinstance(config.deny_folders, (tuple, list)):
+            raise InvalidConfigurationError(
+                f"Invalid deny_folders: expected tuple or list of folder patterns, got {type(config.deny_folders).__name__}"
+            )
+        for p in config.deny_folders:
+            _validate_folder_scope_pattern(p, "deny_folders")
+        if type(config.hide_write_tools) is not bool:
+            raise InvalidConfigurationError(
+                f"Invalid hide_write_tools: expected bool, got {type(config.hide_write_tools).__name__}"
+            )
+        if config.hide_write_tools and (
+            config.device_mode != "readonly"
+            or config.inventory_mode != "readonly"
+            or config.legacy_trust_effective
+            or config.trust_requested
+        ):
+            raise InvalidConfigurationError(
+                "Invalid policy configuration: hide_write_tools=True requires "
+                "device_mode='readonly', inventory_mode='readonly', and trust=False"
             )
         self.config = config
         self._compiled_deny_targets: tuple[re.Pattern[str], ...] = tuple(
@@ -3533,6 +3696,58 @@ class PolicyEngine:
             return lv == pv
         return lv == pv or lv.startswith(pv + "@") or lv.endswith("@" + pv)
 
+    @staticmethod
+    def _match_folder_scope_coords(
+        folder: str,
+        subfolder: str,
+        pat_raw: str,
+        *,
+        case_sensitive: bool = False,
+    ) -> bool:
+        """Return True iff structural (folder, subfolder) coords match pat_raw."""
+        if not folder:
+            return False
+        s = pat_raw.strip()
+        body = s.removeprefix("@")
+        f_cmp = folder if case_sensitive else folder.lower()
+        s_cmp = subfolder if case_sensitive else subfolder.lower()
+        b_cmp = body if case_sensitive else body.lower()
+        if "@" not in b_cmp:
+            return f_cmp == b_cmp
+        pat_sub, pat_folder = b_cmp.split("@", 1)
+        return f_cmp == pat_folder and s_cmp == pat_sub
+
+    def is_in_folder_scope(
+        self,
+        unique_id: str,
+        *,
+        is_folder: bool = False,
+        case_sensitive: bool = False,
+    ) -> bool:
+        """Evaluate startup-frozen folder scope with precedence deny_folders > allowed_folders."""
+        if not self.config.has_folder_scope:
+            return True
+        coords = _extract_structural_folder_coords(unique_id, is_folder=is_folder)
+        if coords is None:
+            return False
+        folder, subfolder = coords
+        if any(
+            self._match_folder_scope_coords(
+                folder, subfolder, pat, case_sensitive=case_sensitive
+            )
+            for pat in self.config.deny_folders
+        ):
+            return False
+        return not (
+            self.config.allowed_folders
+            and not any(
+                self._match_folder_scope_coords(
+                    folder, subfolder, pat, case_sensitive=case_sensitive
+                )
+                for pat in self.config.allowed_folders
+            )
+        )
+
     def check_write_folder_allowed(
         self,
         unique_id: str,
@@ -3541,6 +3756,10 @@ class PolicyEngine:
         case_sensitive: bool = False,
     ) -> tuple[bool, str]:
         """Enforce Axis A deny_write_folders and allowed_write_folders on target location."""
+        if self.config.has_folder_scope and not self.is_in_folder_scope(
+            unique_id, is_folder=is_folder, case_sensitive=case_sensitive
+        ):
+            return False, f"Target '{unique_id}' is outside configured folder scope"
         if not self.config.deny_write_folders and not self.config.allowed_write_folders:
             return True, ""
         loc = unique_id.lstrip("@") if is_folder else unique_id.partition("@")[2]
@@ -3571,6 +3790,10 @@ class PolicyEngine:
         Precedence: deny_write_folders > elicit_write_folders > allowed_write_folders > default deny (RO).
         Returns (decision, reason) where decision is 'allowed', 'elicit_required', or 'denied'.
         """
+        if self.config.has_folder_scope and not self.is_in_folder_scope(
+            unique_id, is_folder=is_folder, case_sensitive=case_sensitive
+        ):
+            return "denied", f"Target '{unique_id}' is outside configured folder scope"
         if (
             not self.config.deny_write_folders
             and not self.config.elicit_write_folders

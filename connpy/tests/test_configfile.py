@@ -617,3 +617,143 @@ class TestMigrationSafety:
         assert (config_dir / "config.json.backup").exists()
         assert not legacy_file.exists()
         assert "r1" in conf.connections
+
+
+def test_spec45_configfile_init_on_st_rdonly_mount_zero_writes(tmp_path):
+    """SPEC-45: ST_RDONLY config mounts skip mkdir, .folder, chmod, cache, .osk, and migration writes."""
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from connpy.configfile import configfile
+    from connpy.secret_store import parse_cli_bootstrap_args_ex
+    from connpy.services.exceptions import InvalidConfigurationError
+
+    ro_home = tmp_path / "ro_home"
+    ro_dir = ro_home / ".config" / "conn"
+    ro_dir.mkdir(parents=True)
+    ro_yaml = ro_dir / "config.yaml"
+    ro_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "config": {"case": False, "idletime": 30, "fzf": False},
+                "connections": {
+                    "dish": {
+                        "type": "folder",
+                        "r1": {
+                            "id": "r1",
+                            "type": "connection",
+                            "host": "10.0.0.1",
+                            "port": 22,
+                            "protocol": "ssh",
+                            "user": "admin",
+                            "password": "",
+                            "options": "",
+                            "logs": "",
+                            "tags": "",
+                            "jumphost": "",
+                        },
+                    }
+                },
+                "profiles": {"default": {"host": "", "protocol": "ssh"}},
+            },
+            sort_keys=False,
+        )
+    )
+    os.chmod(ro_dir, 0o755)
+    os.chmod(ro_yaml, 0o644)
+
+    real_statvfs = os.statvfs
+    real_mkdir = Path.mkdir
+    real_fchmod = os.fchmod
+    raw_cfg_cls = getattr(configfile, "cls", configfile)
+    real_atomic_write = raw_cfg_cls._atomic_write_text_unlocked
+    ro_root = os.path.abspath(str(ro_home))
+    st_rdonly = getattr(os, "ST_RDONLY", 1)
+
+    def _fake_statvfs(path):
+        abs_p = os.path.abspath(str(path))
+        if abs_p == ro_root or abs_p.startswith(ro_root + os.sep):
+            return SimpleNamespace(f_flag=st_rdonly)
+        return real_statvfs(path)
+
+    def _fail_mkdir(self, *args, **kwargs):
+        abs_p = os.path.abspath(str(self))
+        if abs_p == ro_root or abs_p.startswith(ro_root + os.sep):
+            raise AssertionError(f"Unexpected mkdir on ST_RDONLY: {abs_p}")
+        return real_mkdir(self, *args, **kwargs)
+
+    def _fail_fchmod(fd, mode):
+        try:
+            real_p = os.path.realpath(f"/proc/self/fd/{fd}")
+        except OSError:
+            real_p = ""
+        if real_p == ro_root or real_p.startswith(ro_root + os.sep):
+            raise AssertionError(f"Unexpected fchmod on ST_RDONLY: {real_p}")
+        return real_fchmod(fd, mode)
+
+    def _fail_atomic_write(self, target_path, *args, **kwargs):
+        abs_p = os.path.abspath(str(target_path))
+        if abs_p == ro_root or abs_p.startswith(ro_root + os.sep):
+            raise AssertionError(f"Unexpected write on ST_RDONLY: {abs_p}")
+        return real_atomic_write(self, target_path, *args, **kwargs)
+
+    warnings: list[str] = []
+    with (
+        patch("os.statvfs", side_effect=_fake_statvfs),
+        patch.object(Path, "mkdir", new=_fail_mkdir),
+        patch("os.fchmod", side_effect=_fail_fchmod),
+        patch.object(raw_cfg_cls, "_atomic_write_text_unlocked", new=_fail_atomic_write),
+        patch("os.path.expanduser", return_value=str(ro_home)),
+        patch("connpy.printer.warning", side_effect=lambda msg: warnings.append(str(msg))),
+    ):
+        cfg_custom = configfile(conf=str(ro_yaml))
+        assert cfg_custom._privatekey_obj is None
+        with pytest.raises(FileNotFoundError):
+            _ = cfg_custom.privatekey
+        assert "dish" in cfg_custom.connections
+        cfg_default = configfile()
+        assert cfg_default._privatekey_obj is None
+        with pytest.raises(FileNotFoundError):
+            _ = cfg_default.privatekey
+        assert "dish" in cfg_default.connections
+        assert warnings == []
+
+        # Missing config.yaml on ST_RDONLY raises InvalidConfigurationError without writes
+        missing_yaml = ro_dir / "missing.yaml"
+        with pytest.raises(InvalidConfigurationError, match="read-only filesystem"):
+            configfile(conf=str(missing_yaml))
+
+    assert not (ro_dir / "plugins").exists()
+    assert not (ro_dir / ".folder").exists()
+    assert not (ro_dir / ".config.cache.json").exists()
+    assert not (ro_dir / ".fzf_nodes_cache.txt").exists()
+    assert not (ro_dir / ".osk").exists()
+
+    # parse_cli_bootstrap_args_ex allows st_uid == 0 on ST_RDONLY, rejects foreign UID on rw mount
+    real_lstat = os.lstat
+    fake_root_st = SimpleNamespace(st_mode=0o040755, st_uid=0)
+
+    def _fake_lstat(path, *args, **kwargs):
+        if os.path.abspath(str(path)) == os.path.abspath(str(ro_dir)):
+            return fake_root_st
+        return real_lstat(path, *args, **kwargs)
+
+    with (
+        patch("os.statvfs", side_effect=_fake_statvfs),
+        patch("os.lstat", side_effect=_fake_lstat),
+        patch("os.getuid", return_value=1000),
+    ):
+        parsed_conf, _, _ = parse_cli_bootstrap_args_ex(
+            ["connpy", "--config-dir", str(ro_dir), "ai", "--mcp", "serve"]
+        )
+        assert parsed_conf == str(ro_yaml)
+
+    with (
+        patch("os.lstat", side_effect=_fake_lstat),
+        patch("os.getuid", return_value=1000),
+        pytest.raises(InvalidConfigurationError, match="not owned by current user"),
+    ):
+        parse_cli_bootstrap_args_ex(
+            ["connpy", "--config-dir", str(ro_dir), "ai", "--mcp", "serve"]
+        )
