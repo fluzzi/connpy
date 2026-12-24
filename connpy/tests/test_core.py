@@ -1926,3 +1926,556 @@ class TestInteractiveConfirmPromptsSpec42:
         assert n2.status == 0
         assert seen_timeouts[2] == 5
         assert seen_timeouts[4] == pytest.approx(3.0)
+
+
+class TestSpec46HostKeyChangedRecovery:
+    """SPEC-46: HOST_KEY_CHANGED detection, anti-spoofing, path guards, and local recovery."""
+
+    @staticmethod
+    def _make_known_hosts(ssh_dir, content: str, name: str = "known_hosts"):
+        ssh_dir.mkdir(parents=True, exist_ok=True)
+        kh = ssh_dir / name
+        kh.write_text(content, encoding="utf-8")
+        return kh
+
+    def test_parse_variants_quotes_unquoted_vanilla_and_colon_dir(self, tmp_path, monkeypatch):
+        from connpy.auth_utils import (
+            extract_configured_host_key_aliases,
+            extract_configured_known_hosts_paths,
+            format_known_hosts_target,
+            parse_host_key_changed,
+        )
+
+        colon_dir = tmp_path / "dir:1"
+        kh = self._make_known_hosts(colon_dir, "host.corp ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\n")
+
+        assert format_known_hosts_target("2001:db8::1", 22) == "2001:db8::1"
+        assert format_known_hosts_target("[2001:db8::1]", "2222") == "[2001:db8::1]:2222"
+        assert format_known_hosts_target("host.corp", 0) == "host.corp"
+
+        opts = f'-o "UserKnownHostsFile {kh}" -o "HostKeyAlias alias.corp" -oStrictHostKeyChecking=ask'
+        assert extract_configured_known_hosts_paths(opts) == (str(kh),)
+        assert extract_configured_host_key_aliases(opts, node_port=2222) == (("alias.corp", 2222),)
+
+        # 1. Double-quoted, single-quoted, unquoted, and reversed -R / -f order
+        for hint in (
+            f'ssh-keygen -f "{kh}" -R "host.corp"',
+            f"ssh-keygen -f '{kh}' -R 'host.corp'",
+            f"ssh-keygen -f {kh} -R host.corp",
+            f"ssh-keygen -R host.corp -f {kh}",
+        ):
+            out = (
+                "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n"
+                "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n"
+                "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n"
+                "The fingerprint for the ED25519 key sent by the remote host is\r\n"
+                "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEF.\r\n"
+                f"Offending ED25519 key in {kh}:1\r\n"
+                f"  remove with:\r\n  {hint}\r\n"
+                "Host key verification failed.\r\n"
+            )
+            info = parse_host_key_changed(
+                out,
+                node_host="host.corp",
+                node_port=22,
+                node_options=opts,
+            )
+            assert info is not None
+            assert info.target == "host.corp"
+            assert info.known_hosts_path == str(kh)
+            assert info.offending_line == 1
+            assert info.key_type == "ED25519"
+            assert info.fingerprint.startswith("SHA256:")
+            assert info.can_recover is True
+
+        # 2. Vanilla OpenSSH without ssh-keygen line (optional "the", non-22 bracketed port)
+        for changed_line, expected_tgt, port in (
+            ("The ED25519 host key for host.corp has changed and you have requested strict checking.", "host.corp", 22),
+            ("ED25519 host key for host.corp has changed.", "host.corp", 22),
+            ("Host key for [host.corp]:2222 has changed.", "[host.corp]:2222", 2222),
+        ):
+            kh2 = self._make_known_hosts(tmp_path / ".ssh", f"{expected_tgt} ssh-ed25519 AAAA\n")
+            monkeypatch.setenv("HOME", str(tmp_path))
+            out_vanilla = (
+                "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n"
+                f"Offending key in {kh2}:1\n"
+                f"{changed_line}\n"
+                "Host key verification failed.\n"
+            )
+            info = parse_host_key_changed(
+                out_vanilla,
+                node_host="host.corp",
+                node_port=port,
+            )
+            assert info is not None
+            assert info.target == expected_tgt
+            assert info.can_recover is True
+
+    def test_sole_verification_failed_exclusions_and_special_markers(self, tmp_path):
+        from connpy.auth_utils import parse_host_key_changed
+
+        for excluded in (
+            "No ED25519 host key is known for foo.corp and you have requested strict checking.\nHost key verification failed.\n",
+            "REVOKED HOST KEY DETECTED\nHost key verification failed.\n",
+            "Certificate invalid: expired\nHost key verification failed.\n",
+            "Key is not a certificate\nHost key verification failed.\n",
+        ):
+            assert parse_host_key_changed(excluded, node_host="foo.corp") is None
+
+        ssh_dir = tmp_path / ".ssh"
+        for marker in ("@cert-authority", "@revoked"):
+            kh = self._make_known_hosts(
+                ssh_dir,
+                f"{marker} *.corp ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\n",
+                name=f"known_hosts_{marker.lstrip('@').replace('-', '_')}",
+            )
+            out = (
+                "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n"
+                f"Offending ED25519 key in {kh}:1\n"
+                "Host key for host.corp has changed.\n"
+                "Host key verification failed.\n"
+            )
+            info = parse_host_key_changed(
+                out,
+                node_host="host.corp",
+                node_options=f"-o UserKnownHostsFile={kh}",
+                ssh_dir=str(ssh_dir),
+            )
+            assert info is not None
+            assert info.can_recover is False
+
+    def test_counterexample_1_banner_spoofing_and_checkhostip_guards(self, tmp_path):
+        import socket
+
+        from connpy.auth_utils import parse_host_key_changed
+
+        ssh_dir = tmp_path / ".ssh"
+        kh = self._make_known_hosts(
+            ssh_dir,
+            "prod-bastion.corp ssh-ed25519 AAAA\n"
+            "evil.example.com,10.20.30.40 ssh-ed25519 BBBB\n"
+            "other.corp ssh-ed25519 CCCC\n",
+        )
+
+        # Spoofed unrelated hostname or IP in SSH banner must force can_recover=False
+        for spoof_tgt in ("prod-bastion.corp", "10.99.99.99"):
+            banner = (
+                "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n"
+                f"Offending ED25519 key in {kh}:1\n"
+                f'ssh-keygen -f "{kh}" -R "{spoof_tgt}"\n'
+                "Host key verification failed.\n"
+            )
+            with patch("socket.getaddrinfo", side_effect=socket.gaierror("offline")):
+                info = parse_host_key_changed(
+                    banner,
+                    node_host="evil.example.com",
+                    ssh_dir=str(ssh_dir),
+                )
+            assert info is not None
+            assert info.target == spoof_tgt
+            assert info.can_recover is False
+
+        # Co-presence on unhashed offending_line allows CheckHostIP IP match even offline
+        copres_out = (
+            "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n"
+            f"Offending ED25519 key in {kh}:2\n"
+            f'ssh-keygen -f "{kh}" -R "10.20.30.40"\n'
+        )
+        with patch("socket.getaddrinfo", side_effect=socket.gaierror("offline")):
+            info_ok = parse_host_key_changed(
+                copres_out,
+                node_host="evil.example.com",
+                ssh_dir=str(ssh_dir),
+            )
+        assert info_ok is not None
+        assert info_ok.can_recover is True
+
+        # Unhashed line exclusively owned by other.corp blocks DNS-matched IP spoofing
+        other_line_out = (
+            "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n"
+            f"Offending ED25519 key in {kh}:3\n"
+            f'ssh-keygen -f "{kh}" -R "10.20.30.50"\n'
+        )
+        with patch(
+            "socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.20.30.50", 0))],
+        ):
+            info_blocked = parse_host_key_changed(
+                other_line_out,
+                node_host="evil.example.com",
+                ssh_dir=str(ssh_dir),
+            )
+        assert info_blocked is not None
+        assert info_blocked.can_recover is False
+
+    def test_counterexample_2_jumphost_and_same_host_multiport_ambiguity(self, tmp_path):
+        from connpy.auth_utils import parse_host_key_changed
+        from connpy.core import node
+
+        ssh_dir = tmp_path / ".ssh"
+        kh_unhashed = self._make_known_hosts(
+            ssh_dir,
+            "[127.0.0.1]:2201 ssh-ed25519 AAAA\n[127.0.0.1]:2202 ssh-ed25519 BBBB\n",
+        )
+        n_raw = node(
+            "target",
+            "127.0.0.1",
+            port="2202",
+            jumphost='-o ProxyCommand="ssh -p 2201 admin@127.0.0.1 -W %h:%p"',
+        )
+        hops = n_raw._resolve_effective_jumphost_hops()
+        assert any(h["host"] == "127.0.0.1" and str(h["port"]) == "2201" for h in hops)
+
+        # Explicit jumphost [bastion]:2222
+        kh_b = self._make_known_hosts(ssh_dir, "[bastion.corp]:2222 ssh-ed25519 AAAA\n", name="known_hosts_b")
+        info_jh = parse_host_key_changed(
+            "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n"
+            f"Offending ED25519 key in {kh_b}:1\n"
+            f"Host key for [bastion.corp]:2222 has changed.\n",
+            node_host="inner.corp",
+            node_port=22,
+            node_options=f"-o UserKnownHostsFile={kh_b}",
+            jumphost_hops=({"host": "bastion.corp", "port": 2222},),
+            ssh_dir=str(ssh_dir),
+        )
+        assert info_jh is not None
+        assert info_jh.target == "[bastion.corp]:2222"
+        assert info_jh.can_recover is True
+
+        # Same host multi-port: Priority 3 ambiguous -> disambiguated by offending_line
+        ambig_with_line = (
+            "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n"
+            f"Offending ED25519 key in {kh_unhashed}:1\n"
+            "user@127.0.0.1: Permission denied (publickey).\n"
+        )
+        info_disamb = parse_host_key_changed(
+            ambig_with_line,
+            node_host="127.0.0.1",
+            node_port="2202",
+            jumphost_hops=hops,
+            ssh_dir=str(ssh_dir),
+        )
+        assert info_disamb is not None
+        assert info_disamb.target == "[127.0.0.1]:2201"
+        assert info_disamb.can_recover is True
+
+        # Same host multi-port without offending_line -> fail closed can_recover=False
+        ambig_no_line = (
+            "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n"
+            "user@127.0.0.1: Permission denied (publickey).\n"
+        )
+        info_ambig = parse_host_key_changed(
+            ambig_no_line,
+            node_host="127.0.0.1",
+            node_port="2202",
+            jumphost_hops=hops,
+            ssh_dir=str(ssh_dir),
+        )
+        assert info_ambig is not None
+        assert info_ambig.can_recover is False
+
+        # Hashed known_hosts: word-bounded line 1 must NOT match line 10
+        kh_hashed = self._make_known_hosts(
+            ssh_dir,
+            "|1|aaa=|bbb= ssh-ed25519 AAAA\n",
+            name="known_hosts_hashed",
+        )
+
+        def _fake_find(argv, **_kw):
+            tgt = argv[argv.index("-F") + 1]
+            out = f"# Host {tgt} found: line 10\n" if tgt == "[127.0.0.1]:2201" else f"# Host {tgt} found: line 1\n"
+            return MagicMock(returncode=0, stdout=out, stderr="")
+
+        with patch("shutil.which", return_value="/usr/bin/ssh-keygen"), \
+             patch("subprocess.run", side_effect=_fake_find):
+            info_hashed = parse_host_key_changed(
+                "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n"
+                f"Offending ED25519 key in {kh_hashed}:1\n"
+                "user@127.0.0.1: Permission denied (publickey).\n",
+                node_host="127.0.0.1",
+                node_port="2202",
+                node_options=f"-o UserKnownHostsFile={kh_hashed}",
+                jumphost_hops=hops,
+                ssh_dir=str(ssh_dir),
+            )
+        assert info_hashed is not None
+        assert info_hashed.target == "[127.0.0.1]:2202"
+        assert info_hashed.can_recover is True
+
+    def test_counterexample_3_buffer_preservation_eof_and_perm_denied_unmasking(self, tmp_path, monkeypatch):
+        import pexpect
+
+        from connpy.cli.sftp_handler import classify_sftp_cli_error
+        from connpy.core import node
+        from connpy.services.sftp_service import SftpHostKeyChangedError, SftpService
+
+        ssh_dir = tmp_path / ".ssh"
+        kh = self._make_known_hosts(ssh_dir, "10.0.0.5 ssh-ed25519 AAAA\n")
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        for proto in ("ssh", "sftp", "mosh"):
+            n = node(
+                f"n-{proto}",
+                "10.0.0.5",
+                user="admin",
+                password="primary-password",
+                protocol=proto,
+                fallback=[{"user": "backup", "password": "backup-password"}],
+            )
+            fake_child = MagicMock()
+            fake_child.before = b"@@@@@@@@@@@@@@@@@@@@@\r\n"
+            fake_child.after = b"WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\r\n"
+            fake_child.buffer = (
+                f"Offending ED25519 key in {kh}:1\r\n"
+                f'ssh-keygen -f "{kh}" -R "10.0.0.5"\r\n'
+                "Password authentication is disabled to avoid man-in-the-middle attacks.\r\n"
+                "Permission denied (publickey,password).\r\n"
+            ).encode()
+            fake_child.readline.return_value = b""
+            fake_child.expect.return_value = 4
+
+            with (
+                patch("connpy.core.shutil.which", return_value="/usr/bin/mosh"),
+                patch.object(n, "_spawn_child", return_value=(fake_child, None)) as mock_spawn,
+            ):
+                res = n._connect(unattended=True)
+            assert "[HOST_KEY_CHANGED]" in res
+            assert "primary-password" not in res
+            assert "backup-password" not in res
+            assert mock_spawn.call_count == 1  # zero fallback credential burn
+            assert getattr(n, "_last_host_key_changed", None) is not None
+            assert n._last_host_key_changed.offending_line == 1
+
+        # pexpect.EOF masking regression across _connect, run, test
+        n_eof = node(
+            "n-eof",
+            "10.0.0.5",
+            user="admin",
+            password="primary-password",
+            fallback=[{"user": "backup", "password": "backup-password"}],
+        )
+        eof_child = MagicMock()
+        eof_child.before = b"WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n"
+        eof_child.after = b""
+        eof_child.buffer = f"Offending ED25519 key in {kh}:1\nHost key verification failed.\n".encode()
+
+        def _eof_expect(pats, timeout=None):
+            return pats.index(pexpect.EOF)
+
+        eof_child.expect.side_effect = _eof_expect
+        with patch.object(n_eof, "_spawn_child", return_value=(eof_child, None)) as mock_spawn:
+            msg = n_eof._connect(unattended=True)
+        assert "[HOST_KEY_CHANGED]" in msg
+        assert "TRANSPORT_ERROR" not in msg
+        assert mock_spawn.call_count == 1
+
+        # node.run and node.test surface [HOST_KEY_CHANGED] without fallback burn
+        with patch.object(n_eof, "_spawn_child", return_value=(eof_child, None)):
+            n_eof.run(["show version"])
+        assert n_eof.status == 1
+        assert "[HOST_KEY_CHANGED]" in n_eof.output
+
+        with patch.object(n_eof, "_spawn_child", return_value=(eof_child, None)):
+            n_eof.test(["show version"], ["Linux"])
+        assert n_eof.status == 1
+        assert "[HOST_KEY_CHANGED]" in n_eof.output
+
+        # Stale _last_host_key_changed cleared on subsequent _connect()
+        n_eof._spawn_child = MagicMock(return_value=(None, "spawn failed"))
+        n_eof._connect(unattended=True)
+        assert not hasattr(n_eof, "_last_host_key_changed")
+
+        # SftpService._dial_ssh_sftp prioritizes HOST_KEY_CHANGED over Permission denied
+        from connpy.auth_utils import RuntimeAuthCandidate
+        from connpy.services.sftp_service import _ResolvedNodeSftpCtx
+
+        n_sftp = node("r-sftp", "10.0.0.5", user="admin", password="pw1")
+        ctx = _ResolvedNodeSftpCtx(
+            node_id="r-sftp",
+            node_obj=n_sftp,
+            protocol="ssh",
+            eff_ct=5,
+            eff_at=5,
+            eff_cmd=5,
+            max_total=15,
+            max_auth_prompts=2,
+            max_total_auth_attempts=4,
+            max_hop_host_attempts=4,
+            max_global_user_attempts=None,
+            runtime_candidates=[
+                RuntimeAuthCandidate(user="admin", password="pw1", has_password=True),
+                RuntimeAuthCandidate(user="backup", password="pw2", has_password=True, is_fallback=True),
+            ],
+            hop_runtime_passwords=[],
+            raw_secrets=["pw1", "pw2"],
+            node_fingerprint="fp",
+        )
+        fake_session = MagicMock()
+        fake_session.handshake.side_effect = ConnectionError("eof")
+        fake_session.get_redacted_stderr.return_value = (
+            "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n"
+            f"Offending ED25519 key in {kh}:1\n"
+            "Password authentication is disabled to avoid man-in-the-middle attacks.\n"
+            "Permission denied (publickey,password).\n"
+        )
+        svc = SftpService(config=None)
+        with (
+            patch("connpy.services.sftp_service.SftpClientSession.spawn", return_value=fake_session) as mock_sftp_spawn,
+            pytest.raises(SftpHostKeyChangedError, match=r"\[HOST_KEY_CHANGED\]") as exc_info,
+        ):
+            svc._dial_ssh_sftp(ctx)
+        assert mock_sftp_spawn.call_count == 1
+        assert classify_sftp_cli_error(exc_info.value) == (9, "HOST_KEY_CHANGED")
+        assert classify_sftp_cli_error(RuntimeError("[HOST_KEY_CHANGED] remote error")) == (9, "HOST_KEY_CHANGED")
+
+    def test_target_and_path_validators_and_workspace_redaction(self, tmp_path, monkeypatch):
+        from connpy.auth_utils import (
+            validate_host_key_target,
+            validate_known_hosts_path,
+        )
+        from connpy.core import node
+
+        for bad_target in (
+            "-R",
+            "--help",
+            "host name",
+            "host\x00.corp",
+            "host\n.corp",
+            "host;id",
+            "host,other",
+            "host'quote",
+            "[host]:99999",
+            "not:an:ipv6",
+        ):
+            with pytest.raises(ValueError):
+                validate_host_key_target(bad_target)
+
+        for good_target in ("host.corp", "10.0.0.1", "2001:db8::1", "[2001:db8::1]:2222", "[host.corp]:2222"):
+            assert validate_host_key_target(good_target) == good_target
+
+        ssh_dir = tmp_path / ".ssh"
+        ssh_dir.mkdir()
+        for bad_name in (".bashrc", "authorized_keys", "id_ed25519", "config", "config.yaml", "keybag.json", "known_hosts.yaml", "known_hosts.py"):
+            bad_file = ssh_dir / bad_name
+            bad_file.write_text("x\n", encoding="utf-8")
+            with pytest.raises(ValueError):
+                validate_known_hosts_path(
+                    str(bad_file),
+                    configured_user_known_hosts=(str(bad_file),),
+                    ssh_dir=str(ssh_dir),
+                    require_exists=True,
+                )
+
+        # Symlink, system file, directory, and FIFO rejected
+        real_kh = self._make_known_hosts(ssh_dir, "host ssh-ed25519 AAAA\n")
+        sym_kh = ssh_dir / "known_hosts_sym"
+        sym_kh.symlink_to(real_kh)
+        with pytest.raises(ValueError):
+            validate_known_hosts_path(str(sym_kh), ssh_dir=str(ssh_dir))
+        with pytest.raises(ValueError):
+            validate_known_hosts_path("/etc/ssh/ssh_known_hosts", ssh_dir=str(ssh_dir), require_exists=False)
+        dir_kh = ssh_dir / "known_hosts_dir"
+        dir_kh.mkdir()
+        with pytest.raises(ValueError):
+            validate_known_hosts_path(str(dir_kh), ssh_dir=str(ssh_dir))
+        if hasattr(os, "mkfifo"):
+            fifo_kh = ssh_dir / "known_hosts_fifo"
+            os.mkfifo(fifo_kh)
+            with pytest.raises(ValueError):
+                validate_known_hosts_path(str(fifo_kh), ssh_dir=str(ssh_dir))
+
+        # Workspace path redaction in _connect() when known_hosts is outside caller workspace
+        ws_dir = tmp_path / "users" / "bob"
+        ws_dir.mkdir(parents=True)
+        cfg_mock = MagicMock()
+        cfg_mock._owner_workspace_dir = str(ws_dir)
+        cfg_mock._shared_config = MagicMock(defaultdir=str(tmp_path))
+        cfg_mock.config = {}
+        cfg_mock.profiles = {}
+        cfg_mock.key = None
+        monkeypatch.setenv("HOME", str(tmp_path))
+        n_ws = node("ws-node", "10.0.0.5", user="admin", config=cfg_mock)
+        child = MagicMock()
+        child.before = b"WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n"
+        child.after = b""
+        child.buffer = f"Offending ED25519 key in {real_kh}:1\nHost key verification failed.\n".encode()
+        child.expect.side_effect = lambda pats, timeout=None: 4
+        with patch.object(n_ws, "_spawn_child", return_value=(child, None)):
+            err_msg = n_ws._connect(unattended=True)
+        assert "<server known_hosts>" in err_msg
+        assert str(real_kh) not in err_msg
+
+    def test_local_interact_recovery_tcflush_retry_cap_and_declines(self, tmp_path, monkeypatch):
+        import termios
+
+        from connpy.auth_utils import HostKeyChangedInfo
+        from connpy.core import node, prompt_host_key_removal_confirmation
+
+        ssh_dir = tmp_path / ".ssh"
+        kh = self._make_known_hosts(ssh_dir, "10.0.0.5 ssh-ed25519 AAAA\n")
+        monkeypatch.setenv("HOME", str(tmp_path))
+        hk_info = HostKeyChangedInfo(
+            target="10.0.0.5",
+            known_hosts_path=str(kh),
+            offending_line=1,
+            key_type="ED25519",
+            fingerprint="SHA256:abcdef0123456789ABCDEF",
+            can_recover=True,
+        )
+
+        # Confirm path: tcflush called before reading stdin; shell=False; max 1 retry
+        call_order = []
+
+        def _fake_tcflush(fd, queue_sel):
+            assert queue_sel == termios.TCIFLUSH
+            call_order.append("tcflush")
+
+        def _fake_readline():
+            call_order.append("readline")
+            return "y\n"
+
+        fake_stdin = MagicMock(isatty=lambda: True, fileno=lambda: 0, readline=_fake_readline)
+        fake_stdout = MagicMock(isatty=lambda: True, fileno=lambda: 1)
+        with patch("sys.stdin", fake_stdin), \
+             patch("sys.stdout", fake_stdout), \
+             patch("termios.tcflush", side_effect=_fake_tcflush):
+            assert prompt_host_key_removal_confirmation(hk_info, is_remote=False) is True
+        assert call_order == ["tcflush", "readline"]
+
+        # Confirm in node.interact() retries once and caps at 1 even if second attempt fails
+        n = node("r1", "10.0.0.5", user="admin")
+        connect_calls = []
+
+        def _always_hk(**_kw):
+            connect_calls.append(1)
+            n._last_host_key_changed = hk_info
+            return "[HOST_KEY_CHANGED] changed"
+
+        with patch.object(n, "_connect", side_effect=_always_hk), \
+             patch("connpy.core.is_interactive_tty", return_value=True), \
+             patch("connpy.core.prompt_host_key_removal_confirmation", return_value=True) as mock_prompt, \
+             patch("connpy.core.remove_known_hosts_entry", return_value=(True, "")) as mock_rm, \
+             pytest.raises(SystemExit):
+            n.interact()
+        assert len(connect_calls) == 2
+        assert mock_prompt.call_count == 1
+        assert mock_rm.call_count == 1
+
+        # Decline, empty, EOF, KeyboardInterrupt, non-TTY leave disk untouched and never retry
+        for answer_effect in ("", "n\n", EOFError(), KeyboardInterrupt()):
+            stdin_m = MagicMock(isatty=lambda: True, fileno=lambda: 0)
+            if isinstance(answer_effect, BaseException):
+                stdin_m.readline.side_effect = answer_effect
+            else:
+                stdin_m.readline.return_value = answer_effect
+            with patch("sys.stdin", stdin_m), \
+                 patch("sys.stdout", fake_stdout), \
+                 patch("termios.tcflush"):
+                assert prompt_host_key_removal_confirmation(hk_info) is False
+
+        with patch.object(n, "_connect", side_effect=_always_hk), \
+             patch("connpy.core.is_interactive_tty", return_value=False), \
+             patch("connpy.core.remove_known_hosts_entry") as mock_rm_nontty, \
+             pytest.raises(SystemExit):
+            n.interact()
+        mock_rm_nontty.assert_not_called()

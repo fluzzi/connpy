@@ -244,6 +244,12 @@ class SftpTransportError(SftpError):
     error_code: str = "SFTP_TRANSPORT_ERROR"
 
 
+class SftpHostKeyChangedError(SftpTransportError):
+    """Raised when OpenSSH reports a changed remote host key."""
+
+    error_code: str = "HOST_KEY_CHANGED"
+
+
 class SftpCancelledError(SftpTransportError):
     """Raised when an in-progress SFTP stream is cancelled by the caller."""
 
@@ -2671,6 +2677,50 @@ class SftpService(BaseService):
                         continue
 
                     stderr_low = stderr_text.lower()
+                    if stderr_text:
+                        from ..auth_utils import (
+                            format_host_key_changed_error,
+                            parse_host_key_changed,
+                        )
+
+                        hops = (
+                            n._resolve_effective_jumphost_hops()
+                            if callable(getattr(n, "_resolve_effective_jumphost_hops", None))
+                            else getattr(n, "_jumphost_hops", ())
+                        )
+                        raw_ws = getattr(self.config, "_owner_workspace_dir", None)
+                        ws_dir = raw_ws if isinstance(raw_ws, str) and raw_ws.strip() else None
+                        shared_cfg = (
+                            getattr(self.config, "_shared_config", None)
+                            or getattr(self.config, "shared_config", None)
+                        )
+                        raw_srv = (
+                            getattr(shared_cfg, "defaultdir", None)
+                            or getattr(shared_cfg, "server_root", None)
+                        )
+                        srv_dir = raw_srv if isinstance(raw_srv, str) and raw_srv.strip() else None
+                        hk_info = parse_host_key_changed(
+                            stderr_text,
+                            node_host=str(n.host or ""),
+                            node_port=n.port,
+                            node_options=n.options,
+                            node_tags=n.tags,
+                            jumphost_hops=hops,
+                            server_config_dir=srv_dir,
+                            caller_workspace_dir=ws_dir,
+                        )
+                        if hk_info is not None:
+                            should_redact_path = False
+                            if ws_dir is not None:
+                                real_ws = os.path.realpath(os.path.abspath(ws_dir))
+                                real_kh = os.path.realpath(os.path.abspath(hk_info.known_hosts_path))
+                                should_redact_path = not real_kh.startswith(real_ws + os.sep)
+                            hk_msg = format_host_key_changed_error(
+                                hk_info,
+                                redact_path=should_redact_path,
+                            )
+                            raise SftpHostKeyChangedError(hk_msg) from None
+
                     if "subsystem request failed" in stderr_low or (
                         "sftp" in stderr_low and "not supported" in stderr_low
                     ):

@@ -632,3 +632,491 @@ def test_grpc_execution_stub_direct_details_dict_items_and_clearing(populated_co
     assert sent_req.confirm is False
     assert list(sent_req.command_confirms) == [False]
 
+
+class TestSpec46RemoteHostKeyRecovery:
+    """SPEC-46: Remote gRPC HOST_KEY_CHANGED challenge, RBAC confinement, timeout & cooked Phase 1."""
+
+    @staticmethod
+    def _make_hk_info(kh_path: str, target: str = "10.0.0.5", **overrides):
+        from connpy.auth_utils import HostKeyChangedInfo
+
+        data = {
+            "target": target,
+            "known_hosts_path": kh_path,
+            "offending_line": 1,
+            "key_type": "ED25519",
+            "fingerprint": "SHA256:abcdef0123456789ABCDEF",
+            "can_recover": True,
+            "configured_known_hosts": (kh_path,),
+        }
+        data.update(overrides)
+        return HostKeyChangedInfo(**data)
+
+    @staticmethod
+    def _make_registry(srv_dir, roles: dict[str, str], *, degraded: bool = False, quarantined: set[str] | None = None):
+        reg = MagicMock()
+        reg.server_config_dir = str(srv_dir)
+        reg.has_users.return_value = bool(roles)
+        reg.is_degraded_fail_closed.return_value = degraded
+        reg.is_auth_required_fail_closed.return_value = bool(roles)
+        reg.get_user_role.side_effect = lambda u: roles.get(u, "user")
+        reg.user_service.is_admin.side_effect = lambda u: roles.get(u) == "admin"
+        reg.user_service.is_quarantined.side_effect = lambda u: u in (quarantined or set())
+        return reg
+
+    def test_end_to_end_grpc_recovery_cooked_phase1_and_old_tty_none(self, populated_config, tmp_path, monkeypatch):
+        import termios
+        from types import SimpleNamespace
+
+        from connpy.core import node as _node_hook
+
+        node_cls = _node_hook.cls
+
+        ssh_dir = tmp_path / ".ssh"
+        ssh_dir.mkdir(parents=True)
+        kh = ssh_dir / "known_hosts"
+        kh.write_text("10.0.0.5 ssh-ed25519 AAAA\n", encoding="utf-8")
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        hk_info = self._make_hk_info(str(kh))
+        attempts = []
+
+        def _fake_connect(self_node, **_kw):
+            attempts.append(dict(_kw))
+            if len(attempts) == 1:
+                self_node._last_host_key_changed = hk_info
+                return "[HOST_KEY_CHANGED] changed"
+            self_node.__dict__.pop("_last_host_key_changed", None)
+            self_node.child = MagicMock()
+            self_node.protocol = "ssh"
+            self_node.tags = {}
+            self_node.last_fallback_used = False
+            self_node.logfile = ""
+            return True
+
+        async def _noop_async_loop(self_node, *_a, **_kw):
+            return None
+
+        srv = grpc.server(futures.ThreadPoolExecutor(max_workers=5))
+        connpy_pb2_grpc.add_NodeServiceServicer_to_server(
+            server.NodeServicer(populated_config), srv
+        )
+        port = srv.add_insecure_port("127.0.0.1:0")
+        srv.start()
+        in_r, in_w = os.pipe()
+        try:
+            with grpc.insecure_channel(f"127.0.0.1:{port}") as ch:
+                stub = stubs.NodeStub(ch, f"127.0.0.1:{port}")
+                events = []
+
+                def _fake_tcflush(fd, queue_sel):
+                    assert fd == in_r
+                    assert queue_sel == termios.TCIFLUSH
+                    events.append("tcflush")
+
+                def _fake_readline():
+                    events.append("readline")
+                    return "y\n"
+
+                def _fake_setraw(_fd):
+                    events.append("setraw")
+
+                def _fake_success(_msg):
+                    events.append("success")
+
+                fake_stdin = SimpleNamespace(
+                    fileno=lambda: in_r,
+                    isatty=lambda: True,
+                    readline=_fake_readline,
+                )
+                fake_stdout = SimpleNamespace(
+                    fileno=lambda: 1,
+                    isatty=lambda: True,
+                    write=lambda s: len(s),
+                    flush=lambda: None,
+                    encoding="utf-8",
+                    closed=False,
+                )
+
+                with (
+                    patch.object(node_cls, "_connect", _fake_connect),
+                    patch.object(node_cls, "_setup_interact_environment"),
+                    patch.object(node_cls, "_async_interact_loop", _noop_async_loop),
+                    patch.object(node_cls, "_teardown_interact_environment"),
+                    patch(
+                        "connpy.grpc_layer.server.remove_known_hosts_entry",
+                        return_value=(True, ""),
+                    ) as mock_rm,
+                    patch("sys.stdin", fake_stdin),
+                    patch("sys.stdout", fake_stdout),
+                    patch("termios.tcflush", side_effect=_fake_tcflush),
+                    patch("termios.tcgetattr", return_value=[0, 0, 0, 0, 0, 0, [0] * 32]),
+                    patch("termios.tcsetattr"),
+                    patch("tty.setraw", side_effect=_fake_setraw),
+                    patch("connpy.printer.success", side_effect=_fake_success),
+                ):
+                    stub.connect_dynamic({"host": "10.0.0.5", "protocol": "ssh", "name": "r1"})
+
+                assert len(attempts) == 2
+                assert mock_rm.call_count == 1
+                # Typeahead flushed before prompt; cooked TTY throughout Phase 1
+                assert (
+                    events.index("tcflush")
+                    < events.index("readline")
+                    < events.index("success")
+                    < events.index("setraw")
+                )
+
+                # Decline path sends decline cleanly, audits, and never runs ssh-keygen
+                attempts.clear()
+                fake_stdin_no = SimpleNamespace(
+                    fileno=lambda: in_r,
+                    isatty=lambda: True,
+                    readline=lambda: "n\n",
+                )
+                with (
+                    patch.object(node_cls, "_connect", _fake_connect),
+                    patch.object(node_cls, "_setup_interact_environment"),
+                    patch.object(node_cls, "_async_interact_loop", _noop_async_loop),
+                    patch.object(node_cls, "_teardown_interact_environment"),
+                    patch("connpy.grpc_layer.server.remove_known_hosts_entry") as mock_rm_no,
+                    patch("connpy.grpc_layer.server._audit_host_key_event") as mock_audit_no,
+                    patch("sys.stdin", fake_stdin_no),
+                    patch("sys.stdout", fake_stdout),
+                    patch("termios.tcflush"),
+                    patch("termios.tcgetattr", return_value=[0, 0, 0, 0, 0, 0, [0] * 32]),
+                    patch("termios.tcsetattr"),
+                    patch("tty.setraw") as mock_setraw_no,
+                ):
+                    stub.connect_dynamic({"host": "10.0.0.5", "protocol": "ssh", "name": "r1"})
+                assert len(attempts) == 1
+                mock_rm_no.assert_not_called()
+                mock_setraw_no.assert_not_called()
+                assert any(
+                    c.args[0] == "ssh_host_key_removal_declined"
+                    and c.kwargs.get("detail") == "user_declined"
+                    for c in mock_audit_no.call_args_list
+                )
+
+                # old_tty=None (non-TTY pipe) does not crash on tcsetattr or setraw
+                attempts.clear()
+
+                def _ok_connect(self_node, **_kw):
+                    self_node.child = MagicMock()
+                    self_node.protocol = "ssh"
+                    self_node.tags = {}
+                    self_node.last_fallback_used = False
+                    self_node.logfile = ""
+                    return True
+
+                with (
+                    patch.object(node_cls, "_connect", _ok_connect),
+                    patch.object(node_cls, "_setup_interact_environment"),
+                    patch.object(node_cls, "_async_interact_loop", _noop_async_loop),
+                    patch.object(node_cls, "_teardown_interact_environment"),
+                    patch("connpy.core.is_interactive_tty", return_value=False),
+                    patch("termios.tcgetattr", side_effect=termios.error(25, "Inappropriate ioctl")),
+                    patch("termios.tcsetattr") as mock_setattr,
+                    patch("tty.setraw") as mock_setraw,
+                    patch("connpy.printer.success"),
+                ):
+                    stub.connect_dynamic({"host": "10.0.0.5", "protocol": "ssh", "name": "r1"})
+                mock_setattr.assert_not_called()
+                mock_setraw.assert_not_called()
+        finally:
+            for fd in (in_r, in_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            srv.stop(0).wait(timeout=5)
+
+        # Cooked Phase-1 Ctrl+C cancels response_iterator, skips setraw, and restores old_tty
+        class _CancelableStream:
+            def __init__(self, items):
+                self._it = iter(items)
+                self.cancelled = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self._it)
+
+            def cancel(self):
+                self.cancelled = True
+
+        cancel_stream = _CancelableStream(
+            [
+                connpy_pb2.InteractResponse(
+                    success=False,
+                    host_key_changed=True,
+                    host_key_info=connpy_pb2.HostKeyChangedInfo(
+                        target="10.0.0.5",
+                        known_hosts_path=str(kh),
+                    ),
+                )
+            ]
+        )
+        ctrlc_stub = stubs.NodeStub(MagicMock(), "127.0.0.1:8048")
+        ctrlc_stub.stub.interact_node.return_value = cancel_stream
+        with (
+            patch("connpy.core.is_interactive_tty", return_value=True),
+            patch("connpy.core.prompt_host_key_removal_confirmation", return_value=True),
+            patch("connpy.printer.info", side_effect=KeyboardInterrupt),
+            patch("termios.tcgetattr", return_value=[0, 0, 0, 0, 0, 0, [0] * 32]),
+            patch("termios.tcsetattr") as mock_ctrlc_setattr,
+            patch("tty.setraw") as mock_ctrlc_setraw,
+            pytest.raises(KeyboardInterrupt),
+        ):
+            ctrlc_stub.connect_dynamic({"host": "10.0.0.5", "protocol": "ssh"})
+        assert cancel_stream.cancelled is True
+        mock_ctrlc_setraw.assert_not_called()
+        assert mock_ctrlc_setattr.call_count >= 1
+
+    def test_counterexample_4_multi_user_positive_workspace_confinement(self, tmp_path, monkeypatch):
+        from connpy.core import node as _node_hook
+
+        node_cls = _node_hook.cls
+        srv_dir = tmp_path / "srv"
+        bob_ws = srv_dir / "users" / "bob"
+        alice_ws = srv_dir / "users" / "alice"
+        global_ssh = tmp_path / "daemon_home" / ".ssh"
+        for d in (bob_ws / ".ssh", alice_ws, global_ssh):
+            d.mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(tmp_path / "daemon_home"))
+
+        global_kh = global_ssh / "known_hosts"
+        alice_kh = alice_ws / "known_hosts"
+        srv_yaml = srv_dir / "server.yaml"
+        outside_bashrc = tmp_path / ".bashrc"
+        bob_kh = bob_ws / ".ssh" / "known_hosts"
+        for f in (global_kh, alice_kh, srv_yaml, outside_bashrc, bob_kh):
+            f.write_text("10.0.0.5 ssh-ed25519 AAAA\n", encoding="utf-8")
+
+        bob_cfg = MagicMock()
+        bob_cfg._owner_workspace_dir = str(bob_ws)
+        bob_cfg.file = str(bob_ws / "config.yaml")
+        bob_cfg.getitem.return_value = {"host": "10.0.0.5", "protocol": "ssh"}
+        bob_provider = MagicMock()
+        bob_provider.config = bob_cfg
+        bob_provider.profiles.resolve_node_data.return_value = {"host": "10.0.0.5", "protocol": "ssh"}
+        bob_provider.auth_tracker = None
+
+        reg = self._make_registry(srv_dir, {"bob": "user", "alice": "user", "root": "admin"})
+        reg.get_provider.return_value = bob_provider
+        servicer = server.NodeServicer(bob_provider, registry=reg)
+
+        token_u = server._current_user.set("bob")
+        try:
+            for forbidden in (global_kh, alice_kh, srv_yaml, outside_bashrc):
+                hk_bad = self._make_hk_info(str(forbidden))
+
+                def _fail_connect(self_node, _hk=hk_bad, **_kw):
+                    self_node._last_host_key_changed = _hk
+                    return "[HOST_KEY_CHANGED] raw"
+
+                req = connpy_pb2.InteractRequest(
+                    id="r1", host_key_recovery_supported=True
+                )
+                with (
+                    patch.object(node_cls, "_connect", _fail_connect),
+                    patch("connpy.grpc_layer.server._audit_host_key_event") as mock_audit,
+                ):
+                    resps = list(servicer.interact_node(iter([req]), MockContext()))
+                assert len(resps) == 1
+                assert resps[0].host_key_changed is False
+                assert "<server known_hosts>" in resps[0].error_message
+                assert str(forbidden) not in resps[0].error_message
+                assert forbidden.read_text(encoding="utf-8") == "10.0.0.5 ssh-ed25519 AAAA\n"
+                assert any(c.args[0] == "ssh_host_key_removal_denied" for c in mock_audit.call_args_list)
+
+            # Own workspace UserKnownHostsFile IS permitted for role == "user"
+            hk_own = self._make_hk_info(str(bob_kh))
+            calls = []
+
+            def _own_connect(self_node, **_kw):
+                calls.append(1)
+                if len(calls) == 1:
+                    self_node._last_host_key_changed = hk_own
+                    return "[HOST_KEY_CHANGED] own"
+                self_node.child = MagicMock()
+                self_node.protocol = "ssh"
+                self_node.tags = {}
+                self_node.last_fallback_used = False
+                self_node.logfile = ""
+                return True
+
+            req_first = connpy_pb2.InteractRequest(id="r1", host_key_recovery_supported=True)
+            req_confirm = connpy_pb2.InteractRequest(host_key_action="confirm_remove")
+            with (
+                patch.object(node_cls, "_connect", _own_connect),
+                patch("connpy.grpc_layer.server.remove_known_hosts_entry", return_value=(True, "")) as mock_rm,
+            ):
+                gen = servicer.interact_node(iter([req_first, req_confirm]), MockContext())
+                challenge = next(gen)
+                assert challenge.host_key_changed is True
+                final = next(gen)
+                assert final.success is True
+                gen.close()
+                mock_rm.assert_called_once()
+        finally:
+            server._current_user.reset(token_u)
+
+        # Degraded State C / quarantined user denied pre-challenge with redacted path
+        reg_deg = self._make_registry(srv_dir, {"bob": "user"}, degraded=True)
+        reg_deg.get_provider.return_value = bob_provider
+        servicer_deg = server.NodeServicer(bob_provider, registry=reg_deg)
+        token_u2 = server._current_user.set("bob")
+        try:
+            hk_own = self._make_hk_info(str(bob_kh))
+
+            def _deg_connect(self_node, **_kw):
+                self_node._last_host_key_changed = hk_own
+                return "[HOST_KEY_CHANGED] raw"
+
+            with patch.object(node_cls, "_connect", _deg_connect):
+                resps = list(
+                    servicer_deg.interact_node(
+                        iter([connpy_pb2.InteractRequest(id="r1", host_key_recovery_supported=True)]),
+                        MockContext(),
+                    )
+                )
+            assert resps[0].host_key_changed is False
+            assert "<server known_hosts>" in resps[0].error_message
+            assert str(bob_kh) not in resps[0].error_message
+        finally:
+            server._current_user.reset(token_u2)
+
+    def test_counterexample_5_6_7_timeout_sigwinch_replay_and_skew(self, populated_config, tmp_path, monkeypatch):
+        from connpy.core import node as _node_hook
+
+        node_cls = _node_hook.cls
+        ssh_dir = tmp_path / ".ssh"
+        ssh_dir.mkdir(parents=True)
+        kh = ssh_dir / "known_hosts"
+        kh.write_text("10.0.0.5 ssh-ed25519 AAAA\n", encoding="utf-8")
+        monkeypatch.setenv("HOME", str(tmp_path))
+        hk_info = self._make_hk_info(str(kh))
+
+        # Contraejemplo 5: 120s timer fires context.cancel() and emits decision_timeout audit
+        cancelled_ev = threading.Event()
+
+        class _TimeoutCtx:
+            def abort(self, code, details):
+                raise AssertionError(f"Unexpected abort: {code} {details}")
+
+            def cancel(self):
+                cancelled_ev.set()
+
+            def is_active(self):
+                return not cancelled_ev.is_set()
+
+        def _blocking_reqs():
+            yield connpy_pb2.InteractRequest(
+                id="dynamic",
+                connection_params_json=json.dumps({"host": "10.0.0.5", "protocol": "ssh"}),
+                host_key_recovery_supported=True,
+            )
+            cancelled_ev.wait(timeout=2.0)
+            raise grpc.RpcError("cancelled")
+
+        def _hk_fail(self_node, **_kw):
+            self_node._last_host_key_changed = hk_info
+            return "[HOST_KEY_CHANGED] changed"
+
+        servicer = server.NodeServicer(populated_config)
+        with (
+            patch.object(server, "HOST_KEY_RECOVERY_DECISION_TIMEOUT_SECONDS", 0.05),
+            patch.object(node_cls, "_connect", _hk_fail),
+            patch("connpy.grpc_layer.server.remove_known_hosts_entry") as mock_rm,
+            patch("connpy.grpc_layer.server._audit_host_key_event") as mock_audit,
+        ):
+            resps = list(servicer.interact_node(_blocking_reqs(), _TimeoutCtx()))
+        assert cancelled_ev.is_set()
+        assert len(resps) == 1 and resps[0].host_key_changed is True
+        mock_rm.assert_not_called()
+        assert any(
+            c.args[0] == "ssh_host_key_removal_declined"
+            and c.kwargs.get("detail") == "decision_timeout"
+            for c in mock_audit.call_args_list
+        )
+
+        # Contraejemplo 6: SIGWINCH resize before confirm_remove updates retry dimensions; max 1 retry
+        seen_dims = []
+
+        def _sigwinch_connect(self_node, **kw):
+            seen_dims.append(kw.get("dimensions"))
+            if len(seen_dims) == 1:
+                self_node._last_host_key_changed = hk_info
+                return "[HOST_KEY_CHANGED] changed"
+            self_node._last_host_key_changed = hk_info
+            return "[HOST_KEY_CHANGED] still changed"
+
+        reqs = iter(
+            [
+                connpy_pb2.InteractRequest(
+                    id="dynamic",
+                    rows=24,
+                    cols=80,
+                    connection_params_json=json.dumps({"host": "10.0.0.5", "protocol": "ssh"}),
+                    host_key_recovery_supported=True,
+                ),
+                connpy_pb2.InteractRequest(rows=40, cols=120),
+                connpy_pb2.InteractRequest(host_key_action="confirm_remove"),
+                connpy_pb2.InteractRequest(host_key_action="confirm_remove"),
+            ]
+        )
+        with (
+            patch.object(node_cls, "_connect", _sigwinch_connect),
+            patch("connpy.grpc_layer.server.remove_known_hosts_entry", return_value=(True, "")) as mock_rm6,
+        ):
+            resps6 = list(servicer.interact_node(reqs, MockContext()))
+        assert seen_dims == [(24, 80), (40, 120)]
+        assert mock_rm6.call_count == 1
+        assert resps6[0].host_key_changed is True
+        assert resps6[-1].success is False
+        assert "[HOST_KEY_CHANGED]" in resps6[-1].error_message
+
+        # Contraejemplo 6b: client ignores second host_key_changed challenge
+        stub = stubs.NodeStub(MagicMock(), "localhost:8048")
+        c1 = connpy_pb2.InteractResponse(
+            success=False,
+            host_key_changed=True,
+            host_key_info=connpy_pb2.HostKeyChangedInfo(target="10.0.0.5", known_hosts_path=str(kh)),
+        )
+        c2 = connpy_pb2.InteractResponse(
+            success=False,
+            host_key_changed=True,
+            host_key_info=connpy_pb2.HostKeyChangedInfo(target="10.0.0.5", known_hosts_path=str(kh)),
+        )
+        stub.stub.interact_node.return_value = iter([c1, c2])
+        with patch("connpy.core.is_interactive_tty", return_value=True), \
+             patch("connpy.core.prompt_host_key_removal_confirmation", return_value=True) as mock_pr, \
+             patch("termios.tcgetattr", return_value=[0, 0, 0, 0, 0, 0, [0] * 32]), \
+             patch("termios.tcsetattr"), \
+             patch("tty.setraw") as mock_sr:
+            stub.connect_dynamic({"host": "10.0.0.5", "protocol": "ssh"})
+        assert mock_pr.call_count == 1
+        mock_sr.assert_not_called()
+
+        # Contraejemplo 7: old client skew (host_key_recovery_supported=False) returns immediately
+        with patch.object(node_cls, "_connect", _hk_fail):
+            resps7 = list(
+                servicer.interact_node(
+                    iter(
+                        [
+                            connpy_pb2.InteractRequest(
+                                id="dynamic",
+                                connection_params_json=json.dumps({"host": "10.0.0.5", "protocol": "ssh"}),
+                                host_key_recovery_supported=False,
+                            )
+                        ]
+                    ),
+                    MockContext(),
+                )
+            )
+        assert len(resps7) == 1
+        assert resps7[0].host_key_changed is False
+        assert "[HOST_KEY_CHANGED]" in resps7[0].error_message
+

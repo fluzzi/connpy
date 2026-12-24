@@ -40,15 +40,19 @@ from .auth_utils import (
     MIN_TOTAL_AUTH_ATTEMPTS,
     AuthAttemptTracker,
     AuthCandidate,
+    HostKeyChangedInfo,
     RuntimeAuthCandidate,
     SanitizedAuthError,
     _resolve_profile_field,
+    format_host_key_changed_error,
     has_insecure_hostkey_checking,
     host_exact_re,
     is_compose_expression,
     is_rsa_blob,
     normalize_prompt_line,
     parse_compose_expression,
+    parse_host_key_changed,
+    remove_known_hosts_entry,
     resolve_fallback_entries,
     sanitize_exception,
     sanitize_log_message,
@@ -104,6 +108,111 @@ _PRE_TUI_AUTH_LINE_RE = re.compile(
 _SSH_LOCAL_PREAUTH_LINE_RE = re.compile(
     r"(?i)^\s*(?:warning:\s+permanently\s+added\b|@\s*warning:\s+|(?:ecdsa|ed25519|rsa|dsa)\s+key\s+fingerprint\b|debug[123]:)"
 )
+_SSH_HOST_KEY_CHANGED_EXPECT_PAT = (
+    r"(?im:"
+    r"REMOTE HOST IDENTIFICATION HAS CHANGED!"
+    r"|Offending [^\r\n]{1,128}?\bkey\b[^\r\n]{0,64}?\bin [^\r\n]{1,512}?:\d+"
+    r"|(?:(?:the\s+)?[A-Za-z0-9_-]+\s+)?host key for [^\r\n]{1,256}? has changed"
+    r"|ssh-keygen[^\r\n]{1,600}?\s-R\s+[^\r\n]+"
+    r"|Host key verification failed\."
+    r")"
+)
+_SSH_HOST_KEY_CHANGED_STR_RE = re.compile(_SSH_HOST_KEY_CHANGED_EXPECT_PAT)
+_SSH_PROXY_FLAGS_WITH_ARG: frozenset[str] = frozenset(
+    {
+        "-B",
+        "-b",
+        "-c",
+        "-D",
+        "-E",
+        "-e",
+        "-F",
+        "-I",
+        "-i",
+        "-J",
+        "-L",
+        "-l",
+        "-m",
+        "-O",
+        "-o",
+        "-p",
+        "-Q",
+        "-R",
+        "-S",
+        "-W",
+        "-w",
+    }
+)
+
+
+def is_interactive_tty() -> bool:
+    """Return True only when both stdin and stdout are attached to interactive TTYs."""
+    try:
+        return bool(
+            sys.stdin is not None
+            and sys.stdout is not None
+            and callable(getattr(sys.stdin, "isatty", None))
+            and callable(getattr(sys.stdout, "isatty", None))
+            and sys.stdin.isatty()
+            and sys.stdout.isatty()
+        )
+    except (OSError, ValueError, AttributeError, io.UnsupportedOperation):
+        return False
+
+
+def prompt_host_key_removal_confirmation(
+    hk_info: HostKeyChangedInfo,
+    *,
+    is_remote: bool = False,
+) -> bool:
+    """Display a sanitized English host-key warning, flush typeahead, and prompt [y/N]."""
+    if not is_interactive_tty():
+        return False
+
+    safe_target = sanitize_log_message(hk_info.target or "unknown")
+    safe_path = sanitize_log_message(hk_info.known_hosts_path or "~/.ssh/known_hosts")
+    loc = f"{safe_path} (line {hk_info.offending_line})" if hk_info.offending_line else safe_path
+    scope_note = " on the remote server" if is_remote else ""
+
+    printer.warning(
+        f"REMOTE HOST IDENTIFICATION HAS CHANGED for '{safe_target}'{scope_note}."
+    )
+    printer.warning(f"Conflicting entry recorded in: {loc}")
+    if hk_info.fingerprint:
+        safe_fp = sanitize_log_message(hk_info.fingerprint)
+        safe_kt = sanitize_log_message(hk_info.key_type)
+        fp_label = f"{safe_kt} fingerprint" if safe_kt else "fingerprint"
+        printer.warning(f"New host key {fp_label}: {safe_fp}")
+    printer.warning(
+        "This may indicate a host rebuild/key rotation or a man-in-the-middle attack. "
+        "Verify the new fingerprint out-of-band before continuing."
+    )
+
+    prompt_text = (
+        f"Remove old host key for '{safe_target}' from '{safe_path}' "
+        "and retry connection? [y/N]: "
+    )
+    with suppress(Exception):
+        import termios as _termios
+
+        _termios.tcflush(sys.stdin.fileno(), _termios.TCIFLUSH)
+
+    try:
+        sys.stdout.write(prompt_text)
+        sys.stdout.flush()
+        answer = sys.stdin.readline()
+    except (KeyboardInterrupt, EOFError, OSError):
+        with suppress(OSError, ValueError):
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+        return False
+
+    if not isinstance(answer, str) or answer == "":
+        with suppress(OSError, ValueError):
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+        return False
+    return answer.strip().lower() in ("y", "yes")
 _MOSH_LOCAL_OVERLAY_RE = re.compile(
     r"(?is)\A(?:mosh\s*:|mosh\s+connecting\b|\[to\s+quit:\s*ctrl-\^)"
 )
@@ -955,6 +1064,158 @@ class node:
             }
         )
         return hops
+
+    @staticmethod
+    def _parse_proxy_jump_hops(spec: str) -> list[dict]:
+        hops: list[dict] = []
+        for raw_entry in str(spec or "").split(","):
+            entry = raw_entry.strip()
+            if not entry or entry.lower() == "none":
+                continue
+            dest = entry.rsplit("@", 1)[-1].strip()
+            host_val = dest
+            port_val = ""
+            if dest.startswith("["):
+                m_br = re.match(r"\A\[([^\[\]]+)\](?::(\d{1,5}))?\Z", dest)
+                if m_br:
+                    host_val = m_br.group(1)
+                    port_val = m_br.group(2) or ""
+            elif dest.count(":") == 1:
+                host_part, port_part = dest.rsplit(":", 1)
+                if port_part.isdigit():
+                    host_val = host_part
+                    port_val = port_part
+            if host_val and "%" not in host_val:
+                hops.append(
+                    {
+                        "name": host_val,
+                        "host": host_val,
+                        "port": port_val,
+                        "protocol": "ssh",
+                        "options": "",
+                    }
+                )
+        return hops
+
+    @staticmethod
+    def _parse_proxy_command_hops(cmd_str: str) -> list[dict]:
+        hops: list[dict] = []
+        try:
+            tokens = shlex.split(str(cmd_str or ""))
+        except ValueError:
+            tokens = str(cmd_str or "").split()
+        n = len(tokens)
+        i = 0
+        while i < n:
+            base = os.path.basename(tokens[i]).lower()
+            if base != "ssh":
+                i += 1
+                continue
+            i += 1
+            port_val = ""
+            while i < n:
+                tok = tokens[i]
+                if tok == "--":
+                    i += 1
+                    break
+                if tok == "-p" and i + 1 < n:
+                    port_val = tokens[i + 1].strip()
+                    i += 2
+                    continue
+                if tok.startswith("-p") and len(tok) > 2 and tok[2:].isdigit():
+                    port_val = tok[2:]
+                    i += 1
+                    continue
+                if tok in _SSH_PROXY_FLAGS_WITH_ARG:
+                    i += 2
+                    continue
+                if tok.startswith("-") and len(tok) > 1:
+                    i += 1
+                    continue
+                dest = tok.rsplit("@", 1)[-1].strip()
+                if dest and "%" not in dest:
+                    host_val = dest
+                    if host_val.startswith("[") and host_val.endswith("]"):
+                        host_val = host_val[1:-1]
+                    if host_val:
+                        hops.append(
+                            {
+                                "name": host_val,
+                                "host": host_val,
+                                "port": port_val,
+                                "protocol": "ssh",
+                                "options": "",
+                            }
+                        )
+                i += 1
+                break
+        return hops
+
+    def _resolve_effective_jumphost_hops(self) -> tuple[dict, ...]:
+        """Resolve jumphost hop metadata from config or raw -J/ProxyJump/ProxyCommand options."""
+        existing = tuple(getattr(self, "_jumphost_hops", ()) or ())
+        if existing:
+            return existing
+
+        jh_name = str(getattr(self, "_jumphost_name", "") or "")
+        raw_jh = str(getattr(self, "jumphost", "") or "")
+        ref = jh_name or (raw_jh if raw_jh and not raw_jh.lstrip().startswith("-o") else "")
+        if ref and getattr(self, "config", "") not in ("", None):
+            hops = tuple(self._collect_jumphost_hops(ref, self.config))
+            self._jumphost_hops = hops
+            return hops
+
+        from .auth_utils import _iter_ssh_o_directives
+
+        sources: list[str] = []
+        if raw_jh and raw_jh.lstrip().startswith("-o"):
+            sources.append(raw_jh)
+        raw_opts = str(getattr(self, "options", "") or "")
+        if raw_opts:
+            sources.append(raw_opts)
+        tags_dict = getattr(self, "tags", None)
+        if isinstance(tags_dict, dict):
+            for k in ("mosh_ssh_options", "ssh_options"):
+                v = tags_dict.get(k)
+                if v:
+                    sources.append(str(v))
+
+        collected: list[dict] = []
+        seen: set[tuple[str, str]] = set()
+
+        def _add_hop(h_dict: dict) -> None:
+            key = (str(h_dict.get("host") or ""), str(h_dict.get("port") or ""))
+            if key[0] and key not in seen:
+                seen.add(key)
+                collected.append(h_dict)
+
+        for src in sources:
+            try:
+                toks = shlex.split(src)
+            except ValueError:
+                toks = src.split()
+            j = 0
+            while j < len(toks):
+                tok = toks[j]
+                if tok == "-J" and j + 1 < len(toks):
+                    for h in self._parse_proxy_jump_hops(toks[j + 1]):
+                        _add_hop(h)
+                    j += 2
+                elif tok.startswith("-J") and len(tok) > 2:
+                    for h in self._parse_proxy_jump_hops(tok[2:]):
+                        _add_hop(h)
+                    j += 1
+                else:
+                    j += 1
+            for opt_k, opt_v in _iter_ssh_o_directives(src):
+                if opt_k == "proxyjump":
+                    for h in self._parse_proxy_jump_hops(opt_v):
+                        _add_hop(h)
+                elif opt_k == "proxycommand":
+                    for h in self._parse_proxy_command_hops(opt_v):
+                        _add_hop(h)
+
+        return tuple(collected)
 
     @staticmethod
     def _resolve_jumphost_data(jh_dict, config):
@@ -3896,6 +4157,41 @@ class node:
         if hud_will_activate:
             connect_kwargs["hud_active"] = True
         connect = self._connect(**connect_kwargs)
+        if connect is not True:
+            hk_info = getattr(self, "_last_host_key_changed", None)
+            if (
+                isinstance(hk_info, HostKeyChangedInfo)
+                and hk_info.can_recover
+                and is_interactive_tty()
+                and prompt_host_key_removal_confirmation(hk_info, is_remote=False)
+            ):
+                cfg_obj = getattr(self, "config", None)
+                raw_ws = getattr(cfg_obj, "_owner_workspace_dir", None)
+                ws_dir = raw_ws if isinstance(raw_ws, str) and raw_ws.strip() else None
+                shared_cfg = (
+                    getattr(cfg_obj, "_shared_config", None)
+                    or getattr(cfg_obj, "shared_config", None)
+                )
+                raw_srv = (
+                    getattr(shared_cfg, "defaultdir", None)
+                    or getattr(shared_cfg, "server_root", None)
+                )
+                srv_dir = raw_srv if isinstance(raw_srv, str) and raw_srv.strip() else None
+                removed_ok, rem_err = remove_known_hosts_entry(
+                    hk_info.target,
+                    hk_info.known_hosts_path,
+                    configured_user_known_hosts=hk_info.configured_known_hosts,
+                    server_config_dir=srv_dir,
+                    caller_workspace_dir=ws_dir,
+                )
+                if removed_ok:
+                    printer.info(
+                        f"Removed old host key for '{hk_info.target}' from "
+                        f"'{hk_info.known_hosts_path}'. Retrying connection..."
+                    )
+                    connect = self._connect(**connect_kwargs)
+                else:
+                    connect = f"[HOST_KEY_CHANGED] Failed to remove old host key: {rem_err}"
         if connect is True:
             owned_providers: list = []
             hud_mux = None
@@ -5855,6 +6151,7 @@ class node:
         self.__dict__.pop("_mosh_no_init_active", None)
         self.__dict__.pop("_mosh_post_cmds_ran", None)
         self.__dict__.pop("_interact_debug", None)
+        self.__dict__.pop("_last_host_key_changed", None)
         self.last_fallback_used = False
         effective_protocol = "ssh" if force_ssh else self.protocol
         if effective_protocol == "mosh" and shutil.which("mosh") is None:
@@ -6086,7 +6383,7 @@ class node:
                 r'(?m:^(?:(?:ssh|sftp):[^\r\n]{1,256} )?Connection refused(?:\r?\n))',
                 r'(?im:^(?:(?:ssh|sftp|debug\d+):[^\r\n]{1,256}not supported|Permission denied \([^)\r\n]{1,256}\)\.)(?:\r?\n))',
                 r'(?im:^(?:(?:ssh|sftp):[^\r\n]{1,256}Invalid|usage:\s*(?:ssh|sftp)\b[^\r\n]{0,256})(?:\r?\n))',
-                'ssh-keygen.*"',
+                _SSH_HOST_KEY_CHANGED_EXPECT_PAT,
                 r'(?im:^(?:(?:ssh|sftp):[^\r\n]{1,256}(?:Operation timed out|Connection timed out)|kex_exchange_identification:[^\r\n]{1,256}timed out|Connection timed out during banner exchange)(?:\r?\n))',
                 r'(?im:^(?:ssh|sftp|ssh_exchange_identification):[^\r\n]{1,256}(?:Resource temporarily unavailable|Name or service not known|Temporary failure in name resolution|No address associated with hostname|unavailable)(?:\r?\n))',
                 r'(?im:^(?:Connection to [^\r\n]{1,256} closed(?: by remote host)?\.?|Connection closed by (?:remote host|foreign host|authenticating user [^\r\n]{1,128}|[^\r\n]{1,256} port \d{1,5})|(?:kex|ssh)_exchange_identification: Connection closed[^\r\n]{0,256})(?:\r?\n))',
@@ -6106,7 +6403,7 @@ class node:
                 r'(?m:^(?:(?:ssh|sftp):[^\r\n]{1,256} )?Connection refused(?:\r?\n))',
                 r'(?im:^(?:(?:ssh|sftp|debug\d+):[^\r\n]{1,256}not supported|Permission denied \([^)\r\n]{1,256}\)\.)(?:\r?\n))',
                 r'(?im:^(?:(?:ssh|sftp):[^\r\n]{1,256}Invalid|usage:\s*(?:ssh|sftp)\b[^\r\n]{0,256})(?:\r?\n))',
-                'ssh-keygen.*"',
+                _SSH_HOST_KEY_CHANGED_EXPECT_PAT,
                 r'(?im:^(?:(?:ssh|sftp):[^\r\n]{1,256}(?:Operation timed out|Connection timed out)|kex_exchange_identification:[^\r\n]{1,256}timed out|Connection timed out during banner exchange)(?:\r?\n))',
                 r'(?im:^(?:ssh|sftp|ssh_exchange_identification):[^\r\n]{1,256}(?:Resource temporarily unavailable|Name or service not known|Temporary failure in name resolution|No address associated with hostname|unavailable)(?:\r?\n))',
                 r'(?im:^(?:Connection to [^\r\n]{1,256} closed(?: by remote host)?\.?|Connection closed by (?:remote host|foreign host|authenticating user [^\r\n]{1,128}|[^\r\n]{1,256} port \d{1,5})|(?:kex|ssh)_exchange_identification: Connection closed[^\r\n]{0,256})(?:\r?\n))',
@@ -6183,7 +6480,7 @@ class node:
             r'(?:ssh: connect to host .* port .*: Connection refused|Connection refused)',
             r'(?:(?:ssh|mosh): .*supported|Permission denied \([^)\r\n]{1,256}\)\.)',
             r'(?:(?:ssh|mosh): (?:Invalid|usage)|Unknown option:[^\r\n]{0,256})',
-            'ssh-keygen.*"',
+            _SSH_HOST_KEY_CHANGED_EXPECT_PAT,
             r'(?:ssh: connect to host .* port .*: Connection timed out|mosh: .* timed out)',
             r'(?:ssh|mosh): .*unavailable',
             r'(?:Connection to [^\r\n]{1,256} closed[^\r\n]{0,64}|Connection closed by (?:remote host|foreign host|UNKNOWN\b[^\r\n]{0,256}))',
@@ -6205,13 +6502,13 @@ class node:
         compiled_expects = compile_expects(expects)
 
         error_indices = {
-            "ssh": [1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17],
-            "sftp": [1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17],
+            "ssh": [4, 1, 2, 3, 5, 6, 7, 12, 13, 14, 15, 16, 17],
+            "sftp": [4, 1, 2, 3, 5, 6, 7, 12, 13, 14, 15, 16, 17],
             "telnet": [1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16],
             "kubectl": [1, 2, 3, 4, 8],
             "docker": [1, 2, 3, 4, 5, 6, 7],
             "ssm": [1, 2, 3, 4, 5, 6, 7],
-            "mosh": [1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+            "mosh": [4, 1, 2, 3, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19, 20],
         }
 
         eof_indices = {
@@ -6275,9 +6572,44 @@ class node:
         pw_prompt_idx = 5 if effective_protocol == "kubectl" else 8
         suspend_idx = 10 if effective_protocol in ("ssh", "sftp", "telnet", "mosh") else None
         stream_limit = MAX_AUTH_STREAM_BYTES if unattended else MAX_PRE_AUTH_BUFFER_BYTES
-        jumphost_hops = getattr(self, "_jumphost_hops", ())
+        jumphost_hops = self._resolve_effective_jumphost_hops()
         eff_pty_rows = eff_dims[0] if eff_dims is not None else 24
         fast_handoff_triggered = False
+
+        def _resolve_hk_changed(raw_text: str) -> str | None:
+            raw_ws = getattr(self.config, "_owner_workspace_dir", None)
+            ws_dir = raw_ws if isinstance(raw_ws, str) and raw_ws.strip() else None
+            shared_cfg = (
+                getattr(self.config, "_shared_config", None)
+                or getattr(self.config, "shared_config", None)
+            )
+            raw_srv = (
+                getattr(shared_cfg, "defaultdir", None)
+                or getattr(shared_cfg, "server_root", None)
+            )
+            srv_dir = raw_srv if isinstance(raw_srv, str) and raw_srv.strip() else None
+            hk_info = parse_host_key_changed(
+                raw_text,
+                node_host=str(self.host or ""),
+                node_port=self.port,
+                node_options=self.options,
+                node_tags=self.tags,
+                jumphost_hops=jumphost_hops,
+                server_config_dir=srv_dir,
+                caller_workspace_dir=ws_dir,
+            )
+            if hk_info is None:
+                return None
+            self._last_host_key_changed = hk_info
+            should_redact_path = False
+            if ws_dir is not None:
+                real_ws = os.path.realpath(os.path.abspath(ws_dir))
+                real_kh = os.path.realpath(os.path.abspath(hk_info.known_hosts_path))
+                should_redact_path = not real_kh.startswith(real_ws + os.sep)
+            return _redact_known_secrets(
+                format_host_key_changed_error(hk_info, redact_path=should_redact_path),
+                raw_secrets,
+            )
 
         st: dict[str, object] = {
             "cand_idx": 0,
@@ -6679,7 +7011,13 @@ class node:
                             before_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n") + b"\n"
                         )
                         alt_err_matched = False
+                        if effective_protocol in ("ssh", "sftp", "mosh"):
+                            alt_hk_msg = _resolve_hk_changed(_to_str(norm_before))
+                            if alt_hk_msg is not None:
+                                return alt_hk_msg
                         for err_idx in error_indices[effective_protocol]:
+                            if effective_protocol in ("ssh", "sftp", "mosh") and err_idx == 4:
+                                continue
                             err_pat = proto_expects[err_idx]
                             if isinstance(err_pat, re.Pattern):
                                 m_err = err_pat.search(norm_before)
@@ -6985,6 +7323,32 @@ class node:
                                 raw_secrets,
                             )
 
+                        drained_hk_rl: str | None = None
+                        if effective_protocol in ("ssh", "sftp", "mosh"):
+                            buf_now = _to_bytes(getattr(child, "buffer", b""))
+                            pre_err_bytes = before_bytes + after_bytes + buf_now
+                            if results == 4 or _SSH_HOST_KEY_CHANGED_STR_RE.search(
+                                _to_str(pre_err_bytes)
+                            ):
+                                if is_real_pexpect_child:
+                                    drained_bytes, _ = _drain_post_alt_burst(
+                                        child,
+                                        budget_bytes=max(0, stream_limit - len(pre_err_bytes)),
+                                        window_seconds=0.30,
+                                    )
+                                else:
+                                    rl_raw = child.readline()
+                                    drained_bytes = (
+                                        _to_bytes(rl_raw)
+                                        if isinstance(rl_raw, (bytes, str))
+                                        else b""
+                                    )
+                                drained_hk_rl = _to_str(drained_bytes)
+                                full_err_bytes = pre_err_bytes + drained_bytes
+                                hk_msg = _resolve_hk_changed(_to_str(full_err_bytes))
+                                if hk_msg is not None:
+                                    return hk_msg
+
                         is_perm_denied = (
                             effective_protocol in ("ssh", "sftp", "mosh")
                             and results == 2
@@ -7003,7 +7367,11 @@ class node:
                         transport_error_seen = not is_perm_denied
                         raw_after = _to_str(after_bytes)
                         raw_before = _to_str(before_bytes)
-                        raw_readline = _to_str(child.readline())
+                        raw_readline = (
+                            drained_hk_rl
+                            if drained_hk_rl is not None
+                            else _to_str(child.readline())
+                        )
                         if effective_protocol == "mosh":
                             after = self._logclean(raw_after, True)
                             before = self._logclean(raw_before, True)
@@ -7149,11 +7517,20 @@ class node:
                         elif results_value == pexpect.EOF:
                             if mosh_post_alt_buf:
                                 before_bytes = bytes(mosh_post_alt_buf) + before_bytes
+                            if effective_protocol in ("ssh", "sftp", "mosh"):
+                                eof_buf_now = _to_bytes(getattr(child, "buffer", b""))
+                                eof_hk_msg = _resolve_hk_changed(
+                                    _to_str(before_bytes + eof_buf_now)
+                                )
+                                if eof_hk_msg is not None:
+                                    return eof_hk_msg
                             norm_buf = (
                                 before_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n") + b"\n"
                             )
                             eof_perm_denied = False
                             for err_idx in error_indices[effective_protocol]:
+                                if effective_protocol in ("ssh", "sftp", "mosh") and err_idx == 4:
+                                    continue
                                 err_pat = proto_expects[err_idx]
                                 if isinstance(err_pat, re.Pattern):
                                     m = err_pat.search(norm_buf)
@@ -7271,12 +7648,17 @@ class node:
                                     + drained
                                 )
                                 if _saw_eof:
+                                    mosh_hk_msg = _resolve_hk_changed(_to_str(raw_mosh_frame))
+                                    if mosh_hk_msg is not None:
+                                        return mosh_hk_msg
                                     norm_mosh = (
                                         raw_mosh_frame.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
                                         + b"\n"
                                     )
                                     mosh_eof_action = False
                                     for err_idx in error_indices["mosh"]:
+                                        if err_idx == 4:
+                                            continue
                                         err_pat = proto_expects[err_idx]
                                         if isinstance(err_pat, re.Pattern):
                                             m_err = err_pat.search(norm_mosh)
