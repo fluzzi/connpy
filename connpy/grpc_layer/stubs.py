@@ -305,12 +305,14 @@ class NodeStub:
         pause_generator()
         if use_hud_micro:
             hud_mux.suspend_for_modal(reset_scroll_region=False)
-            with suppress(Exception):
-                tty.setraw(sys.stdin.fileno())
+            if old_tty is not None:
+                with suppress(Exception):
+                    tty.setraw(sys.stdin.fileno())
         else:
             if hud_mux is not None:
                 hud_mux.suspend_for_modal(reset_scroll_region=True)
-            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
+            if old_tty is not None:
+                termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
 
         node_info = json.loads(res.copilot_node_info_json) if res.copilot_node_info_json else {}
         blocks = node_info.get("context_blocks", [])
@@ -685,8 +687,9 @@ class NodeStub:
                 request_queue.put(connpy_pb2.InteractRequest(copilot_action="cancel"))
                 if hud_mux is not None:
                     hud_mux.resume_from_modal()
-            with suppress(Exception):
-                tty.setraw(sys.stdin.fileno())
+            if old_tty is not None:
+                with suppress(Exception):
+                    tty.setraw(sys.stdin.fileno())
             if callable(reinstall_signals_cb):
                 reinstall_signals_cb()
             elif (
@@ -720,6 +723,7 @@ class NodeStub:
         import asyncio
         import errno
         import fcntl
+        import io
         import json
         import os
         import queue
@@ -731,7 +735,7 @@ class NodeStub:
         import tty
 
         from ..auth_token_store import _is_mock_obj
-        from ..auth_utils import is_enc_v2_blob, is_rsa_blob
+        from ..auth_utils import HostKeyChangedInfo, is_enc_v2_blob, is_rsa_blob
         from ..cli.hud_mux import (
             MIN_HUD_COLS,
             MIN_HUD_ROWS,
@@ -744,6 +748,7 @@ class NodeStub:
             query_terminal_winsize,
             should_enable_hud,
         )
+        from ..core import is_interactive_tty, prompt_host_key_removal_confirmation
         from ..services.completion_service import (
             TerminalLineTracker,
             classify_completion_risk_tier,
@@ -766,7 +771,8 @@ class NodeStub:
         session_copilot_interface = [None]
         buffer_lock = threading.Lock()
         client_buffer_bytes = bytearray()
-        pause_stdin = [False]
+        pause_stdin = [True]
+        client_tty_interactive = bool(is_interactive_tty())
         wake_r, wake_w = os.pipe()
         with suppress(OSError, ValueError):
             os.set_blocking(wake_r, False)
@@ -1133,6 +1139,7 @@ class NodeStub:
                         connection_params_json=params_json,
                         incognito=bool(incognito),
                         hud_active=bool(hud_mux is not None and not sftp),
+                        host_key_recovery_supported=client_tty_interactive,
                     )
                 else:
                     yield connpy_pb2.InteractRequest(
@@ -1143,6 +1150,7 @@ class NodeStub:
                         rows=init_pty_rows,
                         incognito=bool(incognito),
                         hud_active=bool(hud_mux is not None and not sftp),
+                        host_key_recovery_supported=client_tty_interactive,
                     )
 
                 winch_deadline: float | None = None
@@ -1259,9 +1267,24 @@ class NodeStub:
                 )
                 conn_msg = f"Connected to {unique_id}"
 
-        old_tty = termios.tcgetattr(sys.stdin)
+        response_iterator = None
+        t_consumer = None
+        phase1_ok = False
         try:
-            tty.setraw(stdin_fd)
+            old_tty = termios.tcgetattr(sys.stdin)
+        except (termios.error, OSError, ValueError, AttributeError, io.UnsupportedOperation):
+            old_tty = None
+
+        def _flush_decline_and_drain() -> None:
+            request_queue.put(connpy_pb2.InteractRequest(host_key_action="decline"))
+            request_queue.put(None)
+            _pulse_wake()
+            if req_gen_started[0]:
+                req_gen_done.wait(timeout=0.5)
+            if t_consumer is not None:
+                t_consumer.join(timeout=0.5)
+
+        try:
             response_iterator = self.stub.interact_node(request_generator())
 
             def response_consumer():
@@ -1348,10 +1371,13 @@ class NodeStub:
             t_consumer.start()
 
             # First phase: Wait for connection status, print early data
-            phase1_ok = False
+            hk_prompt_handled = False
             try:
                 while True:
-                    res = control_queue.get()
+                    try:
+                        res = control_queue.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
                     if res is None:
                         return
                     if res.stdout_data:
@@ -1369,6 +1395,56 @@ class NodeStub:
                             with line_tracker_lock:
                                 remote_line_tracker.on_output(res.stdout_data)
 
+                    if (
+                        getattr(res, "success", False) is not True
+                        and getattr(res, "host_key_changed", False) is True
+                    ):
+                        if hk_prompt_handled or not client_tty_interactive:
+                            _flush_decline_and_drain()
+                            if old_tty is not None:
+                                termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
+                            return
+                        hk_prompt_handled = True
+                        pause_generator()
+                        if old_tty is not None:
+                            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
+                        pb_hk = getattr(res, "host_key_info", None)
+                        raw_ln = getattr(pb_hk, "offending_line", 0) if pb_hk is not None else 0
+                        hk_info = HostKeyChangedInfo(
+                            target=str(getattr(pb_hk, "target", "") or "")
+                            if pb_hk is not None
+                            else "",
+                            known_hosts_path=str(getattr(pb_hk, "known_hosts_path", "") or "")
+                            if pb_hk is not None
+                            else "",
+                            offending_line=(
+                                int(raw_ln) if type(raw_ln) is int and raw_ln > 0 else None
+                            ),
+                            key_type=str(getattr(pb_hk, "key_type", "") or "")
+                            if pb_hk is not None
+                            else "",
+                            fingerprint=str(getattr(pb_hk, "fingerprint", "") or "")
+                            if pb_hk is not None
+                            else "",
+                            can_recover=True,
+                        )
+                        confirmed = bool(
+                            prompt_host_key_removal_confirmation(hk_info, is_remote=True)
+                        )
+                        if confirmed:
+                            printer.info(
+                                f"Removing old host key for '{hk_info.target}' on remote server "
+                                "and retrying connection..."
+                            )
+                            request_queue.put(
+                                connpy_pb2.InteractRequest(host_key_action="confirm_remove")
+                            )
+                            _pulse_wake()
+                            continue
+                        printer.warning("Host key removal cancelled; connection aborted.")
+                        _flush_decline_and_drain()
+                        return
+
                     if res.success:
                         if res.HasField("session_meta"):
                             sm = res.session_meta
@@ -1382,10 +1458,13 @@ class NodeStub:
                             }
                         else:
                             self.last_session_meta = None
-                        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
+                        if old_tty is not None:
+                            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
                         printer.success(conn_msg)
                         pause_stdin[0] = False
-                        tty.setraw(stdin_fd)
+                        if old_tty is not None:
+                            tty.setraw(stdin_fd)
+                        _pulse_wake()
                         sm_dict = self.last_session_meta or {}
                         eff_session_proto = (
                             "sftp"
@@ -1541,7 +1620,8 @@ class NodeStub:
                         break
 
                     if res.error_message:
-                        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
+                        if old_tty is not None:
+                            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
                         printer.error(f"Connection failed: {res.error_message}")
                         return
             except queue.Empty:
@@ -1608,8 +1688,9 @@ class NodeStub:
                             popup_res = None
                         finally:
                             hud_mux.resume_from_modal()
-                            with suppress(Exception):
-                                tty.setraw(stdin_fd)
+                            if old_tty is not None:
+                                with suppress(Exception):
+                                    tty.setraw(stdin_fd)
                             _reinstall_signals_and_catchup_resize()
                         # R1: Inject accepted command strictly AFTER teardown & mosh repaint.
                         if popup_res is not None and popup_res.action == "accept" and popup_res.command:
@@ -1659,13 +1740,21 @@ class NodeStub:
             session_closed.set()
             request_queue.put(None)
             _pulse_wake()
+            if not phase1_ok and response_iterator is not None:
+                cancel_fn = getattr(response_iterator, "cancel", None)
+                if callable(cancel_fn):
+                    with suppress(Exception):
+                        cancel_fn()
             if req_gen_started[0]:
                 req_gen_done.wait(timeout=0.5)
+            if not phase1_ok and t_consumer is not None:
+                t_consumer.join(timeout=0.5)
             if hud_mux is not None:
                 with suppress(Exception):
                     hud_mux.leave()
-            with suppress(Exception):
-                termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
+            if old_tty is not None:
+                with suppress(Exception):
+                    termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)
             if on_main_thread:
                 with suppress(ValueError, OSError):
                     signal.set_wakeup_fd(orig_prev_wakeup_fd)

@@ -3,6 +3,7 @@ import datetime
 import errno
 import functools
 import json
+import logging
 import os
 import secrets
 import stat
@@ -39,11 +40,18 @@ from ..auth_utils import (
     MAX_JSON_INPUT_BYTES,
     MAX_JSON_INPUT_DEPTH,
     SanitizedAuthError,
+    format_host_key_changed_error,
+    remove_known_hosts_entry,
     sanitize_exception,
     sanitize_log_message,
     validate_auth_budget_tags,
     validate_fallback_entries,
+    validate_host_key_target,
     validate_json_depth_and_size,
+    validate_known_hosts_path,
+)
+from ..auth_utils import (
+    HostKeyChangedInfo as _HostKeyChangedInfo,
 )
 from ..login_rate_limit import (
     POLICY_REFRESH_INTERVAL_SECONDS,
@@ -132,6 +140,159 @@ DEFAULT_GRPC_SERVER_OPTIONS: tuple[tuple[str, int], ...] = (
 )
 MAX_RESTORE_CHALLENGES_PER_USER = 8
 _RESTORE_CHALLENGE_TTL_SECONDS = 600.0
+HOST_KEY_RECOVERY_DECISION_TIMEOUT_SECONDS: float = 120.0
+_MAX_HOST_KEY_WAIT_FRAMES = 16
+_HOST_KEY_AUDIT_LOGGER = logging.getLogger(__name__)
+
+
+def _audit_host_key_event(
+    event: str,
+    *,
+    username: str | None,
+    role: str,
+    node_id: str,
+    target: str,
+    known_hosts_path: str,
+    detail: str = "",
+    redact_path: bool = False,
+) -> None:
+    """Emit a structured sanitized security audit log record for host-key events."""
+    payload = {
+        "event": sanitize_log_message(event),
+        "timestamp": datetime.datetime.now(_UTC).isoformat(),
+        "username": sanitize_log_message(username or "local"),
+        "role": sanitize_log_message(role or "unknown"),
+        "node_id": sanitize_log_message(node_id or ""),
+        "target": sanitize_log_message(target or ""),
+        "known_hosts_path": (
+            "<server known_hosts>"
+            if redact_path
+            else sanitize_log_message(known_hosts_path or "")
+        ),
+        "detail": sanitize_log_message(detail or ""),
+    }
+    _HOST_KEY_AUDIT_LOGGER.info(
+        "connpy_security_audit %s",
+        json.dumps(payload, sort_keys=True),
+    )
+
+
+def _authorize_remote_host_key_removal(
+    registry,
+    user_config,
+    hk_info: _HostKeyChangedInfo,
+) -> tuple[bool, str, str | None, str | None, bool, str]:
+    """Validate RBAC, workspace confinement, and known_hosts target/path fail-closed."""
+    raw_ws = getattr(user_config, "_owner_workspace_dir", None)
+    if isinstance(raw_ws, str) and raw_ws.strip():
+        ws_dir: str | None = raw_ws
+    else:
+        ws_dir = None
+    raw_srv = getattr(registry, "server_config_dir", None) if registry is not None else None
+    srv_dir = raw_srv if isinstance(raw_srv, str) and raw_srv.strip() else None
+
+    try:
+        username, _auth_type, _auth_amr, _is_admin = get_caller_auth_context(registry)
+    except (
+        ServerConfigError,
+        KeybagIntegrityError,
+        RegistryCorruptionError,
+        OSError,
+        yaml.YAMLError,
+        ValueError,
+    ):
+        return (False, "Authentication service unavailable", srv_dir, ws_dir, True, "unknown")
+
+    if ws_dir is None and registry is not None and username:
+        cfg_file = getattr(user_config, "file", None)
+        if isinstance(cfg_file, str) and cfg_file.strip():
+            ws_dir = os.path.dirname(os.path.abspath(cfg_file))
+        else:
+            cfg_default = getattr(user_config, "defaultdir", None)
+            if isinstance(cfg_default, str) and cfg_default.strip():
+                ws_dir = os.path.abspath(cfg_default)
+
+    if registry is not None:
+        try:
+            if (
+                getattr(registry, "is_degraded_fail_closed", None)
+                and registry.is_degraded_fail_closed()
+            ):
+                return (
+                    False,
+                    "Server configuration unavailable (fail-closed State C)",
+                    srv_dir,
+                    ws_dir,
+                    True,
+                    "unknown",
+                )
+            req_auth = bool(
+                (
+                    getattr(registry, "is_auth_required_fail_closed", None)
+                    and registry.is_auth_required_fail_closed()
+                )
+                or registry.has_users()
+            )
+            if req_auth:
+                if not username or registry.user_service.is_quarantined(username):
+                    return (
+                        False,
+                        "Authenticated active user session required for host key recovery",
+                        srv_dir,
+                        ws_dir,
+                        True,
+                        "unknown",
+                    )
+                role = registry.get_user_role(username)
+                if role not in ("user", "admin"):
+                    return (
+                        False,
+                        "Authenticated active user session required for host key recovery",
+                        srv_dir,
+                        ws_dir,
+                        True,
+                        "unknown",
+                    )
+                enforce_ws = role != "admin"
+            else:
+                role = "local"
+                enforce_ws = False
+        except (
+            ServerConfigError,
+            KeybagIntegrityError,
+            RegistryCorruptionError,
+            OSError,
+            yaml.YAMLError,
+            ValueError,
+        ):
+            return (
+                False,
+                "Authentication service unavailable",
+                srv_dir,
+                ws_dir,
+                True,
+                "unknown",
+            )
+    else:
+        role = "local"
+        enforce_ws = bool(
+            ws_dir is not None and getattr(user_config, "_owner_username", None)
+        )
+
+    try:
+        validate_host_key_target(hk_info.target)
+        validate_known_hosts_path(
+            hk_info.known_hosts_path,
+            configured_user_known_hosts=hk_info.configured_known_hosts,
+            server_config_dir=srv_dir,
+            caller_workspace_dir=ws_dir,
+            enforce_workspace_confinement=enforce_ws,
+            require_exists=True,
+        )
+    except (ValueError, TypeError) as exc:
+        return (False, str(exc), srv_dir, ws_dir, enforce_ws, role)
+
+    return (True, "", srv_dir, ws_dir, enforce_ws, role)
 
 
 def _require_strict_int_min(value: Any, *, name: str, minimum: int) -> int:
@@ -548,6 +709,7 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
         )
 
         hud_active = (getattr(first_req, "hud_active", False) is True) and not bool(sftp)
+        client_hk_recovery = getattr(first_req, "host_key_recovery_supported", False) is True
 
         try:
             connect_kwargs: dict[str, Any] = {
@@ -566,10 +728,216 @@ class NodeServicer(connpy_pb2_grpc.NodeServiceServicer):
         # Send debug output to client before checking result (always show the command)
         for chunk in debug_chunks:
             yield connpy_pb2.InteractResponse(stdout_data=chunk)
+        debug_chunks.clear()
 
         if connect != True:
-            yield connpy_pb2.InteractResponse(success=False, error_message=str(connect))
-            return
+            hk_info = getattr(n, "_last_host_key_changed", None)
+            if isinstance(hk_info, _HostKeyChangedInfo):
+                auth_ok, auth_err, _srv_dir, _ws_dir, enforce_ws, caller_role = (
+                    _authorize_remote_host_key_removal(
+                        self._registry, user_config, hk_info
+                    )
+                )
+                caller_user = _current_user.get()
+                _audit_host_key_event(
+                    "ssh_host_key_changed_detected",
+                    username=caller_user,
+                    role=caller_role,
+                    node_id=unique_id,
+                    target=hk_info.target,
+                    known_hosts_path=hk_info.known_hosts_path,
+                    redact_path=enforce_ws,
+                )
+                if not auth_ok:
+                    _audit_host_key_event(
+                        "ssh_host_key_removal_denied",
+                        username=caller_user,
+                        role=caller_role,
+                        node_id=unique_id,
+                        target=hk_info.target,
+                        known_hosts_path=hk_info.known_hosts_path,
+                        detail=auth_err,
+                        redact_path=enforce_ws,
+                    )
+                    if enforce_ws:
+                        connect = format_host_key_changed_error(
+                            hk_info, redact_path=True
+                        )
+                elif client_hk_recovery and hk_info.can_recover:
+                    yield connpy_pb2.InteractResponse(
+                        success=False,
+                        host_key_changed=True,
+                        host_key_info=connpy_pb2.HostKeyChangedInfo(
+                            target=hk_info.target,
+                            known_hosts_path=hk_info.known_hosts_path,
+                            offending_line=int(hk_info.offending_line or 0),
+                            key_type=hk_info.key_type,
+                            fingerprint=hk_info.fingerprint,
+                        ),
+                    )
+                    decision_done = threading.Event()
+                    timed_out = threading.Event()
+                    decision_deadline = (
+                        time.monotonic() + HOST_KEY_RECOVERY_DECISION_TIMEOUT_SECONDS
+                    )
+
+                    def _cancel_on_timeout() -> None:
+                        if decision_done.is_set():
+                            return
+                        timed_out.set()
+                        cancel_fn = getattr(context, "cancel", None)
+                        if callable(cancel_fn):
+                            with suppress(Exception):
+                                cancel_fn()
+
+                    def _ctx_is_active() -> bool:
+                        is_act_fn = getattr(context, "is_active", None)
+                        if not callable(is_act_fn):
+                            return True
+                        try:
+                            return bool(is_act_fn())
+                        except Exception:  # noqa: BLE001
+                            return False
+
+                    decision_timer = threading.Timer(
+                        HOST_KEY_RECOVERY_DECISION_TIMEOUT_SECONDS,
+                        _cancel_on_timeout,
+                    )
+                    decision_timer.daemon = True
+                    action = ""
+                    try:
+                        decision_timer.start()
+                        for _ in range(_MAX_HOST_KEY_WAIT_FRAMES):
+                            if (
+                                timed_out.is_set()
+                                or time.monotonic() >= decision_deadline
+                                or not _ctx_is_active()
+                            ):
+                                if time.monotonic() >= decision_deadline:
+                                    timed_out.set()
+                                break
+                            try:
+                                req = next(request_iterator)
+                            except (StopIteration, grpc.RpcError):
+                                break
+                            if timed_out.is_set() or time.monotonic() >= decision_deadline:
+                                timed_out.set()
+                                break
+                            if not _ctx_is_active():
+                                break
+                            req_action = str(
+                                getattr(req, "host_key_action", "") or ""
+                            ).strip()
+                            req_stdin = getattr(req, "stdin_data", b"") or b""
+                            req_rows = getattr(req, "rows", 0)
+                            req_cols = getattr(req, "cols", 0)
+                            if (
+                                not req_action
+                                and not req_stdin
+                                and type(req_rows) is int
+                                and type(req_cols) is int
+                                and 1 <= req_rows <= 65535
+                                and 1 <= req_cols <= 65535
+                            ):
+                                init_dims = (req_rows, req_cols)
+                                connect_kwargs["dimensions"] = init_dims
+                                continue
+                            if req_action:
+                                action = req_action
+                                break
+                    finally:
+                        decision_done.set()
+                        decision_timer.cancel()
+
+                    if action == "confirm_remove" and not timed_out.is_set():
+                        auth_ok2, auth_err2, srv_dir2, ws_dir2, enforce_ws2, role2 = (
+                            _authorize_remote_host_key_removal(
+                                self._registry, user_config, hk_info
+                            )
+                        )
+                        if auth_ok2:
+                            removed_ok, rem_err = remove_known_hosts_entry(
+                                hk_info.target,
+                                hk_info.known_hosts_path,
+                                configured_user_known_hosts=hk_info.configured_known_hosts,
+                                server_config_dir=srv_dir2,
+                                caller_workspace_dir=ws_dir2,
+                                enforce_workspace_confinement=enforce_ws2,
+                            )
+                            if removed_ok:
+                                _audit_host_key_event(
+                                    "ssh_host_key_removed",
+                                    username=caller_user,
+                                    role=role2,
+                                    node_id=unique_id,
+                                    target=hk_info.target,
+                                    known_hosts_path=hk_info.known_hosts_path,
+                                    redact_path=enforce_ws2,
+                                )
+                                try:
+                                    connect = n._connect(**connect_kwargs)
+                                except Exception as exc:  # noqa: BLE001
+                                    connect = str(
+                                        sanitize_exception(exc, code="AUTH_FAILED")
+                                    )
+                                for chunk in debug_chunks:
+                                    yield connpy_pb2.InteractResponse(stdout_data=chunk)
+                                debug_chunks.clear()
+                            else:
+                                _audit_host_key_event(
+                                    "ssh_host_key_removal_failed",
+                                    username=caller_user,
+                                    role=role2,
+                                    node_id=unique_id,
+                                    target=hk_info.target,
+                                    known_hosts_path=hk_info.known_hosts_path,
+                                    detail=rem_err,
+                                    redact_path=enforce_ws2,
+                                )
+                                connect = (
+                                    "[HOST_KEY_CHANGED] Failed to remove old host key on server: "
+                                    f"{rem_err}"
+                                )
+                        else:
+                            _audit_host_key_event(
+                                "ssh_host_key_removal_denied",
+                                username=caller_user,
+                                role=role2,
+                                node_id=unique_id,
+                                target=hk_info.target,
+                                known_hosts_path=hk_info.known_hosts_path,
+                                detail=auth_err2,
+                                redact_path=enforce_ws2,
+                            )
+                            connect = format_host_key_changed_error(
+                                hk_info, redact_path=enforce_ws2
+                            )
+                    else:
+                        _audit_host_key_event(
+                            "ssh_host_key_removal_declined",
+                            username=caller_user,
+                            role=caller_role,
+                            node_id=unique_id,
+                            target=hk_info.target,
+                            known_hosts_path=hk_info.known_hosts_path,
+                            detail=(
+                                "decision_timeout"
+                                if timed_out.is_set()
+                                else "user_declined"
+                            ),
+                            redact_path=enforce_ws,
+                        )
+                        if timed_out.is_set():
+                            return
+                else:
+                    connect = format_host_key_changed_error(
+                        hk_info, redact_path=enforce_ws
+                    )
+            if connect != True:
+                yield connpy_pb2.InteractResponse(
+                    success=False, error_message=str(connect)
+                )
+                return
 
         # Signal successful connection to the client with session metadata
         from ..services.completion_service import (

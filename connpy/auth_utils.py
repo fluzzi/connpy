@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import datetime
 import importlib
+import ipaddress
 import json
 import math
+import os
 import re
 import shlex
+import shutil
+import socket
+import stat
+import subprocess
 import threading
 import time
 import traceback
 from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
@@ -93,6 +99,7 @@ SAFE_ERROR_TEMPLATES: dict[str, str] = {
     "VAULT_LOCKED": "[VAULT_LOCKED] Vault is locked; unlock required to access secrets",
     "AAD_OWNER_MISMATCH": "[AAD_OWNER_MISMATCH] Secret envelope owner AAD mismatch",
     "SECRET_KEY_MISMATCH": "[SECRET_KEY_MISMATCH] Secret envelope key ID mismatch",
+    "HOST_KEY_CHANGED": "[HOST_KEY_CHANGED] Remote SSH host key has changed",
 }
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -1776,3 +1783,1034 @@ def match_active_context_patterns(name: Any, patterns: Iterable[re.Pattern[str]]
     if not isinstance(name, str) or not name:
         return False
     return any(p.match(name) for p in patterns)
+
+
+# ---------------------------------------------------------------------------
+# SSH HOST_KEY_CHANGED Detection, Anti-Spoofing & Safe Recovery Helpers
+# ---------------------------------------------------------------------------
+
+_KNOWN_HOSTS_MUTATION_LOCK = threading.Lock()
+_MAX_HOST_KEY_SCAN_CHARS = 65_536
+_MAX_KNOWN_HOSTS_READ_BYTES = 4 * 1024 * 1024
+_MAX_HOST_KEY_TARGET_LEN = 512
+
+_SAFE_KNOWN_HOSTS_BASENAME_RE = re.compile(
+    r"\A(?:known_hosts(?:2|[._-][A-Za-z0-9._-]+)?|[A-Za-z0-9][A-Za-z0-9._-]{0,127}[._-]known_hosts(?:2|[._-][A-Za-z0-9._-]+)?)\Z",
+    re.ASCII,
+)
+_DEFAULT_SSH_DIR_KH_BASENAME_RE = re.compile(
+    r"\Aknown_hosts(?:2|[._-][A-Za-z0-9._-]+)?\Z",
+    re.ASCII,
+)
+_FORBIDDEN_KH_SUFFIXES: tuple[str, ...] = (
+    ".yaml",
+    ".yml",
+    ".json",
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    ".py",
+    ".pyc",
+    ".pem",
+    ".key",
+    ".crt",
+    ".lock",
+    ".sh",
+)
+_SYSTEM_KNOWN_HOSTS_PATHS: frozenset[str] = frozenset(
+    {
+        "/etc/ssh/ssh_known_hosts",
+        "/etc/ssh/ssh_known_hosts2",
+    }
+)
+_HOST_KEY_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_HOST_KEY_META_CHARS_RE = re.compile(r"""[\s'"`$;|&><\\*?,]""")
+_BRACKETED_HOST_PORT_RE = re.compile(r"\A\[([^\[\]]+)\]:(\d{1,5})\Z", re.ASCII)
+_SIMPLE_HOST_LABEL_RE = re.compile(
+    r"\A[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?\Z",
+    re.ASCII,
+)
+_SSH_O_FALLBACK_RE = re.compile(
+    r"""(?:^|\s)-o\s*([A-Za-z][A-Za-z0-9]*)\s*(?:=|\s+)\s*([^\s"']+)"""
+)
+_SSH_O_SPEC_RE = re.compile(r"\A([A-Za-z][A-Za-z0-9]*)\s*(?:=|\s+)\s*(.+)\Z", re.DOTALL)
+
+_HK_IND1_BANNER_RE = re.compile(r"REMOTE HOST IDENTIFICATION HAS CHANGED!", re.IGNORECASE)
+_HK_IND2_OFFENDING_RE = re.compile(
+    r"Offending (?:([A-Za-z0-9_-]+) )?key (?:for IP )?in ([^\n]+):(\d+)\s*(?=\n|\Z)",
+    re.IGNORECASE,
+)
+_HK_IND3_CHANGED_RE = re.compile(
+    r"(?:(?:the\s+)?[A-Za-z0-9_-]+\s+)?host key for ['\"]?([^'\"\s\n]+)['\"]? has changed",
+    re.IGNORECASE,
+)
+_HK_HOST_KEY_DIFFERS_RE = re.compile(
+    r"host key for '([^'\s\n]+)' differs",
+    re.IGNORECASE,
+)
+_HK_IND4_KEYGEN_LINE_RE = re.compile(
+    r"ssh-keygen\b[^\n]{1,600}?\s-R\s+\S+",
+    re.IGNORECASE,
+)
+_HK_KEYGEN_CAND_RE = re.compile(r"ssh-keygen\b[^\n]{1,600}", re.IGNORECASE)
+_HK_IND5_VERIF_FAILED_RE = re.compile(r"Host key verification failed\.", re.IGNORECASE)
+_HK_SOLE_IND5_EXCLUSION_RE = re.compile(
+    r"(?:"
+    r"No [A-Za-z0-9_-]+ host key is known for [^\n]+ and you have requested strict checking"
+    r"|REVOKED HOST KEY DETECTED"
+    r"|Certificate invalid"
+    r"|Key is not a certificate"
+    r")",
+    re.IGNORECASE,
+)
+_HK_FP_RE = re.compile(
+    r"((?:SHA256:[A-Za-z0-9+/=]{16,88}|MD5:(?:[0-9a-fA-F]{2}:){15}[0-9a-fA-F]{2}))"
+)
+_HK_KEY_TYPE_SENT_RE = re.compile(
+    r"The fingerprint for the ([A-Za-z0-9_-]+) key sent by the remote host",
+    re.IGNORECASE,
+)
+_HK_KEY_TYPE_FP_RE = re.compile(
+    r"([A-Za-z0-9_-]+) key fingerprint is ",
+    re.IGNORECASE,
+)
+_HK_ADD_CORRECT_RE = re.compile(
+    r"Add correct host key in ([^\n]+?) to get rid of this message\.",
+    re.IGNORECASE,
+)
+_HK_PERM_DENIED_USER_HOST_RE = re.compile(
+    r"(?:^|\n)[^\s@:\n]+@([A-Za-z0-9._:\[\]-]+): Permission denied"
+)
+
+
+@dataclass(frozen=True)
+class HostKeyChangedInfo:
+    """Structured metadata parsed from an OpenSSH host-key verification failure."""
+
+    target: str
+    known_hosts_path: str
+    offending_line: int | None = None
+    key_type: str = ""
+    fingerprint: str = ""
+    can_recover: bool = False
+    configured_known_hosts: tuple[str, ...] = ()
+
+
+def format_known_hosts_target(host: str, port: str | int | None = None) -> str:
+    """Format (host, port) matching OpenSSH put_host_port() known_hosts representation."""
+    if not isinstance(host, str):
+        host = str(host) if host is not None else ""
+    bare_host = host.strip()
+    if bare_host.startswith("[") and bare_host.endswith("]"):
+        bare_host = bare_host[1:-1].strip()
+    if not bare_host:
+        return ""
+    if port in (None, "", 0, "0", 22, "22") or isinstance(port, bool):
+        return bare_host
+    try:
+        port_int = int(str(port).strip())
+    except (ValueError, TypeError):
+        return bare_host
+    if port_int == 22 or not (1 <= port_int <= 65535):
+        return bare_host
+    return f"[{bare_host}]:{port_int}"
+
+
+def _iter_ssh_o_directives(raw_opts: Any) -> Iterator[tuple[str, str]]:
+    """Yield (option_name_lower, option_value) pairs from OpenSSH -o flags."""
+    if raw_opts is None:
+        return
+    text = str(raw_opts).strip()
+    if not text:
+        return
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        for match in _SSH_O_FALLBACK_RE.finditer(text):
+            yield match.group(1).lower(), match.group(2).strip()
+        return
+
+    n = len(tokens)
+    i = 0
+    while i < n:
+        tok = tokens[i]
+        spec: str | None = None
+        if tok == "-o":
+            if i + 1 < n:
+                nxt = tokens[i + 1]
+                if "=" in nxt or any(ch.isspace() for ch in nxt):
+                    spec = nxt
+                    i += 2
+                elif i + 2 < n and not tokens[i + 2].startswith("-"):
+                    spec = f"{nxt} {tokens[i + 2]}"
+                    i += 3
+                else:
+                    spec = nxt
+                    i += 2
+            else:
+                i += 1
+        elif tok.startswith("-o") and len(tok) > 2:
+            body = tok[2:]
+            if "=" in body or any(ch.isspace() for ch in body):
+                spec = body
+                i += 1
+            elif i + 1 < n and not tokens[i + 1].startswith("-"):
+                spec = f"{body} {tokens[i + 1]}"
+                i += 2
+            else:
+                spec = body
+                i += 1
+        else:
+            i += 1
+            continue
+
+        if spec:
+            m = _SSH_O_SPEC_RE.match(spec.strip())
+            if m is not None:
+                yield m.group(1).lower(), m.group(2).strip()
+
+
+def _iter_node_and_hop_option_sources(
+    options: Any = "",
+    tags: Any = None,
+    jumphost_hops: Sequence[Mapping[str, Any]] = (),
+) -> Iterator[tuple[str, str | int | None]]:
+    """Yield (raw_options_str, endpoint_port) for target node and each jumphost hop."""
+    if options:
+        yield str(options), None
+    if isinstance(tags, Mapping):
+        for k in ("mosh_ssh_options", "ssh_options"):
+            val = tags.get(k)
+            if val:
+                yield str(val), None
+    for hop in jumphost_hops or ():
+        if not isinstance(hop, Mapping):
+            continue
+        hop_port = hop.get("port")
+        hop_opts = hop.get("options")
+        if hop_opts:
+            yield str(hop_opts), hop_port
+        hop_tags = hop.get("tags")
+        if isinstance(hop_tags, Mapping):
+            for k in ("mosh_ssh_options", "ssh_options"):
+                val = hop_tags.get(k)
+                if val:
+                    yield str(val), hop_port
+
+
+def extract_configured_known_hosts_paths(
+    options: Any = "",
+    tags: Any = None,
+    jumphost_hops: Sequence[Mapping[str, Any]] = (),
+) -> tuple[str, ...]:
+    """Extract normalized UserKnownHostsFile paths from node, tags, and jumphost hops."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw_opts, _ep_port in _iter_node_and_hop_option_sources(options, tags, jumphost_hops):
+        for key, val in _iter_ssh_o_directives(raw_opts):
+            if key != "userknownhostsfile":
+                continue
+            try:
+                parts = shlex.split(val)
+            except ValueError:
+                parts = val.split()
+            for part in parts:
+                cleaned = part.strip()
+                if not cleaned or cleaned.lower() in ("/dev/null", "none"):
+                    continue
+                norm = os.path.abspath(os.path.expanduser(cleaned))
+                if norm not in seen:
+                    seen.add(norm)
+                    out.append(norm)
+    return tuple(out)
+
+
+def extract_configured_host_key_aliases(
+    options: Any = "",
+    tags: Any = None,
+    jumphost_hops: Sequence[Mapping[str, Any]] = (),
+    *,
+    node_port: str | int | None = None,
+) -> tuple[tuple[str, str | int | None], ...]:
+    """Extract (alias, port) pairs from HostKeyAlias directives on node and hops."""
+    seen: set[tuple[str, str | int | None]] = set()
+    out: list[tuple[str, str | int | None]] = []
+    if options:
+        for key, val in _iter_ssh_o_directives(options):
+            if key == "hostkeyalias" and val:
+                pair = (val, node_port)
+                if pair not in seen:
+                    seen.add(pair)
+                    out.append(pair)
+    if isinstance(tags, Mapping):
+        for k in ("mosh_ssh_options", "ssh_options"):
+            raw = tags.get(k)
+            if not raw:
+                continue
+            for key, val in _iter_ssh_o_directives(raw):
+                if key == "hostkeyalias" and val:
+                    pair = (val, node_port)
+                    if pair not in seen:
+                        seen.add(pair)
+                        out.append(pair)
+    for hop in jumphost_hops or ():
+        if not isinstance(hop, Mapping):
+            continue
+        hop_port = hop.get("port")
+        hop_sources: list[Any] = []
+        if hop.get("options"):
+            hop_sources.append(hop.get("options"))
+        hop_tags = hop.get("tags")
+        if isinstance(hop_tags, Mapping):
+            for k in ("mosh_ssh_options", "ssh_options"):
+                if hop_tags.get(k):
+                    hop_sources.append(hop_tags.get(k))
+        for raw in hop_sources:
+            for key, val in _iter_ssh_o_directives(raw):
+                if key == "hostkeyalias" and val:
+                    pair = (val, hop_port)
+                    if pair not in seen:
+                        seen.add(pair)
+                        out.append(pair)
+    return tuple(out)
+
+
+def validate_host_key_target(target: str) -> str:
+    """Validate an OpenSSH known_hosts target strictly against injection and option flags."""
+    if not isinstance(target, str):
+        raise TypeError("Host key target must be a string")
+    if not (1 <= len(target) <= _MAX_HOST_KEY_TARGET_LEN):
+        raise ValueError("Host key target length out of bounds")
+    if target.startswith("-"):
+        raise ValueError("Host key target must not start with '-'")
+    if _HOST_KEY_CONTROL_CHAR_RE.search(target) or _HOST_KEY_META_CHARS_RE.search(target):
+        raise ValueError("Host key target contains disallowed characters")
+
+    if target.startswith("["):
+        match = _BRACKETED_HOST_PORT_RE.fullmatch(target)
+        if match is None:
+            raise ValueError("Invalid bracketed host:port target")
+        inner_host, port_str = match.group(1), match.group(2)
+        port_num = int(port_str)
+        if not (1 <= port_num <= 65535):
+            raise ValueError("Host key target port out of range")
+        try:
+            ipaddress.ip_address(inner_host)
+        except ValueError:
+            if not _SIMPLE_HOST_LABEL_RE.fullmatch(inner_host):
+                raise ValueError("Invalid hostname inside bracketed target") from None
+        return target
+
+    if ":" in target:
+        try:
+            ipaddress.IPv6Address(target)
+        except ValueError:
+            raise ValueError("Invalid IPv6 host key target") from None
+        return target
+
+    try:
+        ipaddress.IPv4Address(target)
+    except ValueError:
+        if not _SIMPLE_HOST_LABEL_RE.fullmatch(target):
+            raise ValueError("Invalid hostname key target") from None
+    return target
+
+
+def validate_known_hosts_path(
+    path_str: str,
+    *,
+    configured_user_known_hosts: Sequence[str] = (),
+    server_config_dir: str | None = None,
+    caller_workspace_dir: str | None = None,
+    enforce_workspace_confinement: bool = False,
+    ssh_dir: str | None = None,
+    require_exists: bool = True,
+) -> str:
+    """Validate a known_hosts file path fail-closed with basename, symlink, workspace, and FD checks."""
+    if not isinstance(path_str, str):
+        raise TypeError("known_hosts path must be a string")
+    raw_stripped = path_str.strip()
+    if not raw_stripped:
+        raise ValueError("known_hosts path must not be empty")
+    if _HOST_KEY_CONTROL_CHAR_RE.search(raw_stripped):
+        raise ValueError("known_hosts path contains control characters")
+    if raw_stripped.lower() in ("/dev/null", "none"):
+        raise ValueError("Refusing non-persistent known_hosts path")
+
+    expanded = os.path.expanduser(raw_stripped)
+    abs_path = os.path.abspath(expanded)
+    base = os.path.basename(abs_path)
+
+    if abs_path in _SYSTEM_KNOWN_HOSTS_PATHS:
+        raise ValueError("Refusing system-wide known_hosts file")
+
+    if not _SAFE_KNOWN_HOSTS_BASENAME_RE.fullmatch(base) or base.lower().endswith(
+        _FORBIDDEN_KH_SUFFIXES
+    ):
+        raise ValueError("Refusing non-known_hosts basename")
+
+    parent_dir = os.path.dirname(abs_path)
+    if os.path.islink(abs_path) or os.path.islink(parent_dir):
+        raise ValueError("Refusing symlinked known_hosts path")
+
+    real_parent = os.path.realpath(parent_dir)
+    real_target = os.path.join(real_parent, base)
+    if real_target in _SYSTEM_KNOWN_HOSTS_PATHS:
+        raise ValueError("Refusing system-wide known_hosts file")
+    if os.path.lexists(abs_path) and os.path.realpath(abs_path) != real_target:
+        raise ValueError("Refusing symlinked known_hosts file")
+
+    real_ws: str | None = None
+    if isinstance(caller_workspace_dir, str) and caller_workspace_dir.strip():
+        abs_ws = os.path.abspath(caller_workspace_dir.strip())
+        if os.path.islink(abs_ws):
+            if enforce_workspace_confinement:
+                raise ValueError("Refusing symlinked caller workspace directory")
+        else:
+            real_ws = os.path.realpath(abs_ws)
+
+    if enforce_workspace_confinement:
+        if real_ws is None:
+            raise ValueError("Caller workspace directory required for host key recovery")
+        if not real_target.startswith(real_ws + os.sep):
+            raise ValueError("known_hosts path is outside caller workspace")
+
+    if isinstance(server_config_dir, str) and server_config_dir.strip():
+        real_srv = os.path.realpath(os.path.abspath(server_config_dir.strip()))
+        if (
+            real_target == real_srv or real_target.startswith(real_srv + os.sep)
+        ) and (real_ws is None or not real_target.startswith(real_ws + os.sep)):
+            raise ValueError("known_hosts path is inside protected server directory")
+
+    cfg_targets: set[str] = set()
+    for cfg_p in configured_user_known_hosts or ():
+        if not isinstance(cfg_p, str) or not cfg_p.strip():
+            continue
+        cp_abs = os.path.abspath(os.path.expanduser(cfg_p.strip()))
+        cp_parent = os.path.dirname(cp_abs)
+        if os.path.islink(cp_abs) or os.path.islink(cp_parent):
+            continue
+        cfg_targets.add(os.path.join(os.path.realpath(cp_parent), os.path.basename(cp_abs)))
+
+    in_caller_ws = bool(
+        real_ws is not None
+        and real_target.startswith(real_ws + os.sep)
+        and (real_parent in (real_ws, os.path.join(real_ws, ".ssh")) or real_target in cfg_targets)
+    )
+
+    in_default_ssh_dir = False
+    if not enforce_workspace_confinement:
+        exp_ssh_dir = os.path.abspath(
+            os.path.expanduser(ssh_dir) if ssh_dir is not None else os.path.expanduser("~/.ssh")
+        )
+        if not os.path.islink(exp_ssh_dir):
+            in_default_ssh_dir = bool(
+                real_parent == os.path.realpath(exp_ssh_dir)
+                and _DEFAULT_SSH_DIR_KH_BASENAME_RE.fullmatch(base)
+            )
+
+    if not (in_caller_ws or in_default_ssh_dir or (real_target in cfg_targets)):
+        raise ValueError("known_hosts path is outside allowed SSH directories")
+
+    if require_exists:
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd: int | None = None
+        try:
+            fd = os.open(real_target, open_flags)
+            st = os.fstat(fd)
+        except OSError:
+            raise ValueError("known_hosts file is missing or inaccessible") from None
+        finally:
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("known_hosts path is not a regular file")
+        if st.st_uid != os.getuid():
+            raise ValueError("known_hosts file is not owned by the current user")
+
+    return real_target
+
+
+def _canonicalize_target_host_port(target_str: str) -> tuple[str, int, bool] | None:
+    """Return (canonical_host, port, is_ip) for a valid known_hosts target, or None."""
+    try:
+        valid = validate_host_key_target(target_str)
+    except (ValueError, TypeError):
+        return None
+    if valid.startswith("["):
+        match = _BRACKETED_HOST_PORT_RE.fullmatch(valid)
+        if match is None:
+            return None
+        raw_host, eff_port = match.group(1), int(match.group(2))
+    else:
+        raw_host, eff_port = valid, 22
+    try:
+        ip_obj = ipaddress.ip_address(raw_host)
+        return ip_obj.compressed.lower(), eff_port, True
+    except ValueError:
+        return raw_host.rstrip(".").lower(), eff_port, False
+
+
+def _read_known_hosts_line(valid_known_hosts_path: str, line_no: int) -> str | None:
+    """Read 1-indexed line from a validated known_hosts file safely (<= 4 MiB)."""
+    if line_no < 1:
+        return None
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd: int | None = None
+    try:
+        fd = os.open(valid_known_hosts_path, open_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_KNOWN_HOSTS_READ_BYTES:
+            return None
+        total = 0
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            for cur_no, raw_line in enumerate(fh, start=1):
+                total += len(raw_line)
+                if total > _MAX_KNOWN_HOSTS_READ_BYTES:
+                    return None
+                if cur_no == line_no:
+                    return raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+        return None
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
+
+
+def _ssh_keygen_find_matches_line(target: str, valid_known_hosts_path: str, line_no: int) -> bool:
+    """Return True iff ssh-keygen -F <target> -f <path> matches exact offending line_no."""
+    ssh_keygen_bin = shutil.which("ssh-keygen")
+    if not ssh_keygen_bin or line_no < 1:
+        return False
+    try:
+        valid_target = validate_host_key_target(target)
+    except (ValueError, TypeError):
+        return False
+    try:
+        from .auth_token_store import scrub_child_environ
+
+        proc = subprocess.run(
+            [ssh_keygen_bin, "-F", valid_target, "-f", valid_known_hosts_path],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+            env=scrub_child_environ(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(re.search(rf"\bfound:\s+line\s+{line_no}(?!\d)", proc.stdout or ""))
+
+
+def _parse_unhashed_line_host_tokens(line_text: str) -> tuple[str, ...] | None:
+    """Return comma-separated host tokens from an unhashed known_hosts line, or None."""
+    stripped = line_text.lstrip()
+    if not stripped or stripped.startswith(("#", "@cert-authority", "@revoked", "|1|")):
+        return None
+    first_col = stripped.split(None, 1)[0]
+    return tuple(tok.strip() for tok in first_col.split(",") if tok.strip())
+
+
+def verify_target_matches_connection_endpoints(
+    target: str,
+    *,
+    node_host: str = "",
+    node_port: str | int | None = "",
+    node_options: Any = "",
+    node_tags: Any = None,
+    jumphost_hops: Sequence[Mapping[str, Any]] = (),
+    valid_known_hosts_path: str | None = None,
+    offending_line: int | None = None,
+) -> bool:
+    """Verify target matches configured node, jumphost, FQDN, or HostKeyAlias endpoints."""
+    parsed_tgt = _canonicalize_target_host_port(target)
+    if parsed_tgt is None:
+        return False
+    tgt_canon_host, tgt_port, tgt_is_ip = parsed_tgt
+
+    expected_pairs: list[tuple[str, str | int | None]] = []
+    if node_host:
+        expected_pairs.append((str(node_host), node_port))
+    if isinstance(node_tags, Mapping) and node_tags.get("fqdn"):
+        expected_pairs.append((str(node_tags["fqdn"]), node_port))
+    for hop in jumphost_hops or ():
+        if not isinstance(hop, Mapping):
+            continue
+        hop_port = hop.get("port")
+        if hop.get("host"):
+            expected_pairs.append((str(hop["host"]), hop_port))
+        if hop.get("resolved_fqdn"):
+            expected_pairs.append((str(hop["resolved_fqdn"]), hop_port))
+    for alias, ep_port in extract_configured_host_key_aliases(
+        node_options, node_tags, jumphost_hops, node_port=node_port
+    ):
+        expected_pairs.append((alias, ep_port))
+        expected_pairs.append((alias, 22))
+
+    canon_expected: list[tuple[str, str, int, bool]] = []
+    for ep_h, ep_p in expected_pairs:
+        if not ep_h:
+            continue
+        ep_fmt = format_known_hosts_target(str(ep_h), ep_p)
+        parsed_ep = _canonicalize_target_host_port(ep_fmt)
+        if parsed_ep is None:
+            continue
+        ep_canon_h, ep_eff_p, ep_is_ip = parsed_ep
+        if (ep_canon_h, ep_eff_p) == (tgt_canon_host, tgt_port):
+            return True
+        canon_expected.append((ep_fmt, ep_canon_h, ep_eff_p, ep_is_ip))
+
+    if not tgt_is_ip:
+        return False
+
+    line_text: str | None = None
+    unhashed_tokens: tuple[str, ...] | None = None
+    unhashed_canon: set[tuple[str, int]] = set()
+    if valid_known_hosts_path and offending_line is not None and offending_line >= 1:
+        line_text = _read_known_hosts_line(valid_known_hosts_path, offending_line)
+        if line_text is not None:
+            unhashed_tokens = _parse_unhashed_line_host_tokens(line_text)
+            if unhashed_tokens is not None:
+                for tok in unhashed_tokens:
+                    c_tok = _canonicalize_target_host_port(tok)
+                    if c_tok is not None:
+                        unhashed_canon.add((c_tok[0], c_tok[1]))
+
+    seen_dns_hosts: set[str] = set()
+    for ep_fmt, ep_canon_h, ep_eff_p, ep_is_ip in canon_expected:
+        if ep_is_ip or ep_eff_p != tgt_port:
+            continue
+        # (a) Co-presence on offending_line
+        if valid_known_hosts_path and offending_line is not None and offending_line >= 1:
+            if unhashed_tokens is not None:
+                if (tgt_canon_host, tgt_port) in unhashed_canon and (
+                    ep_canon_h,
+                    ep_eff_p,
+                ) in unhashed_canon:
+                    return True
+            elif (
+                line_text is not None
+                and line_text.lstrip().startswith("|1|")
+                and _ssh_keygen_find_matches_line(
+                    ep_fmt, valid_known_hosts_path, offending_line
+                )
+                and _ssh_keygen_find_matches_line(
+                    target, valid_known_hosts_path, offending_line
+                )
+            ):
+                return True
+
+        # (b) DNS resolution match (CheckHostIP yes)
+        if ep_canon_h in seen_dns_hosts:
+            continue
+        seen_dns_hosts.add(ep_canon_h)
+        try:
+            addr_infos = socket.getaddrinfo(ep_canon_h, None, type=socket.SOCK_STREAM)
+        except OSError:
+            continue
+        resolved_ips: set[str] = set()
+        for info in addr_infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            try:
+                resolved_ips.add(ipaddress.ip_address(sockaddr[0]).compressed.lower())
+            except ValueError:
+                continue
+        if tgt_canon_host in resolved_ips:
+            if (
+                unhashed_tokens is not None
+                and unhashed_canon
+                and (ep_canon_h, ep_eff_p) not in unhashed_canon
+                and (tgt_canon_host, tgt_port) not in unhashed_canon
+            ):
+                continue
+            return True
+
+    return False
+
+
+def _parse_ssh_keygen_hint(text: str) -> tuple[str, str]:
+    """Extract (known_hosts_path, target) from an ssh-keygen -R hint line if present."""
+    for m in _HK_KEYGEN_CAND_RE.finditer(text):
+        cmd_str = m.group(0).strip()
+        try:
+            tokens = shlex.split(cmd_str)
+        except ValueError:
+            tokens = cmd_str.split()
+        hint_path = ""
+        hint_target = ""
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "-f" and i + 1 < len(tokens):
+                hint_path = tokens[i + 1].strip().strip("'\"")
+                i += 2
+            elif tok.startswith("-f") and len(tok) > 2:
+                hint_path = tok[2:].strip().strip("'\"")
+                i += 1
+            elif tok == "-R" and i + 1 < len(tokens):
+                hint_target = tokens[i + 1].strip().strip("'\"")
+                i += 2
+            elif tok.startswith("-R") and len(tok) > 2:
+                hint_target = tok[2:].strip().strip("'\"")
+                i += 1
+            else:
+                i += 1
+        if hint_target:
+            return hint_path, hint_target
+    return "", ""
+
+
+def parse_host_key_changed(
+    raw_output: str | bytes,
+    *,
+    node_host: str = "",
+    node_port: str | int | None = "",
+    node_options: Any = "",
+    node_tags: Any = None,
+    jumphost_hops: Sequence[Mapping[str, Any]] = (),
+    default_known_hosts_path: str | None = None,
+    server_config_dir: str | None = None,
+    caller_workspace_dir: str | None = None,
+    enforce_workspace_confinement: bool = False,
+    ssh_dir: str | None = None,
+) -> HostKeyChangedInfo | None:
+    """Parse OpenSSH host-key mismatch output into HostKeyChangedInfo with anti-spoofing checks."""
+    if raw_output is None:
+        return None
+    if isinstance(raw_output, bytes):
+        text = raw_output.decode("utf-8", errors="replace")
+    else:
+        text = str(raw_output)
+    text = _ANSI_OSC_RE.sub("", text)
+    text = _ANSI_CSI_RE.sub("", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if len(text) > _MAX_HOST_KEY_SCAN_CHARS:
+        text = text[:_MAX_HOST_KEY_SCAN_CHARS]
+
+    m1 = _HK_IND1_BANNER_RE.search(text)
+    offending_matches = list(_HK_IND2_OFFENDING_RE.finditer(text))
+    m2 = bool(offending_matches)
+    m3 = _HK_IND3_CHANGED_RE.search(text)
+    m4 = _HK_IND4_KEYGEN_LINE_RE.search(text)
+    m5 = _HK_IND5_VERIF_FAILED_RE.search(text)
+
+    if not (m1 or m2 or m3 or m4 or m5):
+        return None
+    if m5 and not (m1 or m2 or m3 or m4) and _HK_SOLE_IND5_EXCLUSION_RE.search(text):
+        return None
+
+    chosen_off = None
+    for off_m in offending_matches:
+        if "for ip " not in off_m.group(0).lower():
+            chosen_off = off_m
+            break
+    if chosen_off is None and offending_matches:
+        chosen_off = offending_matches[0]
+
+    key_type = ""
+    reported_path = ""
+    offending_line: int | None = None
+    if chosen_off is not None:
+        raw_kt = (chosen_off.group(1) or "").strip()
+        if raw_kt and raw_kt.lower() != "for":
+            key_type = raw_kt.upper()
+        reported_path = chosen_off.group(2).strip().strip("'\"")
+        try:
+            parsed_ln = int(chosen_off.group(3))
+            if parsed_ln >= 1:
+                offending_line = parsed_ln
+        except ValueError:
+            offending_line = None
+
+    if not key_type:
+        m_kt = _HK_KEY_TYPE_SENT_RE.search(text) or _HK_KEY_TYPE_FP_RE.search(text)
+        if m_kt is not None:
+            key_type = m_kt.group(1).strip().upper()
+
+    m_fp = _HK_FP_RE.search(text)
+    fingerprint = m_fp.group(1) if m_fp is not None else ""
+
+    hint_path, hint_target = _parse_ssh_keygen_hint(text)
+    configured_paths = extract_configured_known_hosts_paths(
+        node_options, node_tags, jumphost_hops
+    )
+
+    add_correct_match = _HK_ADD_CORRECT_RE.search(text)
+    add_correct_path = (
+        add_correct_match.group(1).strip().strip("'\"") if add_correct_match is not None else ""
+    )
+
+    if reported_path:
+        raw_kh_path = reported_path
+    elif hint_path:
+        raw_kh_path = hint_path
+    elif add_correct_path:
+        raw_kh_path = add_correct_path
+    elif configured_paths:
+        raw_kh_path = configured_paths[0]
+    elif default_known_hosts_path:
+        raw_kh_path = default_known_hosts_path
+    else:
+        raw_kh_path = "~/.ssh/known_hosts"
+    known_hosts_path = os.path.expanduser(raw_kh_path.strip().strip("'\""))
+
+    valid_kh_path: str | None = None
+    try:
+        valid_kh_path = validate_known_hosts_path(
+            known_hosts_path,
+            configured_user_known_hosts=configured_paths,
+            server_config_dir=server_config_dir,
+            caller_workspace_dir=caller_workspace_dir,
+            enforce_workspace_confinement=enforce_workspace_confinement,
+            ssh_dir=ssh_dir,
+            require_exists=True,
+        )
+    except (ValueError, TypeError):
+        valid_kh_path = None
+
+    line_is_special_marker = False
+    offending_line_text: str | None = None
+    if valid_kh_path is not None and offending_line is not None:
+        offending_line_text = _read_known_hosts_line(valid_kh_path, offending_line)
+        if offending_line_text is not None and offending_line_text.lstrip().startswith(
+            ("@cert-authority", "@revoked")
+        ):
+            line_is_special_marker = True
+
+    target = ""
+    ambiguous_multihop = False
+
+    # Priority 1: ssh-keygen -R <target>
+    if hint_target:
+        target = hint_target
+
+    # Priority 2: host key for <target> has changed / differs
+    if not target:
+        m_diff = m3 or _HK_HOST_KEY_DIFFERS_RE.search(text)
+        if m_diff is not None:
+            target = m_diff.group(1).strip().strip("'\"")
+
+    # Priority 3: unambiguous user@host: Permission denied
+    if not target:
+        m_pd = _HK_PERM_DENIED_USER_HOST_RE.search(text)
+        if m_pd is not None:
+            pd_host = m_pd.group(1).strip("[]").rstrip(".").lower()
+            pd_candidates: list[tuple[str, str | int | None]] = [
+                (str(h.get("host", "")), h.get("port", ""))
+                for h in (jumphost_hops or ())
+                if isinstance(h, Mapping) and h.get("host")
+            ]
+            if node_host:
+                pd_candidates.append((str(node_host), node_port))
+            distinct_matches: list[str] = []
+            for ch_host, ch_port in pd_candidates:
+                if ch_host.strip().strip("[]").rstrip(".").lower() == pd_host:
+                    fmt = format_known_hosts_target(ch_host, ch_port)
+                    if fmt and fmt not in distinct_matches:
+                        distinct_matches.append(fmt)
+            if len(distinct_matches) == 1:
+                target = distinct_matches[0]
+
+    # Priority 4: line-anchored disambiguation
+    if (
+        not target
+        and offending_line is not None
+        and valid_kh_path is not None
+        and not line_is_special_marker
+        and offending_line_text is not None
+    ):
+        cand_targets: list[str] = []
+        for h in jumphost_hops or ():
+            if isinstance(h, Mapping) and h.get("host"):
+                fmt = format_known_hosts_target(str(h["host"]), h.get("port", ""))
+                if fmt and fmt not in cand_targets:
+                    cand_targets.append(fmt)
+        if node_host:
+            fmt_node = format_known_hosts_target(str(node_host), node_port)
+            if fmt_node and fmt_node not in cand_targets:
+                cand_targets.append(fmt_node)
+
+        unhashed_tokens = _parse_unhashed_line_host_tokens(offending_line_text)
+        if unhashed_tokens is not None:
+            matched_cands: list[str] = []
+            for cand in cand_targets:
+                c_canon = _canonicalize_target_host_port(cand)
+                if c_canon is None:
+                    continue
+                for tok in unhashed_tokens:
+                    t_canon = _canonicalize_target_host_port(tok)
+                    if t_canon is not None and (t_canon[0], t_canon[1]) == (
+                        c_canon[0],
+                        c_canon[1],
+                    ):
+                        if cand not in matched_cands:
+                            matched_cands.append(cand)
+                        break
+            if len(matched_cands) == 1:
+                target = matched_cands[0]
+            elif not jumphost_hops and unhashed_tokens:
+                try:
+                    target = validate_host_key_target(unhashed_tokens[0])
+                except (ValueError, TypeError):
+                    target = ""
+        elif offending_line_text.lstrip().startswith("|1|") and cand_targets:
+            hashed_matches = [
+                cand
+                for cand in cand_targets
+                if _ssh_keygen_find_matches_line(cand, valid_kh_path, offending_line)
+            ]
+            if len(hashed_matches) == 1:
+                target = hashed_matches[0]
+
+    # Priority 5: direct-node fallback & multi-hop fail-closed rule
+    if not target:
+        if not jumphost_hops and node_host:
+            target = format_known_hosts_target(str(node_host), node_port)
+        else:
+            target = format_known_hosts_target(str(node_host), node_port) or "unknown"
+            if jumphost_hops:
+                ambiguous_multihop = True
+
+    valid_target_ok = False
+    if target:
+        try:
+            validate_host_key_target(target)
+            valid_target_ok = True
+        except (ValueError, TypeError):
+            valid_target_ok = False
+
+    can_recover = bool(
+        not ambiguous_multihop
+        and not line_is_special_marker
+        and valid_kh_path is not None
+        and valid_target_ok
+        and verify_target_matches_connection_endpoints(
+            target,
+            node_host=node_host,
+            node_port=node_port,
+            node_options=node_options,
+            node_tags=node_tags,
+            jumphost_hops=jumphost_hops,
+            valid_known_hosts_path=valid_kh_path,
+            offending_line=offending_line,
+        )
+    )
+
+    return HostKeyChangedInfo(
+        target=target,
+        known_hosts_path=known_hosts_path,
+        offending_line=offending_line,
+        key_type=key_type,
+        fingerprint=fingerprint,
+        can_recover=can_recover,
+        configured_known_hosts=configured_paths,
+    )
+
+
+def remove_known_hosts_entry(
+    target: str,
+    known_hosts_path: str,
+    *,
+    configured_user_known_hosts: Sequence[str] = (),
+    server_config_dir: str | None = None,
+    caller_workspace_dir: str | None = None,
+    enforce_workspace_confinement: bool = False,
+    ssh_dir: str | None = None,
+) -> tuple[bool, str]:
+    """Safely remove a target entry via ssh-keygen -f <path> -R <target> (shell=False)."""
+    with _KNOWN_HOSTS_MUTATION_LOCK:
+        try:
+            valid_target = validate_host_key_target(target)
+            valid_path = validate_known_hosts_path(
+                known_hosts_path,
+                configured_user_known_hosts=configured_user_known_hosts,
+                server_config_dir=server_config_dir,
+                caller_workspace_dir=caller_workspace_dir,
+                enforce_workspace_confinement=enforce_workspace_confinement,
+                ssh_dir=ssh_dir,
+                require_exists=True,
+            )
+        except (ValueError, TypeError) as exc:
+            return False, sanitize_log_message(str(exc))
+
+        ssh_keygen_bin = shutil.which("ssh-keygen")
+        if not ssh_keygen_bin:
+            return False, "ssh-keygen binary not found in PATH"
+
+        try:
+            from .auth_token_store import scrub_child_environ
+
+            proc = subprocess.run(
+                [ssh_keygen_bin, "-f", valid_path, "-R", valid_target],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+                env=scrub_child_environ(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, sanitize_log_message(str(exc))
+
+        if proc.returncode == 0:
+            return True, sanitize_log_message((proc.stdout or "").strip())
+        detail = (proc.stderr or proc.stdout or "").strip() or (
+            f"ssh-keygen exited with status {proc.returncode}"
+        )
+        return False, sanitize_log_message(detail)
+
+
+def format_host_key_changed_error(
+    info: HostKeyChangedInfo,
+    *,
+    redact_path: bool = False,
+) -> str:
+    """Format a user-facing sanitized [HOST_KEY_CHANGED] error message in English."""
+    safe_target = sanitize_log_message(info.target or "unknown")
+    if redact_path:
+        return (
+            f"[HOST_KEY_CHANGED] Remote SSH host key has changed for '{safe_target}' "
+            "(recorded in <server known_hosts>). Verify the new host key fingerprint "
+            "out-of-band and contact a server administrator (or configure a "
+            "workspace-scoped UserKnownHostsFile) to update the host key."
+        )
+    safe_path = sanitize_log_message(info.known_hosts_path or "~/.ssh/known_hosts")
+    loc = f"{safe_path}:{info.offending_line}" if info.offending_line else safe_path
+    fp_part = ""
+    if info.fingerprint:
+        safe_fp = sanitize_log_message(info.fingerprint)
+        safe_kt = sanitize_log_message(info.key_type)
+        fp_part = (
+            f" (new {safe_kt} fingerprint: {safe_fp})"
+            if safe_kt
+            else f" (new fingerprint: {safe_fp})"
+        )
+    remedy = (
+        f"ssh-keygen -f {shlex.quote(info.known_hosts_path)} -R {shlex.quote(info.target)}"
+        if info.target and info.known_hosts_path
+        else ""
+    )
+    msg = (
+        f"[HOST_KEY_CHANGED] Remote SSH host key has changed for '{safe_target}' "
+        f"(recorded in {loc}){fp_part}. Verify the new host key fingerprint out-of-band "
+        "before removing the old entry."
+    )
+    if remedy:
+        msg += f" Remediation: {remedy}"
+    return msg

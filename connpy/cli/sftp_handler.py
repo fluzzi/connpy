@@ -51,6 +51,7 @@ from ..services.sftp_service import (
     SftpCancelledError,
     SftpDeadlineExceededError,
     SftpFailedPreconditionError,
+    SftpHostKeyChangedError,
     SftpInvalidArgumentError,
     SftpNotFoundError,
     SftpPermissionDeniedError,
@@ -172,6 +173,8 @@ def classify_sftp_cli_error(exc: BaseException) -> tuple[int, str]:
         return 7, "RESOURCE_EXHAUSTED"
     if isinstance(exc, (SftpDeadlineExceededError, TimeoutError)):
         return 8, "DEADLINE_EXCEEDED"
+    if isinstance(exc, SftpHostKeyChangedError) or "[HOST_KEY_CHANGED]" in str(exc):
+        return 9, "HOST_KEY_CHANGED"
     if isinstance(exc, (SftpTransportError, ConnectionError)):
         return 9, "TRANSPORT_ERROR"
 
